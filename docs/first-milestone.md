@@ -1,6 +1,6 @@
 # First Milestone Design
 
-Status: proposed. Nothing here is implemented yet. This document refines the
+Status: first CLI milestone implemented; credentialed provider verification is pending. This document refines the
 "First milestone" and "CLI demo acceptance" sections of the README into
 acceptance scenarios, component boundaries, and proposed command contracts.
 Items marked **Open** are product choices that still need a decision; do not
@@ -46,8 +46,7 @@ CLI demo ──► Run (loop) ──► ModelClient (port)      ◄── Script
 ### 2.1 Identifiers
 
 - `SessionId`: one persisted conversation, the unit of replay.
-- `RunId`: one agent run inside a session. Optional `parentRunId` leaves room
-  for one agent to start another later; the first milestone never sets it.
+- `RunId`: one agent run inside a session. A host may supply `Run(parentRunId: ...)`. Every event in that run records the parent ID. Root runs and the CLI omit it.
 - `ToolCallId`: assigned by the runtime and unique across sessions, not taken
   from the provider. The provider's own call id is stored as metadata so
   results can be mapped back to the provider protocol.
@@ -69,8 +68,7 @@ opaque strings.
   result to the model; stop when the model produces a completed answer.
 - Cancellation is a token checked before each model call and before each tool
   effect. Cancellation never interrupts an effect already started.
-- Limits on turns, time, or output size are host configuration. The milestone
-  defines the hooks, not the values (**Open**).
+- Interactive runs have no default turn cap. A host may supply a positive `maxTurns`; consuming the last turn without a final answer ends the run as incomplete.
 
 ### 2.3 Model client (provider neutral)
 
@@ -78,7 +76,7 @@ opaque strings.
   text parts, tool call requests (name, JSON arguments), tool results, and a
   finish reason that distinguishes `completed` from anything else.
 - Tool schemas are described once in a neutral JSON-Schema subset and
-  translated by each adapter.
+  translated by each adapter. The model receives only names and schema data. Executable handles stay with the runtime for approved dispatch.
 - `ScriptedModel` returns predetermined responses and fails the test if the
   runtime sends something unexpected. It drives every runtime test and the
   default demo.
@@ -238,7 +236,7 @@ history or identifiers.
 | Package layout | One package, or core and CLI split? Package name? |
 | Identifier format | UUID, ULID, or other opaque string? |
 | First provider | Which of OpenAI, Anthropic, Gemini ships for S13? |
-| Run limits | Which limits exist and who sets their values? |
+| Run limits | Time and output-size policies remain open. Hosts may opt into a turn cap. |
 | Version hash | Which algorithm? |
 | Text handling | Line endings, encodings, binary files |
 | `search_text` | Literal only, or also regex and globs? |
