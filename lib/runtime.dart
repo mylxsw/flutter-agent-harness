@@ -24,16 +24,29 @@ String newId() {
   ).join();
 }
 
-class Reply {
-  final String kind, text;
+class RequestedTool {
+  final String name;
   final Json arguments;
   final String? providerId;
-  Reply.answer(this.text) : kind = 'answer', arguments = {}, providerId = null;
-  Reply.incomplete(this.text)
-    : kind = 'incomplete',
-      arguments = {},
-      providerId = null;
-  Reply.call(this.text, this.arguments, {this.providerId}) : kind = 'call';
+  RequestedTool(this.name, this.arguments, {this.providerId});
+}
+
+class Reply {
+  final String kind, text;
+  final List<RequestedTool> calls;
+  Reply.answer(this.text) : kind = 'answer', calls = const [];
+  Reply.incomplete(this.text) : kind = 'incomplete', calls = const [];
+  Reply.call(String name, Json arguments, {String? providerId})
+    : this.calls([RequestedTool(name, arguments, providerId: providerId)]);
+  Reply.calls(List<RequestedTool> requests)
+    : kind = 'call',
+      text = requests.map((r) => r.name).join(', '),
+      calls = List.unmodifiable(requests) {
+    if (calls.isEmpty)
+      throw FormatException('Expected at least one tool request');
+  }
+  Json get arguments => calls.isEmpty ? {} : calls.single.arguments;
+  String? get providerId => calls.isEmpty ? null : calls.single.providerId;
 }
 
 class Cancellation {
@@ -138,52 +151,61 @@ class Run {
         return finish('completed', {'answer': reply.text});
       if (reply.kind == 'incomplete')
         return finish('incomplete', {'reason': reply.text});
-      final arguments = _freeze(reply.arguments) as Json;
-      final call = {
-        'toolCallId': newId(),
-        'name': reply.text,
-        'arguments': arguments,
-        'providerId': reply.providerId,
-      };
-      history.add({'role': 'assistant', ...call});
-      emit('toolProposed', call);
-      final tool = _tools[reply.text];
-      Json result = {'status': 'unavailable'};
-      if (tool != null) {
-        try {
-          var allowed = true;
-          if (tool.diff != null) {
-            final request = {
-              ...call,
-              'runId': runId,
-              'diff': tool.diff!(arguments),
-            };
-            emit('approvalRequested', request);
-            allowed = await Future.any([
-              approve?.call(request) ?? Future.value(false),
-              cancellation.signal.then((_) => false),
-            ]);
-            if (!cancellation.cancelled)
-              emit('approvalDecided', {...call, 'approved': allowed});
+      final calls = <Json>[
+        for (final request in reply.calls)
+          {
+            'toolCallId': newId(),
+            'name': request.name,
+            'arguments': _freeze(request.arguments),
+            'providerId': request.providerId,
+          },
+      ];
+      history.add({
+        'role': 'assistant',
+        if (calls.length == 1) ...calls.first,
+        'calls': calls,
+      });
+      for (final call in calls) {
+        final arguments = call['arguments'] as Json;
+        emit('toolProposed', call);
+        final tool = _tools[call['name']];
+        Json result = {'status': 'unavailable'};
+        if (tool != null) {
+          try {
+            var allowed = true;
+            if (tool.diff != null) {
+              final request = {
+                ...call,
+                'runId': runId,
+                'diff': tool.diff!(arguments),
+              };
+              emit('approvalRequested', request);
+              allowed = await Future.any([
+                approve?.call(request) ?? Future.value(false),
+                cancellation.signal.then((_) => false),
+              ]);
+              if (!cancellation.cancelled)
+                emit('approvalDecided', {...call, 'approved': allowed});
+            }
+            if (cancellation.cancelled) {
+              result = {'status': 'cancelled'};
+            } else if (!allowed) {
+              result = {'status': 'denied'};
+            } else {
+              tool.validate?.call(arguments);
+              emit('toolStarted', call);
+              result = tool.execute(arguments);
+            }
+          } on Conflict {
+            result = {'status': 'conflict'};
+          } catch (e) {
+            result = {'status': 'rejected', 'reason': e.toString()};
           }
-          if (cancellation.cancelled) {
-            result = {'status': 'cancelled'};
-          } else if (!allowed) {
-            result = {'status': 'denied'};
-          } else {
-            tool.validate?.call(arguments);
-            emit('toolStarted', call);
-            result = tool.execute(arguments);
-          }
-        } on Conflict {
-          result = {'status': 'conflict'};
-        } catch (e) {
-          result = {'status': 'rejected', 'reason': e.toString()};
         }
+        emit('toolFinished', {...call, 'result': result});
+        if (cancellation.cancelled) return finish('cancelled');
+        history.add({'role': 'tool', ...call, 'result': result});
       }
-      emit('toolFinished', {...call, 'result': result});
-      if (cancellation.cancelled) return finish('cancelled');
-      history.add({'role': 'tool', ...call, 'result': result});
     }
     return finish('incomplete', {'reason': 'Turn limit reached'});
   }

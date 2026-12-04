@@ -59,14 +59,15 @@ class OpenAiModel {
           'assistant' => {
             'role': 'assistant',
             'tool_calls': [
-              {
-                'id': m['providerId'],
-                'type': 'function',
-                'function': {
-                  'name': m['name'],
-                  'arguments': jsonEncode(m['arguments']),
+              for (final call in (m['calls'] as List? ?? [m]))
+                {
+                  'id': call['providerId'],
+                  'type': 'function',
+                  'function': {
+                    'name': call['name'],
+                    'arguments': jsonEncode(call['arguments']),
+                  },
                 },
-              },
             ],
           },
           'tool' => {
@@ -89,19 +90,28 @@ class OpenAiModel {
           },
       ],
     });
-    final choice = response['choices'].single;
+    final choices = (response['choices'] as List).cast<Json>();
+    final choice = choices.firstWhere(
+      (c) => c['index'] == 0,
+      orElse: () {
+        if (choices.isNotEmpty && choices.first['index'] == null)
+          return choices.first;
+        throw FormatException('Missing response choice at index 0');
+      },
+    );
     final message = choice['message'];
     switch (choice['finish_reason']) {
       case 'stop':
         return Reply.answer(message['content'] as String);
       case 'tool_calls':
-        final call = message['tool_calls'].single;
-        final function = call['function'];
-        return Reply.call(
-          function['name'],
-          jsonDecode(function['arguments']) as Json,
-          providerId: call['id'],
-        );
+        return Reply.calls([
+          for (final call in message['tool_calls'])
+            RequestedTool(
+              call['function']['name'],
+              jsonDecode(call['function']['arguments']) as Json,
+              providerId: call['id'] as String,
+            ),
+        ]);
       default:
         return Reply.incomplete('Provider stopped: ${choice['finish_reason']}');
     }
