@@ -1,0 +1,86 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:crypto/crypto.dart';
+import 'package:path/path.dart' as p;
+import 'runtime.dart';
+
+Json fields(List<String> names, [List<String>? required]) => {
+  'type': 'object',
+  'properties': {
+    for (final name in names) name: {'type': 'string'},
+  },
+  'required': required ?? names,
+  'additionalProperties': false,
+};
+
+class Workspace {
+  final String root;
+  Workspace(Directory directory) : root = directory.resolveSymbolicLinksSync();
+  String resolve(String path) {
+    if (path.isEmpty ||
+        p.windows.rootPrefix(path).isNotEmpty ||
+        path.contains('\\') ||
+        path.split('/').contains('..') ||
+        path.contains(':'))
+      throw ArgumentError('Expected a workspace-relative path');
+    var current = root;
+    for (final part in p.posix.split(path)) {
+      current = p.normalize(p.join(current, part));
+      if (FileSystemEntity.typeSync(current, followLinks: false) ==
+          FileSystemEntityType.link)
+        throw ArgumentError('Symbolic links are unavailable');
+    }
+    return current;
+  }
+
+  String relative(String path) =>
+      p.split(p.relative(path, from: root)).join('/');
+  Json read(Json args) {
+    final bytes = File(resolve(args['path'])).readAsBytesSync();
+    return {
+      'path': args['path'],
+      'content': utf8.decode(bytes),
+      'version': sha256.convert(bytes).toString(),
+    };
+  }
+
+  Json search(Json args) {
+    final matches = <Json>[], searched = <String>[];
+    final entities = Directory(resolve(args['path'] ?? '.')).listSync(
+      recursive: true,
+      followLinks: false,
+    )..sort((a, b) => a.path.compareTo(b.path));
+    for (final entity in entities.whereType<File>()) {
+      final path = relative(entity.path);
+      try {
+        final lines = const LineSplitter().convert(
+          read({'path': path})['content'],
+        );
+        searched.add(path);
+        for (var i = 0; i < lines.length; i++) {
+          if (lines[i].contains(args['query'] as String))
+            matches.add({'path': path, 'line': i + 1, 'text': lines[i]});
+        }
+      } on FormatException {
+        continue;
+      }
+    }
+    return {'searched': searched, 'matches': matches};
+  }
+
+  Map<String, Tool> tools() => {
+    'list_dir': Tool(
+      (args) => {
+        'entries':
+            Directory(resolve(args['path'] ?? '.'))
+                .listSync(followLinks: false)
+                .map((e) => relative(e.path))
+                .toList()
+              ..sort(),
+      },
+      schema: fields(['path'], []),
+    ),
+    'search_text': Tool(search, schema: fields(['query', 'path'], ['query'])),
+    'read_file': Tool(read, schema: fields(['path'])),
+  };
+}
