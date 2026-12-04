@@ -16,6 +16,10 @@ From a Dart CLI, ask an agent to find text in a workspace, read the matching fil
 
 Runs and tool calls need stable identifiers so future agents can exchange results without merging private histories. Additional model protocols, orchestration, shell execution, and Flutter bindings can build on this first end-to-end path.
 
+## CLI demo acceptance
+
+The milestone must include a documented command that runs from a fresh checkout against a disposable sample workspace. Its default mode uses a scripted model without credentials and exercises the same runtime and file tools as the live provider. The terminal shows the files searched, the proposed diff, the approval prompt, and the final result. Run it once with approval and once with denial, inspect the file after each run, then reopen the session to verify that replay does not write again.
+
 ## Development
 
 Use test-driven development. Start with a failing test at the public entry point that describes an observable outcome. Confirm it fails for the intended reason, then introduce the smallest interface and implementation that make it pass. Refactor with the tests green.
