@@ -3,7 +3,19 @@ import 'dart:math';
 
 typedef Json = Map<String, dynamic>;
 typedef Model =
-    Future<Reply> Function(List<Json> history, Map<String, Tool> tools);
+    Future<Reply> Function(List<Json> history, Map<String, Json> schemas);
+// Snapshots separate model-owned input from pending approvals and journal data.
+dynamic _freeze(dynamic value) {
+  if (value is Map<String, dynamic>)
+    return Map<String, dynamic>.unmodifiable(
+      value.map((key, item) => MapEntry(key, _freeze(item))),
+    );
+  if (value is List) return List.unmodifiable(value.map(_freeze));
+  if (value == null || value is String || value is num || value is bool)
+    return value;
+  throw ArgumentError('Expected a JSON value');
+}
+
 String newId() {
   final random = Random.secure();
   return List.generate(
@@ -63,8 +75,12 @@ class MemoryLog implements EventLog {
 class Run {
   final EventLog log;
   final Model model;
-  final int maxTurns;
-  final Map<String, Tool> tools;
+  final int? maxTurns;
+  final Map<String, Tool> _tools;
+  final String? parentRunId;
+  late final Map<String, Json> _schemas = Map.unmodifiable(
+    _tools.map((name, tool) => MapEntry(name, _freeze(tool.schema) as Json)),
+  );
   final void Function(Json)? observe;
   final Cancellation cancellation;
   final Future<bool> Function(Json)? approve;
@@ -74,15 +90,20 @@ class Run {
     required this.log,
     required this.model,
     Map<String, Tool> tools = const {},
-    this.maxTurns = 20,
+    this.maxTurns,
+    this.parentRunId,
     this.observe,
   }) : cancellation = cancellation ?? Cancellation(),
-       tools = Map.unmodifiable(tools);
+       _tools = Map.unmodifiable(tools) {
+    if (maxTurns != null && maxTurns! < 1)
+      throw ArgumentError.value(maxTurns, 'maxTurns', 'Must be positive');
+  }
   Future<String> execute(String message) async {
     final runId = newId();
     void emit(String type, [Json data = const {}]) {
       final event = {
         'schemaVersion': 1,
+        if (parentRunId != null) 'parentRunId': parentRunId,
         'sessionId': log.sessionId,
         'runId': runId,
         'sequence': log.length + 1,
@@ -102,12 +123,12 @@ class Run {
       {'role': 'user', 'text': message},
     ];
     emit('runStarted', {'message': message});
-    for (var turn = 0; turn < maxTurns; turn++) {
+    for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
       if (cancellation.cancelled) return finish('cancelled');
       emit('modelRequested');
       late Reply reply;
       try {
-        reply = await model(List.unmodifiable(history), tools);
+        reply = await model(List.unmodifiable(history), _schemas);
       } catch (e) {
         return finish('failed', {'reason': e.toString()});
       }
@@ -117,15 +138,16 @@ class Run {
         return finish('completed', {'answer': reply.text});
       if (reply.kind == 'incomplete')
         return finish('incomplete', {'reason': reply.text});
+      final arguments = _freeze(reply.arguments) as Json;
       final call = {
         'toolCallId': newId(),
         'name': reply.text,
-        'arguments': reply.arguments,
+        'arguments': arguments,
         'providerId': reply.providerId,
       };
       history.add({'role': 'assistant', ...call});
       emit('toolProposed', call);
-      final tool = tools[reply.text];
+      final tool = _tools[reply.text];
       Json result = {'status': 'unavailable'};
       if (tool != null) {
         try {
@@ -134,7 +156,7 @@ class Run {
             final request = {
               ...call,
               'runId': runId,
-              'diff': tool.diff!(reply.arguments),
+              'diff': tool.diff!(arguments),
             };
             emit('approvalRequested', request);
             allowed = await Future.any([
@@ -149,9 +171,9 @@ class Run {
           } else if (!allowed) {
             result = {'status': 'denied'};
           } else {
-            tool.validate?.call(reply.arguments);
+            tool.validate?.call(arguments);
             emit('toolStarted', call);
-            result = tool.execute(reply.arguments);
+            result = tool.execute(arguments);
           }
         } on Conflict {
           result = {'status': 'conflict'};

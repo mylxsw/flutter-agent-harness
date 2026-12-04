@@ -32,7 +32,7 @@ class OpenAiModel {
       }
     });
   }
-  Future<Reply> call(List<Json> history, Map<String, Tool> tools) async {
+  Future<Reply> call(List<Json> history, Map<String, Json> tools) async {
     final messages = [
       for (final m in history)
         switch (m['role']) {
@@ -65,7 +65,7 @@ class OpenAiModel {
         for (final e in tools.entries)
           {
             'type': 'function',
-            'function': {'name': e.key, 'parameters': e.value.schema},
+            'function': {'name': e.key, 'parameters': e.value},
           },
       ],
     });

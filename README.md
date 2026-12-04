@@ -53,7 +53,7 @@ cat "$live/work/note.txt"
 
 ## Runtime choices
 
-One Dart package contains the provider-neutral run loop and separate local adapters. The host supplies a model, fixed tool set, approval callback, event log and optional cancellation token. The default turn limit is 20. Sessions use opaque random 128-bit identifiers and newline-delimited JSON events. The local tools search literal UTF-8 text, reject symbolic links, and hash the original bytes with SHA-256. Edits replace the whole file with the submitted UTF-8 content. Use a disposable workspace under your control. Local version checks detect changes before replacement; they do not lock out unrelated processes writing concurrently.
+One Dart package contains the provider-neutral run loop and separate local adapters. The host supplies a model, fixed tool set, approval callback, event log and optional cancellation token. The CLI and public `Run` have no default turn cap. Hosts can pass a positive `maxTurns` to `Run`; exhausting it records an incomplete run. Model callbacks receive tool names and JSON schemas. The runtime dispatches calls and obtains approval for writes. Hosts can supply `parentRunId` to record a parent on each child event. Root events omit this field. Sessions use opaque random 128-bit identifiers and newline-delimited JSON events. The local tools search literal UTF-8 text, reject symbolic links, and hash the original bytes with SHA-256. Edits replace the whole file with the submitted UTF-8 content. Use a disposable workspace under your control. Local version checks detect changes before replacement; they do not lock out unrelated processes writing concurrently.
 
 ## Development
 

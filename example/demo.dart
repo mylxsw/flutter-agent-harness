@@ -8,7 +8,7 @@ import 'package:path/path.dart' as p;
 
 const task =
     'Find the word draft, read the matching file, and change draft to ready. Preserve all other text. Report the tool outcome in English.';
-Future<Reply> scripted(List<Json> history, Map<String, Tool> tools) async {
+Future<Reply> scripted(List<Json> history, Map<String, Json> tools) async {
   if (history.length == 1) return Reply.call('list_dir', {});
   final previous = history.last;
   final result = previous['result'] as Json;
