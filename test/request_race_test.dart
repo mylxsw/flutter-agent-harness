@@ -81,7 +81,11 @@ void main() {
         ['example/harness.dart', ...args, '--session', dir.path],
       );
       final reader = await start(['events', '--follow']);
-      addTearDown(() => reader.kill());
+      unawaited(reader.stderr.drain<void>());
+      addTearDown(() async {
+        reader.kill();
+        await reader.exitCode;
+      });
       final inputs = await Future.wait([
         for (final id in ['a', 'b'])
           start([
@@ -93,7 +97,12 @@ void main() {
           ]),
       ]);
       for (final p in inputs) {
-        addTearDown(() => p.kill());
+        unawaited(p.stderr.drain<void>());
+        unawaited(p.stdout.drain<void>());
+        addTearDown(() async {
+          p.kill();
+          await p.exitCode;
+        });
       }
       final prefix = StringBuffer();
       var last = 0;
@@ -120,6 +129,11 @@ void main() {
         '--follow',
         '--stop-after-run',
       ]);
+      unawaited(resumed.stderr.drain<void>());
+      addTearDown(() async {
+        resumed.kill();
+        await resumed.exitCode;
+      });
       final suffix = resumed.stdout.transform(utf8.decoder).join();
       survivor.stdin.writeln('y');
       await survivor.stdin.flush();

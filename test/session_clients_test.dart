@@ -46,7 +46,11 @@ void main() {
           '${before.length}',
         ]),
       );
-      addTearDown(() => observer.kill());
+      unawaited(observer.stderr.drain<void>());
+      addTearDown(() async {
+        observer.kill();
+        await observer.exitCode;
+      });
       final observed = <int>[];
       final pending = Completer<void>();
       observer.stdout
@@ -77,7 +81,12 @@ void main() {
         Platform.resolvedExecutable,
         command(change),
       );
-      addTearDown(() => writer.kill());
+      unawaited(writer.stderr.drain<void>());
+      unawaited(writer.stdout.drain<void>());
+      addTearDown(() async {
+        writer.kill();
+        await writer.exitCode;
+      });
       await pending.future.timeout(const Duration(seconds: 25));
       final rival = await cli([...change, '--decision', 'approve']);
       expect(rival.exitCode, isNot(0));
