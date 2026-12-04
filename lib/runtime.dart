@@ -86,6 +86,9 @@ class MemoryLog implements EventLog {
 }
 
 class Run {
+  final List<Json> history;
+  final String? requestId;
+  final void Function(Json)? beforeEffect, afterEffect;
   final EventLog log;
   final Model model;
   final int? maxTurns;
@@ -99,6 +102,10 @@ class Run {
   final Future<bool> Function(Json)? approve;
   Run({
     Cancellation? cancellation,
+    this.requestId,
+    this.history = const [],
+    this.beforeEffect,
+    this.afterEffect,
     this.approve,
     required this.log,
     required this.model,
@@ -111,8 +118,8 @@ class Run {
     if (maxTurns != null && maxTurns! < 1)
       throw ArgumentError.value(maxTurns, 'maxTurns', 'Must be positive');
   }
-  Future<String> execute(String message) async {
-    final runId = newId();
+  Future<String> execute(String message, {String? runId}) async {
+    runId ??= newId();
     void emit(String type, [Json data = const {}]) {
       final event = {
         'schemaVersion': 1,
@@ -133,15 +140,24 @@ class Run {
     }
 
     final history = <Json>[
+      ...this.history,
       {'role': 'user', 'text': message},
     ];
-    emit('runStarted', {'message': message});
+    emit('runStarted', {
+      'message': message,
+      if (requestId != null) 'requestId': requestId,
+    });
     for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
       if (cancellation.cancelled) return finish('cancelled');
       emit('modelRequested');
       late Reply reply;
       try {
-        reply = await model(List.unmodifiable(history), _schemas);
+        final response = await Future.any<Reply?>([
+          model(List.unmodifiable(history), _schemas),
+          cancellation.signal.then((_) => null),
+        ]);
+        if (response == null) return finish('cancelled');
+        reply = response;
       } catch (e) {
         return finish('failed', {'reason': e.toString()});
       }
@@ -193,8 +209,14 @@ class Run {
               result = {'status': 'denied'};
             } else {
               tool.validate?.call(arguments);
-              emit('toolStarted', call);
-              result = tool.execute(arguments);
+              if (tool.diff != null) beforeEffect?.call(call);
+              if (cancellation.cancelled) {
+                result = {'status': 'cancelled'};
+              } else {
+                emit('toolStarted', call);
+                result = tool.execute(arguments);
+                if (tool.diff != null) afterEffect?.call(call);
+              }
             }
           } on Conflict {
             result = {'status': 'conflict'};

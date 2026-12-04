@@ -35,6 +35,13 @@ class Workspace {
 
   String relative(String path) =>
       p.split(p.relative(path, from: root)).join('/');
+  String observe(String path) {
+    final file = File(resolve(path));
+    if (FileSystemEntity.typeSync(file.path) == FileSystemEntityType.notFound)
+      return 'absent';
+    return sha256.convert(file.readAsBytesSync()).toString();
+  }
+
   Json read(Json args) {
     final bytes = File(resolve(args['path'])).readAsBytesSync();
     return {
@@ -103,17 +110,22 @@ class Workspace {
       validate: validate,
       diff: (args) {
         validate(args);
-        final old = create
-            ? <String>[]
-            : const LineSplitter().convert(read(args)['content']);
-        final lines = const LineSplitter().convert(args['content'] as String);
+        final oldContent = create ? '' : read(args)['content'] as String;
+        final newContent = args['content'] as String;
+        final old = const LineSplitter().convert(oldContent);
+        final lines = const LineSplitter().convert(newContent);
+        const missingNewline = r'\ No newline at end of file';
         final path = args['path'];
         return [
           create ? '--- /dev/null' : '--- a/$path',
           '+++ b/$path',
           '@@ -${old.isEmpty ? 0 : 1},${old.length} +${lines.isEmpty ? 0 : 1},${lines.length} @@',
           ...old.map((s) => '-$s'),
+          if (oldContent.isNotEmpty && !oldContent.endsWith('\n'))
+            missingNewline,
           ...lines.map((s) => '+$s'),
+          if (newContent.isNotEmpty && !newContent.endsWith('\n'))
+            missingNewline,
         ].join('\n');
       },
       schema: fields(['path', 'content', if (!create) 'expectedVersion']),

@@ -56,7 +56,7 @@ class OpenAiModel {
     final messages = [
       for (final m in history)
         switch (m['role']) {
-          'assistant' => {
+          'assistant' when m['text'] == null => {
             'role': 'assistant',
             'tool_calls': [
               for (final call in (m['calls'] as List? ?? [m]))

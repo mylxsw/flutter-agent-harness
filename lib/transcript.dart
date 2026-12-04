@@ -1,0 +1,108 @@
+import 'runtime.dart';
+
+bool isWrite(Json event) => ['write_file', 'edit_file'].contains(event['name']);
+
+class Transcript {
+  final List<Json> events;
+  final starts = <String, Json>{},
+      finishes = <String, Json>{},
+      calls = <String, Json>{};
+  final requests = <String, Json>{};
+  String? workspace;
+  Transcript.fold(Iterable<Json> rows) : events = rows.toList() {
+    for (final e in events) {
+      switch (e['type']) {
+        case 'sessionCreated' || 'sessionAttached':
+          workspace = e['workspace'];
+        case 'runStarted':
+          starts[e['runId']] = e;
+          if (e['requestId'] != null) requests[e['requestId']] = e;
+        case 'runFinished':
+          finishes[e['runId']] = e;
+        case 'toolProposed' ||
+            'approvalRequested' ||
+            'approvalDecided' ||
+            'toolStarted' ||
+            'toolFinished' ||
+            'toolReconciled':
+          calls[e['toolCallId']] = e;
+      }
+    }
+  }
+  Iterable<Json> get unresolved =>
+      calls.values.where((e) => e['type'] == 'toolStarted' && isWrite(e));
+  Iterable<Json> get unfinished =>
+      starts.values.where((e) => !finishes.containsKey(e['runId']));
+  Iterable<Json> recoveryRecords() sync* {
+    if (unresolved.isNotEmpty) throw StateError('Unresolved effect');
+    for (final run in unfinished) {
+      for (final e in calls.values.where((e) => e['runId'] == run['runId'])) {
+        if (['toolFinished', 'toolReconciled'].contains(e['type'])) continue;
+        final status = switch (e['type']) {
+          'toolProposed' => 'notStarted',
+          'approvalDecided' when e['approved'] == false => 'denied',
+          _ => 'interrupted',
+        };
+        yield {
+          ...e,
+          'type': 'toolFinished',
+          'result': {'status': status},
+          'recovered': true,
+        };
+      }
+      yield {
+        'runId': run['runId'],
+        'type': 'runFinished',
+        'status': 'interrupted',
+        'recovered': true,
+      };
+    }
+  }
+
+  List<Json> modelHistory() {
+    final history = <Json>[], group = <Json>[];
+    final seen = <String>{};
+    void flush() {
+      if (group.isEmpty) return;
+      final messages = <Json>[], results = <Json>[];
+      for (final call in group) {
+        final result = calls[call['toolCallId']];
+        if (result == null ||
+            !['toolFinished', 'toolReconciled'].contains(result['type']))
+          continue;
+        final payload = {
+          'name': call['name'],
+          'arguments': call['arguments'],
+          'providerId': call['providerId'] ?? call['toolCallId'],
+          'toolCallId': call['toolCallId'],
+        };
+        messages.add(payload);
+        results.add({'role': 'tool', ...payload, 'result': result['result']});
+      }
+      if (messages.isNotEmpty)
+        history.addAll([
+          {'role': 'assistant', 'calls': messages},
+          ...results,
+        ]);
+      group.clear();
+    }
+
+    for (final event in events) {
+      switch (event['type']) {
+        case 'runStarted':
+          flush();
+          history.add({'role': 'user', 'text': event['message']});
+        case 'modelResponded':
+          flush();
+        case 'toolProposed' || 'toolFinished' || 'toolReconciled':
+          if (seen.add(event['toolCallId'])) group.add(event);
+        case 'runFinished':
+          flush();
+          if (event['answer'] != null)
+            history.add({'role': 'assistant', 'text': event['answer']});
+      }
+    }
+    flush();
+    return history;
+  }
+}
