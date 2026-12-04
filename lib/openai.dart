@@ -6,19 +6,39 @@ class OpenAiModel {
   final String model;
   final Future<Json> Function(Json) request;
   OpenAiModel(this.model, this.request);
-  factory OpenAiModel.environment() {
-    final key = Platform.environment['OPENAI_API_KEY'];
+  factory OpenAiModel.environment([Map<String, String>? environment]) {
+    final config = environment ?? Platform.environment;
+    final key = config['OPENAI_API_KEY'];
     if (key == null || key.isEmpty)
       throw StateError('Set OPENAI_API_KEY for live mode');
-    return OpenAiModel(Platform.environment['OPENAI_MODEL'] ?? 'gpt-4.1-mini', (
-      body,
-    ) async {
+    final base = Uri.parse(
+      config['OPENAI_BASE_URL'] ?? 'https://api.openai.com/v1',
+    );
+    final localHttp =
+        base.scheme == 'http' &&
+        (InternetAddress.tryParse(base.host)?.isLoopback ?? false);
+    if ((base.scheme != 'https' && !localHttp) ||
+        base.host.isEmpty ||
+        base.userInfo.isNotEmpty ||
+        base.hasQuery ||
+        base.hasFragment) {
+      throw FormatException(
+        'OPENAI_BASE_URL must be an HTTPS API base URL without credentials, query or fragment (HTTP is supported on loopback)',
+      );
+    }
+    final segments = base.pathSegments.toList();
+    while (segments.isNotEmpty && segments.last.isEmpty) {
+      segments.removeLast();
+    }
+    final endpoint = base.replace(
+      pathSegments: [...segments, 'chat', 'completions'],
+    );
+    return OpenAiModel(config['OPENAI_MODEL'] ?? 'gpt-4.1-mini', (body) async {
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 30);
       try {
-        final req = await client.postUrl(
-          Uri.https('api.openai.com', '/v1/chat/completions'),
-        );
+        final req = await client.postUrl(endpoint);
+        req.followRedirects = false;
         req.headers.set('Authorization', 'Bearer $key');
         req.headers.contentType = ContentType.json;
         req.add(utf8.encode(jsonEncode(body)));

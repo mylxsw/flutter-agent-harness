@@ -42,7 +42,7 @@ Replay only opens the session log. A write with a durable start and missing outc
 
 ## Optional OpenAI mode
 
-Set `OPENAI_API_KEY` in the environment and optionally `OPENAI_MODEL` (default `gpt-4.1-mini`). Live mode sends the task, tool arguments and tool results to OpenAI. Use a fresh sample.
+Set `OPENAI_API_KEY` in the environment and optionally `OPENAI_MODEL` (default `gpt-4.1-mini`). Set `OPENAI_BASE_URL` to use an OpenAI-compatible HTTPS API. It defaults to `https://api.openai.com/v1`. Include any gateway or version prefix in the base URL. The adapter appends `/chat/completions` and accepts a trailing slash. Live mode sends the bearer key, task, tool arguments and tool results to the configured endpoint. Redirects return an error. Use a fresh sample.
 
 ```sh
 live=$(mktemp -d)

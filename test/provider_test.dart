@@ -1,9 +1,72 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_agent_harness/openai.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:test/test.dart';
 
 void main() {
+  for (final suffix in ['', '/']) {
+    test('HTTP adapter preserves base prefix with suffix "$suffix"', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final adapter = OpenAiModel.environment({
+        'OPENAI_BASE_URL': 'http://127.0.0.1:${server.port}/gateway/v1$suffix',
+        'OPENAI_API_KEY': 'dummy',
+        'OPENAI_MODEL': 'fixture',
+      });
+      final exchange = server.first.then((req) async {
+        expect(req.method, 'POST');
+        expect(req.uri.path, '/gateway/v1/chat/completions');
+        expect(req.headers.value('Authorization'), 'Bearer dummy');
+        expect(
+          jsonDecode(await utf8.decoder.bind(req).join())['model'],
+          'fixture',
+        );
+        req.response.write(
+          jsonEncode({
+            'choices': [
+              {
+                'finish_reason': 'stop',
+                'message': {'content': 'Wired'},
+              },
+            ],
+          }),
+        );
+        await req.response.close();
+      });
+      expect((await adapter.call([], {})).text, 'Wired');
+      await exchange;
+    });
+  }
+  test('303 redirect receives no follow-up request or credentials', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final paths = <String>[];
+    server.listen((req) async {
+      paths.add(req.uri.path);
+      if (req.uri.path != '/next') {
+        req.response.statusCode = 303;
+        req.response.headers.set('Location', '/next');
+      }
+      await req.response.close();
+    });
+    final adapter = OpenAiModel.environment({
+      'OPENAI_BASE_URL': 'http://127.0.0.1:${server.port}',
+      'OPENAI_API_KEY': 'dummy',
+    });
+    await expectLater(
+      adapter.call([], {}),
+      throwsA(
+        isA<HttpException>().having(
+          (e) => e.message,
+          'status',
+          contains('303'),
+        ),
+      ),
+    );
+    expect(paths, ['/chat/completions']);
+  });
+
   test(
     'adapter preserves provider call identity and sends actual results',
     () async {
