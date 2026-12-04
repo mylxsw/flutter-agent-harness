@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter_agent_harness/openai.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/workspace.dart';
@@ -121,14 +122,20 @@ Future<void> main(List<String> args) async {
     final decision = options['--decision'] ?? 'prompt';
     if (!['approve', 'deny', 'prompt'].contains(decision))
       throw FormatException('Unknown decision');
-    if ((options['--model'] ?? 'scripted') != 'scripted')
-      throw FormatException('Unknown model');
+    final Model model = switch (options['--model'] ?? 'scripted') {
+      'scripted' => scripted,
+      'live' when options['--provider'] == 'openai' =>
+        OpenAiModel.environment().call,
+      _ => throw FormatException(
+        'Choose scripted or live with --provider openai',
+      ),
+    };
     final token = Cancellation();
     var outcome = 0;
     final run = Run(
       log: Session.start(session),
       tools: Workspace(workspace).tools(writable: true),
-      model: scripted,
+      model: model,
       cancellation: token,
       observe: (e) {
         render(e);
