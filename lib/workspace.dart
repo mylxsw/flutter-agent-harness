@@ -68,7 +68,61 @@ class Workspace {
     return {'searched': searched, 'matches': matches};
   }
 
-  Map<String, Tool> tools() => {
+  Tool mutation(bool create) {
+    void validate(Json args) {
+      final path = resolve(args['path']);
+      final exists =
+          FileSystemEntity.typeSync(path) != FileSystemEntityType.notFound;
+      if (create
+          ? exists
+          : !exists || read(args)['version'] != args['expectedVersion'])
+        throw Conflict();
+    }
+
+    return Tool(
+      (args) {
+        validate(args);
+        final file = File(resolve(args['path']));
+        final bytes = utf8.encode(args['content'] as String);
+        if (create) {
+          file.createSync(exclusive: true);
+          file.writeAsBytesSync(bytes, flush: true);
+        } else {
+          final temp = File(p.join(file.parent.path, '.harness-${newId()}'));
+          temp.createSync(exclusive: true);
+          try {
+            temp.writeAsBytesSync(bytes, flush: true);
+            validate(args);
+            temp.renameSync(file.path);
+          } finally {
+            if (temp.existsSync()) temp.deleteSync();
+          }
+        }
+        return {'status': 'ok', 'version': sha256.convert(bytes).toString()};
+      },
+      validate: validate,
+      diff: (args) {
+        validate(args);
+        final old = create
+            ? <String>[]
+            : const LineSplitter().convert(read(args)['content']);
+        final lines = const LineSplitter().convert(args['content'] as String);
+        final path = args['path'];
+        return [
+          create ? '--- /dev/null' : '--- a/$path',
+          '+++ b/$path',
+          '@@ -${old.isEmpty ? 0 : 1},${old.length} +${lines.isEmpty ? 0 : 1},${lines.length} @@',
+          ...old.map((s) => '-$s'),
+          ...lines.map((s) => '+$s'),
+        ].join('\n');
+      },
+      schema: fields(['path', 'content', if (!create) 'expectedVersion']),
+    );
+  }
+
+  Map<String, Tool> tools({bool writable = false}) => {
+    if (writable) 'write_file': mutation(true),
+    if (writable) 'edit_file': mutation(false),
     'list_dir': Tool(
       (args) => {
         'entries':

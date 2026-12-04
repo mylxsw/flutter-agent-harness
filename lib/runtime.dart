@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 
 typedef Json = Map<String, dynamic>;
@@ -23,10 +24,24 @@ class Reply {
   Reply.call(this.text, this.arguments, {this.providerId}) : kind = 'call';
 }
 
+class Cancellation {
+  final _signal = Completer<void>();
+  void cancel() {
+    if (!_signal.isCompleted) _signal.complete();
+  }
+
+  bool get cancelled => _signal.isCompleted;
+  Future<void> get signal => _signal.future;
+}
+
+class Conflict implements Exception {}
+
 class Tool {
   final Json Function(Json) execute;
   final Json schema;
-  Tool(this.execute, {this.schema = const {}});
+  final String Function(Json)? diff;
+  final void Function(Json)? validate;
+  Tool(this.execute, {this.schema = const {}, this.diff, this.validate});
 }
 
 abstract interface class EventLog {
@@ -51,13 +66,18 @@ class Run {
   final int maxTurns;
   final Map<String, Tool> tools;
   final void Function(Json)? observe;
+  final Cancellation cancellation;
+  final Future<bool> Function(Json)? approve;
   Run({
+    Cancellation? cancellation,
+    this.approve,
     required this.log,
     required this.model,
     Map<String, Tool> tools = const {},
     this.maxTurns = 20,
     this.observe,
-  }) : tools = Map.unmodifiable(tools);
+  }) : cancellation = cancellation ?? Cancellation(),
+       tools = Map.unmodifiable(tools);
   Future<String> execute(String message) async {
     final runId = newId();
     void emit(String type, [Json data = const {}]) {
@@ -83,6 +103,7 @@ class Run {
     ];
     emit('runStarted', {'message': message});
     for (var turn = 0; turn < maxTurns; turn++) {
+      if (cancellation.cancelled) return finish('cancelled');
       emit('modelRequested');
       late Reply reply;
       try {
@@ -91,6 +112,7 @@ class Run {
         return finish('failed', {'reason': e.toString()});
       }
       emit('modelResponded', {'kind': reply.kind, 'text': reply.text});
+      if (cancellation.cancelled) return finish('cancelled');
       if (reply.kind == 'answer')
         return finish('completed', {'answer': reply.text});
       if (reply.kind == 'incomplete')
@@ -106,14 +128,39 @@ class Run {
       final tool = tools[reply.text];
       Json result = {'status': 'unavailable'};
       if (tool != null) {
-        emit('toolStarted', call);
         try {
-          result = tool.execute(reply.arguments);
+          var allowed = true;
+          if (tool.diff != null) {
+            final request = {
+              ...call,
+              'runId': runId,
+              'diff': tool.diff!(reply.arguments),
+            };
+            emit('approvalRequested', request);
+            allowed = await Future.any([
+              approve?.call(request) ?? Future.value(false),
+              cancellation.signal.then((_) => false),
+            ]);
+            if (!cancellation.cancelled)
+              emit('approvalDecided', {...call, 'approved': allowed});
+          }
+          if (cancellation.cancelled) {
+            result = {'status': 'cancelled'};
+          } else if (!allowed) {
+            result = {'status': 'denied'};
+          } else {
+            tool.validate?.call(reply.arguments);
+            emit('toolStarted', call);
+            result = tool.execute(reply.arguments);
+          }
+        } on Conflict {
+          result = {'status': 'conflict'};
         } catch (e) {
           result = {'status': 'rejected', 'reason': e.toString()};
         }
       }
       emit('toolFinished', {...call, 'result': result});
+      if (cancellation.cancelled) return finish('cancelled');
       history.add({'role': 'tool', ...call, 'result': result});
     }
     return finish('incomplete', {'reason': 'Turn limit reached'});
