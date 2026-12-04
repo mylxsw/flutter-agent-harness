@@ -35,6 +35,13 @@ class Workspace {
 
   String relative(String path) =>
       p.split(p.relative(path, from: root)).join('/');
+  String observe(String path) {
+    final file = File(resolve(path));
+    if (FileSystemEntity.typeSync(file.path) == FileSystemEntityType.notFound)
+      return 'absent';
+    return sha256.convert(file.readAsBytesSync()).toString();
+  }
+
   Json read(Json args) {
     final bytes = File(resolve(args['path'])).readAsBytesSync();
     return {

@@ -2,6 +2,53 @@
 
 A pure Dart runtime for adding tool-using agents to Flutter apps. The host supplies a model, tools, and an approval policy. Clients observe run events without managing the model loop.
 
+## Durable CLI sessions
+
+Run these commands from the repository root with Dart 3.14.2 and a POSIX shell. Fetch dependencies once with `dart pub get --enforce-lockfile`. The session commands below then run offline. Point `--workspace` at an existing project or use the small fixture below. Keep the store outside the workspace.
+
+```sh
+d=$(mktemp -d)
+mkdir "$d/work"
+printf 'Status: draft\n' > "$d/work/note.txt"
+h() { dart run example/harness.dart "$@"; }
+id=$(h new --store "$d/store" --workspace "$d/work")
+turn() { h send --store "$d/store" --id "$id" "$@"; }
+
+turn --request-id find --message 'find references to draft'
+h list --store "$d/store"
+h show --store "$d/store" --id "$id"
+turn --request-id edit --message 'replace draft with ready' --decision approve
+turn --request-id edit --message 'replace draft with ready' --decision approve
+turn --message report
+cat "$d/work/note.txt"
+```
+
+The first turn records the path, contents and version returned by the workspace tools. The edit uses that evidence after the first CLI exits. Repeating the same request ID returns the recorded outcome. The file reads `Status: ready`. A fresh `replace OLD with NEW` task searches and reads the first matching file if the previous turn has no applicable read. Every new edit prompts for approval by default.
+
+`events --after K` prints the original JSONL after sequence K. Use zero to start at the beginning. In a second terminal, substitute the store path and session ID printed or assigned above. Run the following while a send waits at an approval prompt.
+
+```sh
+dart run example/harness.dart events --store "$store" --id "$id" --after 0 --follow
+# On reconnect, set k to the last complete sequence consumed.
+dart run example/harness.dart events --store "$store" --id "$id" --after "$k" --follow --stop-after-run
+dart run example/harness.dart cancel --store "$store" --id "$id" --request-id stop-1
+```
+
+One writer owns a session for the turn. Exit 6 means a writer is busy or the request is already active. Cancellation exits 3. Denial exits 2 and a version conflict exits 4. After a writer dies, `show` displays the durable history. A started write without a recorded result blocks further work in that session and other sessions in the store bound to the same workspace (exit 5). Inspect the reported versions and use `h resolve --store "$d/store" --id "$id" --call "$callId"` to record an observation. The outcome is `applied`, `notApplied`, or `diverged`, based on current bytes. A fresh turn and approval are required for another edit.
+
+For a milestone 1 directory, use `h show --session "$legacy"` or `h events --session "$legacy"`. To continue, run `h send --session "$legacy" --workspace "$workspace" --message report` once. Later sends use the recorded workspace.
+
+### Live custom tasks
+
+Set `OPENAI_API_KEY` locally, and optionally `OPENAI_BASE_URL` and `OPENAI_MODEL` as described under Optional OpenAI mode. Use the same session for both commands. Live mode sends the task and recorded conversation, including tool results, to the configured provider.
+
+```sh
+turn --model live --provider openai --request-id inspect-live \
+  --message 'Find references to ready and read their surrounding text.'
+turn --model live --provider openai --request-id edit-live \
+  --message 'Use that evidence to propose changing the status to shipped.'
+```
+
 ## First milestone
 
 From a Dart CLI, ask an agent to find text in a workspace, read the matching file, and propose an edit. The user can approve or deny the write. After a restart, the CLI can show what happened without repeating the edit. The scripted demo exercises this path using real workspace tools.
