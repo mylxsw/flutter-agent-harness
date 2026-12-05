@@ -49,7 +49,8 @@ class AgentController {
   bool deferredPause = false;
 
   late AgentView view;
-  AgentController(this.config, this.workspace);
+  AgentController(this.config, Directory workspace)
+    : workspace = Directory(workspace.resolveSymbolicLinksSync());
   Map<String, String> get env => config.host.environment;
   List<Json> get rows => session?.transcript.events ?? [];
   void write(String text) => view.notice(text);

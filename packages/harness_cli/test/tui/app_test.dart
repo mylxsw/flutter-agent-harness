@@ -44,6 +44,19 @@ void main() {
   }
 
   test(
+    'a symlinked workspace can discover its own sessions and saved rules',
+    () {
+      final link = Link('${root.path}/alias')..createSync(project.path);
+      final alias = AgentController(agent.config, Directory(link.path));
+      alias.ensure();
+      expect(alias.sessions, hasLength(1));
+      expect(alias.workspace.path, project.resolveSymbolicLinksSync());
+    },
+    skip: Platform.isWindows
+        ? 'Creating symlinks requires Windows developer mode.'
+        : false,
+  );
+  test(
     'modified keys and numbers cannot grant approval',
     () => testNocterm('approval keys', (t) async {
       agent.config.data['ui'] = {'approvalArmMs': 0};
