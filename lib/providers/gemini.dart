@@ -14,6 +14,14 @@ class GeminiClient extends WireClient {
   @override
   String get adapter => 'gemini';
   @override
+  String get countPath => 'models/${Uri.encodeComponent(model)}:countTokens';
+  @override
+  Json countBody(Json body) => {
+    'generateContentRequest': {'model': 'models/$model', ...body},
+  };
+  @override
+  int? tokenCount(Json response) => response['totalTokens'];
+  @override
   String get path =>
       'models/${Uri.encodeComponent(model)}:${streaming ? 'streamGenerateContent?alt=sse' : 'generateContent'}';
   @override
@@ -73,6 +81,12 @@ class GeminiClient extends WireClient {
     }
     return {
       'contents': contents,
+      if (instructions != null)
+        'systemInstruction': {
+          'parts': [
+            {'text': instructions},
+          ],
+        },
       'generationConfig': {'maxOutputTokens': maxOutputTokens ?? 8192},
       'tools': [
         {

@@ -60,6 +60,11 @@ Future<void> main(List<String> args) async {
             '--deadline',
             '--extend',
             '--time-limit',
+            '--token-count',
+            '--instructions-file',
+            '--stream-idle-timeout',
+            '--question-timeout',
+            '--disable-tool',
             '--on-question',
             '--context-window',
             '--compaction',
@@ -262,7 +267,11 @@ Future<void> main(List<String> args) async {
         for (final event in state.events) print('History ${jsonEncode(event)}');
         if (!SessionWriter.active(dir)) {
           for (final run in state.unfinished)
-            print('Interrupted turn ${run['runId']}');
+            print(
+              state.pause?['runId'] == run['runId']
+                  ? 'Paused turn ${run['runId']}: ${state.pause!['reason']}'
+                  : 'Interrupted turn ${run['runId']}',
+            );
           for (final call in state.calls.values.where(
             (e) => e['type'] == 'approvalRequested',
           ))
@@ -439,6 +448,17 @@ Future<void> main(List<String> args) async {
           }
         }
         var task = resume ? '' : need('--message');
+        final disabled = (options['--disable-tool'] ?? '')
+            .split(',')
+            .where((s) => s.isNotEmpty)
+            .toSet();
+        if (disabled.difference({'ask_user', 'history_search'}).isNotEmpty)
+          throw FormatException(
+            'Only ask_user and history_search can be disabled',
+          );
+        final questionTimeout = options['--question-timeout'] == null
+            ? null
+            : parseDuration(options['--question-timeout']!);
         final decision = options['--decision'] ?? 'prompt';
         if (!['prompt', 'approve', 'deny'].contains(decision))
           throw FormatException('Invalid decision');
@@ -470,6 +490,8 @@ Future<void> main(List<String> args) async {
               (_) async => false,
               client: client,
               resume: resume,
+              disabled: disabled,
+              questionTimeout: questionTimeout,
               promptQuestion:
                   options.containsKey('--non-interactive') ||
                       options['--on-question'] == 'pause'

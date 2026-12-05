@@ -5,7 +5,10 @@ import 'http_transport.dart';
 import 'runtime.dart';
 import 'model.dart';
 
-Transport ioTransport(String base) {
+Transport ioTransport(
+  String base, {
+  Duration idle = const Duration(minutes: 2),
+}) {
   final uri = Uri.parse(base);
   if (uri.host.isEmpty ||
       uri.userInfo.isNotEmpty ||
@@ -67,7 +70,15 @@ Transport ioTransport(String base) {
           retryAfter: delay,
         );
       }
-      final data = utf8.decoder.bind(res.timeout(const Duration(minutes: 2)));
+      final data = utf8.decoder.bind(
+        res.timeout(
+          streaming ? idle : const Duration(minutes: 2),
+          onTimeout: (sink) {
+            sink.addError(ModelError(streaming ? 'stalled' : 'timeout'));
+            sink.close();
+          },
+        ),
+      );
       if (!streaming) {
         yield jsonDecode(await data.join()) as Json;
         return;

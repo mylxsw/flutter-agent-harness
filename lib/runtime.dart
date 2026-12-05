@@ -201,6 +201,7 @@ class Run {
   final Json Function(String, String, Object)? saveContinuation;
   final Future<Json?> Function(Json)? respond;
   final DateTime? deadline;
+  final Duration? questionTimeout;
   final int? stallRepeat;
   final ContextPlanner? planner;
   final BudgetLedger? ledger;
@@ -240,6 +241,7 @@ class Run {
     this.saveContinuation,
     this.respond,
     this.deadline,
+    this.questionTimeout,
     this.stallRepeat,
     this.planner,
     this.ledger,
@@ -306,6 +308,7 @@ class Run {
 
     String? lastFingerprint;
     var repeats = 0, attempt = 1;
+    var forceReduce = false;
     final history = <Json>[
       ...this.history,
       if (!resumed) {'role': 'user', 'text': message},
@@ -488,7 +491,13 @@ class Run {
               tool.validate?.call(arguments);
               Json? answer;
               if (name == 'ask_user' && client != null) {
-                final id = newId(), timeout = arguments['timeoutMs'] as int?;
+                final id = newId(), hostLimit = questionTimeout?.inMilliseconds;
+                final requested = arguments['timeoutMs'] as int?;
+                final timeout = hostLimit == null
+                    ? requested
+                    : requested == null
+                    ? hostLimit
+                    : min(requested, hostLimit);
                 final question = {
                   'questionId': id,
                   'toolCallId': call['toolCallId'],
@@ -601,7 +610,12 @@ class Run {
       var view = history;
       try {
         if (planner != null)
-          view = await planner!.prepare(history, _schemas, cancellation);
+          view = await planner!.prepare(
+            history,
+            _schemas,
+            cancellation,
+            force: forceReduce,
+          );
       } on CompactionBudget catch (e) {
         return pause(e.reason);
       } on ContextOverflow catch (e) {
@@ -616,7 +630,32 @@ class Run {
         return 'paused';
       }
       if (cancellation.cancelled) return finish('cancelled');
-      final inputEstimate = native == null ? 0 : estimate(view, _schemas);
+      int? counted;
+      if (native is TokenCounter) {
+        try {
+          counted = await (native as TokenCounter).countInput(
+            view,
+            _schemas,
+            cancellation,
+          );
+        } on ModelError catch (e) {
+          if (cancellation.cancelled) return finish('cancelled');
+          return e.retryable
+              ? await pause('providerUnavailable')
+              : await finish('failed', {'reason': e.kind});
+        }
+      }
+      if (cancellation.cancelled) return finish('cancelled');
+      final inputEstimate =
+          counted ?? (native == null ? 0 : estimate(view, _schemas));
+      if (planner != null && inputEstimate > planner!.usable) {
+        if (!forceReduce) {
+          forceReduce = true;
+          turn--;
+          continue;
+        }
+        return pause('contextOverflow');
+      }
       if (ledger != null &&
           !ledger!.reserve(
             attemptId,
@@ -635,7 +674,18 @@ class Run {
       }
       emit('modelRequested', {
         ...metadata,
-        if (native != null) 'estimate': {'total': inputEstimate},
+        if (native != null)
+          'estimate': {
+            'total': inputEstimate,
+            'method': counted == null ? 'heuristic' : 'counted',
+            'calibration': 1.0,
+            if (planner != null) ...{
+              'window': planner!.window,
+              'usable': planner!.usable,
+              'outputReserve': outputReserve,
+              'margin': (planner!.window / 10).ceil(),
+            },
+          },
       });
       late Reply reply;
       final assembler = ResponseAssembler();
@@ -802,6 +852,7 @@ class Run {
         output: assembler.usage['outputTokens'] as int? ?? tokens(reply.text),
       );
       attempt = 1;
+      forceReduce = false;
       final continuation = assembler.terminal?.continuation;
       final preamble =
           native != null && reply.kind == 'call' && assembler.text.isNotEmpty

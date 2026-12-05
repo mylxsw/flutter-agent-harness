@@ -26,19 +26,22 @@ DateTime? deadlineOption(Map<String, String> options) {
   }
   final raw = options['--time-limit'] ?? options['--extend'];
   if (raw == null) return null;
-  final m =
-      RegExp(r'^(\d+)([smh])$').firstMatch(raw) ??
-      (throw FormatException('Expected duration in s, m or h'));
-  return wallClock().add(
-    Duration(
-      seconds:
-          int.parse(m[1]!) *
-          switch (m[2]) {
-            'h' => 3600,
-            'm' => 60,
-            _ => 1,
-          },
-    ),
+  return wallClock().add(parseDuration(raw));
+}
+
+Duration parseDuration(String raw) {
+  final m = RegExp(r'^(\d+)(ms|s|m|h)$').firstMatch(raw);
+  if (m == null || int.parse(m[1]!) <= 0)
+    throw FormatException('Expected a positive duration in ms, s, m or h');
+  return Duration(
+    milliseconds:
+        int.parse(m[1]!) *
+        switch (m[2]) {
+          'h' => 3600000,
+          'm' => 60000,
+          's' => 1000,
+          _ => 1,
+        },
   );
 }
 

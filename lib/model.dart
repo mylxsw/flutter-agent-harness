@@ -25,6 +25,14 @@ class ModelError implements Exception {
   String toString() => kind;
 }
 
+abstract interface class TokenCounter {
+  Future<int?> countInput(
+    List<Json> messages,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  );
+}
+
 abstract interface class StreamingMode {
   bool get streaming;
 }

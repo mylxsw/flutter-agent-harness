@@ -21,6 +21,7 @@ class OpenAiChatClient extends WireClient {
   Json request(List<Json> messages, Map<String, Json> tools) => {
     'model': model,
     'messages': [
+      if (instructions != null) {'role': 'system', 'content': instructions},
       for (final m in messages)
         if (m['role'] == 'tool')
           {

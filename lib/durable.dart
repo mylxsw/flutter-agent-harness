@@ -482,6 +482,8 @@ class DurableSession {
     stallRepeat,
     DateTime? deadline,
     Json? prices,
+    Set<String> disabled = const {},
+    Duration? questionTimeout,
     Future<Json?> Function(Json)? promptQuestion,
     int? contextWindow,
     int? tokenBudget,
@@ -828,6 +830,7 @@ class DurableSession {
       final continuations = FileContinuations(directory);
       final status = await Run(
         steering: steering,
+        questionTimeout: questionTimeout,
         inputReceipt: state.events
             .where(
               (e) => e['type'] == 'inputReceived' && e['requestId'] == request,
@@ -924,8 +927,9 @@ class DurableSession {
           ...?gate?.tools,
           if (gate == null) ...workspace.tools(writable: true),
           if (client != null) ...{
-            'ask_user': askUser,
-            'history_search': historySearch(() => transcript.events),
+            if (!disabled.contains('ask_user')) 'ask_user': askUser,
+            if (!disabled.contains('history_search'))
+              'history_search': historySearch(() => transcript.events),
           },
         },
         approve: (proposal) async {

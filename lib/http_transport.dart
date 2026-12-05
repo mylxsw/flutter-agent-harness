@@ -11,7 +11,32 @@ typedef Transport =
       Cancellation cancel,
     );
 
-abstract class WireClient implements ModelClient, StreamingMode {
+abstract class WireClient implements ModelClient, StreamingMode, TokenCounter {
+  String? instructions;
+  bool providerCounting = false;
+  int? thinkingBudget;
+  String? get countPath => null;
+  Json countBody(Json request) => request;
+  int? tokenCount(Json response) => null;
+  @override
+  Future<int?> countInput(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async {
+    final endpoint = countPath;
+    if (!providerCounting || endpoint == null) return null;
+    return tokenCount(
+      await transport(
+        endpoint,
+        headers,
+        countBody(request(history, schemas)),
+        false,
+        cancel,
+      ).single,
+    );
+  }
+
   final String model, key;
   final Transport transport;
   final bool streaming;

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'constraints.dart' show parseDuration;
 import 'package:flutter_agent_harness/model.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/http_io.dart';
@@ -69,11 +70,20 @@ ModelClient nativeClient(String? provider, Map<String, String> options) {
     null => provider != 'openai',
     _ => throw FormatException('Expected --stream on or off'),
   };
-  return entry.$4(
+  final client = entry.$4(
     env['${prefix}_MODEL'] ?? entry.$3,
     key,
-    ioTransport(env['${prefix}_BASE_URL'] ?? entry.$2),
+    ioTransport(
+      env['${prefix}_BASE_URL'] ?? entry.$2,
+      idle: parseDuration(options['--stream-idle-timeout'] ?? '120s'),
+    ),
     stream,
     int.tryParse(options['--max-output-tokens'] ?? ''),
   );
+  final file = options['--instructions-file'];
+  if (file != null) client.instructions = File(file).readAsStringSync();
+  client.providerCounting = options['--token-count'] == 'provider';
+  if (provider == 'anthropic' && env['ANTHROPIC_THINKING_BUDGET'] != null)
+    client.thinkingBudget = int.parse(env['ANTHROPIC_THINKING_BUDGET']!);
+  return client;
 }

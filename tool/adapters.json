@@ -11,7 +11,8 @@
       "test/wire_openai_test.dart",
       "test/continuation_restart_test.dart",
       "test/provider_retry_test.dart",
-      "test/interrupt_steer_test.dart"
+      "test/interrupt_steer_test.dart",
+      "test/session_live_test.dart"
     ]
   },
   "anthropic": {
@@ -20,7 +21,8 @@
       "test/live_anthropic_test.dart",
       "test/wire_anthropic_plain_test.dart",
       "test/wire_anthropic_test.dart",
-      "test/wire_anthropic_blocks_test.dart"
+      "test/wire_anthropic_blocks_test.dart",
+      "test/wire_anthropic_count_test.dart"
     ]
   },
   "gemini": {

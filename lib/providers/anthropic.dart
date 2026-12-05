@@ -16,6 +16,14 @@ class AnthropicClient extends WireClient {
   @override
   String get path => 'v1/messages';
   @override
+  String get countPath => 'v1/messages/count_tokens';
+  @override
+  Json countBody(Json body) => Map.of(body)
+    ..remove('max_tokens')
+    ..remove('stream');
+  @override
+  int? tokenCount(Json response) => response['input_tokens'];
+  @override
   Map<String, String> get headers => {
     'x-api-key': key,
     'anthropic-version': '2023-06-01',
@@ -59,6 +67,12 @@ class AnthropicClient extends WireClient {
       'stream': streaming,
       'max_tokens': maxOutputTokens ?? 8192,
       'messages': turns,
+      if (instructions != null) 'system': instructions,
+      if (thinkingBudget != null &&
+          !messages.any(
+            (m) => calls(m).isNotEmpty && m['continuation'] == null,
+          ))
+        'thinking': {'type': 'enabled', 'budget_tokens': thinkingBudget},
       'tools': [
         for (final t in tools.entries)
           {

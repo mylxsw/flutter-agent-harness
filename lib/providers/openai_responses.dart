@@ -21,6 +21,7 @@ class OpenAiResponsesClient extends WireClient {
   Json request(List<Json> messages, Map<String, Json> tools) => {
     'model': model,
     'store': false,
+    if (instructions != null) 'instructions': instructions,
     'parallel_tool_calls': false,
     'stream': streaming,
     'include': ['reasoning.encrypted_content'],
