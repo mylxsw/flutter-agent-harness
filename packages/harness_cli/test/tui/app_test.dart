@@ -293,6 +293,10 @@ void main() {
       expect(t.terminalState, containsText('You said: hello'));
     }),
   );
+  test('terminal normalization cannot reveal a credential', () {
+    expect(screen.clean('sentinel-\x1b[2Jsecret-123456'), '[redacted]');
+    expect(screen.clean('broken \ud800'), 'broken \ufffd');
+  });
   test('split credentials stay private while the response streams', () {
     screen.delta('Before sentinel-');
     expect(screen.partial!.text, 'Before ');

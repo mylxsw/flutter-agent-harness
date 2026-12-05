@@ -13,7 +13,7 @@ Future<void> initialize(Settings config, Input input) async {
   Future<String> ask(String flag, String title, String fallback) async {
     if (flags.containsKey(flag)) return flags[flag]!;
     if (quiet) return fallback;
-    t.write('$title [$fallback]: ');
+    t.write(config.redact('$title [$fallback]: '));
     final line = await input.next();
     if (line == null)
       throw const FormatException('Setup cancelled; nothing changed.');
@@ -48,6 +48,9 @@ Future<void> initialize(Settings config, Input input) async {
       throw const FormatException(variableHint);
     t.write('$variableHint\n');
   }
+  final credential = env[variable];
+  if (credential != null && credential.isNotEmpty)
+    config.secrets.add(credential);
   final base = await ask('--base-url', 'Base URL', '');
   final stream = await ask(
     '--stream',

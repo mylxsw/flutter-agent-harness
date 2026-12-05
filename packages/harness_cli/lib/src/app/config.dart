@@ -119,7 +119,7 @@ class Settings {
     };
     for (final v in variables) {
       final key = env[v];
-      if (key != null && key.length >= 8) secrets.add(key);
+      if (key != null && key.isNotEmpty) secrets.add(key);
     }
   }
   void validate(dynamic item) {
@@ -218,7 +218,15 @@ class Settings {
   );
   void save() {
     final serialized = const JsonEncoder.withIndent('  ').convert(data);
-    if (redact(serialized) != serialized)
+    bool containsCredential(Object? value) => switch (value) {
+      String text => redact(text) != text,
+      Map fields => fields.entries.any(
+        (e) => containsCredential(e.key) || containsCredential(e.value),
+      ),
+      Iterable items => items.any(containsCredential),
+      _ => false,
+    };
+    if (containsCredential(data))
       throw const FormatException(
         'A profile field contains a credential value. Use the environment variable name.',
       );

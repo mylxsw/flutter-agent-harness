@@ -4,6 +4,37 @@ import 'package:test/test.dart';
 import '../support/cli_terminal.dart';
 
 void main() {
+  test('paths and setup never expose a configured short credential', () async {
+    final root = Directory.systemTemp.createTempSync();
+    addTearDown(() => root.deleteSync(recursive: true));
+    const secret = 'p4ss_7';
+    final terminal = TestTerminal([]);
+    final app = Harness(
+      HarnessHost(terminal, Platform.operatingSystem, {
+        'CUSTOM_GATEWAY': secret,
+        'MY_API_KEY': secret,
+      }, root),
+    );
+    final file = File('${root.path}/config-$secret');
+    final flags = ['--config', file.path, '--store', '${root.path}/store'];
+    expect(await app.run([...flags, 'config', 'path']), 0);
+    expect(terminal.writes.join(), isNot(contains(secret)));
+    expect(
+      await app.run([
+        ...flags,
+        'init',
+        '--non-interactive',
+        '--provider',
+        'openai',
+        '--api-key-env',
+        'CUSTOM_GATEWAY',
+        '--model',
+        secret,
+      ]),
+      1,
+    );
+    expect(file.existsSync(), isFalse);
+  });
   test('credentials in tool results never reach the session journal', () async {
     const key = 'sentinel-key-12345678';
     final root = Directory.systemTemp.createTempSync();

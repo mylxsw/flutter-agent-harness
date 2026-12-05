@@ -112,16 +112,19 @@ class ConversationScreen implements AgentView {
 
   late final redactor = StreamRedactor(agent.config.secrets);
   ConversationScreen(this.agent);
-  String clean(String value) => agent.config
-      .redact(value)
-      .replaceAll('\r\n', '\n')
-      .replaceAll('\t', '    ')
-      .replaceAll(
-        RegExp(
-          r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x09\x0b-\x1f\x7f-\x9f]',
-        ),
-        '',
-      );
+  String clean(String value) => agent.config.redact(
+    agent.config
+        .redact(value)
+        .replaceAll('\r\n', '\n')
+        .replaceAll('\t', '    ')
+        .replaceAll(
+          RegExp(
+            r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x09\x0b-\x1f\x7f-\x9f]',
+          ),
+          '',
+        )
+        .replaceAll(RegExp(r'[\uD800-\uDFFF]', unicode: true), '\ufffd'),
+  );
   void add(BlockKind kind, String value) {
     if (value.trim().isEmpty) return;
     blocks.add(Block(kind, clean(value)));

@@ -53,7 +53,9 @@ class Harness {
           }
         case 'config path':
           host.terminal.write(
-            'Config: ${config.file.path} (${config.configSource})\nStore: ${config.store.path} (${config.storeSource})\n',
+            config.redact(
+              'Config: ${config.file.path} (${config.configSource})\nStore: ${config.store.path} (${config.storeSource})\n',
+            ),
           );
         case 'config show':
           host.terminal.write('${config.show()}\n');
