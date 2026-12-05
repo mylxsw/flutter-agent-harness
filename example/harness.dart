@@ -6,7 +6,8 @@ import 'providers.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/transcript.dart';
-import 'scripted_agent.dart';
+import 'scripted_stream.dart';
+import 'package:flutter_agent_harness/questions.dart';
 import 'policy_cli.dart';
 import 'package:flutter_agent_harness/command.dart';
 
@@ -21,6 +22,7 @@ Future<void> main(List<String> args) async {
     for (var i = nested ? 2 : 1; i < args.length; i++) {
       final key = args[i];
       if ([
+        '--decline',
         '--show-deltas',
         '--follow',
         '--stop-after-run',
@@ -34,6 +36,11 @@ Future<void> main(List<String> args) async {
         continue;
       }
       if (![
+            '--token-budget',
+            '--add-tokens',
+            '--question',
+            '--choice',
+            '--text',
             '--stream',
             '--max-output-tokens',
             '--store',
@@ -82,6 +89,10 @@ Future<void> main(List<String> args) async {
       store,
     ))
       return;
+    if (action == 'providers') {
+      for (final provider in providers.keys) print(provider);
+      return;
+    }
     if (action == 'new') {
       final dir = (store ?? (throw FormatException('Missing --store'))).create(
         Directory(need('--workspace')),
@@ -98,6 +109,7 @@ Future<void> main(List<String> args) async {
         final status = run == null
             ? 'none'
             : s.finishes[run['runId']]?['status'] ??
+                  (s.pause != null ? 'paused' : null) ??
                   (SessionWriter.active(d) ? 'active' : 'interrupted');
         print(
           jsonEncode({
@@ -105,6 +117,7 @@ Future<void> main(List<String> args) async {
             'workspace': s.workspace,
             'turns': s.starts.length,
             'status': status,
+            if (s.pause != null) 'pauseReason': s.pause!['reason'],
             'unresolved': s.unresolved.length,
           }),
         );
@@ -181,23 +194,43 @@ Future<void> main(List<String> args) async {
             ),
           ),
         );
+      case 'questions':
+        for (final q in questions(session.transcript.events))
+          print(jsonEncode(q));
+      case 'answer':
+        print(
+          jsonEncode(
+            await session.answer(
+              need('--question'),
+              request,
+              choice: options['--choice'],
+              text: options['--text'],
+              decline: options.containsKey('--decline'),
+            ),
+          ),
+        );
       case 'cancel':
-        final turn = session.cancel(request);
+        final turn = session.transcript.pause != null
+            ? await session.cancelPaused(request)
+            : session.cancel(request);
         print(
           turn == null ? 'No active turn' : 'Cancel requested for turn $turn',
         );
-      case 'send':
-        final task = need('--message');
+      case 'send' || 'resume':
+        final resume = action == 'resume';
+        final task = resume ? '' : need('--message');
         final decision = options['--decision'] ?? 'prompt';
         if (!['prompt', 'approve', 'deny'].contains(decision))
           throw FormatException('Invalid decision');
         final mode = options['--model'] ?? 'scripted';
         final client = mode == 'live'
             ? nativeClient(options['--provider'], options)
+            : mode == 'scripted-stream'
+            ? ScriptedStream()
             : null;
-        if (!['live', 'scripted'].contains(mode))
+        if (!['live', 'scripted-stream', 'scripted'].contains(mode))
           throw FormatException('Unknown model $mode');
-        final Model? model = client == null ? scriptedAgent : null;
+        final Model? model = client == null ? longTask : null;
         final token = Cancellation();
         final signal = Platform.isWindows
             ? null
@@ -215,6 +248,10 @@ Future<void> main(List<String> args) async {
             model,
             (_) async => false,
             client: client,
+            resume: resume,
+            tokenBudget: int.tryParse(options['--token-budget'] ?? ''),
+            outputReserve: int.tryParse(options['--max-output-tokens'] ?? ''),
+            addTokens: int.tryParse(options['--add-tokens'] ?? ''),
             policy: policyOptions(
               options,
               decide: (event) async {

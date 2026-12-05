@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 import 'model.dart';
+import 'budget.dart';
 
 typedef Json = Map<String, dynamic>;
 typedef Model =
@@ -172,6 +173,10 @@ class Run {
   final EventLog log;
   final Model? model;
   final ModelClient? client;
+  final bool resumed;
+  final BudgetLedger? ledger;
+  final int outputReserve;
+  final DateTime Function() now;
   final int? maxTurns;
   final Map<String, Tool> _tools;
   final String? parentRunId;
@@ -195,10 +200,15 @@ class Run {
     this.model,
     this.client,
     Map<String, Tool> tools = const {},
+    this.resumed = false,
+    this.ledger,
+    this.outputReserve = 8192,
+    DateTime Function()? clock,
     this.maxTurns,
     this.parentRunId,
     this.observe,
-  }) : cancellation = cancellation ?? Cancellation(),
+  }) : now = clock ?? DateTime.now,
+       cancellation = cancellation ?? Cancellation(),
        _tools = Map.unmodifiable(
          Map.fromEntries(
            tools.entries.where(
@@ -243,13 +253,16 @@ class Run {
 
     final history = <Json>[
       ...this.history,
-      {'role': 'user', 'text': message},
+      if (!resumed) {'role': 'user', 'text': message},
     ];
-    emit('runStarted', {
-      'message': message,
-      if (requestId != null) 'requestId': requestId,
-    });
-    if (policy != null) emit('configSnapshot', policy!.snapshot());
+    if (resumed) {
+      emit('runResumed', {'requestId': requestId});
+    } else
+      emit('runStarted', {
+        'message': message,
+        if (requestId != null) 'requestId': requestId,
+      });
+    if (!resumed && policy != null) emit('configSnapshot', policy!.snapshot());
     for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
       if (cancellation.cancelled) return finish('cancelled');
       final native = client;
@@ -261,7 +274,23 @@ class Run {
           'provider': {'adapter': native.adapter},
         },
       };
-      emit('modelRequested', metadata);
+      final inputEstimate = native == null ? 0 : estimate(history, _schemas);
+      if (ledger != null &&
+          !ledger!.reserve(attemptId, inputEstimate + outputReserve)) {
+        await shutdown?.call();
+        emit('runPaused', {
+          'reason': 'tokenBudget',
+          'remaining': ledger!.remaining,
+          'checkpoint': {
+            'next': {'kind': 'modelRequest'},
+          },
+        });
+        return 'paused';
+      }
+      emit('modelRequested', {
+        ...metadata,
+        if (native != null) 'estimate': {'total': inputEstimate},
+      });
       late Reply reply;
       final assembler = ResponseAssembler();
       Future<Reply> request() async {
@@ -294,6 +323,7 @@ class Run {
               'reason': 'cancelled',
               'partial': {'textChars': assembler.text.length},
             });
+          ledger?.settle(attemptId, inputEstimate);
           return await finish('cancelled');
         }
         reply = response;
@@ -304,8 +334,14 @@ class Run {
             'reason': e.toString(),
             'partial': {'textChars': assembler.text.length},
           });
+        ledger?.settle(attemptId, inputEstimate);
         return finish('failed', {'reason': e.toString()});
       }
+      ledger?.settle(
+        attemptId,
+        (assembler.usage['inputTokens'] as int? ?? inputEstimate) +
+            (assembler.usage['outputTokens'] as int? ?? tokens(reply.text)),
+      );
       final continuation = assembler.terminal?.continuation;
       final preamble =
           native != null && reply.kind == 'call' && assembler.text.isNotEmpty
@@ -479,6 +515,33 @@ class Run {
               result = {'status': 'denied'};
             } else {
               tool.validate?.call(arguments);
+              if (name == 'ask_user' && native != null) {
+                if (calls.length != 1)
+                  throw ToolFailure('questionRequiresSingleCall');
+                final id = newId(), timeout = arguments['timeoutMs'] as int?;
+                emit('questionAsked', {
+                  'questionId': id,
+                  'toolCallId': call['toolCallId'],
+                  ...arguments,
+                  if (timeout != null)
+                    'expiresAt': now()
+                        .toUtc()
+                        .add(Duration(milliseconds: timeout))
+                        .toIso8601String(),
+                });
+                await shutdown?.call();
+                emit('runPaused', {
+                  'reason': 'awaitingAnswer',
+                  'checkpoint': {
+                    'next': {
+                      'kind': 'question',
+                      'questionId': id,
+                      'toolCallId': call['toolCallId'],
+                    },
+                  },
+                });
+                return 'paused';
+              }
               if (tool.diff != null) beforeEffect?.call(call);
               if (cancellation.cancelled) {
                 result = {'status': 'cancelled'};

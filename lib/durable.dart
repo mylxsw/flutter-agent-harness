@@ -5,6 +5,8 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
 import 'model.dart';
+import 'questions.dart';
+import 'budget.dart';
 import 'policy_host.dart';
 import 'command.dart';
 import 'session.dart';
@@ -76,6 +78,8 @@ class DurableSession {
   }
 
   int _code(Transcript state, String id, String status) {
+    if (status == 'paused')
+      return state.pause?['reason'] == 'awaitingAnswer' ? 8 : 7;
     if (status == 'active') return 6;
     if (status == 'cancelled') return 3;
     if (status != 'completed') return 1;
@@ -172,12 +176,106 @@ class DurableSession {
     }
   }
 
+  Future<Json> answer(
+    String questionId,
+    String request, {
+    String? choice,
+    String? text,
+    bool decline = false,
+  }) async {
+    final writer = await SessionWriter.open(directory);
+    try {
+      final rows = transcript.events;
+      final question = questions(
+        rows,
+      ).where((q) => q['questionId'] == questionId).single;
+      final choices = choice?.split(',');
+      final responder = {'kind': 'user', 'client': 'cli'};
+      final result = {
+        'status': decline ? 'declined' : 'answered',
+        'responder': responder,
+        if (choices != null) 'choiceIds': choices,
+        if (text != null) 'text': text,
+      };
+      final duplicate = rows
+          .where(
+            (r) => r['type'] == 'questionAnswered' && r['requestId'] == request,
+          )
+          .lastOrNull;
+      if (duplicate != null &&
+          duplicate['questionId'] == questionId &&
+          jsonEncode(duplicate['answer']) == jsonEncode(result))
+        return duplicate;
+      if (question['status'] != 'pending')
+        throw StateError('Question is ${question['status']}');
+      if ([choice != null, text != null, decline].where((b) => b).length != 1)
+        throw FormatException('Choose one answer format');
+      final ids = (question['options'] as List? ?? [])
+          .map((o) => o['id'])
+          .toSet();
+      if (choices != null &&
+          (choices.any((id) => !ids.contains(id)) ||
+              choices.length > 1 && question['multiSelect'] != true))
+        throw FormatException('Invalid choice');
+      if (text != null &&
+          (!(question['allowFreeText'] ?? ids.isEmpty) || text.trim().isEmpty))
+        throw FormatException('Free text unavailable');
+      return writer.record({
+        'type': 'questionAnswered',
+        'runId': question['runId'],
+        'requestId': request,
+        'questionId': questionId,
+        'answer': result,
+        'responder': responder,
+      });
+    } finally {
+      writer.close();
+    }
+  }
+
+  Future<String?> cancelPaused(String request) async {
+    final writer = await SessionWriter.open(directory);
+    try {
+      final pause = transcript.pause;
+      if (pause == null) return null;
+      final turn = pause['runId'], next = pause['checkpoint']['next'];
+      if (next['kind'] == 'question') {
+        final id = next['questionId'];
+        final call = transcript.calls[next['toolCallId']]!;
+        writer.record({
+          'type': 'questionClosed',
+          'reason': 'cancelled',
+          'runId': turn,
+          'questionId': id,
+        });
+        writer.record({
+          ...call,
+          'type': 'toolFinished',
+          'result': {'status': 'cancelled'},
+        });
+      }
+      writer.record({
+        'type': 'runFinished',
+        'status': 'cancelled',
+        'runId': turn,
+        'requestId': request,
+      });
+      return turn;
+    } finally {
+      writer.close();
+    }
+  }
+
   Future<TurnOutcome> submit(
     String request,
     String task,
     Model? model,
     Future<bool> Function(Json) approve, {
     ModelClient? client,
+    bool resume = false,
+    int? tokenBudget,
+    outputReserve,
+    addTokens,
     PolicyOptions? policy,
     Cancellation? cancel,
     void Function(Json)? onEvent,
@@ -199,7 +297,8 @@ class DurableSession {
       if (result != null) return result;
       rethrow;
     }
-    final turn = newId(), token = cancel ?? Cancellation();
+    var turn = newId();
+    final token = cancel ?? Cancellation();
     Timer? timer;
     HarnessPolicy? gate;
     var active = false;
@@ -255,7 +354,73 @@ class DurableSession {
       guard(state, workspace);
       if (state.workspace == null)
         writer.record({'type': 'sessionAttached', 'workspace': workspace.root});
-      for (final event in state.recoveryRecords()) writer.record(event);
+      final pause = state.pause;
+      if (resume && pause == null) throw StateError('No paused turn');
+      if (!resume && pause != null)
+        throw StateError('Resume or cancel the paused turn');
+      if (resume) {
+        turn = pause!['runId'];
+        final next = pause['checkpoint']['next'];
+        if (next['kind'] == 'question') {
+          final q = questions(
+            state.events,
+          ).singleWhere((q) => q['questionId'] == next['questionId']);
+          if (q['status'] == 'pending') return TurnOutcome(turn, 'paused', 8);
+          final call = state.calls[q['toolCallId']]!;
+          if (call['type'] != 'toolFinished') {
+            if (q['status'] == 'expired')
+              writer.record({
+                'type': 'questionClosed',
+                'reason': 'expired',
+                'questionId': q['questionId'],
+                'runId': turn,
+              });
+            writer.record({
+              ...call,
+              'type': 'toolStarted',
+              'sideEffect': 'read',
+            });
+            writer.record({
+              ...call,
+              'type': 'toolFinished',
+              'result': q['answer'] ?? {'status': q['status']},
+            });
+          }
+        }
+      } else {
+        for (final event in state.recoveryRecords()) writer.record(event);
+      }
+      final previousRows = state.events.where((e) => e['runId'] == turn);
+      final limits = previousRows
+          .where((e) => e['type'] == 'constraintsDeclared')
+          .lastOrNull;
+      if (resume) {
+        tokenBudget = limits?['tokenBudget'];
+        outputReserve = limits?['outputReserve'];
+      }
+      if (tokenBudget != null && !resume)
+        writer.record({
+          'type': 'constraintsDeclared',
+          'runId': turn,
+          'tokenBudget': tokenBudget,
+          'outputReserve': outputReserve ?? 8192,
+        });
+      if (addTokens != null) {
+        if (!resume || tokenBudget == null || addTokens <= 0)
+          throw FormatException(
+            'Expected a positive top-up on a budgeted turn',
+          );
+        if (!previousRows.any(
+          (e) => e['type'] == 'budgetExtended' && e['requestId'] == request,
+        ))
+          writer.record({
+            'type': 'budgetExtended',
+            'runId': turn,
+            'scope': 'turn:$turn',
+            'tokens': addTokens,
+            'requestId': request,
+          });
+      }
       state = transcript;
       active = true;
       token.signal.then((_) {
@@ -287,7 +452,24 @@ class DurableSession {
         );
       }
       gate?.rules?.history();
+      final rows = state.events.where((e) => e['runId'] == turn);
+      final extensions = rows
+          .where((e) => e['type'] == 'budgetExtended')
+          .fold<int>(0, (v, e) => v + (e['tokens'] as int));
+      final ledger = client == null
+          ? null
+          : BudgetLedger(
+              'turn:$turn',
+              tokenBudget == null ? null : tokenBudget + extensions,
+              (type, data) =>
+                  writer.record({'type': type, 'runId': turn, ...data}),
+              rows,
+            );
       final status = await Run(
+        resumed: resume,
+        ledger: ledger,
+        outputReserve: outputReserve ?? 8192,
+        clock: wallClock,
         policy: gate,
         decide: policy?.decide,
         shutdown: gate?.commands.shutdown,
@@ -296,7 +478,11 @@ class DurableSession {
         client: client,
         history: state.modelHistory(),
         requestId: request,
-        tools: gate?.tools ?? workspace.tools(writable: true),
+        tools: {
+          ...?gate?.tools,
+          if (gate == null) ...workspace.tools(writable: true),
+          if (client != null) 'ask_user': askUser,
+        },
         approve: (proposal) async {
           final decision = await approve(proposal);
           if (active) poll();

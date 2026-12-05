@@ -45,6 +45,20 @@ class Transcript {
   Json? spawnFor(String id) => events
       .where((e) => e['type'] == 'jobSpawned' && e['toolCallId'] == id)
       .lastOrNull;
+  Json? get pause {
+    final last = events
+        .where(
+          (e) => [
+            'runStarted',
+            'runPaused',
+            'runResumed',
+            'runFinished',
+          ].contains(e['type']),
+        )
+        .lastOrNull;
+    return last?['type'] == 'runPaused' ? last : null;
+  }
+
   Iterable<Json> get unfinished =>
       starts.values.where((e) => !finishes.containsKey(e['runId']));
   Iterable<Json> recoveryRecords() sync* {
@@ -76,6 +90,7 @@ class Transcript {
   List<Json> modelHistory() {
     final history = <Json>[], group = <Json>[];
     final seen = <String>{};
+    String? preamble;
     void flush() {
       if (group.isEmpty) return;
       final messages = <Json>[], results = <Json>[];
@@ -95,7 +110,11 @@ class Transcript {
       }
       if (messages.isNotEmpty)
         history.addAll([
-          {'role': 'assistant', 'calls': messages},
+          {
+            'role': 'assistant',
+            if (preamble != null) 'preamble': preamble,
+            'calls': messages,
+          },
           ...results,
         ]);
       group.clear();
@@ -108,6 +127,12 @@ class Transcript {
           history.add({'role': 'user', 'text': event['message']});
         case 'modelResponded':
           flush();
+          preamble =
+              event['kind'] == 'call' &&
+                  event['content'] is String &&
+                  event['content'] != ''
+              ? event['content']
+              : null;
         case 'toolProposed' || 'toolFinished' || 'toolReconciled':
           if (seen.add(event['toolCallId'])) group.add(event);
         case 'runFinished':
