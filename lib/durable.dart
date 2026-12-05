@@ -826,6 +826,7 @@ class DurableSession {
                 () => transcript.events,
                 record,
                 client,
+                ledger: ledger,
               ),
         pendingInputs: client == null
             ? null

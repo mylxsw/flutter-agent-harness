@@ -6,6 +6,12 @@ import 'package:flutter_agent_harness/budget.dart';
 import 'scripted_agent.dart';
 
 Future<Reply> longTask(List<Json> history, Map<String, Json> schemas) async {
+  final fault = Platform.environment['HARNESS_TEST_MODEL_FAULT'] ?? '';
+  if (history.last['origin'] == 'compaction' &&
+      fault.contains('summaryInvalid@'))
+    return Reply.answer('Invalid summary');
+  if (history.last['origin'] == 'compaction' && fault.contains('summaryError@'))
+    throw const ModelError('transient');
   if (history.last['origin'] == 'compaction')
     return Reply.answer(
       jsonEncode({
@@ -22,11 +28,15 @@ Future<Reply> longTask(List<Json> history, Map<String, Json> schemas) async {
   );
   final task = history[start]['text'] as String, turns = history.skip(start);
   final last = history.last, results = turns.where((m) => m['role'] == 'tool');
+  final state = history.first['taskState'];
+  final current =
+      state != null &&
+      state['promptSequence'] == history[start]['sourceSequence'];
+  if (task == 'repeat') return Reply.call('read_file', {'path': 'note.txt'});
   final bulk = RegExp(r'^bulk (.+) (\d+)$').firstMatch(task);
   if (bulk != null) {
     final n = int.parse(bulk[2]!);
-    final state = history.first['taskState'];
-    final prior = state?['prompt'] == task ? state['completedReads'] as int : 0;
+    final prior = current ? state['completedReads'] as int : 0;
     final count = prior + results.where((r) => r['name'] == 'read_file').length;
     return count >= n
         ? Reply.answer('Read $n times')
@@ -47,13 +57,18 @@ Future<Reply> longTask(List<Json> history, Map<String, Json> schemas) async {
     final append = work[1] == 'append',
         count = int.parse(work[2]!),
         path = work[3]!;
-    final steps = results
-        .where(
-          (m) =>
-              m['name'] == (append ? 'edit_file' : 'read_file') &&
-              (m['result']['status'] ?? 'ok') == 'ok',
-        )
-        .length;
+    final prefix = current
+        ? state[append ? 'completedEdits' : 'completedReads'] as int
+        : 0;
+    final steps =
+        prefix +
+        results
+            .where(
+              (m) =>
+                  m['name'] == (append ? 'edit_file' : 'read_file') &&
+                  (m['result']['status'] ?? 'ok') == 'ok',
+            )
+            .length;
     if (results.isNotEmpty &&
         (results.last['result']['status'] ?? 'ok') != 'ok')
       return Reply.answer('Tool returned ${results.last['result']['status']}');

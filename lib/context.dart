@@ -101,6 +101,11 @@ Tool historySearch(List<Json> Function() rows) => Tool(
   },
 );
 
+class CompactionBudget implements Exception {
+  final String reason;
+  CompactionBudget(this.reason);
+}
+
 class ContextOverflow implements Exception {
   final int usable, requiredTokens;
   ContextOverflow(this.usable, this.requiredTokens);
@@ -111,7 +116,15 @@ class ContextPlanner {
   final List<Json> Function() rows;
   final Emit emit;
   final ModelClient client;
-  ContextPlanner(this.window, this.reserve, this.rows, this.emit, this.client);
+  final BudgetLedger? ledger;
+  ContextPlanner(
+    this.window,
+    this.reserve,
+    this.rows,
+    this.emit,
+    this.client, {
+    this.ledger,
+  });
   int get usable => window - reserve - (window / 10).ceil();
   Future<List<Json>> prepare(
     List<Json> history,
@@ -239,6 +252,16 @@ class ContextPlanner {
         final prompt = events.lastWhere((e) => e['type'] == 'runStarted');
         final taskState = {
           'prompt': prompt['message'],
+          'promptSequence': prompt['sequence'],
+          'completedEdits': covered
+              .where(
+                (e) =>
+                    e['type'] == 'toolFinished' &&
+                    e['runId'] == prompt['runId'] &&
+                    e['name'] == 'edit_file' &&
+                    e['result']?['status'] == 'ok',
+              )
+              .length,
           'runId': prompt['runId'],
           'completedReads': covered
               .where(
@@ -258,12 +281,6 @@ class ContextPlanner {
               e['arguments']['path']: e['result']['version'],
           },
         };
-        emit('compactionStarted', {
-          'compactionId': id,
-          'fromSequence': 1,
-          'toSequence': cut,
-          'estimateBefore': size(),
-        });
         final instruction =
             'You are compacting a coding conversation. Return only a JSON object with goal and notes strings and progress, decisions, files and openItems arrays.';
         final range = messages
@@ -277,6 +294,21 @@ class ContextPlanner {
                 '$instruction\n${jsonEncode([for (final item in range) Map.of(item)..remove('continuation')])}',
           },
         ];
+        final inputEstimate = estimate(summaryRequest, {});
+        if (ledger != null &&
+            !ledger!.reserve(
+              attempt,
+              inputEstimate + 4000,
+              output: 4000,
+              purpose: 'compaction',
+            ))
+          throw CompactionBudget(ledger!.shortfall);
+        emit('compactionStarted', {
+          'compactionId': id,
+          'fromSequence': 1,
+          'toSequence': cut,
+          'estimateBefore': size(),
+        });
         emit('modelRequested', {
           'attemptId': attempt,
           'purpose': 'compaction',
@@ -284,8 +316,8 @@ class ContextPlanner {
         });
         String method = 'model';
         late Json summary;
+        final assembler = ResponseAssembler();
         try {
-          final assembler = ResponseAssembler();
           await for (final delta in client.stream(summaryRequest, {}, cancel)) {
             if (cancel.cancelled) break;
             assembler.add(delta);
@@ -312,6 +344,15 @@ class ContextPlanner {
             'usage': assembler.usage,
           });
         } catch (e) {
+          emit(
+            cancel.cancelled ? 'modelAttemptAborted' : 'modelAttemptFailed',
+            {
+              'attemptId': attempt,
+              'purpose': 'compaction',
+              'reason': cancel.cancelled ? 'cancelled' : 'invalidSummary',
+              'usage': assembler.usage,
+            },
+          );
           emit('compactionFailed', {
             'compactionId': id,
             'reason': cancel.cancelled ? 'cancelled' : e.toString(),
@@ -335,6 +376,15 @@ class ContextPlanner {
             'openItems': [],
             'notes': 'See history_search for the original results.',
           };
+        } finally {
+          final output =
+              assembler.usage['outputTokens'] as int? ??
+              tokens(assembler.text.toString());
+          ledger?.settle(
+            attempt,
+            (assembler.usage['inputTokens'] as int? ?? inputEstimate) + output,
+            output: output,
+          );
         }
         commit = {
           'compactionId': id,

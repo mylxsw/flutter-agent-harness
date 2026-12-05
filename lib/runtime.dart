@@ -594,6 +594,8 @@ class Run {
       try {
         if (planner != null)
           view = await planner!.prepare(history, _schemas, cancellation);
+      } on CompactionBudget catch (e) {
+        return pause(e.reason);
       } on ContextOverflow catch (e) {
         await shutdown?.call();
         emit('runPaused', {
