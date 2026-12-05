@@ -66,6 +66,7 @@ Future<void> main(List<String> args) async {
             '--question',
             '--choice',
             '--text',
+            '--delta-log',
             '--stream',
             '--max-output-tokens',
             '--store',
@@ -474,17 +475,11 @@ Future<void> main(List<String> args) async {
                 },
               ),
               cancel: token,
+              logDeltas: options['--delta-log'] != 'off',
+              onDelta: options.containsKey('--show-deltas')
+                  ? (e) => print(jsonEncode(e))
+                  : null,
               onEvent: (e) {
-                if (e['type'] == 'modelOutputDelta' &&
-                    options.containsKey('--show-deltas'))
-                  print(
-                    jsonEncode({
-                      'type': 'textDelta',
-                      'ephemeral': true,
-                      'text': e['text'],
-                    }),
-                  );
-
                 if (e['type'] == 'toolStarted' &&
                     e['name'] == 'run_command' &&
                     !warned) {
@@ -496,7 +491,15 @@ Future<void> main(List<String> args) async {
                   print('Accepted request $request as turn ${e['runId']}');
                 }
                 print(jsonEncode(e));
-                if ((isEffect(e) ||
+                if (([
+                          'modelOutputDelta',
+                          'inputReceived',
+                          'questionAsked',
+                          'runPaused',
+                          'compactionStarted',
+                          'budgetReserved',
+                        ].contains(e['type']) ||
+                        isEffect(e) ||
                         e['type'] == 'jobSpawned' ||
                         e['type'] == 'policyEvaluated' &&
                             e['phase'] == 'execution') &&

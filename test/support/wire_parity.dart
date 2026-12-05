@@ -111,7 +111,10 @@ void runReadEditParity(
       expect(bodies.last, contains('I will search.'));
       final rows = Session.history(Directory('$store/$id')).toList();
       expect(rows.where((e) => e['type'] == 'modelResponded'), hasLength(4));
-      expect(rows.where((e) => e['type'] == 'modelOutputDelta'), isNotEmpty);
+      expect(
+        rows.where((e) => e['type'] == 'modelOutputDelta'),
+        streaming ? isNotEmpty : isEmpty,
+      );
       expect(rows.last['answer'], 'Changed note.txt from draft to ready.');
       expect(jsonEncode(rows), isNot(contains(key)));
     },

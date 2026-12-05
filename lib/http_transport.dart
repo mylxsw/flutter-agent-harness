@@ -11,7 +11,7 @@ typedef Transport =
       Cancellation cancel,
     );
 
-abstract class WireClient implements ModelClient {
+abstract class WireClient implements ModelClient, StreamingMode {
   final String model, key;
   final Transport transport;
   final bool streaming;

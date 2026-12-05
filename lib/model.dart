@@ -25,6 +25,10 @@ class ModelError implements Exception {
   String toString() => kind;
 }
 
+abstract interface class StreamingMode {
+  bool get streaming;
+}
+
 abstract interface class ModelClient {
   String get adapter;
   Stream<ModelDelta> stream(

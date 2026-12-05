@@ -65,6 +65,73 @@ class Transcript {
   Iterable<Json> recoveryRecords() sync* {
     if (unresolved.isNotEmpty) throw StateError('Unresolved effect');
     for (final run in unfinished) {
+      final rows = events.where((e) => e['runId'] == run['runId']);
+      for (final start in rows) {
+        String? end, key;
+        Json extra = {};
+        switch (start['type']) {
+          case 'budgetReserved':
+            if (rows.any(
+              (e) =>
+                  e['reservationId'] == start['reservationId'] &&
+                  ['budgetSettled', 'budgetReleased'].contains(e['type']),
+            ))
+              continue;
+            end = 'budgetSettled';
+            key = 'reservationId';
+            extra = {
+              'actual': {
+                'tokens': start['tokens'],
+                if (start['costMicros'] != null)
+                  'costMicros': start['costMicros'],
+              },
+              'bound': 'estimate',
+            };
+          case 'compactionStarted':
+            if (rows.any(
+              (e) =>
+                  e['compactionId'] == start['compactionId'] &&
+                  [
+                    'compactionFailed',
+                    'compactionCommitted',
+                  ].contains(e['type']),
+            ))
+              continue;
+            end = 'compactionFailed';
+            key = 'compactionId';
+          case 'questionAsked':
+            if (rows.any(
+              (e) =>
+                  e['questionId'] == start['questionId'] &&
+                  ['questionAnswered', 'questionClosed'].contains(e['type']),
+            ))
+              continue;
+            end = 'questionClosed';
+            key = 'questionId';
+          case 'modelRequested' when start['attemptId'] != null:
+            if (rows.any(
+              (e) =>
+                  e['attemptId'] == start['attemptId'] &&
+                  [
+                    'modelResponded',
+                    'modelAttemptAborted',
+                    'modelAttemptFailed',
+                  ].contains(e['type']),
+            ))
+              continue;
+            end = 'modelAttemptAborted';
+            key = 'attemptId';
+        }
+        if (end != null)
+          yield {
+            'runId': run['runId'],
+            'type': end,
+            key!: start[key],
+            'reason': 'interrupted',
+            'recovered': true,
+            ...extra,
+          };
+      }
       for (final e in calls.values.where((e) => e['runId'] == run['runId'])) {
         if (['toolFinished', 'toolReconciled'].contains(e['type'])) continue;
         final status = switch (e['type']) {

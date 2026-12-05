@@ -181,6 +181,8 @@ class Run {
   final EventLog log;
   final Model? model;
   final ModelClient? client;
+  final bool logDeltas;
+  final void Function(Json)? onDelta;
   final List<Json> Function()? pendingInputs;
   final List<Json> checkpointCalls;
   final bool resumed;
@@ -214,6 +216,8 @@ class Run {
     required this.log,
     this.model,
     this.client,
+    this.onDelta,
+    this.logDeltas = true,
     Map<String, Tool> tools = const {},
     this.pendingInputs,
     this.checkpointCalls = const [],
@@ -617,6 +621,26 @@ class Run {
       Future.any([completed.future, cancellation.signal]).then((_) {
         if (cancellation.cancelled) attemptCancel.cancel();
       });
+      final streaming =
+          native is! StreamingMode || (native as StreamingMode).streaming;
+      final buffered = StringBuffer();
+      final progress = <int, Json>{};
+      var deltaIndex = 0;
+      Timer? flushTimer;
+      void flush() {
+        flushTimer?.cancel();
+        flushTimer = null;
+        if (buffered.isEmpty && progress.isEmpty) return;
+        emit('modelOutputDelta', {
+          'attemptId': attemptId,
+          'index': deltaIndex++,
+          'text': buffered.toString(),
+          if (progress.isNotEmpty) 'toolCalls': progress.values.toList(),
+        });
+        buffered.clear();
+        progress.clear();
+      }
+
       Future<Reply> request() async {
         if (native == null) return model!(List.unmodifiable(history), _schemas);
         await for (final event in native.stream(
@@ -626,12 +650,33 @@ class Run {
         )) {
           if (attemptCancel.cancelled) break;
           assembler.add(event);
-          if (event is TextDelta)
-            emit('modelOutputDelta', {
+          if (streaming && event is TextDelta)
+            onDelta?.call({
+              'type': 'textDelta',
+              'ephemeral': true,
               'attemptId': attemptId,
               'text': event.text,
             });
+          if (streaming && logDeltas) {
+            if (event is TextDelta) buffered.write(event.text);
+            if (event is CallFragment) {
+              final previous = progress[event.index];
+              progress[event.index] = {
+                'index': event.index,
+                if ((event.name ?? previous?['name']) != null)
+                  'name': event.name ?? previous?['name'],
+                'argumentBytes':
+                    (previous?['argumentBytes'] ?? 0) +
+                    utf8.encode(event.arguments).length,
+              };
+            }
+            if (buffered.length >= 4096)
+              flush();
+            else if (buffered.isNotEmpty || progress.isNotEmpty)
+              flushTimer ??= Timer(const Duration(milliseconds: 250), flush);
+          }
         }
+        flush();
         return assembler.finish();
       }
 
@@ -642,6 +687,7 @@ class Run {
           cancellation.signal.then((_) => null),
         ]);
         if (response == null || cancellation.cancelled) {
+          flush();
           if (native != null)
             emit('modelAttemptAborted', {
               'attemptId': attemptId,
@@ -655,6 +701,7 @@ class Run {
         }
         reply = response;
       } catch (e) {
+        flush();
         ledger?.settle(
           attemptId,
           inputEstimate + tokens(assembler.text.toString()),
@@ -704,6 +751,7 @@ class Run {
         turn--;
         continue;
       } finally {
+        flushTimer?.cancel();
         timeout?.cancel();
         completed.complete();
       }

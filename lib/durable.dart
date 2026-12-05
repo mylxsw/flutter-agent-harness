@@ -424,6 +424,8 @@ class DurableSession {
     Future<bool> Function(Json) approve, {
     ModelClient? client,
     bool resume = false,
+    bool logDeltas = true,
+    void Function(Json)? onDelta,
     int? costLimit,
     addCost,
     stallRepeat,
@@ -738,14 +740,18 @@ class DurableSession {
         sessionLimit?['costMicros'],
         'costMicros',
       );
+      void record(String type, Json data) {
+        final e = writer.record({'type': type, 'runId': turn, ...data});
+        onEvent?.call(e);
+      }
+
       final ledger =
           client == null || tokenLimit == null && effectiveCost == null
           ? null
           : BudgetLedger(
               'turn:$turn',
               tokenLimit,
-              (type, data) =>
-                  writer.record({'type': type, 'runId': turn, ...data}),
+              record,
               rows,
               parentScope: sessionLimit == null
                   ? null
@@ -756,6 +762,8 @@ class DurableSession {
       final continuations = FileContinuations(directory);
       final status = await Run(
         checkpointCalls: checkpointCalls,
+        logDeltas: logDeltas,
+        onDelta: onDelta,
         respond: promptQuestion == null
             ? null
             : (q) async {
@@ -808,8 +816,7 @@ class DurableSession {
                 contextWindow ?? 128000,
                 outputReserve ?? 8192,
                 () => transcript.events,
-                (type, data) =>
-                    writer.record({'type': type, 'runId': turn, ...data}),
+                record,
                 client,
               ),
         pendingInputs: client == null ? null : () => inbox.apply(writer, turn),
