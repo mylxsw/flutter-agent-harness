@@ -108,6 +108,8 @@ class ResponseAssembler {
 
   Reply finish() {
     final end = terminal ?? (throw const ModelError('truncatedStream'));
+    if (end.reason == 'contextWindowExceeded')
+      throw const ModelError('contextOverflow');
     if (!['endTurn', 'toolUse'].contains(end.reason))
       return Reply.incomplete(end.reason);
     if (_calls.isEmpty) {

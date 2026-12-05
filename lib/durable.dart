@@ -262,7 +262,7 @@ class DurableSession {
         force: compact,
         inspect: !compact,
       );
-      final total = estimate(history, schemas),
+      final total = planner.calibratedSize(history, schemas),
           usable = window - (window / 10).ceil() - reserve;
       return {
         'estimate': {

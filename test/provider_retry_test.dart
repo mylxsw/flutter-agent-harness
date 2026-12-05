@@ -86,4 +86,61 @@ void main() {
       expect(rows.last['answer'], 'Recovered');
     },
   );
+  test(
+    'repeated native context overflow reduces once and pauses for a larger window',
+    () async {
+      final root = Directory.systemTemp.createTempSync();
+      addTearDown(() => root.deleteSync(recursive: true));
+      final work = Directory('${root.path}/work')..createSync();
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      var count = 0;
+      server.listen((req) async {
+        final body = await utf8.decoder.bind(req).join();
+        expect(body, isNot(contains('orphan text')));
+        count++;
+        req.response.statusCode = 413;
+        await req.response.close();
+      });
+      Future<ProcessResult> cli(List<String> args) => Process.run(
+        Platform.resolvedExecutable,
+        ['example/harness.dart', ...args, '--store', '${root.path}/store'],
+        environment: {
+          'OPENAI_API_KEY': 'fixture',
+          'OPENAI_BASE_URL': 'http://127.0.0.1:${server.port}',
+        },
+      );
+      final id = (await cli([
+        'new',
+        '--workspace',
+        work.path,
+      ])).stdout.toString().trim();
+      final run = await cli([
+        'send',
+        '--id',
+        id,
+        '--stream',
+        'on',
+        '--model',
+        'live',
+        '--provider',
+        'openai',
+        '--message',
+        'report',
+      ]);
+      expect(run.exitCode, 7, reason: '${run.stderr} ${run.stdout}');
+      expect(count, 2);
+      final rows = File(
+        '${root.path}/store/$id/events.jsonl',
+      ).readAsLinesSync().map(jsonDecode);
+      expect(rows.last['reason'], 'contextOverflow');
+      final requests = rows
+          .where((e) => e['type'] == 'modelRequested')
+          .toList();
+      expect(
+        requests.last['estimate']['calibration'],
+        greaterThan(requests.first['estimate']['calibration']),
+      );
+    },
+  );
 }

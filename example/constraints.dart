@@ -56,7 +56,7 @@ int? micros(String? raw) {
 Json? pricesFor(Map<String, String> options) {
   final file = options['--price-table'];
   if (file == null) {
-    if (options.containsKey('--cost-budget'))
+    if (options.containsKey('--cost-budget') || options.containsKey('--cost'))
       throw FormatException('Supply --price-table');
     return null;
   }

@@ -4,6 +4,13 @@ import '../model.dart';
 import '../http_transport.dart';
 
 class OpenAiChatClient extends WireClient {
+  @override
+  Map<String, String> get errorKinds => const {
+    'insufficient_quota': 'quotaExhausted',
+    'context_length_exceeded': 'contextOverflow',
+    'server_error': 'transient',
+    'rate_limit_exceeded': 'rateLimited',
+  };
   OpenAiChatClient(
     super.model,
     super.key,
@@ -64,7 +71,7 @@ class OpenAiChatClient extends WireClient {
     String? reason;
     var refusal = false;
     await for (final frame in frames) {
-      if (frame['error'] != null) throw FormatException('Provider error');
+      if (frame['error'] != null) throw mappedError(errorCode(frame['error']));
       final usage = frame['usage'];
       if (usage != null)
         yield UsageReported({

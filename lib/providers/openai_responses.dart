@@ -4,6 +4,13 @@ import '../model.dart';
 import '../http_transport.dart';
 
 class OpenAiResponsesClient extends WireClient {
+  @override
+  Map<String, String> get errorKinds => const {
+    'insufficient_quota': 'quotaExhausted',
+    'context_length_exceeded': 'contextOverflow',
+    'server_error': 'transient',
+    'rate_limit_exceeded': 'rateLimited',
+  };
   OpenAiResponsesClient(
     super.model,
     super.key,
@@ -182,7 +189,9 @@ class OpenAiResponsesClient extends WireClient {
             continuation: reasoning.isEmpty ? null : reasoning,
           );
         case 'error' || 'response.failed':
-          throw FormatException('Provider error');
+          throw mappedError(
+            errorCode(frame['response']?['error'] ?? frame['error'] ?? frame),
+          );
       }
     }
   }

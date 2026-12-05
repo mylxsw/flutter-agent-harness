@@ -4,6 +4,15 @@ import '../model.dart';
 import '../http_transport.dart';
 
 class GeminiClient extends WireClient {
+  @override
+  Map<String, String> get errorKinds => const {
+    'RESOURCE_EXHAUSTED': 'rateLimited',
+    'UNAVAILABLE': 'overloaded',
+    'DEADLINE_EXCEEDED': 'timeout',
+    'PERMISSION_DENIED': 'permission',
+    'UNAUTHENTICATED': 'authentication',
+    'INVALID_ARGUMENT': 'invalidRequest',
+  };
   GeminiClient(
     super.model,
     super.key,
@@ -112,6 +121,7 @@ class GeminiClient extends WireClient {
     final parts = <Json>[];
     String? reason;
     await for (final frame in frames) {
+      if (frame['error'] != null) throw mappedError(errorCode(frame['error']));
       final usage = frame['usageMetadata'];
       if (usage != null)
         yield UsageReported({

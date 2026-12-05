@@ -1,8 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:test/test.dart';
+import '../example/constraints.dart';
 
 void main() {
+  test('session cost limits require a price before accepting work', () {
+    expect(() => pricesFor({'--cost': '1.00'}), throwsFormatException);
+  });
+
   for (final kind in ['stall', 'deadline', 'costBudget']) {
     test('$kind pauses at a durable boundary', () async {
       final root = Directory.systemTemp.createTempSync();

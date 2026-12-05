@@ -11,7 +11,52 @@ typedef Transport =
       Cancellation cancel,
     );
 
+class HttpStatusError extends ModelError {
+  final String? code;
+  HttpStatusError(super.kind, this.code, {super.httpStatus, super.retryAfter});
+}
+
+String? errorCode(Object? error) {
+  if (error is! Map) return null;
+  for (final key in ['code', 'type', 'status']) {
+    final value = error[key];
+    if (value is String) return value;
+  }
+  return null;
+}
+
 abstract class WireClient implements ModelClient, StreamingMode, TokenCounter {
+  Map<String, String> get errorKinds;
+  ModelError mappedError(
+    String? code, [
+    ModelError fallback = const ModelError('protocol'),
+  ]) => ModelError(
+    errorKinds[code] ?? fallback.kind,
+    httpStatus: fallback.httpStatus,
+    retryAfter: fallback.retryAfter,
+  );
+
+  Stream<Json> frames(
+    String endpoint,
+    Json body,
+    bool stream,
+    Cancellation cancel,
+  ) async* {
+    try {
+      await for (final frame in transport(
+        endpoint,
+        headers,
+        body,
+        stream,
+        cancel,
+      )) {
+        yield frame;
+      }
+    } on HttpStatusError catch (e) {
+      throw mappedError(e.code, e);
+    }
+  }
+
   String? instructions;
   bool providerCounting = false;
   int? thinkingBudget;
@@ -27,9 +72,8 @@ abstract class WireClient implements ModelClient, StreamingMode, TokenCounter {
     final endpoint = countPath;
     if (!providerCounting || endpoint == null) return null;
     return tokenCount(
-      await transport(
+      await frames(
         endpoint,
-        headers,
         countBody(request(history, schemas)),
         false,
         cancel,
@@ -57,9 +101,7 @@ abstract class WireClient implements ModelClient, StreamingMode, TokenCounter {
     List<Json> history,
     Map<String, Json> schemas,
     Cancellation cancel,
-  ) => decode(
-    transport(path, headers, request(history, schemas), streaming, cancel),
-  );
+  ) => decode(frames(path, request(history, schemas), streaming, cancel));
 }
 
 Iterable<Json> calls(Json message) =>

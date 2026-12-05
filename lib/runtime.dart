@@ -673,7 +673,11 @@ class Run {
       }
       if (cancellation.cancelled) return finish('cancelled');
       final inputEstimate =
-          counted ?? (native == null ? 0 : estimate(view, _schemas));
+          counted ??
+          (native == null
+              ? 0
+              : planner?.calibratedSize(view, _schemas) ??
+                    estimate(view, _schemas));
       if (planner != null && inputEstimate > planner!.usable) {
         if (!forceReduce) {
           forceReduce = true;
@@ -704,7 +708,7 @@ class Run {
           'estimate': {
             'total': inputEstimate,
             'method': counted == null ? 'heuristic' : 'counted',
-            'calibration': 1.0,
+            'calibration': planner?.calibration ?? 1.0,
             if (planner != null) ...{
               'window': planner!.window,
               'usable': planner!.usable,
@@ -823,6 +827,22 @@ class Run {
         );
         if (native == null) return finish('failed', {'reason': e.toString()});
         final error = e is ModelError ? e : const ModelError('protocol');
+        if (error.kind == 'contextOverflow') {
+          final retry = !forceReduce;
+          if (planner != null)
+            planner!.calibration = max(1, planner!.calibration * 1.25);
+          emit('modelAttemptFailed', {
+            ...metadata,
+            'error': error.toJson(),
+            'disposition': retry ? 'retry' : 'pause',
+            if (planner != null) 'nextCalibration': planner!.calibration,
+          });
+          if (!retry) return pause('contextOverflow');
+          forceReduce = true;
+          attempt++;
+          turn--;
+          continue;
+        }
         final limit = error.retryable
             ? 4
             : ['protocol', 'emptyResponse'].contains(error.kind)
@@ -884,8 +904,15 @@ class Run {
           native != null && reply.kind == 'call' && assembler.text.isNotEmpty
           ? assembler.text.toString()
           : null;
+      final actualInput = assembler.usage['inputTokens'];
+      if (planner != null && actualInput is int && actualInput > 0) {
+        final ratio = actualInput / max(1, estimate(view, _schemas));
+        planner!.calibration =
+            (planner!.calibration + ratio.clamp(0.5, 2.0)) / 2;
+      }
       emit('modelResponded', {
         ...metadata,
+        if (planner != null) 'nextCalibration': planner!.calibration,
         if (continuation != null && saveContinuation != null)
           'continuation': saveContinuation!(
             attemptId,

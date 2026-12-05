@@ -56,7 +56,19 @@ Transport ioTransport(
             }
           }
         }
-        throw ModelError(
+        final bytes = <int>[];
+        String? code;
+        await for (final chunk in res.timeout(idle)) {
+          if (bytes.length + chunk.length > 65536) break;
+          bytes.addAll(chunk);
+        }
+        try {
+          final body = jsonDecode(utf8.decode(bytes));
+          if (body is Map) code = errorCode(body['error']);
+        } on FormatException {
+          // Keep the HTTP disposition for non-JSON error pages.
+        }
+        throw HttpStatusError(
           switch (res.statusCode) {
             429 => 'rateLimited',
             529 => 'overloaded',
@@ -64,8 +76,11 @@ Transport ioTransport(
             401 => 'authentication',
             403 => 'permission',
             404 => 'notFound',
+            408 => 'timeout',
+            413 => 'contextOverflow',
             _ => 'invalidRequest',
           },
+          code,
           httpStatus: res.statusCode,
           retryAfter: delay,
         );

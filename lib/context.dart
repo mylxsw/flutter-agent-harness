@@ -6,7 +6,7 @@ import 'budget.dart';
 
 String? visibleText(Json e) => switch (e['type']) {
   'runStarted' => e['message'],
-  'inputReceived' when e['visibility'] != 'host' => e['text'],
+  'inputApplied' when e['visibility'] != 'host' => e['text'],
   'modelResponded'
       when e['purpose'] != 'compaction' && e['kind'] != 'incomplete' =>
     e['content'] ?? e['text'],
@@ -18,6 +18,16 @@ String? visibleText(Json e) => switch (e['type']) {
   'compactionCommitted' => jsonEncode(e['summary']),
   _ => null,
 };
+String? historyKind(Json event) => switch (event['type']) {
+  'runStarted' => 'user',
+  'inputApplied' => event['kind'],
+  'modelResponded' => 'assistant',
+  'toolFinished' || 'toolReconciled' => 'toolResult',
+  'toolProposed' => 'toolCall',
+  'compactionCommitted' => 'summary',
+  _ => null,
+};
+
 Tool historySearch(List<Json> Function() rows) => Tool(
   (args) {
     final events = rows(), ref = args['ref'];
@@ -40,6 +50,7 @@ Tool historySearch(List<Json> Function() rows) => Tool(
       final end = (offset + length).clamp(offset, bytes.length);
       return {
         'sequence': ref['sequence'],
+        'kind': historyKind(row!),
         'offset': offset,
         'length': end - offset,
         'bytes': bytes.length,
@@ -57,25 +68,60 @@ Tool historySearch(List<Json> Function() rows) => Tool(
         limit < 1 ||
         limit > 100)
       throw ToolFailure('invalidQuery');
+    final kinds = args['kinds'], rawCursor = args['cursor'];
+    if (kinds != null &&
+        (kinds is! List ||
+            kinds.any(
+              (k) => !const [
+                'user',
+                'steer',
+                'context',
+                'assistant',
+                'toolCall',
+                'toolResult',
+                'summary',
+              ].contains(k),
+            )))
+      throw ToolFailure('invalidKinds');
+    final cursor = rawCursor is String ? int.tryParse(rawCursor) : null;
+    if (rawCursor != null && (cursor == null || cursor < 1))
+      throw ToolFailure('invalidCursor');
+    var total = 0, usedBytes = 0, hasMore = false;
     final matches = <Json>[];
     for (final e in events.reversed) {
       final text = visibleText(e);
       if (text == null) continue;
       final index = text.toLowerCase().indexOf(query.toLowerCase());
-      if (index >= 0)
-        matches.add({
-          'sequence': e['sequence'],
-          'runId': e['runId'],
-          'kind': e['kind'] ?? e['type'],
-          'excerpt': String.fromCharCodes(
-            text.runes.skip((index - 50).clamp(0, index)).take(300),
-          ),
-        });
+      final kind = historyKind(e);
+      if (index < 0 || kinds is List && !kinds.contains(kind)) continue;
+      total++;
+      if (cursor != null && e['sequence'] >= cursor) continue;
+      final start = (index - 50).clamp(0, index);
+      final excerpt = String.fromCharCodes(
+        text.substring(start).runes.take(300),
+      );
+      final match = {
+        'sequence': e['sequence'],
+        'runId': e['runId'],
+        'kind': kind,
+        if (e['toolCallId'] != null) 'toolCallId': e['toolCallId'],
+        if (e['name'] != null) 'name': e['name'],
+        'excerpt': excerpt,
+        'truncated': excerpt.length < text.length,
+      };
+      usedBytes += utf8.encode(jsonEncode(match)).length + 1;
+      if (matches.length == limit || usedBytes > 15800) {
+        hasMore = true;
+      } else {
+        matches.add(match);
+      }
     }
     return {
-      'matches': matches.take(limit).toList(),
-      'total': matches.length,
-      'hasMore': matches.length > limit,
+      'matches': matches,
+      'total': total,
+      'hasMore': hasMore,
+      if (hasMore && matches.isNotEmpty)
+        'nextCursor': matches.last['sequence'].toString(),
     };
   },
   meta: const ToolMeta(
@@ -88,6 +134,11 @@ Tool historySearch(List<Json> Function() rows) => Tool(
     'type': 'object',
     'properties': {
       'query': {'type': 'string'},
+      'cursor': {'type': 'string'},
+      'kinds': {
+        'type': 'array',
+        'items': {'type': 'string'},
+      },
       'ref': {
         'type': 'object',
         'properties': {
@@ -125,6 +176,19 @@ class ContextPlanner {
     this.client, {
     this.ledger,
   });
+  late double calibration = () {
+    for (final event in rows().reversed) {
+      if (client != null && event['provider']?['adapter'] != client!.adapter)
+        continue;
+      final value =
+          event['nextCalibration'] ?? event['estimate']?['calibration'];
+      if (value is num) return value.toDouble();
+    }
+    return 1.0;
+  }();
+  int calibratedSize(List<Json> view, Map<String, Json> tools) =>
+      (estimate(view, tools) * calibration).ceil();
+
   int get usable => window - reserve - (window / 10).ceil();
   Future<List<Json>> prepare(
     List<Json> history,
@@ -204,7 +268,7 @@ class ContextPlanner {
     }
 
     var messages = view();
-    int size() => estimate(messages, tools);
+    int size() => calibratedSize(messages, tools);
     final before = size();
     if (inspect || !force && before <= usable) return messages;
     final added = <String>[];

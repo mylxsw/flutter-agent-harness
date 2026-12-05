@@ -4,6 +4,15 @@ import '../model.dart';
 import '../http_transport.dart';
 
 class AnthropicClient extends WireClient {
+  @override
+  Map<String, String> get errorKinds => const {
+    'rate_limit_error': 'rateLimited',
+    'overloaded_error': 'overloaded',
+    'api_error': 'transient',
+    'authentication_error': 'authentication',
+    'permission_error': 'permission',
+    'invalid_request_error': 'invalidRequest',
+  };
   AnthropicClient(
     super.model,
     super.key,
@@ -153,7 +162,7 @@ class AnthropicClient extends WireClient {
           if (reason == null) throw FormatException('Missing stop reason');
           yield terminal(reason, thinking);
         case 'error':
-          throw FormatException('Provider error');
+          throw mappedError(errorCode(frame['error']));
       }
     }
   }
