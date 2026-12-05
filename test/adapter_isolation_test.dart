@@ -27,7 +27,8 @@ void main() {
           final file = File(path);
           final destination = File(p.join(copy.path, path));
           destination.parent.createSync(recursive: true);
-          if (path == 'example/providers.dart') {
+          if (path == 'example/providers.dart' ||
+              path == 'lib/cli/providers.dart') {
             destination.writeAsStringSync(
               file
                   .readAsLinesSync()
@@ -57,6 +58,10 @@ void main() {
           for (final p in ['openai', 'openai-responses', 'anthropic', 'gemini'])
             if (!p.startsWith(family)) p,
         ]);
+        final interactive = LineSplitter.split(
+          await dart(['bin/harness.dart', 'providers']),
+        ).map((line) => jsonDecode(line)['name']).toList();
+        expect(interactive, registered);
         await dart([
           'test',
           '--exclude-tags',

@@ -192,6 +192,7 @@ class HarnessPolicy implements PolicyGate {
       'model': {
         for (final k in [
           'mode',
+          'profile',
           'model',
           'provider',
           'stream',
