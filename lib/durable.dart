@@ -8,6 +8,7 @@ import 'model.dart';
 import 'questions.dart';
 import 'inputs.dart';
 import 'budget.dart';
+import 'context.dart';
 import 'policy_host.dart';
 import 'command.dart';
 import 'session.dart';
@@ -274,6 +275,7 @@ class DurableSession {
     Future<bool> Function(Json) approve, {
     ModelClient? client,
     bool resume = false,
+    int? contextWindow,
     int? tokenBudget,
     outputReserve,
     addTokens,
@@ -469,6 +471,16 @@ class DurableSession {
               rows,
             );
       final status = await Run(
+        planner: client == null
+            ? null
+            : ContextPlanner(
+                contextWindow ?? 128000,
+                outputReserve ?? 8192,
+                () => transcript.events,
+                (type, data) =>
+                    writer.record({'type': type, 'runId': turn, ...data}),
+                client,
+              ),
         pendingInputs: client == null ? null : () => inbox.apply(writer, turn),
         resumed: resume,
         ledger: ledger,
@@ -485,7 +497,10 @@ class DurableSession {
         tools: {
           ...?gate?.tools,
           if (gate == null) ...workspace.tools(writable: true),
-          if (client != null) 'ask_user': askUser,
+          if (client != null) ...{
+            'ask_user': askUser,
+            'history_search': historySearch(() => transcript.events),
+          },
         },
         approve: (proposal) async {
           final decision = await approve(proposal);

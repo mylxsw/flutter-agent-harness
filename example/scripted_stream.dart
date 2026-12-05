@@ -6,11 +6,42 @@ import 'package:flutter_agent_harness/budget.dart';
 import 'scripted_agent.dart';
 
 Future<Reply> longTask(List<Json> history, Map<String, Json> schemas) async {
+  if (history.last['origin'] == 'compaction')
+    return Reply.answer(
+      jsonEncode({
+        'goal': 'Continue the current task',
+        'progress': ['Earlier tool results are recorded in session history.'],
+        'decisions': [],
+        'files': [],
+        'openItems': [],
+        'notes': 'Refer to the preserved user instructions and file versions.',
+      }),
+    );
   final start = history.lastIndexWhere(
     (e) => e['role'] == 'user' && e['origin'] == null,
   );
   final task = history[start]['text'] as String, turns = history.skip(start);
   final last = history.last, results = turns.where((m) => m['role'] == 'tool');
+  final bulk = RegExp(r'^bulk (.+) (\d+)$').firstMatch(task);
+  if (bulk != null) {
+    final n = int.parse(bulk[2]!);
+    final state = history.first['taskState'];
+    final prior = state?['prompt'] == task ? state['completedReads'] as int : 0;
+    final count = prior + results.where((r) => r['name'] == 'read_file').length;
+    return count >= n
+        ? Reply.answer('Read $n times')
+        : Reply.call('read_file', {'path': bulk[1]});
+  }
+  if (task.startsWith('recall ')) {
+    if (last['name'] != 'history_search')
+      return Reply.call('history_search', {'query': task.substring(7)});
+    final matches = last['result']['matches'] as List? ?? [];
+    return Reply.answer(
+      matches.isEmpty
+          ? 'Not found'
+          : 'Found at sequence ${matches.last['sequence']}',
+    );
+  }
   final work = RegExp(r'^(work|append) (\d+) (?:on|to) (.+)$').firstMatch(task);
   if (work != null) {
     final append = work[1] == 'append',

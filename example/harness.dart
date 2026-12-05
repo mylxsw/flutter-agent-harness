@@ -19,7 +19,13 @@ Future<void> main(List<String> args) async {
         'Choose new, list, show, events, send, cancel or resolve',
       );
     final options = <String, String>{};
-    final nested = ['policy', 'rules'].contains(args.first);
+    final nested = [
+      'policy',
+      'rules',
+      'compaction',
+      'inputs',
+      'budget',
+    ].contains(args.first);
     for (var i = nested ? 2 : 1; i < args.length; i++) {
       final key = args[i];
       if ([
@@ -40,6 +46,8 @@ Future<void> main(List<String> args) async {
         continue;
       }
       if (![
+            '--context-window',
+            '--compaction',
             '--source',
             '--visibility',
             '--token-budget',
@@ -242,6 +250,31 @@ Future<void> main(List<String> args) async {
             ),
           ),
         );
+      case 'compaction':
+        for (final row in session.transcript.events.where(
+          (r) =>
+              ['compactionCommitted', 'compactionFailed'].contains(r['type']) &&
+              (options['--compaction'] == null ||
+                  options['--compaction'] == r['compactionId']),
+        ))
+          print(jsonEncode(row));
+      case 'usage':
+        final totals = <String, int>{};
+        for (final row in session.transcript.events.where(
+          (r) => r['type'] == 'budgetSettled',
+        ))
+          totals.update(
+            row['runId'],
+            (n) => n + (row['actual']['tokens'] as int),
+            ifAbsent: () => row['actual']['tokens'],
+          );
+        print(
+          jsonEncode({
+            'turns': totals,
+            'tokens': totals.values.fold(0, (a, b) => a + b),
+            'bound': 'estimate',
+          }),
+        );
       case 'questions':
         for (final q in questions(session.transcript.events))
           print(jsonEncode(q));
@@ -298,6 +331,7 @@ Future<void> main(List<String> args) async {
               (_) async => false,
               client: client,
               resume: resume,
+              contextWindow: int.tryParse(options['--context-window'] ?? ''),
               tokenBudget: int.tryParse(options['--token-budget'] ?? ''),
               outputReserve: int.tryParse(options['--max-output-tokens'] ?? ''),
               addTokens: int.tryParse(options['--add-tokens'] ?? ''),

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 import 'model.dart';
 import 'budget.dart';
+import 'context.dart';
 
 typedef Json = Map<String, dynamic>;
 typedef Model =
@@ -175,6 +176,7 @@ class Run {
   final ModelClient? client;
   final List<Json> Function()? pendingInputs;
   final bool resumed;
+  final ContextPlanner? planner;
   final BudgetLedger? ledger;
   final int outputReserve;
   final DateTime Function() now;
@@ -203,6 +205,7 @@ class Run {
     Map<String, Tool> tools = const {},
     this.pendingInputs,
     this.resumed = false,
+    this.planner,
     this.ledger,
     this.outputReserve = 8192,
     DateTime Function()? clock,
@@ -277,7 +280,23 @@ class Run {
           'provider': {'adapter': native.adapter},
         },
       };
-      final inputEstimate = native == null ? 0 : estimate(history, _schemas);
+      var view = history;
+      try {
+        if (planner != null)
+          view = await planner!.prepare(history, _schemas, cancellation);
+      } on ContextOverflow catch (e) {
+        await shutdown?.call();
+        emit('runPaused', {
+          'reason': 'contextOverflow',
+          'detail': {'usable': e.usable, 'required': e.requiredTokens},
+          'checkpoint': {
+            'next': {'kind': 'modelRequest'},
+          },
+        });
+        return 'paused';
+      }
+      if (cancellation.cancelled) return finish('cancelled');
+      final inputEstimate = native == null ? 0 : estimate(view, _schemas);
       if (ledger != null &&
           !ledger!.reserve(attemptId, inputEstimate + outputReserve)) {
         await shutdown?.call();
@@ -299,7 +318,7 @@ class Run {
       Future<Reply> request() async {
         if (native == null) return model!(List.unmodifiable(history), _schemas);
         await for (final event in native.stream(
-          List.unmodifiable(history),
+          List.unmodifiable(view),
           _schemas,
           cancellation,
         )) {
