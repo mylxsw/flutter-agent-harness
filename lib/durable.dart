@@ -186,54 +186,130 @@ class DurableSession {
     String? text,
     bool decline = false,
   }) async {
-    final writer = await SessionWriter.open(directory);
+    SessionWriter writer;
     try {
-      final rows = transcript.events;
-      final question = questions(
-        rows,
-      ).where((q) => q['questionId'] == questionId).single;
-      final choices = choice?.split(',');
-      final responder = {'kind': 'user', 'client': 'cli'};
-      final result = {
-        'status': decline ? 'declined' : 'answered',
-        'responder': responder,
-        if (choices != null) 'choiceIds': choices,
-        if (text != null) 'text': text,
-      };
-      final duplicate = rows
-          .where(
-            (r) => r['type'] == 'questionAnswered' && r['requestId'] == request,
-          )
-          .lastOrNull;
-      if (duplicate != null &&
-          duplicate['questionId'] == questionId &&
-          jsonEncode(duplicate['answer']) == jsonEncode(result))
-        return duplicate;
-      if (question['status'] != 'pending')
-        throw StateError('Question is ${question['status']}');
-      if ([choice != null, text != null, decline].where((b) => b).length != 1)
-        throw FormatException('Choose one answer format');
-      final ids = (question['options'] as List? ?? [])
-          .map((o) => o['id'])
-          .toSet();
-      if (choices != null &&
-          (choices.any((id) => !ids.contains(id)) ||
-              choices.length > 1 && question['multiSelect'] != true))
-        throw FormatException('Invalid choice');
-      if (text != null &&
-          (!(question['allowFreeText'] ?? ids.isEmpty) || text.trim().isEmpty))
-        throw FormatException('Free text unavailable');
-      return writer.record({
-        'type': 'questionAnswered',
-        'runId': question['runId'],
-        'requestId': request,
-        'questionId': questionId,
-        'answer': result,
-        'responder': responder,
-      });
+      writer = await SessionWriter.open(directory);
+    } on SessionBusy {
+      final q = questions(
+        transcript.events,
+      ).where((e) => e['questionId'] == questionId).firstOrNull;
+      if (q == null || q['status'] != 'pending')
+        throw StateError('Question is closed');
+      controls.createSync();
+      final tmp = File(p.join(controls.path, newId()));
+      tmp.writeAsStringSync(
+        jsonEncode({
+          'requestId': request,
+          'questionId': questionId,
+          'choice': choice,
+          'text': text,
+          'decline': decline,
+        }),
+        flush: true,
+      );
+      final file = tmp.renameSync(
+        p.join(controls.path, 'answer-${newId()}.json'),
+      );
+      final watch = Stopwatch()..start();
+      try {
+        while (watch.elapsed < const Duration(seconds: 10)) {
+          final event = transcript.events
+              .where(
+                (e) =>
+                    e['questionId'] == questionId &&
+                    e['type'] == 'questionAnswered',
+              )
+              .lastOrNull;
+          if (event != null) {
+            if (event['requestId'] == request) return event;
+            throw StateError('Already answered');
+          }
+          if (!SessionWriter.active(directory)) break;
+          if (!file.existsSync()) throw StateError('Answer was rejected');
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+      } finally {
+        if (file.existsSync()) file.deleteSync();
+      }
+      throw SessionBusy();
+    }
+    try {
+      return _answer(
+        writer,
+        questionId,
+        request,
+        choice: choice,
+        text: text,
+        decline: decline,
+      );
     } finally {
       writer.close();
     }
+  }
+
+  Json _answer(
+    SessionWriter writer,
+    String questionId,
+    String request, {
+    String? choice,
+    String? text,
+    bool decline = false,
+    String client = 'cli',
+  }) {
+    final rows = transcript.events;
+    final question = questions(
+      rows,
+    ).where((q) => q['questionId'] == questionId).single;
+    final choices = choice?.split(',');
+    final responder = {'kind': 'user', 'client': client};
+    final result = {
+      'status': decline ? 'declined' : 'answered',
+      'responder': responder,
+      if (choices != null) 'choiceIds': choices,
+      if (text != null) 'text': text,
+    };
+    final duplicate = rows
+        .where(
+          (r) => r['type'] == 'questionAnswered' && r['requestId'] == request,
+        )
+        .lastOrNull;
+    if (duplicate != null &&
+        duplicate['questionId'] == questionId &&
+        jsonEncode(duplicate['answer']) == jsonEncode(result))
+      return duplicate;
+    if (duplicate != null) throw FormatException('Request id already used');
+    if (question['status'] == 'expired' &&
+        !rows.any(
+          (r) => r['type'] == 'questionClosed' && r['questionId'] == questionId,
+        ))
+      writer.record({
+        'type': 'questionClosed',
+        'runId': question['runId'],
+        'questionId': questionId,
+        'reason': 'expired',
+      });
+    if (question['status'] != 'pending')
+      throw StateError('Question is ${question['status']}');
+    if ([choice != null, text != null, decline].where((b) => b).length != 1)
+      throw FormatException('Choose one answer format');
+    final ids = (question['options'] as List? ?? [])
+        .map((o) => o['id'])
+        .toSet();
+    if (choices != null &&
+        (choices.any((id) => !ids.contains(id)) ||
+            choices.length > 1 && question['multiSelect'] != true))
+      throw FormatException('Invalid choice');
+    if (text != null &&
+        (!(question['allowFreeText'] ?? ids.isEmpty) || text.trim().isEmpty))
+      throw FormatException('Free text unavailable');
+    return writer.record({
+      'type': 'questionAnswered',
+      'runId': question['runId'],
+      'requestId': request,
+      'questionId': questionId,
+      'answer': result,
+      'responder': responder,
+    });
   }
 
   Future<String?> cancelPaused(String request) async {
@@ -281,6 +357,7 @@ class DurableSession {
     stallRepeat,
     DateTime? deadline,
     Json? prices,
+    Future<Json?> Function(Json)? promptQuestion,
     int? contextWindow,
     int? tokenBudget,
     outputReserve,
@@ -328,6 +405,27 @@ class DurableSession {
       if (client != null) inbox.poll(writer, turn);
       if (!controls.existsSync()) return;
       for (final f in controls.listSync().whereType<File>()) {
+        if (p.basename(f.path).startsWith('answer-')) {
+          try {
+            final data = jsonDecode(f.readAsStringSync()) as Json;
+            _answer(
+              writer,
+              data['questionId'],
+              data['requestId'],
+              choice: data['choice'],
+              text: data['text'],
+              decline: data['decline'] ?? false,
+            );
+          } on StateError {
+            /* The first durable outcome wins. */
+          } on FormatException {
+            /* The submitting client observes rejection. */
+          } on FileSystemException {
+            /* The client withdrew its request. */
+          }
+          if (f.existsSync()) f.deleteSync();
+          continue;
+        }
         if (p.basename(f.path).startsWith('revoke-') && gate != null) {
           final data = jsonDecode(f.readAsStringSync()) as Json;
           if (gate.grants.any((g) => g['grantId'] == data['grantId'])) {
@@ -379,7 +477,12 @@ class DurableSession {
           if (q['status'] == 'pending') return TurnOutcome(turn, 'paused', 8);
           final call = state.calls[q['toolCallId']]!;
           if (call['type'] != 'toolFinished') {
-            if (q['status'] == 'expired')
+            if (q['status'] == 'expired' &&
+                !state.events.any(
+                  (e) =>
+                      e['type'] == 'questionClosed' &&
+                      e['questionId'] == q['questionId'],
+                ))
               writer.record({
                 'type': 'questionClosed',
                 'reason': 'expired',
@@ -514,6 +617,49 @@ class DurableSession {
             );
       final continuations = FileContinuations(directory);
       final status = await Run(
+        respond: promptQuestion == null
+            ? null
+            : (q) async {
+                final answer = promptQuestion(q);
+                while (true) {
+                  final result = await Future.any<Object?>([
+                    answer,
+                    Future.delayed(
+                      const Duration(milliseconds: 100),
+                      () => false,
+                    ),
+                    token.signal.then((_) => false),
+                  ]);
+                  poll();
+                  final current = questions(
+                    transcript.events,
+                  ).singleWhere((row) => row['questionId'] == q['questionId']);
+                  if (current['answer'] != null)
+                    return current['answer'] as Json;
+                  if (current['status'] == 'expired' || token.cancelled) {
+                    final reason = token.cancelled ? 'cancelled' : 'expired';
+                    writer.record({
+                      'type': 'questionClosed',
+                      'questionId': q['questionId'],
+                      'reason': reason,
+                      'runId': turn,
+                    });
+                    return {'status': reason};
+                  }
+                  if (result == null) return null;
+                  if (result is Json)
+                    return _answer(
+                          writer,
+                          q['questionId'],
+                          newId(),
+                          client: 'cli-prompt',
+                          choice: result['choice'],
+                          text: result['text'],
+                          decline: result['decline'] ?? false,
+                        )['answer']
+                        as Json;
+                }
+              },
         saveContinuation: continuations.save,
         deadline: deadline,
         stallRepeat: stallRepeat,

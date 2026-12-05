@@ -178,6 +178,7 @@ class Run {
   final List<Json> Function()? pendingInputs;
   final bool resumed;
   final Json Function(String, String, Object)? saveContinuation;
+  final Future<Json?> Function(Json)? respond;
   final DateTime? deadline;
   final int? stallRepeat;
   final ContextPlanner? planner;
@@ -210,6 +211,7 @@ class Run {
     this.pendingInputs,
     this.resumed = false,
     this.saveContinuation,
+    this.respond,
     this.deadline,
     this.stallRepeat,
     this.planner,
@@ -627,11 +629,12 @@ class Run {
               result = {'status': 'denied'};
             } else {
               tool.validate?.call(arguments);
+              Json? answer;
               if (name == 'ask_user' && native != null) {
                 if (calls.length != 1)
                   throw ToolFailure('questionRequiresSingleCall');
                 final id = newId(), timeout = arguments['timeoutMs'] as int?;
-                emit('questionAsked', {
+                final question = {
                   'questionId': id,
                   'toolCallId': call['toolCallId'],
                   ...arguments,
@@ -640,19 +643,23 @@ class Run {
                         .toUtc()
                         .add(Duration(milliseconds: timeout))
                         .toIso8601String(),
-                });
-                await shutdown?.call();
-                emit('runPaused', {
-                  'reason': 'awaitingAnswer',
-                  'checkpoint': {
-                    'next': {
-                      'kind': 'question',
-                      'questionId': id,
-                      'toolCallId': call['toolCallId'],
+                };
+                emit('questionAsked', question);
+                answer = await respond?.call(question);
+                if (answer == null) {
+                  await shutdown?.call();
+                  emit('runPaused', {
+                    'reason': 'awaitingAnswer',
+                    'checkpoint': {
+                      'next': {
+                        'kind': 'question',
+                        'questionId': id,
+                        'toolCallId': call['toolCallId'],
+                      },
                     },
-                  },
-                });
-                return 'paused';
+                  });
+                  return 'paused';
+                }
               }
               if (tool.diff != null) beforeEffect?.call(call);
               if (cancellation.cancelled) {
@@ -670,19 +677,21 @@ class Run {
                   if (policy != null && name == 'run_command')
                     'isolation': 'none',
                 });
-                result = tool.start == null
-                    ? tool.execute(arguments)
-                    : await tool.start!(
-                        arguments,
-                        ToolContext(
-                          cancellation,
-                          (type, data) => emit(type, {
-                            'toolCallId': call['toolCallId'],
-                            ...data,
-                          }),
-                          resource,
-                        ),
-                      );
+                result =
+                    answer ??
+                    (tool.start == null
+                        ? tool.execute(arguments)
+                        : await tool.start!(
+                            arguments,
+                            ToolContext(
+                              cancellation,
+                              (type, data) => emit(type, {
+                                'toolCallId': call['toolCallId'],
+                                ...data,
+                              }),
+                              resource,
+                            ),
+                          ));
                 if (tool.diff != null) afterEffect?.call(call);
               }
             }

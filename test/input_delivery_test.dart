@@ -37,7 +37,7 @@ void main() {
           '--message',
           'work 6 on note.txt',
         ],
-        environment: {'HARNESS_TEST_STEP_DELAY_MS': '220'},
+        environment: {'HARNESS_TEST_HOLD_BEFORE': 'execution'},
       );
       addTearDown(() => run.kill());
       await run.stdin.close();
@@ -46,7 +46,7 @@ void main() {
       final started = await SessionFeed(dir)
           .events(follow: true)
           .firstWhere((e) => e['type'] == 'modelRequested')
-          .timeout(const Duration(seconds: 10));
+          .timeout(const Duration(seconds: 45));
       final steer = await cli([
         'send',
         '--id',
@@ -67,6 +67,13 @@ void main() {
         'ask Proceed? options yes|no',
       ]);
       expect(queue.exitCode, 0, reason: queue.stderr.toString());
+      final controls = Directory('${dir.path}/control');
+      final release = Timer.periodic(const Duration(milliseconds: 30), (_) {
+        for (final f in controls.listSync().whereType<File>()) {
+          if (f.uri.pathSegments.last.startsWith('held-')) f.deleteSync();
+        }
+      });
+      addTearDown(release.cancel);
       expect(
         await run.exitCode.timeout(const Duration(seconds: 30)),
         8,

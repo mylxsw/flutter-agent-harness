@@ -54,6 +54,7 @@ Future<void> main(List<String> args) async {
             '--deadline',
             '--extend',
             '--time-limit',
+            '--on-question',
             '--context-window',
             '--compaction',
             '--source',
@@ -284,7 +285,9 @@ Future<void> main(List<String> args) async {
           }),
         );
       case 'questions':
-        for (final q in questions(session.transcript.events))
+        for (final q in questions(session.transcript.events).where(
+          (q) => options.containsKey('--all') || q['status'] == 'pending',
+        ))
           print(jsonEncode(q));
       case 'answer':
         print(
@@ -339,6 +342,37 @@ Future<void> main(List<String> args) async {
               (_) async => false,
               client: client,
               resume: resume,
+              promptQuestion:
+                  options.containsKey('--non-interactive') ||
+                      options['--on-question'] == 'pause'
+                  ? null
+                  : (q) async {
+                      final choices = q['options'] as List? ?? [];
+                      print(q['question']);
+                      for (final (i, opt) in choices.indexed) {
+                        print('${i + 1}. ${opt['label']}');
+                      }
+                      input ??= StreamIterator(
+                        stdin
+                            .transform(utf8.decoder)
+                            .transform(const LineSplitter()),
+                      );
+                      while (await input!.moveNext()) {
+                        final value = input!.current.trim();
+                        if (value == 'decline') return {'decline': true};
+                        if (choices.isEmpty && value.isNotEmpty)
+                          return {'text': value};
+                        final index = int.tryParse(value);
+                        if (index != null &&
+                            index >= 1 &&
+                            index <= choices.length)
+                          return {'choice': choices[index - 1]['id']};
+                        if (choices.any((o) => o['id'] == value))
+                          return {'choice': value};
+                        print('Enter an option number or decline.');
+                      }
+                      return null;
+                    },
               costLimit: micros(options['--cost-budget']),
               addCost: micros(options['--add-cost']),
               prices: pricesFor(options),

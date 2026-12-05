@@ -160,3 +160,74 @@ h capabilities
 Workspace bounds, deny rules and the direct executable blocklist apply in every tier. Answer `y` to approve once, `s` for this session, or `a` for this workspace when offered. A workspace rule binds the role and tool to a file path or a resolved executable, working directory and argument prefix. Use `rules list --all` to inspect revoked rules. An execution check reloads rules before each call. File replacements also recheck the expected whole-file version.
 
 Commands run with the host account's OS permissions. The CLI prints an isolation warning, records it in the turn snapshot and marks command starts with `isolation: none`. Application-level checks constrain tool arguments. A launched program can access resources available to the account. Child processes receive an allowlisted environment and closed stdin. Results include the last 16 KiB per stream. The spool under `<session>/jobs/<jobId>/` retains the first 8 MiB per stream. POSIX cleanup targets the process group, and Windows uses best-effort tree termination. Descendants that detach from the group or lose their Windows parent can escape cleanup.
+
+## Native providers and long-running tasks
+
+Run this offline demonstration from the repository root with Dart on your path. Each invocation opens the same JSONL session in a new CLI process. The background process owns the turn while the other clients submit input. Exit codes 7 and 8 indicate a budget pause and a pending question, respectively.
+
+```sh
+set -eu
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+cp -R test/fixtures/phase4 "$d/work"
+h() { dart run example/harness.dart "$@"; }
+id=$(h new --store "$d/store" --workspace "$d/work")
+turn() { h send --store "$d/store" --id "$id" --model scripted-stream "$@"; }
+wait_for() {
+  n=0
+  until grep -q "$1" "$2" 2>/dev/null; do
+    n=$((n+1))
+    [ "$n" -lt 180 ] || return 1
+    sleep 1
+  done
+}
+
+HARNESS_TEST_STEP_DELAY_MS=300 turn --show-deltas --message 'work 14 on note.txt' >"$d/active" &
+pid=$!
+wait_for '"type":"modelRequested"' "$d/active"
+h send --store "$d/store" --id "$id" --steer --message 'focus on line 1'
+h send --store "$d/store" --id "$id" --queue --message 'ask Proceed? options yes|no'
+status=0
+wait "$pid" || status=$?
+test "$status" -eq 8
+grep -q '"type":"textDelta"' "$d/active"
+grep -q 'Worked 14 steps; steered: focus on line 1' "$d/active"
+q=$(h questions --store "$d/store" --id "$id" | sed -n 's/.*"questionId":"\([0-9a-f]*\)".*/\1/p')
+h answer --store "$d/store" --id "$id" --question "$q" --choice yes
+h resume --store "$d/store" --id "$id" --model scripted-stream >"$d/answer"
+grep -q 'Answer: yes' "$d/answer"
+
+dart run tool/make_big_fixture.dart "$d/work/big.txt"
+turn --context-window 6000 --max-output-tokens 512 --message 'bulk big.txt 30' >"$d/bulk"
+h compaction list --store "$d/store" --id "$id" >"$d/compactions"
+grep -q '"compactionCommitted"' "$d/compactions"
+HARNESS_TEST_STEP_DELAY_MS=300 turn --message 'work 50 on note.txt' >"$d/cancel" &
+pid=$!
+wait_for '"type":"modelRequested"' "$d/cancel"
+h cancel --store "$d/store" --id "$id"
+status=0
+wait "$pid" || status=$?
+test "$status" -eq 3
+turn --message 'recall focus on line 1' >"$d/recall"
+grep -q 'Found at sequence' "$d/recall"
+
+id=$(h new --store "$d/store" --workspace "$d/work")
+status=0
+turn --decision approve --max-output-tokens 256 --token-budget 6000 --message 'append 4 to log.txt' >"$d/append" || status=$?
+test "$status" -eq 7
+h usage --store "$d/store" --id "$id"
+h resume --store "$d/store" --id "$id" --model scripted-stream --decision approve --add-tokens 20000 >"$d/resume"
+printf 'line 1\nline 2\nline 3\nline 4\n' >"$d/expected"
+cmp "$d/work/log.txt" "$d/expected"
+```
+
+Select a native endpoint with `send --model live --provider NAME`. Each adapter supports `--stream on` and `--stream off`. Use `--show-deltas` to display incremental text. The ordinary permission and approval rules apply to tools called by every provider.
+
+| Provider | Credential | Model override | Base URL override |
+| --- | --- | --- | --- |
+| `openai` (Chat Completions) | `OPENAI_API_KEY` | `OPENAI_MODEL` | `OPENAI_BASE_URL` |
+| `openai-responses` | `OPENAI_API_KEY` | `OPENAI_MODEL` | `OPENAI_BASE_URL` |
+| `anthropic` | `ANTHROPIC_API_KEY` | `ANTHROPIC_MODEL` | `ANTHROPIC_BASE_URL` |
+| `gemini` | `GEMINI_API_KEY` | `GEMINI_MODEL` | `GEMINI_BASE_URL` |
+
+`dart test -t live` runs credentialed checks for configured providers. `dart test -t isolation` deletes one adapter family at a time in temporary checkouts and exercises the remaining endpoints. Interactive runs have no default turn cap. Explicit constraints include `--token-budget`, `--cost-budget` with `--price-table`, `--deadline`, `--time-limit`, and `--stall-repeat`.
