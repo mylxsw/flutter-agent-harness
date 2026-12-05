@@ -27,6 +27,7 @@ class BudgetLedger {
             .ceil();
   final void Function(String, Json) emit;
   final String scope;
+  final String? parentScope;
   int settled = 0;
   final _reserved = <String, int>{};
   BudgetLedger(
@@ -34,6 +35,7 @@ class BudgetLedger {
     this.tokenLimit,
     this.emit,
     Iterable<Json> history, {
+    this.parentScope,
     this.costLimit,
     this.prices,
   }) {
@@ -62,7 +64,12 @@ class BudgetLedger {
   int get reserved => _reserved.values.fold(0, (a, b) => a + b);
   int? get remaining =>
       tokenLimit == null ? null : tokenLimit! - settled - reserved;
-  bool reserve(String id, int claim, {int output = 0}) {
+  bool reserve(
+    String id,
+    int claim, {
+    int output = 0,
+    String purpose = 'turn',
+  }) {
     if (claim < 0 || _reserved.containsKey(id))
       throw ArgumentError('Invalid reservation');
     final projected = cost(claim - output, output);
@@ -79,8 +86,8 @@ class BudgetLedger {
       'reservationId': id,
       'tokens': claim,
       if (prices != null) 'costMicros': projected,
-      'purpose': 'turn',
-      'scopes': [scope],
+      'purpose': purpose,
+      'scopes': [scope, if (parentScope != null) parentScope],
       'bound': 'estimate',
     });
     _reserved[id] = claim;

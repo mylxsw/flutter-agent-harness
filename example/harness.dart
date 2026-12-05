@@ -47,6 +47,8 @@ Future<void> main(List<String> args) async {
         continue;
       }
       if (![
+            '--tokens',
+            '--cost',
             '--cost-budget',
             '--price-table',
             '--add-cost',
@@ -267,16 +269,57 @@ Future<void> main(List<String> args) async {
                   options['--compaction'] == r['compactionId']),
         ))
           print(jsonEncode(row));
+      case 'budget':
+        if (args[1] == 'set') {
+          print(
+            jsonEncode(
+              await session.setBudget(
+                request,
+                integerOption(options, '--tokens'),
+                micros(options['--cost']),
+                pricesFor(options),
+              ),
+            ),
+          );
+        } else if (args[1] == 'show') {
+          print(
+            jsonEncode(
+              session.transcript.events
+                      .where((e) => e['scope'] == 'session')
+                      .lastOrNull ??
+                  {},
+            ),
+          );
+        } else {
+          throw FormatException('Choose budget set or show');
+        }
+      case 'context':
+        print(
+          jsonEncode(
+            session.inspectContext(
+              integerOption(options, '--context-window') ?? 128000,
+              integerOption(options, '--max-output-tokens') ?? 8192,
+              policyOptions(options),
+            ),
+          ),
+        );
       case 'usage':
         final totals = <String, int>{};
         for (final row in session.transcript.events.where(
-          (r) => r['type'] == 'budgetSettled',
-        ))
-          totals.update(
-            row['runId'],
-            (n) => n + (row['actual']['tokens'] as int),
-            ifAbsent: () => row['actual']['tokens'],
-          );
+          (r) =>
+              [
+                'modelResponded',
+                'modelAttemptFailed',
+                'modelAttemptAborted',
+              ].contains(r['type']) &&
+              r['usage'] != null,
+        )) {
+          final usage = row['usage'];
+          final value =
+              (usage['inputTokens'] as int? ?? 0) +
+              (usage['outputTokens'] as int? ?? 0);
+          totals.update(row['runId'], (n) => n + value, ifAbsent: () => value);
+        }
         print(
           jsonEncode({
             'turns': totals,

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
@@ -177,6 +178,77 @@ class DurableSession {
     } finally {
       if (pending?.existsSync() == true) pending!.deleteSync();
     }
+  }
+
+  Future<Json> setBudget(
+    String request,
+    int? tokens,
+    int? cost,
+    Json? prices,
+  ) async {
+    if (tokens == null && cost == null)
+      throw FormatException('Supply a session token or cost limit');
+    final writer = await SessionWriter.open(directory);
+    try {
+      final data = {
+        'type': 'constraintsDeclared',
+        'scope': 'session',
+        'requestId': request,
+        if (tokens != null) 'tokenBudget': tokens,
+        if (cost != null) ...{'costMicros': cost, 'prices': prices},
+      };
+      final previous = transcript.events
+          .where((e) => e['scope'] == 'session' && e['requestId'] == request)
+          .lastOrNull;
+      if (previous != null) {
+        if (data.entries.any(
+          (e) => jsonEncode(previous[e.key]) != jsonEncode(e.value),
+        ))
+          throw FormatException('Request id reused with different limits');
+        return previous;
+      }
+      return writer.record(data);
+    } finally {
+      writer.close();
+    }
+  }
+
+  Json inspectContext(int window, int reserve, PolicyOptions options) {
+    final state = transcript;
+    final gate = createPolicy(
+      options,
+      files(state),
+      store?.directory,
+      directory,
+      state.events,
+      (_) {},
+    );
+    final schemas = {
+      for (final e in {
+        ...gate.tools,
+        'ask_user': askUser,
+        'history_search': historySearch(() => state.events),
+      }.entries)
+        if (e.value.metaFor(e.key).visibility == ToolVisibility.model)
+          e.key: e.value.schema,
+    };
+    final history = state.modelHistory();
+    final total = estimate(history, schemas),
+        usable = window - (window / 10).ceil() - reserve;
+    return {
+      'estimate': {
+        'method': 'heuristic',
+        'total': total,
+        'window': window,
+        'outputReserve': reserve,
+        'usable': usable,
+      },
+      'units': history.length,
+      'action': total > usable ? 'reduce' : 'send',
+      'latestCompaction': state.events
+          .where((e) => e['type'] == 'compactionCommitted')
+          .lastOrNull?['compactionId'],
+    };
   }
 
   Future<Json> answer(
@@ -630,24 +702,56 @@ class DurableSession {
       final extensions = rows
           .where((e) => e['type'] == 'budgetExtended')
           .fold<int>(0, (v, e) => v + (e['tokens'] as int? ?? 0));
-      final ledger = client == null
+      final sessionLimit = state.events
+          .where(
+            (e) =>
+                e['type'] == 'constraintsDeclared' && e['scope'] == 'session',
+          )
+          .lastOrNull;
+      final otherTurns = state.events.where(
+        (e) => e['runId'] != turn && e['type'] == 'budgetSettled',
+      );
+      int? bound(int? child, int? parent, String field) {
+        if (parent == null) return child;
+        final remaining =
+            parent -
+            otherTurns.fold<int>(
+              0,
+              (sum, e) => sum + (e['actual'][field] as int? ?? 0),
+            );
+        return child == null ? remaining : min(child, remaining);
+      }
+
+      final tokenLimit = bound(
+        tokenBudget == null ? null : tokenBudget + extensions,
+        sessionLimit?['tokenBudget'],
+        'tokens',
+      );
+      final extendedCost = costLimit == null
+          ? null
+          : costLimit +
+                rows
+                    .where((e) => e['type'] == 'budgetExtended')
+                    .fold<int>(0, (n, e) => n + (e['costMicros'] as int? ?? 0));
+      final effectiveCost = bound(
+        extendedCost,
+        sessionLimit?['costMicros'],
+        'costMicros',
+      );
+      final ledger =
+          client == null || tokenLimit == null && effectiveCost == null
           ? null
           : BudgetLedger(
               'turn:$turn',
-              tokenBudget == null ? null : tokenBudget + extensions,
+              tokenLimit,
               (type, data) =>
                   writer.record({'type': type, 'runId': turn, ...data}),
               rows,
-              prices: prices,
-              costLimit: costLimit == null
+              parentScope: sessionLimit == null
                   ? null
-                  : costLimit +
-                        rows
-                            .where((e) => e['type'] == 'budgetExtended')
-                            .fold<int>(
-                              0,
-                              (s, e) => s + (e['costMicros'] as int? ?? 0),
-                            ),
+                  : 'session:${writer.sessionId}',
+              prices: prices ?? sessionLimit?['prices'],
+              costLimit: effectiveCost,
             );
       final continuations = FileContinuations(directory);
       final status = await Run(
