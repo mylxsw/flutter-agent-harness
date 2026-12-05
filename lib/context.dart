@@ -273,7 +273,8 @@ class ContextPlanner {
           {
             'role': 'user',
             'origin': 'compaction',
-            'text': '$instruction\n${jsonEncode(range)}',
+            'text':
+                '$instruction\n${jsonEncode([for (final item in range) Map.of(item)..remove('continuation')])}',
           },
         ];
         emit('modelRequested', {

@@ -177,6 +177,7 @@ class Run {
   final ModelClient? client;
   final List<Json> Function()? pendingInputs;
   final bool resumed;
+  final Json Function(String, String, Object)? saveContinuation;
   final DateTime? deadline;
   final int? stallRepeat;
   final ContextPlanner? planner;
@@ -208,6 +209,7 @@ class Run {
     Map<String, Tool> tools = const {},
     this.pendingInputs,
     this.resumed = false,
+    this.saveContinuation,
     this.deadline,
     this.stallRepeat,
     this.planner,
@@ -273,7 +275,7 @@ class Run {
     }
 
     String? lastFingerprint;
-    var repeats = 0;
+    var repeats = 0, attempt = 1;
     final history = <Json>[
       ...this.history,
       if (!resumed) {'role': 'user', 'text': message},
@@ -296,7 +298,8 @@ class Run {
       final metadata = <String, dynamic>{
         if (native != null) ...{
           'attemptId': attemptId,
-          'attempt': 1,
+          'attempt': attempt,
+          'purpose': 'turn',
           'provider': {'adapter': native.adapter},
         },
       };
@@ -386,14 +389,54 @@ class Run {
         }
         reply = response;
       } catch (e) {
-        if (native != null)
-          emit('modelAttemptAborted', {
-            'attemptId': attemptId,
-            'reason': e.toString(),
-            'partial': {'textChars': assembler.text.length},
-          });
-        ledger?.settle(attemptId, inputEstimate);
-        return finish('failed', {'reason': e.toString()});
+        ledger?.settle(
+          attemptId,
+          inputEstimate + tokens(assembler.text.toString()),
+        );
+        if (native == null) return finish('failed', {'reason': e.toString()});
+        final error = e is ModelError ? e : const ModelError('protocol');
+        final limit = error.retryable
+            ? 4
+            : ['protocol', 'emptyResponse'].contains(error.kind)
+            ? 2
+            : 1;
+        final delay =
+            error.retryAfter ??
+            Duration(
+              milliseconds: Random().nextInt(1000 * (1 << (attempt - 1))),
+            );
+        final retry = attempt < limit && delay <= const Duration(seconds: 60);
+        emit('modelAttemptFailed', {
+          ...metadata,
+          'error': error.toJson(),
+          'disposition': retry
+              ? 'retry'
+              : error.retryable
+              ? 'pause'
+              : 'fail',
+          'partial': {'textChars': assembler.text.length},
+          'usage': {
+            'inputTokens': inputEstimate,
+            'outputTokens': tokens(assembler.text.toString()),
+            'source': 'estimated',
+            'partial': true,
+          },
+        });
+        if (!retry)
+          return error.retryable
+              ? await pause('providerUnavailable')
+              : await finish(
+                  error.kind == 'emptyResponse' ? 'incomplete' : 'failed',
+                  {'reason': error.kind},
+                );
+        await Future.any([
+          Future<void>.delayed(delay),
+          cancellation.signal,
+          attemptCancel.signal,
+        ]);
+        attempt++;
+        turn--;
+        continue;
       } finally {
         timeout?.cancel();
         completed.complete();
@@ -404,6 +447,7 @@ class Run {
             (assembler.usage['outputTokens'] as int? ?? tokens(reply.text)),
         output: assembler.usage['outputTokens'] as int? ?? tokens(reply.text),
       );
+      attempt = 1;
       final continuation = assembler.terminal?.continuation;
       final preamble =
           native != null && reply.kind == 'call' && assembler.text.isNotEmpty
@@ -411,6 +455,12 @@ class Run {
           : null;
       emit('modelResponded', {
         ...metadata,
+        if (continuation != null && saveContinuation != null)
+          'continuation': saveContinuation!(
+            attemptId,
+            native!.adapter,
+            continuation,
+          ),
         'kind': reply.kind,
         'text': reply.text,
         if (native != null) ...{

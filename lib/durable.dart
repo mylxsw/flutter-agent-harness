@@ -9,6 +9,7 @@ import 'questions.dart';
 import 'inputs.dart';
 import 'budget.dart';
 import 'context.dart';
+import 'continuations.dart';
 import 'policy_host.dart';
 import 'command.dart';
 import 'session.dart';
@@ -511,7 +512,9 @@ class DurableSession {
                               (s, e) => s + (e['costMicros'] as int? ?? 0),
                             ),
             );
+      final continuations = FileContinuations(directory);
       final status = await Run(
+        saveContinuation: continuations.save,
         deadline: deadline,
         stallRepeat: stallRepeat,
         planner: client == null
@@ -535,7 +538,9 @@ class DurableSession {
         log: writer,
         model: model,
         client: client,
-        history: state.modelHistory(),
+        history: state.modelHistory(
+          restoreContinuation: (e) => continuations.read(e, client?.adapter),
+        ),
         requestId: request,
         tools: {
           ...?gate?.tools,

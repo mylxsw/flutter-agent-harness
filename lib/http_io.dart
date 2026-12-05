@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'http_transport.dart';
 import 'runtime.dart';
+import 'model.dart';
 
 Transport ioTransport(String base) {
   final uri = Uri.parse(base);
@@ -37,13 +38,35 @@ Transport ioTransport(String base) {
       );
       req.add(utf8.encode(jsonEncode(body)));
       final res = await req.close().timeout(const Duration(minutes: 2));
-      if (res.statusCode != 200)
-        throw HttpException(switch (res.statusCode) {
-          429 => 'rateLimited',
-          401 => 'authentication',
-          403 => 'permission',
-          _ => 'Provider HTTP ${res.statusCode}',
-        });
+      if (res.statusCode != 200) {
+        final header = res.headers.value('retry-after');
+        Duration? delay;
+        if (header != null) {
+          final seconds = int.tryParse(header);
+          if (seconds != null)
+            delay = Duration(seconds: seconds);
+          else {
+            try {
+              delay = HttpDate.parse(header).difference(DateTime.now().toUtc());
+            } on FormatException {
+              /* Ignore malformed retry hints. */
+            }
+          }
+        }
+        throw ModelError(
+          switch (res.statusCode) {
+            429 => 'rateLimited',
+            529 => 'overloaded',
+            500 || 502 || 503 || 504 => 'transient',
+            401 => 'authentication',
+            403 => 'permission',
+            404 => 'notFound',
+            _ => 'invalidRequest',
+          },
+          httpStatus: res.statusCode,
+          retryAfter: delay,
+        );
+      }
       final data = utf8.decoder.bind(res.timeout(const Duration(minutes: 2)));
       if (!streaming) {
         yield jsonDecode(await data.join()) as Json;
@@ -59,6 +82,12 @@ Transport ioTransport(String base) {
           yield jsonDecode(payload) as Json;
         }
       }
+    } on TimeoutException {
+      throw const ModelError('timeout');
+    } on SocketException {
+      throw ModelError(cancel.cancelled ? 'cancelled' : 'transient');
+    } on HttpException {
+      throw ModelError(cancel.cancelled ? 'cancelled' : 'transient');
     } finally {
       done.complete();
       client.close(force: true);

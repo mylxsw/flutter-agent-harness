@@ -88,10 +88,11 @@ class Transcript {
     }
   }
 
-  List<Json> modelHistory() {
+  List<Json> modelHistory({Json? Function(Json)? restoreContinuation}) {
     final history = <Json>[], group = <Json>[];
     final seen = <String>{};
     String? preamble;
+    Json? continuation;
     void flush() {
       if (group.isEmpty) return;
       final messages = <Json>[], results = <Json>[];
@@ -113,6 +114,7 @@ class Transcript {
         history.addAll([
           {
             'role': 'assistant',
+            if (continuation != null) 'continuation': continuation,
             if (preamble != null) 'preamble': preamble,
             'calls': messages,
           },
@@ -130,7 +132,9 @@ class Transcript {
           flush();
           history.add(renderInput(event));
         case 'modelResponded':
+          if (event['purpose'] == 'compaction') continue;
           flush();
+          continuation = restoreContinuation?.call(event);
           preamble =
               event['kind'] == 'call' &&
                   event['content'] is String &&

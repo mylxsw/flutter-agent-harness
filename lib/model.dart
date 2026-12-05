@@ -3,6 +3,28 @@ import 'runtime.dart';
 
 typedef Emit = void Function(String type, Json data);
 
+class ModelError implements Exception {
+  final String kind;
+  final Duration? retryAfter;
+  final int? httpStatus;
+  const ModelError(this.kind, {this.retryAfter, this.httpStatus});
+  bool get retryable => [
+    'rateLimited',
+    'transient',
+    'overloaded',
+    'truncatedStream',
+    'timeout',
+    'stalled',
+  ].contains(kind);
+  Json toJson() => {
+    'kind': kind,
+    if (httpStatus != null) 'httpStatus': httpStatus,
+    if (retryAfter != null) 'retryAfterMs': retryAfter!.inMilliseconds,
+  };
+  @override
+  String toString() => kind;
+}
+
 abstract interface class ModelClient {
   String get adapter;
   Stream<ModelDelta> stream(
@@ -73,12 +95,12 @@ class ResponseAssembler {
   }
 
   Reply finish() {
-    final end = terminal ?? (throw FormatException('truncatedStream'));
+    final end = terminal ?? (throw const ModelError('truncatedStream'));
     if (!['endTurn', 'toolUse'].contains(end.reason))
       return Reply.incomplete(end.reason);
     if (_calls.isEmpty) {
       if (end.reason == 'toolUse' || text.isEmpty)
-        throw FormatException('emptyResponse');
+        throw const ModelError('emptyResponse');
       return Reply.answer(text.toString());
     }
     final indices = _calls.keys.toList()..sort();
