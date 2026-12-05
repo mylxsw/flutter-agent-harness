@@ -50,7 +50,14 @@ class AgentController {
 
   late AgentView view;
   AgentController(this.config, Directory workspace)
-    : workspace = Directory(workspace.resolveSymbolicLinksSync());
+    : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
+    // Session identity requires the canonical path to be recorded verbatim.
+    if (config.redact(this.workspace.path) != this.workspace.path) {
+      throw const FormatException(
+        'The workspace path contains a credential. Choose a workspace path without it.',
+      );
+    }
+  }
   Map<String, String> get env => config.host.environment;
   List<Json> get rows => session?.transcript.events ?? [];
   void write(String text) => view.notice(text);

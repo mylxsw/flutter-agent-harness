@@ -4,6 +4,38 @@ import 'package:test/test.dart';
 import '../support/cli_terminal.dart';
 
 void main() {
+  test(
+    'workspace credentials never reach the initial session record',
+    () async {
+      const key = 'sentinel-key-12345678';
+      final root = Directory.systemTemp.createTempSync();
+      addTearDown(() => root.deleteSync(recursive: true));
+      final work = Directory('${root.path}/$key')..createSync();
+      final terminal = TestTerminal([('you> ', 'hello'), ('you> ', '/exit')]);
+      await Harness(
+        HarnessHost(terminal, Platform.operatingSystem, {
+          'MY_API_KEY': key,
+        }, work),
+      ).run([
+        '--model',
+        'scripted',
+        '--config',
+        '${root.path}/config',
+        '--store',
+        '${root.path}/store',
+      ]);
+      final store = Directory('${root.path}/store');
+      if (store.existsSync()) {
+        for (final f in store.listSync(recursive: true).whereType<File>()) {
+          expect(f.readAsStringSync(), isNot(contains(key)), reason: f.path);
+        }
+      }
+      expect(
+        [...terminal.errors, ...terminal.writes].join(),
+        isNot(contains(key)),
+      );
+    },
+  );
   test('paths and setup never expose a configured short credential', () async {
     final root = Directory.systemTemp.createTempSync();
     addTearDown(() => root.deleteSync(recursive: true));
