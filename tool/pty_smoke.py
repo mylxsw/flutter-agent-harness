@@ -6,6 +6,7 @@ import pty
 import json
 import select
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -17,6 +18,22 @@ import time
 def controlling_terminal():
     os.setsid()
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
+def foreground():
+    os.setpgrp()
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    os.tcsetpgrp(0, os.getpgrp())
+    signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+
+
+def supervise(control_fd, command):
+    # Keep the session leader alive after harness exits. Darwin revokes a
+    # controlling terminal on leader exit, even while the parent owns its fd.
+    with socket.socket(fileno=control_fd) as control:
+        result = subprocess.run(command, preexec_fn=foreground)
+        control.sendall(struct.pack("i", result.returncode))
+        control.recv(1)
 
 
 def await_event(store, kind, predicate):
@@ -37,14 +54,15 @@ class Terminal:
         self.resize(80)
         self.before = termios.tcgetattr(self.slave)
         self.output = bytearray()
-        # Darwin revokes the slave when its session leader exits. Keep a
-        # non-interactive controlling shell alive until termios is inspected.
-        command = 'set -m; "$@"; result=$?; printf "\nHARNESS_SMOKE_EXIT_%s\n" "$result"; IFS= read -r ack; exit "$result"'
-        self.process = subprocess.Popen(
-            ["/bin/sh", "-c", command, "pty-smoke", *args],
-            stdin=self.slave, stdout=self.slave, stderr=self.slave,
-            preexec_fn=controlling_terminal, env=dict(os.environ, TERM="xterm-256color"),
-        )
+        self.control, peer = socket.socketpair()
+        self.control.settimeout(20)
+        with peer:
+            self.process = subprocess.Popen(
+                [sys.executable, __file__, "--supervise", str(peer.fileno()), *args],
+                stdin=self.slave, stdout=self.slave, stderr=self.slave,
+                preexec_fn=controlling_terminal, pass_fds=(peer.fileno(),),
+                env=dict(os.environ, TERM="xterm-256color"),
+            )
 
     def resize(self, columns):
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
@@ -63,8 +81,9 @@ class Terminal:
         del self.output[:end]
 
     def close(self):
+        self.control.close()
         if self.process.poll() is None:
-            os.killpg(self.process.pid, signal.SIGKILL)
+            self.process.kill()
         self.process.wait()
         os.close(self.master)
         os.close(self.slave)
@@ -116,7 +135,6 @@ def main(executable):
                         terminal.expect(b"You said: hello")
                     if interactive:
                         terminal.resize(56)
-                        os.killpg(terminal.process.pid, signal.SIGWINCH)
                         time.sleep(0.1)
                     terminal.send(b"/exit")
                     time.sleep(0.15)
@@ -124,14 +142,18 @@ def main(executable):
                     if interactive:
                         terminal.expect(b"\x1b[?1049l")
                         terminal.expect(b"Resume with: harness --resume")
-                terminal.expect(b"HARNESS_SMOKE_EXIT_0")
+                status = terminal.control.recv(struct.calcsize("i"), socket.MSG_WAITALL)
+                assert struct.unpack("i", status) == (0,), (args, status)
                 after = termios.tcgetattr(terminal.slave)
                 assert after == terminal.before, (args, terminal.before, after)
-                terminal.send(b"\n")
+                terminal.control.sendall(b"1")
                 assert terminal.process.wait(timeout=15) == 0
             finally:
                 terminal.close()
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if sys.argv[1] == "--supervise":
+        supervise(int(sys.argv[2]), sys.argv[3:])
+    else:
+        main(sys.argv[1])
