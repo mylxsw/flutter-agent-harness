@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'runtime.dart';
 import 'model.dart';
 import 'questions.dart';
+import 'inputs.dart';
 import 'budget.dart';
 import 'policy_host.dart';
 import 'command.dart';
@@ -314,7 +315,9 @@ class DurableSession {
       token.cancel();
     }
 
+    final inbox = InputInbox(directory);
     void poll() {
+      if (client != null) inbox.poll(writer, turn);
       if (!controls.existsSync()) return;
       for (final f in controls.listSync().whereType<File>()) {
         if (p.basename(f.path).startsWith('revoke-') && gate != null) {
@@ -466,6 +469,7 @@ class DurableSession {
               rows,
             );
       final status = await Run(
+        pendingInputs: client == null ? null : () => inbox.apply(writer, turn),
         resumed: resume,
         ledger: ledger,
         outputReserve: outputReserve ?? 8192,

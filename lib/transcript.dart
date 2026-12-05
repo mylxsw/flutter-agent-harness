@@ -1,4 +1,5 @@
 import 'runtime.dart';
+import 'inputs.dart' show renderInput;
 
 bool isWrite(Json event) => ['write_file', 'edit_file'].contains(event['name']);
 
@@ -125,6 +126,9 @@ class Transcript {
         case 'runStarted':
           flush();
           history.add({'role': 'user', 'text': event['message']});
+        case 'inputApplied':
+          flush();
+          history.add(renderInput(event));
         case 'modelResponded':
           flush();
           preamble =

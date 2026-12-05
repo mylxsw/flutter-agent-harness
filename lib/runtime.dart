@@ -173,6 +173,7 @@ class Run {
   final EventLog log;
   final Model? model;
   final ModelClient? client;
+  final List<Json> Function()? pendingInputs;
   final bool resumed;
   final BudgetLedger? ledger;
   final int outputReserve;
@@ -200,6 +201,7 @@ class Run {
     this.model,
     this.client,
     Map<String, Tool> tools = const {},
+    this.pendingInputs,
     this.resumed = false,
     this.ledger,
     this.outputReserve = 8192,
@@ -265,6 +267,7 @@ class Run {
     if (!resumed && policy != null) emit('configSnapshot', policy!.snapshot());
     for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
       if (cancellation.cancelled) return finish('cancelled');
+      if (pendingInputs != null) history.addAll(pendingInputs!());
       final native = client;
       final attemptId = newId();
       final metadata = <String, dynamic>{

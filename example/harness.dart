@@ -7,6 +7,7 @@ import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/transcript.dart';
 import 'scripted_stream.dart';
+import 'package:flutter_agent_harness/inputs.dart';
 import 'package:flutter_agent_harness/questions.dart';
 import 'policy_cli.dart';
 import 'package:flutter_agent_harness/command.dart';
@@ -22,6 +23,9 @@ Future<void> main(List<String> args) async {
     for (var i = nested ? 2 : 1; i < args.length; i++) {
       final key = args[i];
       if ([
+        '--pin',
+        '--steer',
+        '--queue',
         '--decline',
         '--show-deltas',
         '--follow',
@@ -36,6 +40,8 @@ Future<void> main(List<String> args) async {
         continue;
       }
       if (![
+            '--source',
+            '--visibility',
             '--token-budget',
             '--add-tokens',
             '--question',
@@ -136,7 +142,49 @@ Future<void> main(List<String> args) async {
           ? null
           : Directory(need('--workspace')),
     );
-    final request = options['--request-id'] ?? newId();
+    var request = options['--request-id'] ?? newId();
+    final inbox = InputInbox(dir);
+    if (action == 'inputs') {
+      for (final e in session.transcript.events.where(
+        (e) => e['type'] == 'inputReceived',
+      ))
+        print(jsonEncode(e));
+      return;
+    }
+    if (action == 'inject' ||
+        action == 'send' &&
+            (options.containsKey('--steer') ||
+                options.containsKey('--queue'))) {
+      final kind = action == 'inject'
+          ? 'context'
+          : options.containsKey('--steer')
+          ? 'steer'
+          : 'queue';
+      final visibility = options['--visibility'] ?? 'model';
+      if (!['host', 'model'].contains(visibility))
+        throw FormatException('Invalid visibility');
+      final row = await inbox.send({
+        'kind': kind,
+        'requestId': request,
+        'text': need(kind == 'context' ? '--text' : '--message'),
+        if (kind == 'context') ...{
+          'visibility': visibility,
+          'source': need('--source'),
+          'pin': options.containsKey('--pin'),
+        },
+      });
+      print(
+        kind == 'steer'
+            ? 'Steer accepted as input ${row['inputId']} for turn ${row['runId']}'
+            : kind == 'queue'
+            ? 'Queued request $request as input ${row['inputId']}'
+            : jsonEncode(row),
+      );
+      if (kind != 'queue' ||
+          row['runId'] != null ||
+          session.transcript.pause != null)
+        return;
+    }
     switch (action) {
       case 'events':
         await for (final line in SessionFeed(dir).lines(
@@ -217,8 +265,8 @@ Future<void> main(List<String> args) async {
           turn == null ? 'No active turn' : 'Cancel requested for turn $turn',
         );
       case 'send' || 'resume':
-        final resume = action == 'resume';
-        final task = resume ? '' : need('--message');
+        var resume = action == 'resume';
+        var task = resume ? '' : need('--message');
         final decision = options['--decision'] ?? 'prompt';
         if (!['prompt', 'approve', 'deny'].contains(decision))
           throw FormatException('Invalid decision');
@@ -242,101 +290,111 @@ Future<void> main(List<String> args) async {
         final crash = Platform.environment['HARNESS_TEST_EXIT_AFTER'];
         var warned = false;
         try {
-          final result = await session.submit(
-            request,
-            task,
-            model,
-            (_) async => false,
-            client: client,
-            resume: resume,
-            tokenBudget: int.tryParse(options['--token-budget'] ?? ''),
-            outputReserve: int.tryParse(options['--max-output-tokens'] ?? ''),
-            addTokens: int.tryParse(options['--add-tokens'] ?? ''),
-            policy: policyOptions(
-              options,
-              decide: (event) async {
-                final command = event['name'] == 'run_command';
-                if (event['diff'] != null) print(event['diff']);
-                final resource = event['resource'],
-                    offers = event['offers'] as List;
-                final summary = command
-                    ? "command ${resource['executable']} ${jsonEncode(resource['argsPrefix'])} in cwd ${resource['cwd']}"
-                    : "file ${resource['path']}";
-                if (decision != 'prompt')
-                  return decision == 'approve' ? 'once' : 'deny';
-                print(
-                  "Approval required\n  Principal: agent (role: ${event['role']})\n  Tool: ${event['name']}@1 (${command ? 'exec' : 'write'})\n  Resource: $summary\n  Tier: ${event['tier']}",
-                );
-                final scopeText = command
-                    ? 'executable ${resource['resolved']}, arguments starting with ${jsonEncode(resource['argsPrefix'])}, cwd ${resource['cwd']}'
-                    : 'exact path ${resource['path']}';
-                print('  [y] once: this call only');
-                if (offers.contains('session'))
-                  print('  [s] session: allow $scopeText in this session');
-                if (offers.contains('workspace'))
+          while (true) {
+            final result = await session.submit(
+              request,
+              task,
+              model,
+              (_) async => false,
+              client: client,
+              resume: resume,
+              tokenBudget: int.tryParse(options['--token-budget'] ?? ''),
+              outputReserve: int.tryParse(options['--max-output-tokens'] ?? ''),
+              addTokens: int.tryParse(options['--add-tokens'] ?? ''),
+              policy: policyOptions(
+                options,
+                decide: (event) async {
+                  final command = event['name'] == 'run_command';
+                  if (event['diff'] != null) print(event['diff']);
+                  final resource = event['resource'],
+                      offers = event['offers'] as List;
+                  final summary = command
+                      ? "command ${resource['executable']} ${jsonEncode(resource['argsPrefix'])} in cwd ${resource['cwd']}"
+                      : "file ${resource['path']}";
+                  if (decision != 'prompt')
+                    return decision == 'approve' ? 'once' : 'deny';
                   print(
-                    '  [a] always in workspace ${event['workspace']}: allow $scopeText until revoked. Saved in ${event['ruleStore']}. Revoke with rules revoke --rule <id>.',
+                    "Approval required\n  Principal: agent (role: ${event['role']})\n  Tool: ${event['name']}@1 (${command ? 'exec' : 'write'})\n  Resource: $summary\n  Tier: ${event['tier']}",
                   );
-                print(
-                  "Approve this ${command ? 'command' : 'change'}? [y/N${offers.contains('session') ? '/s' : ''}${offers.contains('workspace') ? '/a' : ''}/cancel]",
-                );
-                input ??= StreamIterator(
-                  stdin.transform(utf8.decoder).transform(const LineSplitter()),
-                );
-                if (!await input!.moveNext()) return 'deny';
-                final answer = switch (input!.current.trim().toLowerCase()) {
-                  'y' || 'yes' || 'approve' => 'once',
-                  's' || 'session' => 'session',
-                  'a' || 'always' => 'workspace',
-                  'cancel' => 'cancel',
-                  _ => 'deny',
-                };
-                if (answer == 'cancel') token.cancel();
-                if (['session', 'workspace'].contains(answer) &&
-                    !offers.contains(answer))
-                  print('Option not offered; denied.');
-                return answer;
-              },
-            ),
-            cancel: token,
-            onEvent: (e) {
-              if (e['type'] == 'modelOutputDelta' &&
-                  options.containsKey('--show-deltas'))
-                print(
-                  jsonEncode({
-                    'type': 'textDelta',
-                    'ephemeral': true,
-                    'text': e['text'],
-                  }),
-                );
+                  final scopeText = command
+                      ? 'executable ${resource['resolved']}, arguments starting with ${jsonEncode(resource['argsPrefix'])}, cwd ${resource['cwd']}'
+                      : 'exact path ${resource['path']}';
+                  print('  [y] once: this call only');
+                  if (offers.contains('session'))
+                    print('  [s] session: allow $scopeText in this session');
+                  if (offers.contains('workspace'))
+                    print(
+                      '  [a] always in workspace ${event['workspace']}: allow $scopeText until revoked. Saved in ${event['ruleStore']}. Revoke with rules revoke --rule <id>.',
+                    );
+                  print(
+                    "Approve this ${command ? 'command' : 'change'}? [y/N${offers.contains('session') ? '/s' : ''}${offers.contains('workspace') ? '/a' : ''}/cancel]",
+                  );
+                  input ??= StreamIterator(
+                    stdin
+                        .transform(utf8.decoder)
+                        .transform(const LineSplitter()),
+                  );
+                  if (!await input!.moveNext()) return 'deny';
+                  final answer = switch (input!.current.trim().toLowerCase()) {
+                    'y' || 'yes' || 'approve' => 'once',
+                    's' || 'session' => 'session',
+                    'a' || 'always' => 'workspace',
+                    'cancel' => 'cancel',
+                    _ => 'deny',
+                  };
+                  if (answer == 'cancel') token.cancel();
+                  if (['session', 'workspace'].contains(answer) &&
+                      !offers.contains(answer))
+                    print('Option not offered; denied.');
+                  return answer;
+                },
+              ),
+              cancel: token,
+              onEvent: (e) {
+                if (e['type'] == 'modelOutputDelta' &&
+                    options.containsKey('--show-deltas'))
+                  print(
+                    jsonEncode({
+                      'type': 'textDelta',
+                      'ephemeral': true,
+                      'text': e['text'],
+                    }),
+                  );
 
-              if (e['type'] == 'toolStarted' &&
-                  e['name'] == 'run_command' &&
-                  !warned) {
-                stderr.writeln(isolationWarning);
-                warned = true;
-              }
-              if (e['type'] == 'effectPreviewed') print(e['diff']);
-              if (e['type'] == 'runStarted') {
-                print('Accepted request $request as turn ${e['runId']}');
-              }
-              print(jsonEncode(e));
-              if ((isEffect(e) ||
-                      e['type'] == 'jobSpawned' ||
-                      e['type'] == 'policyEvaluated' &&
-                          e['phase'] == 'execution') &&
-                  e['type'] == crash)
-                exit(99);
-            },
-            afterEffect: (_) {
-              if (crash == 'effectApplied') exit(99);
-            },
-          );
-          if (result.duplicate)
-            print(
-              'Request $request already accepted as turn ${result.turnId}: ${result.status} ${result.answer ?? ''}',
+                if (e['type'] == 'toolStarted' &&
+                    e['name'] == 'run_command' &&
+                    !warned) {
+                  stderr.writeln(isolationWarning);
+                  warned = true;
+                }
+                if (e['type'] == 'effectPreviewed') print(e['diff']);
+                if (e['type'] == 'runStarted') {
+                  print('Accepted request $request as turn ${e['runId']}');
+                }
+                print(jsonEncode(e));
+                if ((isEffect(e) ||
+                        e['type'] == 'jobSpawned' ||
+                        e['type'] == 'policyEvaluated' &&
+                            e['phase'] == 'execution') &&
+                    e['type'] == crash)
+                  exit(99);
+              },
+              afterEffect: (_) {
+                if (crash == 'effectApplied') exit(99);
+              },
             );
-          exitCode = result.code;
+            if (result.duplicate)
+              print(
+                'Request $request already accepted as turn ${result.turnId}: ${result.status} ${result.answer ?? ''}',
+              );
+            exitCode = result.code;
+            if (result.code != 0 || client == null) break;
+            final next = inbox.queued;
+            if (next == null) break;
+            resume = false;
+            request = next['requestId'];
+            task = next['text'];
+          }
         } finally {
           await signal?.cancel();
           await term?.cancel();
