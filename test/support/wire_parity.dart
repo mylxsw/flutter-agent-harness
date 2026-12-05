@@ -196,5 +196,7 @@ void runReadEditParity(
       final events = await cli(['events', '--id', id]);
       expect(events.stdout, File('$store/$id/events.jsonl').readAsStringSync());
     },
+    // Four Dart CLI processes start in sequence and exchange five HTTP requests.
+    timeout: const Timeout(Duration(minutes: 2)),
   );
 }
