@@ -32,7 +32,13 @@ class RequestedTool {
   final String name;
   final Json arguments;
   final String? providerId;
-  RequestedTool(this.name, this.arguments, {this.providerId});
+  final Json? argumentsError;
+  RequestedTool(
+    this.name,
+    this.arguments, {
+    this.providerId,
+    this.argumentsError,
+  });
 }
 
 class Reply {
@@ -322,6 +328,18 @@ class Run {
         Json result = {'status': 'unavailable'};
         if (tool != null) {
           try {
+            if (client != null) {
+              final error = call['argumentsError'];
+              if (error != null)
+                throw ToolFailure('invalidArguments', {
+                  'detail': error['code'] == 'invalidJson'
+                      ? 'Arguments are not valid JSON'
+                      : 'Arguments must be a JSON object',
+                });
+              final errors = schemaErrors(tool.schema, arguments);
+              if (errors.isNotEmpty)
+                throw ToolFailure('invalidArguments', {'errors': errors});
+            }
             final gate = policy;
             final name = call['name'] as String;
             Json? decidePhase(String phase) {
@@ -737,6 +755,8 @@ class Run {
             'name': request.name,
             'arguments': _freeze(request.arguments),
             'providerId': request.providerId,
+            if (request.argumentsError != null)
+              'argumentsError': request.argumentsError,
           },
       ];
       history.add({

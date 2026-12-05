@@ -107,11 +107,80 @@ class ResponseAssembler {
     final requests = <RequestedTool>[];
     for (final index in indices) {
       final call = _calls[index]!;
-      final arguments = jsonDecode(call.arguments.toString());
-      if (arguments is! Json)
-        throw FormatException('Expected tool argument object');
-      requests.add(RequestedTool(call.name, arguments, providerId: call.id));
+      final raw = call.arguments.toString();
+      Object? decoded;
+      String? error;
+      try {
+        decoded = raw.isEmpty ? <String, dynamic>{} : jsonDecode(raw);
+        if (decoded is! Json) error = 'notAnObject';
+      } on FormatException {
+        error = 'invalidJson';
+      }
+      requests.add(
+        RequestedTool(
+          call.name,
+          decoded is Json ? decoded : {},
+          providerId: call.id,
+          argumentsError: error == null
+              ? null
+              : {
+                  'code': error,
+                  'raw': String.fromCharCodes(raw.runes.take(2048)),
+                },
+        ),
+      );
     }
     return Reply.calls(requests);
   }
+}
+
+List<Json> schemaErrors(Json schema, Object? value, [String path = r'$']) {
+  final errors = <Json>[];
+  void issue(String message) => errors.add({'path': path, 'message': message});
+  final valid = switch (schema['type']) {
+    'object' => value is Json,
+    'array' => value is List,
+    'string' => value is String,
+    'integer' => value is int,
+    'number' => value is num,
+    'boolean' => value is bool,
+    'null' => value == null,
+    _ => true,
+  };
+  if (!valid) {
+    issue('Expected ${schema['type']}');
+    return errors;
+  }
+  if (schema['enum'] is List && !(schema['enum'] as List).contains(value))
+    issue('Value is outside the allowed choices');
+  if (value is num) {
+    if (schema['minimum'] != null && value < schema['minimum'])
+      issue('Below minimum');
+    if (schema['maximum'] != null && value > schema['maximum'])
+      issue('Above maximum');
+  }
+  if (value is List) {
+    if (schema['minItems'] != null && value.length < schema['minItems'])
+      issue('Too few items');
+    if (schema['maxItems'] != null && value.length > schema['maxItems'])
+      issue('Too many items');
+    if (schema['items'] is Json) {
+      for (final (i, item) in value.indexed) {
+        errors.addAll(schemaErrors(schema['items'], item, '$path[$i]'));
+      }
+    }
+  }
+  if (value is Json) {
+    for (final key in schema['required'] ?? []) {
+      if (!value.containsKey(key)) issue('Missing required property $key');
+    }
+    for (final e in value.entries) {
+      final spec =
+          schema['properties']?[e.key] ?? schema['additionalProperties'];
+      if (spec is Json)
+        errors.addAll(schemaErrors(spec, e.value, '$path.${e.key}'));
+      if (spec == false) issue('Unknown property ${e.key}');
+    }
+  }
+  return errors;
 }
