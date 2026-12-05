@@ -916,6 +916,9 @@ class DurableSession {
         policy: gate,
         decide: policy?.decide,
         shutdown: gate?.commands.shutdown,
+        onPause: gate == null
+            ? null
+            : () => gate!.commands.shutdown('turnPaused'),
         log: writer,
         model: model,
         client: client,

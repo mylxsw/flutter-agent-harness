@@ -286,15 +286,15 @@ class CommandTools {
       List<String>.from(r['argsPrefix']),
       workspace.resolve(r['cwd']),
       {...environment, ...Map<String, String>.from(a['env'] ?? {})},
-      a['timeoutMs'] ?? 600000,
+      ctx.effectiveTimeoutMs ?? a['timeoutMs'] ?? 600000,
       a['background'] == true,
     );
     if (a['background'] == true) return {'status': 'running', 'jobId': id};
     return job.done;
   }
 
-  Future<void> shutdown() async {
-    for (final job in jobs.values) await job.stop('turnEnded');
+  Future<void> shutdown([String reason = 'turnEnded']) async {
+    for (final job in jobs.values) await job.stop(reason);
   }
 }
 

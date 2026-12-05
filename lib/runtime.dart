@@ -126,7 +126,13 @@ class ToolContext {
   final Cancellation cancellation;
   final void Function(String, Json) emit;
   final Json? resource;
-  ToolContext(this.cancellation, this.emit, [this.resource]);
+  final int? effectiveTimeoutMs;
+  ToolContext(
+    this.cancellation,
+    this.emit, [
+    this.resource,
+    this.effectiveTimeoutMs,
+  ]);
 }
 
 abstract interface class PolicyGate {
@@ -186,7 +192,7 @@ class Run {
   final void Function(Json)? beforeEffect, afterEffect;
   final PolicyGate? policy;
   final Future<String> Function(Json)? decide;
-  final Future<void> Function()? shutdown;
+  final Future<void> Function()? shutdown, onPause;
   final EventLog log;
   final Model? model;
   final ModelClient? client;
@@ -223,6 +229,7 @@ class Run {
     this.policy,
     this.decide,
     this.shutdown,
+    this.onPause,
     this.beforeEffect,
     this.afterEffect,
     this.approve,
@@ -296,7 +303,7 @@ class Run {
     }
 
     Future<String> pause(String reason) async {
-      await shutdown?.call();
+      await (onPause ?? shutdown)?.call();
       emit('runPaused', {
         'reason': reason,
         'checkpoint': {
@@ -332,12 +339,10 @@ class Run {
           history.add({'role': 'tool', ...call, 'result': result});
           continue;
         }
-        final exhausted = ledger?.exhausted;
-        final expired = deadline != null && !now().isBefore(deadline!);
-        if (expired || exhausted != null) {
-          await shutdown?.call();
+        Future<String> pauseCalls(String reason) async {
+          await (onPause ?? shutdown)?.call();
           emit('runPaused', {
-            'reason': expired ? 'deadline' : exhausted,
+            'reason': reason,
             'checkpoint': {
               'next': {
                 'kind': 'toolCalls',
@@ -350,6 +355,11 @@ class Run {
           });
           return 'paused';
         }
+
+        final exhausted = ledger?.exhausted;
+        if (deadline != null && !now().isBefore(deadline!))
+          return await pauseCalls('deadline');
+        if (exhausted != null) return pauseCalls(exhausted);
         final arguments = call['arguments'] as Json;
         emit('toolProposed', {
           ...call,
@@ -445,6 +455,10 @@ class Run {
                     ),
                 cancellation.signal.then((_) => 'deny'),
               ]);
+              if (!cancellation.cancelled &&
+                  deadline != null &&
+                  !now().isBefore(deadline!))
+                return await pauseCalls('deadline');
               allowed = offers.contains(answer);
               if (!cancellation.cancelled) {
                 if (allowed && gate != null)
@@ -511,7 +525,7 @@ class Run {
                 emit('questionAsked', question);
                 answer = await respond?.call(question);
                 if (answer == null) {
-                  await shutdown?.call();
+                  await (onPause ?? shutdown)?.call();
                   emit('runPaused', {
                     'reason': 'awaitingAnswer',
                     'checkpoint': {
@@ -530,7 +544,18 @@ class Run {
               if (cancellation.cancelled) {
                 result = {'status': 'cancelled'};
               } else {
+                final effectiveTimeout =
+                    name == 'run_command' && deadline != null
+                    ? min(
+                        arguments['timeoutMs'] as int? ?? 600000,
+                        deadline!.difference(now()).inMilliseconds,
+                      )
+                    : null;
+                if (effectiveTimeout != null && effectiveTimeout <= 0)
+                  return await pauseCalls('deadline');
                 emit('toolStarted', {
+                  if (effectiveTimeout != null)
+                    'effectiveTimeoutMs': effectiveTimeout,
                   ...call,
                   if (policy != null)
                     'sideEffect': tool.metaFor(name).sideEffect.name,
@@ -555,6 +580,7 @@ class Run {
                                 ...data,
                               }),
                               resource,
+                              effectiveTimeout,
                             ),
                           ));
                 if (tool.diff != null) afterEffect?.call(call);
@@ -619,7 +645,7 @@ class Run {
       } on CompactionBudget catch (e) {
         return pause(e.reason);
       } on ContextOverflow catch (e) {
-        await shutdown?.call();
+        await (onPause ?? shutdown)?.call();
         emit('runPaused', {
           'reason': 'contextOverflow',
           'detail': {'usable': e.usable, 'required': e.requiredTokens},
@@ -662,7 +688,7 @@ class Run {
             inputEstimate + outputReserve,
             output: outputReserve,
           )) {
-        await shutdown?.call();
+        await (onPause ?? shutdown)?.call();
         emit('runPaused', {
           'reason': ledger!.shortfall,
           'remaining': ledger!.remaining,
