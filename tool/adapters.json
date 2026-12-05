@@ -32,7 +32,8 @@
       "lib/providers/gemini.dart",
       "test/live_gemini_test.dart",
       "test/wire_gemini_plain_test.dart",
-      "test/wire_gemini_test.dart"
+      "test/wire_gemini_test.dart",
+      "test/wire_gemini_signature_test.dart"
     ]
   }
 }

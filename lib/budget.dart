@@ -3,16 +3,35 @@ import 'runtime.dart';
 
 int tokens(Object? value) =>
     (utf8.encode(value is String ? value : jsonEncode(value)).length + 2) ~/ 3;
-int estimate(List<Json> history, Map<String, Json> schemas) {
-  var total = 0;
+Map<String, int> estimateParts(
+  List<Json> history,
+  Map<String, Json> schemas, {
+  String? instructions,
+}) {
+  var messages = 0, toolResults = 0, tools = 0;
   for (final m in history) {
-    total += 8 + tokens(m['text'] ?? m['result'] ?? m['calls'] ?? '');
+    if (m['role'] == 'tool') {
+      toolResults += 8 + tokens(m['result']);
+    } else {
+      messages +=
+          8 +
+          tokens(m['text'] ?? m['calls'] ?? '') +
+          tokens(m['preamble'] ?? '');
+    }
   }
-  for (final t in schemas.entries) {
-    total += 16 + tokens(t.value) + tokens(t.key);
+  for (final entry in schemas.entries) {
+    tools += 16 + tokens(entry.key) + tokens(entry.value);
   }
-  return total;
+  return {
+    'instructions': tokens(instructions ?? ''),
+    'tools': tools,
+    'messages': messages,
+    'toolResults': toolResults,
+  };
 }
+
+int estimate(List<Json> history, Map<String, Json> schemas) =>
+    estimateParts(history, schemas).values.fold(0, (sum, n) => sum + n);
 
 class BudgetLedger {
   final int? tokenLimit, costLimit;

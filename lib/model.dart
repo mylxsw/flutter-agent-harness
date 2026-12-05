@@ -25,6 +25,16 @@ class ModelError implements Exception {
   String toString() => kind;
 }
 
+/// An adapter can rebuild a rejected request from neutral, durable history.
+class ContinuationRecovery extends ModelError {
+  final List<Json> Function(List<Json>) rebuild;
+  ContinuationRecovery(this.rebuild) : super('invalidRequest');
+}
+
+abstract interface class ModelInstructions {
+  String? get instructions;
+}
+
 abstract interface class TokenCounter {
   Future<int?> countInput(
     List<Json> messages,

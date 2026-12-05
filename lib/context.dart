@@ -6,7 +6,7 @@ import 'budget.dart';
 
 String? visibleText(Json e) => switch (e['type']) {
   'runStarted' => e['message'],
-  'inputApplied' when e['visibility'] != 'host' => e['text'],
+  'inputReceived' when e['visibility'] != 'host' => e['text'],
   'modelResponded'
       when e['purpose'] != 'compaction' && e['kind'] != 'incomplete' =>
     e['content'] ?? e['text'],
@@ -20,7 +20,7 @@ String? visibleText(Json e) => switch (e['type']) {
 };
 String? historyKind(Json event) => switch (event['type']) {
   'runStarted' => 'user',
-  'inputApplied' => event['kind'],
+  'inputReceived' => event['kind'],
   'modelResponded' => 'assistant',
   'toolFinished' || 'toolReconciled' => 'toolResult',
   'toolProposed' => 'toolCall',
@@ -30,7 +30,16 @@ String? historyKind(Json event) => switch (event['type']) {
 
 Tool historySearch(List<Json> Function() rows) => Tool(
   (args) {
-    final events = rows(), ref = args['ref'];
+    final records = rows(), ref = args['ref'];
+    final applied = records
+        .where((e) => e['type'] == 'inputApplied')
+        .map((e) => e['inputId'])
+        .toSet();
+    final events = records
+        .where(
+          (e) => e['type'] != 'inputReceived' || applied.contains(e['inputId']),
+        )
+        .toList();
     if (ref is Json) {
       final row = events
           .where((e) => e['sequence'] == ref['sequence'])
@@ -186,8 +195,18 @@ class ContextPlanner {
     }
     return 1.0;
   }();
+  Map<String, int> parts(List<Json> view, Map<String, Json> tools) =>
+      estimateParts(
+        view,
+        tools,
+        instructions: client is ModelInstructions
+            ? (client as ModelInstructions).instructions
+            : null,
+      );
+  int rawSize(List<Json> view, Map<String, Json> tools) =>
+      parts(view, tools).values.fold(0, (sum, n) => sum + n);
   int calibratedSize(List<Json> view, Map<String, Json> tools) =>
-      (estimate(view, tools) * calibration).ceil();
+      (rawSize(view, tools) * calibration).ceil();
 
   int get usable => window - reserve - (window / 10).ceil();
   Future<List<Json>> prepare(
@@ -296,18 +315,29 @@ class ContextPlanner {
         .where((m) => m['role'] == 'assistant' && m['calls'] != null)
         .toList();
     if (steps.length >= 2) {
-      final boundary =
-          steps[(steps.length * 0.7).floor().clamp(
-                1,
-                steps.length - 1,
-              )]['sourceSequence']
-              as int;
+      final starts = [
+        for (var i = 0; i < messages.length; i++)
+          if (messages[i]['role'] == 'assistant' &&
+              messages[i]['calls'] != null)
+            i,
+      ];
+      var boundaryIndex = starts.last;
+      var tailTokens = estimate(messages.sublist(boundaryIndex), {});
+      for (var j = starts.length - 2; j >= 0; j--) {
+        final next = estimate(messages.sublist(starts[j], boundaryIndex), {});
+        if ((tailTokens + next) * calibration > usable * 0.3) break;
+        boundaryIndex = starts[j];
+        tailTokens += next;
+      }
+      final boundary = messages[boundaryIndex]['sourceSequence'] as int;
       final cut =
           full
                   .where((m) => m['sourceSequence'] < boundary)
                   .lastOrNull?['sourceSequence']
               as int?;
-      if (cut != null && cut > (commit?['toSequence'] ?? 0)) {
+      if (boundaryIndex > starts.first &&
+          cut != null &&
+          cut > (commit?['toSequence'] ?? 0)) {
         final id = newId(), attempt = newId();
         final pinned = full
             .where((m) => m['role'] == 'user' && m['sourceSequence'] <= cut)

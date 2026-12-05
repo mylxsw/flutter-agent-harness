@@ -13,6 +13,58 @@ class GeminiClient extends WireClient {
     'UNAUTHENTICATED': 'authentication',
     'INVALID_ARGUMENT': 'invalidRequest',
   };
+  @override
+  ModelError mappedError(
+    Object? payload, [
+    ModelError fallback = const ModelError('protocol'),
+  ]) {
+    if (payload is Map) {
+      final message = payload['message'].toString().toLowerCase();
+      if (errorCode(payload) == 'INVALID_ARGUMENT') {
+        if (message.contains('thought_signature') ||
+            message.contains('thought signature')) {
+          return ContinuationRecovery(_flattenUnsigned);
+        }
+        if (message.contains('input token') && message.contains('limit')) {
+          return ModelError('contextOverflow', httpStatus: fallback.httpStatus);
+        }
+      }
+      if (errorCode(payload) == 'RESOURCE_EXHAUSTED') {
+        final details = jsonEncode(payload['details']).toLowerCase();
+        if (details.contains('quotafailure') &&
+            (details.contains('perday') ||
+                details.contains('per_day') ||
+                details.contains('perproject') ||
+                details.contains('per_project'))) {
+          return ModelError('quotaExhausted', httpStatus: fallback.httpStatus);
+        }
+      }
+    }
+    return super.mappedError(payload, fallback);
+  }
+
+  List<Json> _flattenUnsigned(List<Json> history) {
+    final items = <Json>[];
+    final unsigned = <String>{};
+    for (final m in history) {
+      if (m['role'] == 'assistant' &&
+          calls(m).isNotEmpty &&
+          m['continuation']?['adapter'] != adapter) {
+        final text = StringBuffer(m['preamble'] ?? '');
+        for (final call in calls(m)) {
+          unsigned.add(call['toolCallId']);
+          text.write('[tool call ${call['name']} ${arguments(call)}]');
+        }
+        items.add({'role': 'assistant', 'text': text.toString()});
+      } else if (m['role'] == 'tool' && unsigned.contains(m['toolCallId'])) {
+        items.add({'role': 'user', 'text': '-> ${jsonEncode(m['result'])}'});
+      } else {
+        items.add(m);
+      }
+    }
+    return items;
+  }
+
   GeminiClient(
     super.model,
     super.key,
@@ -121,7 +173,7 @@ class GeminiClient extends WireClient {
     final parts = <Json>[];
     String? reason;
     await for (final frame in frames) {
-      if (frame['error'] != null) throw mappedError(errorCode(frame['error']));
+      if (frame['error'] != null) throw mappedError(frame['error']);
       final usage = frame['usageMetadata'];
       if (usage != null)
         yield UsageReported({

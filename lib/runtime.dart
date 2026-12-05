@@ -316,6 +316,7 @@ class Run {
     String? lastFingerprint;
     var repeats = 0, attempt = 1;
     var forceReduce = false;
+    ContinuationRecovery? recovery;
     final history = <Json>[
       ...this.history,
       if (!resumed) {'role': 'user', 'text': message},
@@ -630,6 +631,7 @@ class Run {
           'attemptId': attemptId,
           'attempt': attempt,
           'purpose': 'turn',
+          if (recovery != null) 'continuations': {'flattened': true},
           'provider': {'adapter': native.adapter},
         },
       };
@@ -656,6 +658,7 @@ class Run {
         return 'paused';
       }
       if (cancellation.cancelled) return finish('cancelled');
+      if (recovery != null) view = recovery.rebuild(view);
       int? counted;
       if (native is TokenCounter) {
         try {
@@ -706,6 +709,7 @@ class Run {
         ...metadata,
         if (native != null)
           'estimate': {
+            ...?planner?.parts(view, _schemas),
             'total': inputEstimate,
             'method': counted == null ? 'heuristic' : 'counted',
             'calibration': planner?.calibration ?? 1.0,
@@ -827,6 +831,17 @@ class Run {
         );
         if (native == null) return finish('failed', {'reason': e.toString()});
         final error = e is ModelError ? e : const ModelError('protocol');
+        if (error is ContinuationRecovery && recovery == null) {
+          emit('modelAttemptFailed', {
+            ...metadata,
+            'error': error.toJson(),
+            'disposition': 'retry',
+          });
+          recovery = error;
+          attempt++;
+          turn--;
+          continue;
+        }
         if (error.kind == 'contextOverflow') {
           final retry = !forceReduce;
           if (planner != null)
@@ -899,6 +914,7 @@ class Run {
       );
       attempt = 1;
       forceReduce = false;
+      recovery = null;
       final continuation = assembler.terminal?.continuation;
       final preamble =
           native != null && reply.kind == 'call' && assembler.text.isNotEmpty
@@ -906,7 +922,7 @@ class Run {
           : null;
       final actualInput = assembler.usage['inputTokens'];
       if (planner != null && actualInput is int && actualInput > 0) {
-        final ratio = actualInput / max(1, estimate(view, _schemas));
+        final ratio = actualInput / max(1, planner!.rawSize(view, _schemas));
         planner!.calibration =
             (planner!.calibration + ratio.clamp(0.5, 2.0)) / 2;
       }

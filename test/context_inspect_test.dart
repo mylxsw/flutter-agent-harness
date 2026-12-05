@@ -9,7 +9,7 @@ void main() {
       final root = Directory.systemTemp.createTempSync();
       addTearDown(() => root.deleteSync(recursive: true));
       final work = Directory('${root.path}/work')..createSync();
-      File('${work.path}/note.txt').writeAsStringSync('note');
+      File('${work.path}/note.txt').writeAsStringSync('note' * 200);
       final store = '${root.path}/store';
       Future<ProcessResult> cli(List<String> args) => Process.run(
         Platform.resolvedExecutable,
@@ -40,10 +40,23 @@ void main() {
         id,
         '--mechanical',
         '--dry-run',
+        '--context-window',
+        '5000',
+        '--max-output-tokens',
+        '256',
       ]);
       expect(dry.exitCode, 0, reason: dry.stderr.toString());
       expect(journal.readAsStringSync(), original);
-      final compact = await cli(['compact', '--id', id, '--mechanical']);
+      final compact = await cli([
+        'compact',
+        '--id',
+        id,
+        '--mechanical',
+        '--context-window',
+        '5000',
+        '--max-output-tokens',
+        '256',
+      ]);
       expect(compact.exitCode, 0, reason: compact.stderr.toString());
       final rows = journal.readAsLinesSync().map(jsonDecode);
       final commit = rows.singleWhere(

@@ -190,7 +190,7 @@ class OpenAiResponsesClient extends WireClient {
           );
         case 'error' || 'response.failed':
           throw mappedError(
-            errorCode(frame['response']?['error'] ?? frame['error'] ?? frame),
+            frame['response']?['error'] ?? frame['error'] ?? frame,
           );
       }
     }

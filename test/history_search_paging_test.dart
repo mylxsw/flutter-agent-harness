@@ -43,6 +43,7 @@ void main() {
     final first = search(query);
     expect(first['matches'][0]['kind'], 'steer');
     expect(first['total'], 2);
+    expect(first['matches'][0]['sequence'], 3);
     final second = search({...query, 'cursor': first['nextCursor']});
     expect(second['matches'][0]['sequence'], 1);
     expect(second['hasMore'], false);

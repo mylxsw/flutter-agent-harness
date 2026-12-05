@@ -71,7 +71,7 @@ class OpenAiChatClient extends WireClient {
     String? reason;
     var refusal = false;
     await for (final frame in frames) {
-      if (frame['error'] != null) throw mappedError(errorCode(frame['error']));
+      if (frame['error'] != null) throw mappedError(frame['error']);
       final usage = frame['usage'];
       if (usage != null)
         yield UsageReported({

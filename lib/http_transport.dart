@@ -12,8 +12,13 @@ typedef Transport =
     );
 
 class HttpStatusError extends ModelError {
-  final String? code;
-  HttpStatusError(super.kind, this.code, {super.httpStatus, super.retryAfter});
+  final Object? payload;
+  HttpStatusError(
+    super.kind,
+    this.payload, {
+    super.httpStatus,
+    super.retryAfter,
+  });
 }
 
 String? errorCode(Object? error) {
@@ -25,13 +30,14 @@ String? errorCode(Object? error) {
   return null;
 }
 
-abstract class WireClient implements ModelClient, StreamingMode, TokenCounter {
+abstract class WireClient
+    implements ModelClient, StreamingMode, TokenCounter, ModelInstructions {
   Map<String, String> get errorKinds;
   ModelError mappedError(
-    String? code, [
+    Object? payload, [
     ModelError fallback = const ModelError('protocol'),
   ]) => ModelError(
-    errorKinds[code] ?? fallback.kind,
+    errorKinds[errorCode(payload)] ?? fallback.kind,
     httpStatus: fallback.httpStatus,
     retryAfter: fallback.retryAfter,
   );
@@ -53,10 +59,11 @@ abstract class WireClient implements ModelClient, StreamingMode, TokenCounter {
         yield frame;
       }
     } on HttpStatusError catch (e) {
-      throw mappedError(e.code, e);
+      throw mappedError(e.payload, e);
     }
   }
 
+  @override
   String? instructions;
   bool providerCounting = false;
   int? thinkingBudget;

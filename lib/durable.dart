@@ -319,6 +319,10 @@ class DurableSession {
       final watch = Stopwatch()..start();
       try {
         while (watch.elapsed < const Duration(seconds: 10)) {
+          // The writer flushes its receipt before removing the mailbox file.
+          // Observe its state first so a concurrent commit cannot look rejected.
+          final pending = file.existsSync();
+          final active = SessionWriter.active(directory);
           final event = transcript.events
               .where(
                 (e) =>
@@ -330,8 +334,8 @@ class DurableSession {
             if (event['requestId'] == request) return event;
             throw StateError('Already answered');
           }
-          if (!SessionWriter.active(directory)) break;
-          if (!file.existsSync()) throw StateError('Answer was rejected');
+          if (!pending) throw StateError('Answer was rejected');
+          if (!active) break;
           await Future<void>.delayed(const Duration(milliseconds: 50));
         }
       } finally {

@@ -13,6 +13,21 @@ class AnthropicClient extends WireClient {
     'permission_error': 'permission',
     'invalid_request_error': 'invalidRequest',
   };
+  @override
+  ModelError mappedError(
+    Object? payload, [
+    ModelError fallback = const ModelError('protocol'),
+  ]) {
+    if (payload is Map &&
+        errorCode(payload) == 'invalid_request_error' &&
+        payload['message'].toString().toLowerCase().contains(
+          'prompt is too long',
+        )) {
+      return ModelError('contextOverflow', httpStatus: fallback.httpStatus);
+    }
+    return super.mappedError(payload, fallback);
+  }
+
   AnthropicClient(
     super.model,
     super.key,
@@ -162,7 +177,7 @@ class AnthropicClient extends WireClient {
           if (reason == null) throw FormatException('Missing stop reason');
           yield terminal(reason, thinking);
         case 'error':
-          throw mappedError(errorCode(frame['error']));
+          throw mappedError(frame['error']);
       }
     }
   }
