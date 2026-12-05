@@ -20,12 +20,14 @@ String digest(Json value) {
 }
 
 class PolicyOptions {
+  final CommandOutputFilter? filterOutput;
   final String tier, role, decisionSource;
   final Directory? policyHome;
   final Set<String> passEnv, block;
   final Json model;
   final Future<String> Function(Json)? decide;
   PolicyOptions({
+    this.filterOutput,
     String tier = 'safe',
     this.role = 'coding',
     this.policyHome,
@@ -81,7 +83,13 @@ class HarnessPolicy implements PolicyGate {
     try {
       return {
         'kind': 'path',
-        'path': workspace.relative(workspace.resolve(args['path'] ?? '.')),
+        'path': workspace.relative(
+          workspace.resolve(
+            name == 'list_dir' || name == 'search_text'
+                ? observationPath(args)
+                : args['path'] ?? '.',
+          ),
+        ),
         'match': 'exact',
       };
     } catch (_) {
@@ -285,6 +293,7 @@ HarnessPolicy createPolicy(
     Directory(p.join(session.path, 'jobs')),
     blocklist: {...defaultBlocklist, ...options.block},
     passEnv: options.passEnv,
+    filterOutput: options.filterOutput,
   );
   return HarnessPolicy(
     options,

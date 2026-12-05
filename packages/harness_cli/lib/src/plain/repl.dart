@@ -1,0 +1,177 @@
+import '../app/interactions.dart';
+import '../app/redaction.dart';
+import '../app/render.dart';
+import 'dart:async';
+import 'dart:convert';
+import 'package:flutter_agent_harness/durable.dart';
+import 'package:flutter_agent_harness/questions.dart';
+import 'package:flutter_agent_harness/runtime.dart';
+import 'package:flutter_agent_harness/session.dart';
+import '../app/host.dart';
+
+import '../app/controller.dart';
+part 'prompts.dart';
+
+class Repl extends AgentController implements AgentView {
+  final Input input;
+  final forced = Completer<int>();
+  bool atPause = false, partial = false;
+  String command = '';
+  int previousProgress = -5000;
+  late final screen = Screen(config);
+  late final redactor = StreamRedactor(config.secrets);
+  Repl(super.config, this.input, super.workspace) {
+    view = this;
+  }
+  @override
+  void info(String title, Json fields) => line(jsonEncode(fields));
+  @override
+  void notice(String message) => screen.write(message);
+  @override
+  void delta(String text) {
+    if (!partial) write('\n');
+    write(redactor.add(text));
+    partial = true;
+  }
+
+  @override
+  void finishStream() {
+    final tail = redactor.flush();
+    if (tail.isNotEmpty) write(tail);
+    if (partial) write('\n');
+    partial = false;
+  }
+
+  @override
+  void turnEnded() => input.interrupt();
+  @override
+  Future<String> approve(Json event) => approval(event);
+  @override
+  Future<Json?> ask(Json value) => question(value);
+  @override
+  void event(Json e) {
+    switch (e['type']) {
+      case 'toolProposed':
+        finishStream();
+        final args = e['arguments'] ?? {};
+        if (e['name'] == 'run_command') {
+          command = [args['executable'], ...args['args'] ?? []].join(' ');
+          previousProgress = -5000;
+        }
+        line("  > ${e['name']} ${target(args)}");
+      case 'compactionStarted':
+        line('  (compacting context ...)');
+      case 'compactionCommitted':
+        line("  (context compacted: ${e['compactionId']})");
+      case 'approvalRequested' || 'effectPreviewed':
+        final diff = e['diff']?.toString().split('\n') ?? [];
+        final limit = config.data['ui']?['diffPreviewLines'] as int? ?? 40;
+        for (final l in diff.take(limit)) line('    $l');
+        if (diff.length > limit)
+          line(
+            '    ... ${diff.length - limit} more lines; enter d for full diff.',
+          );
+      case 'approvalDecided':
+        if (e['ruleId'] != null || e['grantId'] != null)
+          line(
+            "Granted. Revoke with /rules revoke ${e['ruleId'] ?? e['grantId']}.",
+          );
+      case 'jobSpawned':
+        line("    \$ $command (pid ${e['pid']})");
+      case 'jobProgress':
+        if (e['elapsedMs'] - previousProgress < 5000) break;
+        previousProgress = e['elapsedMs'];
+        line("    ... ${e['elapsedMs']} ms ${e['lastLine'] ?? ''}");
+      case 'toolFinished':
+        if (e['name'] == 'ask_user') input.interrupt();
+        line("  < ${toolResult(e['result'])}");
+      case 'modelAttemptFailed' || 'modelAttemptAborted':
+        if (partial) {
+          finishStream();
+          if (e['disposition'] == 'retry')
+            line('  (partial response discarded; retrying)');
+        }
+    }
+  }
+
+  void interrupt() {
+    final token = active;
+    if (atPause && token == null) {
+      deferredPause = true;
+      input.interrupt();
+      return;
+    }
+    if (token == null) {
+      exiting = true;
+      input.interrupt();
+      return;
+    }
+    if (token.cancelled) {
+      line('Forced exit.');
+      if (!forced.isCompleted) forced.complete(130);
+      return;
+    }
+    line('Cancelling ...');
+    token.cancel();
+    input.interrupt();
+  }
+
+  Future<int> run() async {
+    initialize();
+    final sig = config.host.terminal.interrupts.listen((_) => interrupt());
+    try {
+      return await Future.any([loop(), forced.future]);
+    } finally {
+      await sig.cancel();
+    }
+  }
+
+  Future<int> loop() async {
+    while (!exiting) {
+      try {
+        if (!deferredPause && session?.transcript.pause != null) {
+          atPause = true;
+          try {
+            await pause();
+          } finally {
+            atPause = false;
+          }
+          continue;
+        }
+        write('you> ');
+        var msg = (await input.next())?.trim();
+        if (msg == null) break;
+        while (msg!.endsWith('\\')) {
+          write('...> ');
+          final next = await input.next();
+          if (next == null) {
+            exiting = true;
+            break;
+          }
+          msg = '${msg.substring(0, msg.length - 1)}\n$next';
+        }
+        if (exiting) break;
+        if (msg.isEmpty) continue;
+        msg = config.redact(msg);
+        if (msg.startsWith('/') && !msg.startsWith('//')) {
+          await slash(msg);
+        } else {
+          deferredPause = false;
+          await turn(msg.startsWith('//') ? msg.substring(1) : msg);
+        }
+      } on SessionBusy {
+        line(
+          'Session is being used by another process. Use /new or /sessions.',
+        );
+      } on UnknownEffect catch (e) {
+        line(
+          'Open session ${e.session} with /resume and resolve the interrupted effect with /resolve ${e.call}.',
+        );
+      } catch (e) {
+        line('error: ${e is FormatException ? e.message : e}');
+      }
+    }
+    line('Bye.');
+    return 0;
+  }
+}

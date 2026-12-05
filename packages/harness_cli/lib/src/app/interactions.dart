@@ -1,0 +1,12 @@
+import 'package:flutter_agent_harness/runtime.dart';
+
+abstract interface class AgentView {
+  void info(String title, Json fields);
+  void notice(String message);
+  void finishStream();
+  void turnEnded();
+  void delta(String text);
+  void event(Json event);
+  Future<String> approve(Json event);
+  Future<Json?> ask(Json question);
+}

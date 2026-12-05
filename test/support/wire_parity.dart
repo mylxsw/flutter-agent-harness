@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:test/test.dart';
+import 'package:crypto/crypto.dart';
+import 'edit_evidence.dart';
 
 typedef FixtureEncoder =
     List<Json> Function(String text, String? name, Json arguments, int step);
@@ -58,12 +60,16 @@ void runReadEditParity(
             null,
           ][step];
           final arguments = switch (step) {
-            1 => {'query': 'draft'},
+            1 => {'query': 'draft', 'path': '', 'cursor': ''},
             2 => {'path': 'note.txt'},
             3 => {
               'path': 'note.txt',
               'oldText': 'draft',
               'newText': 'ready',
+              if (endpoint == '/chat/completions') ...{
+                'content': '',
+                'replaceAll': false,
+              },
               'expectedVersion': version,
             },
             _ => <String, dynamic>{},
@@ -124,6 +130,23 @@ void runReadEditParity(
       expect(send.exitCode, 0, reason: '${send.stdout} ${send.stderr}');
       expect(note.readAsStringSync(), 'Status: ready\n');
       expect(bodies, hasLength(4));
+      if (prefix == 'OPENAI') {
+        final functions = (jsonDecode(bodies.first)['tools'] as List).map(
+          (t) => t['function'] ?? t,
+        );
+        final edit = functions.singleWhere((f) => f['name'] == 'edit_file');
+        if (endpoint == '/chat/completions') expect(edit['strict'], false);
+        expect(
+          edit['parameters']['properties']['newText']['description'],
+          contains('only the matched substring'),
+        );
+        expect(edit['description'], contains('omit content'));
+        expect(
+          edit['parameters']['required'],
+          unorderedEquals(['expectedVersion', 'path', 'oldText', 'newText']),
+        );
+        expect(edit['parameters']['properties'], isNot(contains('content')));
+      }
       expect(bodies.last, contains('I will search.'));
       final rows = Session.history(Directory('$store/$id')).toList();
       expect(rows.where((e) => e['type'] == 'modelResponded'), hasLength(4));
@@ -169,11 +192,42 @@ void runReadEditParity(
         '--stream',
         streaming ? 'on' : 'off',
         '--message',
-        'report',
+        editEvidencePrompt,
       ]);
       expect(report.exitCode, 0, reason: '${report.stdout} ${report.stderr}');
+      if (endpoint == '/chat/completions') {
+        final messages = jsonDecode(bodies.last)['messages'] as List;
+        final editCall = messages
+            .expand((m) => (m['tool_calls'] as List?) ?? const [])
+            .singleWhere((c) => c['function']['name'] == 'edit_file');
+        expect(
+          jsonDecode(editCall['function']['arguments'])['path'],
+          'note.txt',
+        );
+        final receipt = messages.singleWhere(
+          (m) => m['role'] == 'tool' && m['tool_call_id'] == editCall['id'],
+        );
+        final result = jsonDecode(receipt['content']);
+        expect(result['status'], 'ok');
+        expect(
+          result['version'],
+          sha256.convert(note.readAsBytesSync()).toString(),
+        );
+        final prompt = messages.last['content'] as String;
+        for (final field in [
+          'arguments.path',
+          'result.status',
+          'result.version',
+        ]) {
+          expect(prompt, contains(field));
+        }
+        expect(prompt, isNot(matches(RegExp(r'\bok\b', caseSensitive: false))));
+        expect(prompt, isNot(contains(result['version'])));
+      }
       final events = await cli(['events', '--id', id]);
       expect(events.stdout, File('$store/$id/events.jsonl').readAsStringSync());
     },
+    // Four Dart CLI processes start in sequence and exchange five HTTP requests.
+    timeout: const Timeout(Duration(minutes: 2)),
   );
 }

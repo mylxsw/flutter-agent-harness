@@ -1,0 +1,121 @@
+import 'dart:io';
+import 'package:path/path.dart' as path;
+import 'package:nocterm/nocterm.dart';
+import '../app/controller.dart';
+import '../app/host.dart' show IoTerminal;
+import 'app.dart';
+import '../app/conversation.dart';
+
+class _Backend extends StdioBackend {
+  final IoTerminal? host;
+  _Backend(this.host);
+  // Keep POSIX stdin open while raw mode is restored. Plain fallback can
+  // subscribe to the same byte stream after a failed initialization.
+  late final Stream<List<int>>? _source = !Platform.isWindows && host != null
+      ? host!.bytes
+      : super.inputStream?.asBroadcastStream();
+  late final _input = _source?.expand(_keyPackets);
+  bool _pasting = false;
+  int _markerIndex = 0;
+
+  // Nocterm batches every character in a single read as a paste, including
+  // Enter and Tab. Deliver those keys independently outside bracketed paste.
+  Iterable<List<int>> _keyPackets(List<int> bytes) sync* {
+    const startPaste = [27, 91, 50, 48, 48, 126];
+    const endPaste = [27, 91, 50, 48, 49, 126];
+    var start = 0;
+    for (var i = 0; i < bytes.length; i++) {
+      final byte = bytes[i];
+      final marker = _pasting ? endPaste : startPaste;
+      if (byte == marker[_markerIndex]) {
+        if (++_markerIndex == marker.length) {
+          _pasting = !_pasting;
+          _markerIndex = 0;
+        }
+      } else {
+        _markerIndex = byte == 27 ? 1 : 0;
+      }
+      if (_pasting || (byte != 9 && byte != 10 && byte != 13)) continue;
+      // Preserve the escape prefix for an Alt-modified key.
+      final keyStart = i > start && bytes[i - 1] == 27 ? i - 1 : i;
+      if (start < keyStart) yield bytes.sublist(start, keyStart);
+      yield bytes.sublist(keyStart, i + 1);
+      start = i + 1;
+    }
+    if (start < bytes.length) yield start == 0 ? bytes : bytes.sublist(start);
+  }
+
+  @override
+  Stream<List<int>>? get inputStream => _input;
+  bool restored = false;
+  @override
+  void writeRaw(String data) {
+    if (!restored) super.writeRaw(data);
+  }
+}
+
+class _HarnessTerminal extends Terminal {
+  _HarnessTerminal(super.backend);
+  // Paste stays inside the composer instead of sending OSC 52 to the host.
+  @override
+  void writeClipboardCopy(String text) {}
+  bool left = false;
+  @override
+  void leaveAlternateScreen() {
+    super.leaveAlternateScreen();
+    left = true;
+  }
+
+  @override
+  void clear() {
+    if (!left) super.clear();
+  }
+}
+
+class TuiUnavailable implements Exception {}
+
+Future<int> runTui(AgentController agent) async {
+  final ui = ConversationScreen(agent);
+  agent.view = ui;
+  agent.initialize();
+  ui.replay();
+  final host = agent.config.host.terminal;
+  final backend = _Backend(host is IoTerminal ? host : null);
+  TerminalBinding? binding;
+  bool? echo, lines;
+  bool firstFrame = false;
+  var code = 0;
+  try {
+    echo = stdin.echoMode;
+    lines = stdin.lineMode;
+    final terminal = TerminalBinding(_HarnessTerminal(backend));
+    binding = terminal;
+    terminal.initialize();
+    terminal.addPostFrameCallback((_) {
+      firstFrame = true;
+    });
+    terminal.attachRootComponent(
+      HarnessApp(ui, (result) {
+        code = result;
+        terminal.shutdown();
+        backend.restored = true;
+      }, animate: true),
+    );
+    await terminal.runEventLoop();
+  } catch (_) {
+    if (!firstFrame) throw TuiUnavailable();
+    rethrow;
+  } finally {
+    binding?.shutdown();
+    backend.dispose();
+    if (lines != null) stdin.lineMode = lines;
+    if (echo != null) stdin.echoMode = echo;
+  }
+  final session = agent.session;
+  final (incoming, outgoing) = agent.usage();
+  final summary = session == null
+      ? 'Bye.'
+      : 'Session ${path.basename(session.directory.path).substring(0, 8)} saved (${session.transcript.starts.length} turns, ${incoming + outgoing} tokens). Resume with: harness --resume';
+  agent.config.host.terminal.write('${ui.clean(summary)}\n');
+  return code;
+}
