@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
+import 'model.dart';
 import 'policy_host.dart';
 import 'command.dart';
 import 'session.dart';
@@ -174,8 +175,9 @@ class DurableSession {
   Future<TurnOutcome> submit(
     String request,
     String task,
-    Model model,
+    Model? model,
     Future<bool> Function(Json) approve, {
+    ModelClient? client,
     PolicyOptions? policy,
     Cancellation? cancel,
     void Function(Json)? onEvent,
@@ -291,6 +293,7 @@ class DurableSession {
         shutdown: gate?.commands.shutdown,
         log: writer,
         model: model,
+        client: client,
         history: state.modelHistory(),
         requestId: request,
         tools: gate?.tools ?? workspace.tools(writable: true),

@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_agent_harness/durable.dart';
-import 'package:flutter_agent_harness/openai.dart';
+import 'providers.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/transcript.dart';
@@ -21,6 +21,7 @@ Future<void> main(List<String> args) async {
     for (var i = nested ? 2 : 1; i < args.length; i++) {
       final key = args[i];
       if ([
+        '--show-deltas',
         '--follow',
         '--stop-after-run',
         '--prefix',
@@ -33,6 +34,8 @@ Future<void> main(List<String> args) async {
         continue;
       }
       if (![
+            '--stream',
+            '--max-output-tokens',
             '--store',
             '--workspace',
             '--session',
@@ -188,14 +191,13 @@ Future<void> main(List<String> args) async {
         final decision = options['--decision'] ?? 'prompt';
         if (!['prompt', 'approve', 'deny'].contains(decision))
           throw FormatException('Invalid decision');
-        final Model model = switch (options['--model'] ?? 'scripted') {
-          'scripted' => scriptedAgent,
-          'live' when options['--provider'] == 'openai' =>
-            OpenAiModel.environment().call,
-          _ => throw FormatException(
-            'Choose scripted or live with --provider openai',
-          ),
-        };
+        final mode = options['--model'] ?? 'scripted';
+        final client = mode == 'live'
+            ? nativeClient(options['--provider'], options)
+            : null;
+        if (!['live', 'scripted'].contains(mode))
+          throw FormatException('Unknown model $mode');
+        final Model? model = client == null ? scriptedAgent : null;
         final token = Cancellation();
         final signal = Platform.isWindows
             ? null
@@ -212,6 +214,7 @@ Future<void> main(List<String> args) async {
             task,
             model,
             (_) async => false,
+            client: client,
             policy: policyOptions(
               options,
               decide: (event) async {
@@ -260,6 +263,16 @@ Future<void> main(List<String> args) async {
             ),
             cancel: token,
             onEvent: (e) {
+              if (e['type'] == 'modelOutputDelta' &&
+                  options.containsKey('--show-deltas'))
+                print(
+                  jsonEncode({
+                    'type': 'textDelta',
+                    'ephemeral': true,
+                    'text': e['text'],
+                  }),
+                );
+
               if (e['type'] == 'toolStarted' &&
                   e['name'] == 'run_command' &&
                   !warned) {

@@ -1,0 +1,101 @@
+import 'dart:convert';
+import '../runtime.dart';
+import '../model.dart';
+import '../http_transport.dart';
+
+class OpenAiChatClient extends WireClient {
+  OpenAiChatClient(
+    super.model,
+    super.key,
+    super.transport,
+    super.streaming,
+    super.maxOutputTokens,
+  );
+  @override
+  String get adapter => 'openai-chat';
+  @override
+  String get path => 'chat/completions';
+  @override
+  Map<String, String> get headers => {'Authorization': 'Bearer $key'};
+  @override
+  Json request(List<Json> messages, Map<String, Json> tools) => {
+    'model': model,
+    'messages': [
+      for (final m in messages)
+        if (m['role'] == 'tool')
+          {
+            'role': 'tool',
+            'tool_call_id': m['providerId'],
+            'content': jsonEncode(m['result']),
+          }
+        else if (calls(m).isNotEmpty)
+          {
+            'role': 'assistant',
+            if (m['preamble'] != null) 'content': m['preamble'],
+            'tool_calls': [
+              for (final c in calls(m))
+                {
+                  'id': c['providerId'],
+                  'type': 'function',
+                  'function': {'name': c['name'], 'arguments': arguments(c)},
+                },
+            ],
+          }
+        else
+          {'role': m['role'], 'content': m['text']},
+    ],
+    'parallel_tool_calls': false,
+    'tools': [
+      for (final t in tools.entries)
+        {
+          'type': 'function',
+          'function': {'name': t.key, 'parameters': t.value},
+        },
+    ],
+    if (streaming) ...{
+      'stream': true,
+      'stream_options': {'include_usage': true},
+    },
+    if (maxOutputTokens != null) 'max_tokens': maxOutputTokens,
+  };
+  @override
+  Stream<ModelDelta> decode(Stream<Json> frames) async* {
+    String? reason;
+    await for (final frame in frames) {
+      if (frame['error'] != null) throw FormatException('Provider error');
+      final usage = frame['usage'];
+      if (usage != null)
+        yield UsageReported({
+          'inputTokens': usage['prompt_tokens'],
+          'outputTokens': usage['completion_tokens'],
+        });
+      for (final c
+          in (frame['choices'] as List)
+              .where((c) => (c['index'] ?? 0) == 0)
+              .take(1)) {
+        final m = c['delta'] ?? c['message'];
+        if (m['content'] is String) yield TextDelta(m['content']);
+        var index = 0;
+        for (final call in m['tool_calls'] ?? []) {
+          final f = call['function'];
+          yield CallFragment(
+            call['index'] ?? index,
+            f['arguments'] ?? '',
+            name: f['name'],
+            id: call['id'],
+          );
+          index++;
+        }
+        reason = c['finish_reason'] ?? reason;
+      }
+    }
+    if (reason != null)
+      yield AttemptCompleted(switch (reason) {
+        'stop' => 'endTurn',
+        'tool_calls' => 'toolUse',
+        'length' => 'maxOutputTokens',
+        'content_filter' => 'contentFilter',
+        _ => 'other',
+      }, reason);
+  }
+}

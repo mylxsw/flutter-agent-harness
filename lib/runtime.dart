@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math';
+import 'model.dart';
 
 typedef Json = Map<String, dynamic>;
 typedef Model =
@@ -169,7 +170,8 @@ class Run {
   final Future<String> Function(Json)? decide;
   final Future<void> Function()? shutdown;
   final EventLog log;
-  final Model model;
+  final Model? model;
+  final ModelClient? client;
   final int? maxTurns;
   final Map<String, Tool> _tools;
   final String? parentRunId;
@@ -190,7 +192,8 @@ class Run {
     this.afterEffect,
     this.approve,
     required this.log,
-    required this.model,
+    this.model,
+    this.client,
     Map<String, Tool> tools = const {},
     this.maxTurns,
     this.parentRunId,
@@ -203,6 +206,8 @@ class Run {
            ),
          ),
        ) {
+    if ((model == null) == (client == null))
+      throw ArgumentError('Supply exactly one model or client');
     if (maxTurns != null && maxTurns! < 1)
       throw ArgumentError.value(maxTurns, 'maxTurns', 'Must be positive');
   }
@@ -247,19 +252,83 @@ class Run {
     if (policy != null) emit('configSnapshot', policy!.snapshot());
     for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
       if (cancellation.cancelled) return finish('cancelled');
-      emit('modelRequested');
+      final native = client;
+      final attemptId = newId();
+      final metadata = <String, dynamic>{
+        if (native != null) ...{
+          'attemptId': attemptId,
+          'attempt': 1,
+          'provider': {'adapter': native.adapter},
+        },
+      };
+      emit('modelRequested', metadata);
       late Reply reply;
+      final assembler = ResponseAssembler();
+      Future<Reply> request() async {
+        if (native == null) return model!(List.unmodifiable(history), _schemas);
+        await for (final event in native.stream(
+          List.unmodifiable(history),
+          _schemas,
+          cancellation,
+        )) {
+          if (cancellation.cancelled) break;
+          assembler.add(event);
+          if (event is TextDelta)
+            emit('modelOutputDelta', {
+              'attemptId': attemptId,
+              'text': event.text,
+            });
+        }
+        return assembler.finish();
+      }
+
       try {
         final response = await Future.any<Reply?>([
-          model(List.unmodifiable(history), _schemas),
+          request(),
           cancellation.signal.then((_) => null),
         ]);
-        if (response == null) return await finish('cancelled');
+        if (response == null || cancellation.cancelled) {
+          if (native != null)
+            emit('modelAttemptAborted', {
+              'attemptId': attemptId,
+              'reason': 'cancelled',
+              'partial': {'textChars': assembler.text.length},
+            });
+          return await finish('cancelled');
+        }
         reply = response;
       } catch (e) {
+        if (native != null)
+          emit('modelAttemptAborted', {
+            'attemptId': attemptId,
+            'reason': e.toString(),
+            'partial': {'textChars': assembler.text.length},
+          });
         return finish('failed', {'reason': e.toString()});
       }
-      emit('modelResponded', {'kind': reply.kind, 'text': reply.text});
+      final continuation = assembler.terminal?.continuation;
+      final preamble =
+          native != null && reply.kind == 'call' && assembler.text.isNotEmpty
+          ? assembler.text.toString()
+          : null;
+      emit('modelResponded', {
+        ...metadata,
+        'kind': reply.kind,
+        'text': reply.text,
+        if (native != null) ...{
+          'content': assembler.text.toString(),
+          'stopReason': assembler.terminal!.reason,
+          'rawStopReason': assembler.terminal!.raw,
+          'usage': {
+            ...assembler.usage,
+            'source': assembler.usage.isEmpty ? 'estimated' : 'provider',
+          },
+          'calls': [
+            for (final c in reply.calls)
+              {'name': c.name, 'arguments': c.arguments},
+          ],
+        },
+      });
       if (cancellation.cancelled) return finish('cancelled');
       if (reply.kind == 'answer')
         return finish('completed', {'answer': reply.text});
@@ -276,6 +345,9 @@ class Run {
       ];
       history.add({
         'role': 'assistant',
+        if (preamble != null) 'preamble': preamble,
+        if (continuation != null)
+          'continuation': {'adapter': native!.adapter, 'data': continuation},
         if (calls.length == 1) ...calls.first,
         'calls': calls,
       });
