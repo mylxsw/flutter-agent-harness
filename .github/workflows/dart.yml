@@ -16,6 +16,18 @@ jobs:
       - run: dart pub get --enforce-lockfile
       - run: dart format --output=none --set-exit-if-changed .
       - run: dart analyze --fatal-infos
+      - name: Smoke-test the standalone CLI
+        shell: bash
+        run: |
+          set -eu
+          out="$(mktemp -d)"
+          mkdir "$out/work"
+          exe="$out/harness"
+          if [ "$RUNNER_OS" = Windows ]; then exe="$exe.exe"; fi
+          dart compile exe bin/harness.dart -o "$exe"
+          "$exe" --version
+          printf 'hello\n/exit\n' | "$exe" --config "$out/config.json" --store "$out/store" --workspace "$out/work" --model scripted > "$out/transcript"
+          grep -F 'You said: hello' "$out/transcript"
       - run: dart test -x isolation
   isolation:
     runs-on: ubuntu-latest

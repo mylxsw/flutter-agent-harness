@@ -72,4 +72,102 @@ void main() {
       );
     },
   );
+  if (providers.containsKey('openai')) {
+    for (final streaming in [false, true]) {
+      test(
+        streaming
+            ? 'partial text is marked discarded on retry'
+            : 'non-streaming response is shown exactly once',
+        () async {
+          final root = Directory.systemTemp.createTempSync();
+          addTearDown(() => root.deleteSync(recursive: true));
+          final work = Directory('${root.path}/work')..createSync();
+          final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => server.close(force: true));
+          var requests = 0;
+          server.listen((req) async {
+            await req.drain<void>();
+            requests++;
+            if (!streaming) {
+              req.response.write(
+                jsonEncode({
+                  'choices': [
+                    {
+                      'message': {'role': 'assistant', 'content': 'Hello'},
+                      'finish_reason': 'stop',
+                    },
+                  ],
+                }),
+              );
+            } else {
+              req.response.headers.contentType = ContentType(
+                'text',
+                'event-stream',
+              );
+              void frame(Object o) =>
+                  req.response.write('data: ${jsonEncode(o)}\n\n');
+              frame({
+                'choices': [
+                  {
+                    'delta': {'content': requests == 1 ? 'Hel' : 'Hello'},
+                  },
+                ],
+              });
+              if (requests > 1) {
+                frame({
+                  'choices': [
+                    {'delta': {}, 'finish_reason': 'stop'},
+                  ],
+                });
+                req.response.write('data: [DONE]\n\n');
+              }
+            }
+            await req.response.close();
+          });
+          final profile = {
+            ...defaults('openai', {}),
+            'baseUrl': 'http://127.0.0.1:${server.port}',
+            'stream': streaming,
+          };
+          final config = File('${root.path}/c.json')
+            ..writeAsStringSync(
+              jsonEncode({
+                'schemaVersion': 1,
+                'profiles': {'test': profile},
+              }),
+            );
+          final env = {
+            'OPENAI_API_KEY': 'test-only-credential',
+            'HARNESS_CONFIG': config.path,
+            'HARNESS_STORE': '${root.path}/store',
+          };
+          final terminal = TestTerminal([
+            ('you> ', 'hello'),
+            ('you> ', '/exit'),
+          ]);
+          expect(
+            await Harness(
+              HarnessHost(terminal, Platform.operatingSystem, env, work),
+            ).run([]),
+            0,
+          );
+          expect(requests, streaming ? 2 : 1);
+          final output = terminal.writes.join();
+          expect('Hello'.allMatches(output), hasLength(1));
+          if (streaming)
+            expect(
+              output,
+              contains('Hel\n  (partial response discarded; retrying)'),
+            );
+          final rows = Session.history(
+            SessionStore(Directory(env['HARNESS_STORE']!)).list().single,
+          );
+          expect(
+            rows.lastWhere((r) => r['type'] == 'runFinished')['answer'],
+            'Hello',
+          );
+        },
+      );
+    }
+  }
 }
