@@ -11,6 +11,33 @@ void main() {
     tools = Workspace(dir).tools(writable: true);
   });
   tearDown(() => dir.deleteSync(recursive: true));
+  test(
+    'an empty optional observation path uses the confined workspace root',
+    () {
+      for (final name in ['a', 'b']) {
+        File('${dir.path}/$name').writeAsStringSync('hit');
+      }
+      for (final name in ['list_dir', 'search_text']) {
+        final execute = tools[name]!.execute;
+        final args = {'limit': 1, if (name == 'search_text') 'query': 'hit'};
+        final first = execute(args);
+        expect(execute({...args, 'path': '', 'cursor': ''}), first);
+        final next = {...args, 'cursor': first['nextCursor']};
+        expect(execute({...next, 'path': ''}), execute({...next, 'path': '.'}));
+        for (final outside in ['../', dir.absolute.path]) {
+          expect(() => execute({...args, 'path': outside}), throwsA(anything));
+        }
+      }
+      expect(
+        () => tools['read_file']!.execute({'path': ''}),
+        throwsA(anything),
+      );
+      expect(
+        () => tools['write_file']!.execute({'path': '', 'content': 'x'}),
+        throwsA(anything),
+      );
+    },
+  );
   test('a targeted edit shows its location with three context lines', () {
     final f = File('${dir.path}/a')
       ..writeAsStringSync([for (var i = 1; i <= 11; i++) 'line $i'].join('\n'));
@@ -52,6 +79,15 @@ void main() {
       }),
       throwsA(anything),
     );
+  });
+  test('the edit schema distinguishes the match from replacement text', () {
+    final props = tools['edit_file']!.modelSchema['properties'];
+    expect(props['oldText']['description'], contains('exact substring'));
+    expect(
+      props['newText']['description'],
+      contains('only the matched substring'),
+    );
+    expect(props['newText']['description'], contains('surrounding'));
   });
   test('redundant edit arguments agree with preview and guarded execution', () {
     final f = File('${dir.path}/a')..writeAsStringSync('Status: draft\n');

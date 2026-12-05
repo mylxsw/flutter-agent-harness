@@ -14,6 +14,13 @@ Json fields(List<String> names, [List<String>? required]) => {
   'additionalProperties': false,
 };
 
+// The directory is optional for list_dir and search_text.
+String observationPath(Json args) => switch (args['path']) {
+  null || '' => '.',
+  final String path => path,
+  _ => throw ToolFailure('invalidArguments'),
+};
+
 class Workspace {
   final String root;
   Workspace(Directory directory) : root = directory.resolveSymbolicLinksSync();
@@ -87,7 +94,7 @@ class Workspace {
   ) {
     final hash = sha256
         .convert(
-          utf8.encode('${args['path'] ?? '.'}\u0000${args['query'] ?? ''}'),
+          utf8.encode('${observationPath(args)}\u0000${args['query'] ?? ''}'),
         )
         .toString();
     final limit = args['limit'] ?? fallback;
@@ -135,7 +142,7 @@ class Workspace {
 
   Json search(Json args) {
     final matches = <Json>[], searched = <String>[], skipped = <String>[];
-    final target = resolve(args['path'] ?? '.');
+    final target = resolve(observationPath(args));
     final entities = File(target).existsSync()
         ? [File(target)]
         : (Directory(target).listSync(recursive: true, followLinks: false)
@@ -299,7 +306,7 @@ class Workspace {
         'entries',
         args,
         Directory(
-            resolve(args['path'] ?? '.'),
+            resolve(observationPath(args)),
           ).listSync(followLinks: false).map((e) => relative(e.path)).toList()
           ..sort(),
         500,
@@ -354,6 +361,21 @@ class Workspace {
           'minimum': 1,
           if (n == 'limit') 'maximum': 1000,
         };
+      if (n == 'path' && !required.contains('path')) {
+        result['properties'][n]['description'] =
+            'Workspace-relative path. Omit or use "." for the workspace root.';
+      }
+      if (n == 'oldText') {
+        result['properties'][n]['description'] =
+            'Copy the exact substring to replace from read_file, including any '
+            'whitespace inside the match. Use a unique match unless replaceAll is true.';
+      }
+      if (n == 'newText') {
+        result['properties'][n]['description'] =
+            'Replace only the matched substring. All surrounding text stays in place. '
+            'For example, to change "Item: red" to "Item: blue" with oldText "red", '
+            'set newText to "blue". Use an empty string to delete the match.';
+      }
       if (n == 'cursor')
         result['properties'][n]['description'] =
             'Omit on the first page. For subsequent pages use the returned nextCursor.';

@@ -58,7 +58,7 @@ void runReadEditParity(
             null,
           ][step];
           final arguments = switch (step) {
-            1 => {'query': 'draft'},
+            1 => {'query': 'draft', 'path': '', 'cursor': ''},
             2 => {'path': 'note.txt'},
             3 => {
               'path': 'note.txt',
@@ -128,12 +128,16 @@ void runReadEditParity(
       expect(send.exitCode, 0, reason: '${send.stdout} ${send.stderr}');
       expect(note.readAsStringSync(), 'Status: ready\n');
       expect(bodies, hasLength(4));
-      if (endpoint == '/chat/completions') {
+      if (prefix == 'OPENAI') {
         final functions = (jsonDecode(bodies.first)['tools'] as List).map(
-          (t) => t['function'],
+          (t) => t['function'] ?? t,
         );
         final edit = functions.singleWhere((f) => f['name'] == 'edit_file');
-        expect(edit['strict'], false);
+        if (endpoint == '/chat/completions') expect(edit['strict'], false);
+        expect(
+          edit['parameters']['properties']['newText']['description'],
+          contains('only the matched substring'),
+        );
         expect(edit['description'], contains('omit content'));
         expect(
           edit['parameters']['required'],

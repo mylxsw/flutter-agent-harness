@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_agent_harness/openai.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:test/test.dart';
+import 'support/live_provider.dart';
 
 void main() {
   test(
@@ -242,10 +243,17 @@ void main() {
         '--decision',
         'approve',
       ]);
-      expect(run.exitCode, 0, reason: run.stdout.toString());
+      final summary = liveFailureSummary(
+        File('${dir.path}/session/events.jsonl'),
+      );
+      expect(run.exitCode, 0, reason: summary);
       expect(
-        File('${dir.path}/work/note.txt').readAsStringSync(),
-        'Status: ready\n',
+        byteMismatch(
+          utf8.encode('Status: ready\n'),
+          File('${dir.path}/work/note.txt').readAsBytesSync(),
+        ),
+        isNull,
+        reason: summary,
       );
     },
     tags: 'live',

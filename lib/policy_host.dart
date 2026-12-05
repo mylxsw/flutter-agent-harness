@@ -83,7 +83,13 @@ class HarnessPolicy implements PolicyGate {
     try {
       return {
         'kind': 'path',
-        'path': workspace.relative(workspace.resolve(args['path'] ?? '.')),
+        'path': workspace.relative(
+          workspace.resolve(
+            name == 'list_dir' || name == 'search_text'
+                ? observationPath(args)
+                : args['path'] ?? '.',
+          ),
+        ),
         'match': 'exact',
       };
     } catch (_) {

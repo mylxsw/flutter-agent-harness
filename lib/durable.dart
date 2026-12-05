@@ -93,19 +93,7 @@ class DurableSession {
     if (status == 'active') return 6;
     if (status == 'cancelled') return 3;
     if (status != 'completed') return 1;
-    for (final event in state.events.where(
-      (e) => e['runId'] == id && e['type'] == 'toolFinished',
-    )) {
-      switch (event['result']['status']) {
-        case 'denied':
-          return 2;
-        case 'conflict':
-          return 4;
-        case 'rejected' || 'unavailable':
-          return 1;
-      }
-    }
-    return 0;
+    return completedToolExitCode(state.events.where((e) => e['runId'] == id));
   }
 
   void guard(Transcript state, Workspace workspace) {

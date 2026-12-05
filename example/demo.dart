@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_agent_harness/openai.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/transcript.dart';
 import 'package:flutter_agent_harness/workspace.dart';
 import 'package:path/path.dart' as p;
 
@@ -131,25 +132,12 @@ Future<void> main(List<String> args) async {
       ),
     };
     final token = Cancellation();
-    var outcome = 0;
     final run = Run(
       log: Session.start(session),
       tools: Workspace(workspace).tools(writable: true),
       model: model,
       cancellation: token,
-      observe: (e) {
-        render(e);
-        if (e['type'] == 'toolFinished') {
-          switch (e['result']['status']) {
-            case 'denied':
-              outcome = 2;
-            case 'conflict':
-              outcome = 4;
-            case 'rejected' || 'unavailable':
-              outcome = 1;
-          }
-        }
-      },
+      observe: render,
       approve: (e) async {
         final answer = options.containsKey('--cancel-at-approval')
             ? 'cancel'
@@ -164,7 +152,7 @@ Future<void> main(List<String> args) async {
     exitCode = status == 'cancelled'
         ? 3
         : status == 'completed'
-        ? outcome
+        ? completedToolExitCode(Session.history(session))
         : 1;
   } catch (e) {
     stderr.writeln('Error: $e');
