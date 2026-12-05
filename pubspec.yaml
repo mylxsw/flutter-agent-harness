@@ -8,5 +8,3 @@ dependencies:
   path: ^1.9.1
 dev_dependencies:
   test: ^1.26.0
-executables:
-  harness: harness

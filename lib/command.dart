@@ -51,7 +51,11 @@ const _windows = {
   'PROCESSOR_ARCHITECTURE',
 };
 
+typedef CommandOutputFilter =
+    Stream<List<int>> Function(Stream<List<int>> input);
+
 class CommandTools {
+  final CommandOutputFilter? filterOutput;
   final Workspace workspace;
   final Directory spool;
   final Set<String> blocklist, passEnv;
@@ -59,6 +63,7 @@ class CommandTools {
   CommandTools(
     this.workspace,
     this.spool, {
+    this.filterOutput,
     this.blocklist = defaultBlocklist,
     this.passEnv = const {},
   });
@@ -279,7 +284,7 @@ class CommandTools {
     if (r['blocked'] == true) throw ToolFailure('blocklisted');
     final id = newId(),
         dir = Directory(p.join(spool.path, id))..createSync(recursive: true);
-    final job = _Job(id, dir, ctx);
+    final job = _Job(id, dir, ctx, filterOutput);
     jobs[id] = job;
     await job.launch(
       r['resolved'],
@@ -335,7 +340,8 @@ class _Job {
   Future<void>? stopping;
   final _done = Completer<Json>();
   Future<Json> get done => _done.future;
-  _Job(this.id, this.dir, this.ctx);
+  final CommandOutputFilter? filterOutput;
+  _Job(this.id, this.dir, this.ctx, this.filterOutput);
   Future<void> launch(
     String exe,
     List<String> args,
@@ -400,7 +406,7 @@ class _Job {
     });
     Future<void> drain(_Capture capture, Stream<List<int>> pipe) async {
       try {
-        await capture.drain(pipe);
+        await capture.drain(filterOutput?.call(pipe) ?? pipe);
       } catch (_) {
         reason = 'spoolWriteFailed';
         await (stopping ??= _cleanup());

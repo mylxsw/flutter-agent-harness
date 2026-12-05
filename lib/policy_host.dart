@@ -20,12 +20,14 @@ String digest(Json value) {
 }
 
 class PolicyOptions {
+  final CommandOutputFilter? filterOutput;
   final String tier, role, decisionSource;
   final Directory? policyHome;
   final Set<String> passEnv, block;
   final Json model;
   final Future<String> Function(Json)? decide;
   PolicyOptions({
+    this.filterOutput,
     String tier = 'safe',
     this.role = 'coding',
     this.policyHome,
@@ -285,6 +287,7 @@ HarnessPolicy createPolicy(
     Directory(p.join(session.path, 'jobs')),
     blocklist: {...defaultBlocklist, ...options.block},
     passEnv: options.passEnv,
+    filterOutput: options.filterOutput,
   );
   return HarnessPolicy(
     options,

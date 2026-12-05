@@ -28,7 +28,7 @@ void main() {
           final destination = File(p.join(copy.path, path));
           destination.parent.createSync(recursive: true);
           if (path == 'example/providers.dart' ||
-              path == 'lib/cli/providers.dart') {
+              path == 'packages/harness_cli/lib/src/app/providers.dart') {
             destination.writeAsStringSync(
               file
                   .readAsLinesSync()
@@ -39,11 +39,13 @@ void main() {
             file.copySync(destination.path);
           }
         }
-        Future<String> dart(List<String> args) async {
+        Future<String> dart(List<String> args, {bool cli = false}) async {
           final r = await Process.run(
             Platform.resolvedExecutable,
             args,
-            workingDirectory: copy.path,
+            workingDirectory: cli
+                ? p.join(copy.path, "packages", "harness_cli")
+                : copy.path,
           );
           expect(r.exitCode, 0, reason: '${r.stdout}\n${r.stderr}');
           return r.stdout.toString();
@@ -58,8 +60,16 @@ void main() {
           for (final p in ['openai', 'openai-responses', 'anthropic', 'gemini'])
             if (!p.startsWith(family)) p,
         ]);
+        await dart([
+          'pub',
+          'get',
+          '--offline',
+          '--enforce-lockfile',
+        ], cli: true);
+        await dart(['analyze', '--fatal-infos'], cli: true);
+        await dart(['test', '-x', 'live'], cli: true);
         final interactive = LineSplitter.split(
-          await dart(['bin/harness.dart', 'providers']),
+          await dart(['bin/harness.dart', 'providers'], cli: true),
         ).map((line) => jsonDecode(line)['name']).toList();
         expect(interactive, registered);
         await dart([

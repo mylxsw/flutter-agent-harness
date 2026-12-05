@@ -43,7 +43,13 @@ class DurableSession {
   final Directory directory;
   final SessionStore? store;
   final Directory? suppliedWorkspace;
-  DurableSession(this.directory, {this.store, this.suppliedWorkspace});
+  final String Function(String)? redactJournal;
+  DurableSession(
+    this.directory, {
+    this.store,
+    this.suppliedWorkspace,
+    this.redactJournal,
+  });
   Transcript get transcript => Transcript.fold(Session.history(directory));
   Workspace files(Transcript state) {
     final path = state.workspace,
@@ -154,7 +160,10 @@ class DurableSession {
       if (existing == null) throw FormatException('Unknown grant');
       if (existing['type'] == 'grantRevoked') return existing;
       try {
-        final writer = await SessionWriter.open(directory);
+        final writer = await SessionWriter.open(
+          directory,
+          redact: redactJournal,
+        );
         try {
           final last = transcript.events
               .where((r) => r['grantId'] == grant)
@@ -189,7 +198,7 @@ class DurableSession {
   ) async {
     if (tokens == null && cost == null)
       throw FormatException('Supply a session token or cost limit');
-    final writer = await SessionWriter.open(directory);
+    final writer = await SessionWriter.open(directory, redact: redactJournal);
     try {
       final data = {
         'type': 'constraintsDeclared',
@@ -223,7 +232,7 @@ class DurableSession {
     ModelClient? summarizer,
   }) async {
     final writer = compact && !dryRun
-        ? await SessionWriter.open(directory)
+        ? await SessionWriter.open(directory, redact: redactJournal)
         : null;
     try {
       final state = transcript;
@@ -295,7 +304,7 @@ class DurableSession {
   }) async {
     SessionWriter writer;
     try {
-      writer = await SessionWriter.open(directory);
+      writer = await SessionWriter.open(directory, redact: redactJournal);
     } on SessionBusy {
       final q = questions(
         transcript.events,
@@ -424,7 +433,7 @@ class DurableSession {
   }
 
   Future<String?> cancelPaused(String request) async {
-    final writer = await SessionWriter.open(directory);
+    final writer = await SessionWriter.open(directory, redact: redactJournal);
     try {
       final pause = transcript.pause;
       if (pause == null) return null;
@@ -537,7 +546,7 @@ class DurableSession {
     files(transcript);
     late SessionWriter writer;
     try {
-      writer = await SessionWriter.open(directory);
+      writer = await SessionWriter.open(directory, redact: redactJournal);
     } on SessionBusy {
       final result = duplicate(transcript, request, task, active: true);
       if (result != null) return result;
@@ -832,7 +841,7 @@ class DurableSession {
               prices: prices ?? sessionLimit?['prices'],
               costLimit: effectiveCost,
             );
-      final continuations = FileContinuations(directory);
+      final continuations = FileContinuations(directory, redact: redactJournal);
       final status = await Run(
         steering: steering,
         questionTimeout: questionTimeout,
@@ -996,7 +1005,7 @@ class DurableSession {
     String request, {
     bool terminate = false,
   }) async {
-    final writer = await SessionWriter.open(directory);
+    final writer = await SessionWriter.open(directory, redact: redactJournal);
     try {
       final state = transcript;
       final call = state.calls[callId];

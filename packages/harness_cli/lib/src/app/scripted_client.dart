@@ -1,0 +1,160 @@
+import 'dart:convert';
+import 'package:flutter_agent_harness/model.dart';
+import 'package:flutter_agent_harness/runtime.dart';
+
+class ScriptedClient implements ModelClient, StreamingMode {
+  final Future<void> Function()? gate;
+  ScriptedClient({this.gate});
+  @override
+  String get adapter => 'scripted';
+  @override
+  bool get streaming => true;
+  final failed = <Object?>{};
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    final index = history.lastIndexWhere(
+      (r) => r['role'] == 'user' && r['origin'] == null,
+    );
+    final message =
+        history[index < 0 ? history.length - 1 : index]['text'] as String;
+    final words = message.split(RegExp(r'\s+'));
+    final results = history.skip(index + 1).where((r) => r['role'] == 'tool');
+    final result = results.lastOrNull?['result'];
+    String? tool;
+    Json args = {};
+    var emittedChunks = false;
+    var answer = 'You said: $message';
+    if (history.last['origin'] == 'compaction') {
+      answer = jsonEncode({
+        'goal': 'Continue the task',
+        'progress': ['Earlier results are recorded.'],
+        'decisions': [],
+        'files': [],
+        'openItems': [],
+        'notes': 'Use recorded evidence.',
+      });
+    } else {
+      switch (words.first) {
+        case 'stream' when words.length >= 2 && int.tryParse(words[1]) != null:
+          final n = int.parse(words[1]);
+          final emitted = StringBuffer();
+          emittedChunks = true;
+          for (var i = 1; i <= n; i++) {
+            if (cancel.cancelled) return;
+            final chunk = 'chunk $i${i < n ? ' ' : ''}';
+            yield TextDelta(chunk);
+            emitted.write(chunk);
+            if (gate != null || words.last == 'slow')
+              await Future.any([
+                cancel.signal,
+                gate?.call() ??
+                    Future<void>.delayed(const Duration(milliseconds: 50)),
+              ]);
+          }
+          answer = emitted.toString();
+        case 'remember':
+          answer = 'OK';
+        case 'recall' when words.length > 1:
+          final query = words.skip(1).join(' ');
+          final prior = history
+              .take(index)
+              .where(
+                (r) =>
+                    r['role'] == 'user' &&
+                    r['origin'] == null &&
+                    r['text'].toString().contains(query),
+              )
+              .lastOrNull;
+          answer = prior == null
+              ? 'I do not remember $query'
+              : 'Earlier you said: ${prior['text']}';
+        case 'edit' || 'read' || 'bulk' when words.length >= 2:
+          if (results.isEmpty ||
+              words.first == 'bulk' &&
+                  results.length < (int.tryParse(words.last) ?? 1)) {
+            tool = 'read_file';
+            args = {'path': words[1]};
+          } else if (words.first == 'edit' &&
+              words.length >= 4 &&
+              results.length == 1 &&
+              result['version'] != null) {
+            tool = 'edit_file';
+            args = {
+              'path': words[1],
+              'oldText': words[2],
+              'newText': words.skip(3).join(' '),
+              'expectedVersion': result['version'],
+            };
+          } else {
+            answer = switch (words.first) {
+              'bulk' => 'Read ${results.length} times',
+              'edit' =>
+                result['status'] == 'ok'
+                    ? 'Edited ${words[1]}'
+                    : '${result['status']}',
+              _ => '${result['content'] ?? result['status']}'.split('\n').first,
+            };
+          }
+        case 'write' when words.length >= 3:
+          if (result == null) {
+            tool = 'write_file';
+            args = {'path': words[1], 'content': words.skip(2).join(' ')};
+          } else {
+            answer = result['status'] == 'ok'
+                ? 'Wrote ${words[1]}'
+                : '${result['status']}';
+          }
+        case 'run' when words.length >= 2:
+          if (result == null) {
+            tool = 'run_command';
+            args = {'executable': words[1], 'args': words.skip(2).toList()};
+          } else {
+            answer = result['status'] == 'ok'
+                ? 'exit ${result['exitCode']}: ${result['stdout'].toString().trimRight().split('\n').last}'
+                : '${result['status']}';
+          }
+        case 'ask' when words.length > 1:
+          final parts = message.substring(4).split('|');
+          final labels = parts.length > 1
+              ? parts.last.split(',').map((s) => s.trim()).toList()
+              : <String>[];
+          final choices = [
+            for (final (i, label) in labels.indexed)
+              {'id': String.fromCharCode(97 + i), 'label': label},
+          ];
+          if (result == null) {
+            tool = 'ask_user';
+            args = {'question': parts.first.trim(), 'options': choices};
+          } else if (result['text'] != null) {
+            answer = 'Hello, ${result['text']}';
+          } else if (result['status'] == 'answered') {
+            answer =
+                'You chose ${choices.firstWhere((o) => o['id'] == result['choiceIds'][0])['label']}';
+          } else {
+            answer = 'No answer given';
+          }
+        case 'fail' when words.length > 1:
+          if (failed.add(history[index]['sourceSequence']))
+            throw ModelError(words[1]);
+          answer = 'Recovered';
+      }
+    }
+    if (tool != null) {
+      yield CallFragment(0, jsonEncode(args), name: tool, id: newId());
+    } else if (!emittedChunks) {
+      yield TextDelta(answer);
+    }
+    yield UsageReported({
+      'inputTokens': jsonEncode(history).length ~/ 4,
+      'outputTokens': (tool == null ? answer : jsonEncode(args)).length ~/ 4,
+    });
+    yield AttemptCompleted(
+      tool == null ? 'endTurn' : 'toolUse',
+      tool == null ? 'answer' : 'call',
+    );
+  }
+}
