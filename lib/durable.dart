@@ -578,7 +578,12 @@ class DurableSession {
       List<Json> checkpointCalls = [];
       if (resume && pause == null) throw StateError('No paused turn');
       if (!resume && pause != null)
-        throw StateError('Resume or cancel the paused turn');
+        return TurnOutcome(
+          pause['runId'],
+          'paused',
+          pause['reason'] == 'awaitingAnswer' ? 8 : 7,
+          answer: 'Resume or cancel the paused turn',
+        );
       if (resume) {
         turn = pause!['runId'];
         final next = pause['checkpoint']['next'];
@@ -641,7 +646,7 @@ class DurableSession {
         deadline ??= previousDeadline == null
             ? null
             : DateTime.parse(previousDeadline);
-        outputReserve = limits?['outputReserve'];
+        outputReserve ??= limits?['outputReserve'];
       }
       if ((tokenBudget != null ||
               costLimit != null ||

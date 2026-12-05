@@ -1,0 +1,33 @@
+{
+  "openai": {
+    "paths": [
+      "lib/providers/openai_chat.dart",
+      "lib/providers/openai_responses.dart",
+      "test/live_openai_chat_test.dart",
+      "test/live_openai_responses_test.dart",
+      "test/wire_openai_plain_test.dart",
+      "test/wire_openai_responses_plain_test.dart",
+      "test/wire_openai_responses_test.dart",
+      "test/wire_openai_test.dart",
+      "test/continuation_restart_test.dart",
+      "test/provider_retry_test.dart",
+      "test/interrupt_steer_test.dart"
+    ]
+  },
+  "anthropic": {
+    "paths": [
+      "lib/providers/anthropic.dart",
+      "test/live_anthropic_test.dart",
+      "test/wire_anthropic_plain_test.dart",
+      "test/wire_anthropic_test.dart"
+    ]
+  },
+  "gemini": {
+    "paths": [
+      "lib/providers/gemini.dart",
+      "test/live_gemini_test.dart",
+      "test/wire_gemini_plain_test.dart",
+      "test/wire_gemini_test.dart"
+    ]
+  }
+}

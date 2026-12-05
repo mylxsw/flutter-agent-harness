@@ -28,6 +28,11 @@ PolicyOptions policyOptions(
     decide: decide,
     model: {
       'mode': o['--model'] ?? 'scripted',
+      if (o['--stream'] != null) 'stream': o['--stream'],
+      if (o['--context-window'] != null)
+        'contextWindow': int.parse(o['--context-window']!),
+      if (o['--max-output-tokens'] != null)
+        'maxOutputTokens': int.parse(o['--max-output-tokens']!),
       if (live) ...describeProvider(o['--provider'] ?? 'openai'),
     },
   );

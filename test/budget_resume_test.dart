@@ -40,8 +40,6 @@ void main() {
         'resume',
         '--id',
         id,
-        '--model',
-        'scripted-stream',
         '--decision',
         'approve',
         '--add-tokens',
@@ -52,6 +50,17 @@ void main() {
       final rows = File(
         '${root.path}/store/$id/events.jsonl',
       ).readAsLinesSync().map(jsonDecode);
+      final resumed = rows.singleWhere(
+        (e) => e['type'] == 'runResumed',
+      )['sequence'];
+      expect(
+        rows
+            .where(
+              (e) => e['type'] == 'modelRequested' && e['sequence'] > resumed,
+            )
+            .every((e) => e['provider']?['adapter'] == 'scripted-stream'),
+        isTrue,
+      );
       expect(rows.where((e) => e['type'] == 'runStarted'), hasLength(1));
       expect(
         rows.where(

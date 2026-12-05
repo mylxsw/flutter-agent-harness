@@ -31,6 +31,7 @@ Future<void> main(List<String> args) async {
       final key = args[i];
       if ([
         '--pin',
+        '--resume',
         '--interrupt',
         '--wait',
         '--steer',
@@ -379,6 +380,16 @@ Future<void> main(List<String> args) async {
             ),
           ),
         );
+        if (options.containsKey('--resume')) {
+          await main([
+            'resume',
+            '--session',
+            dir.path,
+            if (store != null) ...['--store', store.directory.path],
+            for (final key in ['--provider', '--model', '--decision'])
+              if (options[key] != null) ...[key, options[key]!],
+          ]);
+        }
       case 'cancel':
         final turn = session.transcript.pause != null
             ? await session.cancelPaused(request)
@@ -388,6 +399,29 @@ Future<void> main(List<String> args) async {
         );
       case 'send' || 'resume':
         var resume = action == 'resume';
+        if (resume) {
+          final state = session.transcript;
+          final snapshot = state.events
+              .where(
+                (e) =>
+                    e['type'] == 'configSnapshot' &&
+                    e['runId'] == state.pause?['runId'],
+              )
+              .lastOrNull;
+          final saved = snapshot?['model'];
+          if (saved != null) {
+            options['--model'] ??= saved['mode'];
+            for (final (flag, field) in [
+              ('--provider', 'provider'),
+              ('--stream', 'stream'),
+              ('--context-window', 'contextWindow'),
+              ('--max-output-tokens', 'maxOutputTokens'),
+            ]) {
+              if (saved[field] != null)
+                options[flag] ??= saved[field].toString();
+            }
+          }
+        }
         var task = resume ? '' : need('--message');
         final decision = options['--decision'] ?? 'prompt';
         if (!['prompt', 'approve', 'deny'].contains(decision))

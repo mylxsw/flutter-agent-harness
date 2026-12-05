@@ -9,8 +9,14 @@ import 'package:test/test.dart';
 void main() {
   for (final family in ['openai', 'anthropic', 'gemini']) {
     test(
-      'a checkout without $family analyzes and runs the remaining wire scenarios',
+      'a checkout without $family analyzes and passes the remaining offline suite',
       () async {
+        final manifest = jsonDecode(
+          File('tool/adapters.json').readAsStringSync(),
+        );
+        final removed = (manifest[family]['paths'] as List)
+            .cast<String>()
+            .toSet();
         final copy = Directory.systemTemp.createTempSync();
         addTearDown(() => copy.deleteSync(recursive: true));
         final paths = (await Process.run('git', [
@@ -28,9 +34,7 @@ void main() {
                   .where((s) => !s.contains('// adapter:$family'))
                   .join('\n'),
             );
-          } else if (!(path.startsWith('lib/providers/$family') ||
-              path.startsWith('test/wire_${family}_') ||
-              path.startsWith('test/live_${family}_'))) {
+          } else if (!removed.contains(path)) {
             file.copySync(destination.path);
           }
         }
@@ -55,17 +59,13 @@ void main() {
         ]);
         await dart([
           'test',
+          '--exclude-tags',
+          'live,isolation',
           '-r',
           'expanded',
-          'test/run_test.dart',
-          for (final f in Directory(
-            p.join(copy.path, 'test'),
-          ).listSync().whereType<File>())
-            if (p.basename(f.path).startsWith('wire_'))
-              p.relative(f.path, from: copy.path),
         ]);
       },
-      timeout: const Timeout(Duration(minutes: 5)),
+      timeout: const Timeout(Duration(minutes: 15)),
     );
   }
 }
