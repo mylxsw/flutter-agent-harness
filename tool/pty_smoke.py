@@ -18,6 +18,43 @@ def controlling_terminal():
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
+def processes():
+    table = subprocess.check_output(
+        ["/bin/ps", "-A", "-o", "pid=,ppid=,pgid=,stat=,comm=,args="], text=True,
+    )
+    for line in table.splitlines():
+        fields = line.split(None, 5)
+        if len(fields) == 6:
+            pid, parent, group, state, name, args = fields
+            yield int(pid), int(parent), int(group), state, Path(name).name, args
+
+
+def wait_for_sleep(job):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        for pid, parent, group, state, name, args in processes():
+            if (parent == job["pid"] or group == job["processGroup"]) and name == "sleep":
+                if args.split()[-1:] == ["30"] and not state.startswith("Z"):
+                    return pid
+        time.sleep(0.05)
+    raise AssertionError("The job never launched sleep 30")
+
+
+def verify_cleanup(job, sleep_pid):
+    deadline = time.monotonic() + 3
+    while True:
+        live = [
+            (pid, state, name) for pid, _, group, state, name, _ in processes()
+            if (pid in (job["pid"], sleep_pid) or group == job["processGroup"])
+            and not state.startswith("Z")
+        ]
+        if not live:
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Live processes after cancellation: {live}")
+        time.sleep(0.05)
+
+
 class Terminal:
     def __init__(self, args):
         self.master, self.slave = pty.openpty()
@@ -121,15 +158,11 @@ def main(executable):
                         terminal.send(b"run sleep 30")
                         time.sleep(0.15)
                         terminal.send(b"\r")
-                        child = terminal.await_event(store, "jobSpawned", lambda r: True)["pid"]
+                        job = terminal.await_event(store, "jobSpawned", lambda r: True)
+                        sleep_pid = wait_for_sleep(job)
                         terminal.send(b"\x03")
                         terminal.await_event(store, "runFinished", lambda r: r["status"] == "cancelled")
-                        try:
-                            os.kill(child, 0)
-                        except ProcessLookupError:
-                            pass
-                        else:
-                            raise AssertionError("Cancelled command survived")
+                        verify_cleanup(job, sleep_pid)
                     else:
                         terminal.expect(b"You said: hello")
                     if interactive:
