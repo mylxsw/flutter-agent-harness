@@ -61,6 +61,7 @@ class OpenAiChatClient extends WireClient {
   @override
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
     String? reason;
+    var refusal = false;
     await for (final frame in frames) {
       if (frame['error'] != null) throw FormatException('Provider error');
       final usage = frame['usage'];
@@ -68,12 +69,23 @@ class OpenAiChatClient extends WireClient {
         yield UsageReported({
           'inputTokens': usage['prompt_tokens'],
           'outputTokens': usage['completion_tokens'],
+          if (usage['prompt_tokens_details']?['cached_tokens'] != null)
+            'cachedInputTokens':
+                usage['prompt_tokens_details']['cached_tokens'],
+          if (usage['completion_tokens_details']?['reasoning_tokens'] != null)
+            'reasoningTokens':
+                usage['completion_tokens_details']['reasoning_tokens'],
         });
       for (final c
           in (frame['choices'] as List)
               .where((c) => (c['index'] ?? 0) == 0)
               .take(1)) {
+        if (reason != null) throw const ModelError('protocol');
         final m = c['delta'] ?? c['message'];
+        if (m['refusal'] is String) {
+          refusal = true;
+          yield TextDelta(m['refusal']);
+        }
         if (m['content'] is String) yield TextDelta(m['content']);
         var index = 0;
         for (final call in m['tool_calls'] ?? []) {
@@ -90,12 +102,17 @@ class OpenAiChatClient extends WireClient {
       }
     }
     if (reason != null)
-      yield AttemptCompleted(switch (reason) {
-        'stop' => 'endTurn',
-        'tool_calls' => 'toolUse',
-        'length' => 'maxOutputTokens',
-        'content_filter' => 'contentFilter',
-        _ => 'other',
-      }, reason);
+      yield AttemptCompleted(
+        refusal
+            ? 'refusal'
+            : switch (reason) {
+                'stop' => 'endTurn',
+                'tool_calls' || 'function_call' => 'toolUse',
+                'length' => 'maxOutputTokens',
+                'content_filter' => 'contentFilter',
+                _ => 'other',
+              },
+        reason,
+      );
   }
 }

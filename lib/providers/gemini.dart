@@ -102,9 +102,15 @@ class GeminiClient extends WireClient {
       if (usage != null)
         yield UsageReported({
           'inputTokens': usage['promptTokenCount'],
-          'outputTokens':
-              (usage['candidatesTokenCount'] ?? 0) +
-              (usage['thoughtsTokenCount'] ?? 0),
+          if (usage['cachedContentTokenCount'] != null)
+            'cachedInputTokens': usage['cachedContentTokenCount'],
+          if (usage['thoughtsTokenCount'] != null)
+            'reasoningTokens': usage['thoughtsTokenCount'],
+          if (usage['candidatesTokenCount'] != null ||
+              usage['thoughtsTokenCount'] != null)
+            'outputTokens':
+                (usage['candidatesTokenCount'] ?? 0) +
+                (usage['thoughtsTokenCount'] ?? 0),
         });
       for (final c in (frame['candidates'] as List? ?? []).where(
         (c) => (c['index'] ?? 0) == 0,
@@ -132,7 +138,15 @@ class GeminiClient extends WireClient {
         switch (reason) {
           'STOP' => index > 0 ? 'toolUse' : 'endTurn',
           'MAX_TOKENS' => 'maxOutputTokens',
-          'SAFETY' || 'RECITATION' => 'contentFilter',
+          'MALFORMED_FUNCTION_CALL' ||
+          'UNEXPECTED_TOOL_CALL' => 'malformedToolCall',
+          'SAFETY' ||
+          'RECITATION' ||
+          'BLOCKLIST' ||
+          'PROHIBITED_CONTENT' ||
+          'SPII' ||
+          'IMAGE_SAFETY' ||
+          'LANGUAGE' => 'contentFilter',
           _ => 'other',
         },
         reason,

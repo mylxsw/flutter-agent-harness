@@ -19,7 +19,8 @@
       "lib/providers/anthropic.dart",
       "test/live_anthropic_test.dart",
       "test/wire_anthropic_plain_test.dart",
-      "test/wire_anthropic_test.dart"
+      "test/wire_anthropic_test.dart",
+      "test/wire_anthropic_blocks_test.dart"
     ]
   },
   "gemini": {

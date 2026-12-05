@@ -69,6 +69,7 @@ class OpenAiResponsesClient extends WireClient {
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
     final reasoning = <Json>[], fragments = <int, StringBuffer>{};
     bool refusal = false;
+    final finished = <int>{};
     await for (final frame in frames) {
       if (!streaming && frame['output'] is List) {
         for (final (i, item) in (frame['output'] as List).indexed) {
@@ -99,6 +100,12 @@ class OpenAiResponsesClient extends WireClient {
           yield UsageReported({
             'inputTokens': usage['input_tokens'],
             'outputTokens': usage['output_tokens'],
+            if (usage['input_tokens_details']?['cached_tokens'] != null)
+              'cachedInputTokens':
+                  usage['input_tokens_details']['cached_tokens'],
+            if (usage['output_tokens_details']?['reasoning_tokens'] != null)
+              'reasoningTokens':
+                  usage['output_tokens_details']['reasoning_tokens'],
           });
         final raw = frame['incomplete_details']?['reason'] ?? frame['status'];
         yield AttemptCompleted(
@@ -131,19 +138,34 @@ class OpenAiResponsesClient extends WireClient {
             id: item['call_id'],
           );
         case 'response.function_call_arguments.delta':
+          if (finished.contains(index)) throw const ModelError('protocol');
           fragments[index]!.write(frame['delta']);
           yield CallFragment(index, frame['delta']);
         case 'response.function_call_arguments.done':
+          finished.add(index);
           if (frame['arguments'] != fragments[index].toString())
             throw FormatException('Inconsistent tool arguments');
+        case 'response.output_item.done' when item['type'] == 'function_call':
+          if (item['arguments'] != fragments[index]?.toString())
+            throw const ModelError('protocol');
+          finished.add(index);
         case 'response.output_item.done' when item['type'] == 'reasoning':
           reasoning.add(item);
         case 'response.completed' || 'response.incomplete':
+          if (frame['type'] == 'response.completed' &&
+              fragments.keys.any((i) => !finished.contains(i)))
+            throw const ModelError('protocol');
           final res = frame['response'], usage = res['usage'];
           if (usage != null)
             yield UsageReported({
               'inputTokens': usage['input_tokens'],
               'outputTokens': usage['output_tokens'],
+              if (usage['input_tokens_details']?['cached_tokens'] != null)
+                'cachedInputTokens':
+                    usage['input_tokens_details']['cached_tokens'],
+              if (usage['output_tokens_details']?['reasoning_tokens'] != null)
+                'reasoningTokens':
+                    usage['output_tokens_details']['reasoning_tokens'],
             });
           final raw = res['incomplete_details']?['reason'] ?? 'completed';
           yield AttemptCompleted(

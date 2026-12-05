@@ -74,6 +74,7 @@ class AnthropicClient extends WireClient {
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
     String? reason;
     final thinking = <Json>[];
+    final openCalls = <int>{};
     await for (final frame in frames) {
       if (!streaming && frame['type'] == 'message') {
         for (final (index, block) in (frame['content'] as List).indexed) {
@@ -92,11 +93,7 @@ class AnthropicClient extends WireClient {
           }
         }
         final usage = frame['usage'];
-        if (usage != null)
-          yield UsageReported({
-            'inputTokens': usage['input_tokens'],
-            'outputTokens': usage['output_tokens'],
-          });
+        if (usage != null) yield UsageReported(normalizeUsage(usage));
         reason = frame['stop_reason'];
         yield terminal(reason, thinking);
         continue;
@@ -104,17 +101,17 @@ class AnthropicClient extends WireClient {
       final delta = frame['delta'], block = frame['content_block'];
       switch (frame['type']) {
         case 'message_start':
-          yield UsageReported({
-            'inputTokens': frame['message']['usage']['input_tokens'],
-          });
+          yield UsageReported(normalizeUsage(frame['message']['usage']));
         case 'content_block_start':
-          if (block['type'] == 'tool_use')
+          if (block['type'] == 'tool_use') {
+            openCalls.add(frame['index']);
             yield CallFragment(
               frame['index'],
               '',
               name: block['name'],
               id: block['id'],
             );
+          }
           if (block['type'] == 'thinking') thinking.add({...block});
         case 'content_block_delta':
           switch (delta['type']) {
@@ -129,12 +126,16 @@ class AnthropicClient extends WireClient {
               thinking.last['signature'] =
                   (thinking.last['signature'] ?? '') + delta['signature'];
           }
+        case 'content_block_stop':
+          openCalls.remove(frame['index']);
         case 'message_delta':
           reason = delta['stop_reason'];
           yield UsageReported({
             'outputTokens': frame['usage']['output_tokens'],
           });
         case 'message_stop':
+          if (openCalls.isNotEmpty && reason == 'tool_use')
+            throw const ModelError('protocol');
           if (reason == null) throw FormatException('Missing stop reason');
           yield terminal(reason, thinking);
         case 'error':
@@ -143,6 +144,18 @@ class AnthropicClient extends WireClient {
     }
   }
 
+  Json normalizeUsage(Json usage) => {
+    if (usage['input_tokens'] != null)
+      'inputTokens':
+          usage['input_tokens'] +
+          (usage['cache_creation_input_tokens'] ?? 0) +
+          (usage['cache_read_input_tokens'] ?? 0),
+    if (usage['output_tokens'] != null) 'outputTokens': usage['output_tokens'],
+    if (usage['cache_read_input_tokens'] != null)
+      'cachedInputTokens': usage['cache_read_input_tokens'],
+    if (usage['cache_creation_input_tokens'] != null)
+      'cacheWriteTokens': usage['cache_creation_input_tokens'],
+  };
   AttemptCompleted terminal(String? reason, List<Json> thinking) =>
       AttemptCompleted(
         switch (reason) {
@@ -150,6 +163,7 @@ class AnthropicClient extends WireClient {
           'tool_use' => 'toolUse',
           'max_tokens' => 'maxOutputTokens',
           'refusal' => 'refusal',
+          'model_context_window_exceeded' => 'contextWindowExceeded',
           _ => 'other',
         },
         reason ?? 'unknown',
