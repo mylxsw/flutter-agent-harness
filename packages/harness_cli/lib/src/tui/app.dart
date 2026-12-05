@@ -310,17 +310,7 @@ class _HarnessState extends State<HarnessApp> {
                     ),
                     if (picker.filterable)
                       Text('Filter: ${ui.clean(picker.filter)}'),
-                    if (picker.detail.isNotEmpty)
-                      Text(
-                        ui.clean(
-                          picker.detail
-                              .split('\n')
-                              .skip(picker.detailOffset)
-                              .take(picker.showDetail ? 12 : 6)
-                              .join('\n'),
-                        ),
-                        maxLines: picker.showDetail ? 12 : 6,
-                      ),
+                    if (picker.detail.isNotEmpty) pickerDetail(picker),
                     if (!picker.showDetail)
                       for (final (i, o)
                           in picker.options.indexed

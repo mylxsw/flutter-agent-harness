@@ -6,7 +6,8 @@ import 'package:harness_cli/src/app/host.dart';
 import 'package:harness_cli/src/app/controller.dart';
 import 'package:harness_cli/src/tui/app.dart';
 import 'package:nocterm/nocterm_test.dart';
-import 'package:nocterm/nocterm.dart' show Colors, FontWeight, TextStyle;
+import 'package:nocterm/nocterm.dart'
+    show Color, Colors, FontWeight, Size, TextStyle;
 import 'package:test/test.dart';
 import '../support/cli_terminal.dart';
 
@@ -56,6 +57,48 @@ void main() {
         ? 'Creating symlinks requires Windows developer mode.'
         : false,
   );
+  for (final monochrome in [false, true]) {
+    test(
+      'approval diff previews in ${monochrome ? "monochrome" : "color"}',
+      () => testNocterm('review proposed changes', (t) async {
+        agent.config.data['ui'] = {'color': monochrome ? 'never' : 'always'};
+        await t.pumpComponent(HarnessApp(screen, (_) {}));
+        final decision = screen.approve({
+          'offers': ['once'],
+          'role': 'write',
+          'name': 'edit_file',
+          'resource': {'path': 'note.txt'},
+          'diff':
+              '-old line\n+new line\n context\n context\n context\n-deep removal\n+deep addition',
+        });
+        await t.pump();
+        void expectLine(String text, Color color) {
+          expect(t.terminalState, containsText(text));
+          final styles = t.terminalState.getStyledText().where(
+            (s) => s.text.contains(text),
+          );
+          if (monochrome) {
+            expect(styles.any((s) => s.style.color != null), isFalse);
+          } else {
+            expect(
+              t.terminalState,
+              hasStyledText(text, TextStyle(color: color)),
+            );
+          }
+        }
+
+        expectLine('-old line', Colors.red);
+        expectLine('+new line', Colors.green);
+        expect(t.terminalState, isNot(containsText('+deep addition')));
+        await t.sendKey(LogicalKey.keyD);
+        await t.pump();
+        expectLine('-deep removal', Colors.red);
+        expectLine('+deep addition', Colors.green);
+        await t.sendEscape();
+        expect(await decision, 'deny');
+      }, size: const Size(100, 40)),
+    );
+  }
   test(
     'modified keys and numbers cannot grant approval',
     () => testNocterm('approval keys', (t) async {
@@ -90,6 +133,14 @@ void main() {
       await waitFor(t, () => agent.active == null);
       expect(t.terminalState, containsText('✓ edit_file'));
       expect(t.terminalState, containsText('+1 −1'));
+      expect(
+        t.terminalState,
+        hasStyledText('-Status: draft', const TextStyle(color: Colors.red)),
+      );
+      expect(
+        t.terminalState,
+        hasStyledText('+Status: ready', const TextStyle(color: Colors.green)),
+      );
       final live = screen.blocks
           .where((b) => b.kind == BlockKind.tool || b.kind == BlockKind.diff)
           .map((b) => b.text)

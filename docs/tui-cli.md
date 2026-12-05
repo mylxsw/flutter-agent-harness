@@ -1542,7 +1542,7 @@ terminal from 10.1. Check:
 - the approval overlay keys
 - resize while streaming
 - `run ping -n 30 127.0.0.1` cancelled on Windows with no `ping` left (Task Manager)
-- non-ASCII input (`héllo 你好`)
+- non-ASCII input (type the code points U+0068 U+00E9 U+006C U+006C U+006F U+0020 U+4F60 U+597D in sequence)
 - terminal state after exit (cursor visible, no mouse escape garbage when
   clicking afterwards)
 

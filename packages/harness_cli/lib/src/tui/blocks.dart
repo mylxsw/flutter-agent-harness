@@ -7,6 +7,33 @@ extension _Blocks on _HarnessState {
           decoration: BoxDecoration(border: BoxBorder.all(color: Colors.gray)),
           child: child,
         );
+  TextStyle? diffStyle(String line) {
+    if (monochrome) return null;
+    if (line.startsWith('+')) return const TextStyle(color: Colors.green);
+    if (line.startsWith('-')) return const TextStyle(color: Colors.red);
+    return null;
+  }
+
+  Component pickerDetail(Picker picker) {
+    final limit = picker.showDetail ? 12 : 6;
+    final lines = ui
+        .clean(picker.detail)
+        .split('\n')
+        .skip(picker.detailOffset)
+        .take(limit);
+    if (picker.kind != PickerKind.approval)
+      return Text(lines.join('\n'), maxLines: limit);
+    return RichText(
+      maxLines: limit,
+      text: TextSpan(
+        children: [
+          for (final (i, line) in lines.indexed)
+            TextSpan(text: i == 0 ? line : '\n$line', style: diffStyle(line)),
+        ],
+      ),
+    );
+  }
+
   Component block(Block b) {
     final text = ui.clean(b.text);
     switch (b.kind) {
@@ -48,18 +75,7 @@ extension _Blocks on _HarnessState {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               for (final l in lines.take(expanded ? lines.length : limit))
-                Text(
-                  l,
-                  style: TextStyle(
-                    color: monochrome
-                        ? null
-                        : l.startsWith('+')
-                        ? Colors.green
-                        : l.startsWith('-')
-                        ? Colors.red
-                        : null,
-                  ),
-                ),
+                Text(l, style: diffStyle(l)),
               if (!expanded && lines.length > limit)
                 Text('… ${lines.length - limit} more lines · Ctrl+O to expand'),
             ],
