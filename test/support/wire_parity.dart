@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:test/test.dart';
+import 'package:crypto/crypto.dart';
+import 'edit_evidence.dart';
 
 typedef FixtureEncoder =
     List<Json> Function(String text, String? name, Json arguments, int step);
@@ -190,9 +192,38 @@ void runReadEditParity(
         '--stream',
         streaming ? 'on' : 'off',
         '--message',
-        'report',
+        editEvidencePrompt,
       ]);
       expect(report.exitCode, 0, reason: '${report.stdout} ${report.stderr}');
+      if (endpoint == '/chat/completions') {
+        final messages = jsonDecode(bodies.last)['messages'] as List;
+        final editCall = messages
+            .expand((m) => (m['tool_calls'] as List?) ?? const [])
+            .singleWhere((c) => c['function']['name'] == 'edit_file');
+        expect(
+          jsonDecode(editCall['function']['arguments'])['path'],
+          'note.txt',
+        );
+        final receipt = messages.singleWhere(
+          (m) => m['role'] == 'tool' && m['tool_call_id'] == editCall['id'],
+        );
+        final result = jsonDecode(receipt['content']);
+        expect(result['status'], 'ok');
+        expect(
+          result['version'],
+          sha256.convert(note.readAsBytesSync()).toString(),
+        );
+        final prompt = messages.last['content'] as String;
+        for (final field in [
+          'arguments.path',
+          'result.status',
+          'result.version',
+        ]) {
+          expect(prompt, contains(field));
+        }
+        expect(prompt, isNot(matches(RegExp(r'\bok\b', caseSensitive: false))));
+        expect(prompt, isNot(contains(result['version'])));
+      }
       final events = await cli(['events', '--id', id]);
       expect(events.stdout, File('$store/$id/events.jsonl').readAsStringSync());
     },

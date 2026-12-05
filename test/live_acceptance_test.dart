@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:test/test.dart';
+import 'support/edit_evidence.dart';
 
 void main() {
   test(
@@ -53,9 +54,7 @@ void main() {
       expect(note.readAsBytesSync(), utf8.encode('Status: ready\n'));
       final cursor = Session.history(session).length;
       final mtime = note.lastModifiedSync();
-      await send(
-        'Report the edited path, literal result status, and full SHA-256 version from the previous edit result. Use only recorded evidence. Do not call tools.',
-      );
+      await send(editEvidencePrompt);
       final report = Session.history(session).skip(cursor).toList();
       expect(report.where((e) => e['type'] == 'toolProposed'), isEmpty);
       final answer =
