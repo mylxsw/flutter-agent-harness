@@ -14,7 +14,13 @@ Future<void> main(List<String> args) async {
     onEvent: (event) {
       if (event['type'] == args[2]) {
         if (Platform.isWindows) exit(99);
-        Process.killPid(pid, ProcessSignal.sigkill);
+        if (!Process.killPid(pid, ProcessSignal.sigkill)) {
+          exit(1);
+        }
+        // Signal delivery can lag. Keep this event as the last journal entry.
+        while (true) {
+          sleep(const Duration(seconds: 1));
+        }
       }
     },
   );
