@@ -1,6 +1,9 @@
 import 'dart:convert';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'support/wire_parity.dart';
+import 'package:test/test.dart';
+import 'package:flutter_agent_harness/model.dart';
+import 'package:flutter_agent_harness/providers/openai_chat.dart';
 
 void main() {
   runReadEditParity('openai', 'OPENAI', '/chat/completions', (
@@ -21,7 +24,7 @@ void main() {
         chunk({
           'tool_calls': [
             {
-              'index': 0,
+              'index': 1,
               'id': 'call$step',
               'type': 'function',
               'function': {'name': name, 'arguments': raw.substring(0, 1)},
@@ -31,8 +34,9 @@ void main() {
         chunk({
           'tool_calls': [
             {
-              'index': 0,
-              'function': {'arguments': raw.substring(1)},
+              'index': 1,
+              if (step != 2) 'id': 'call$step',
+              'function': {'name': name, 'arguments': raw.substring(1)},
             },
           ],
         }),
@@ -44,4 +48,48 @@ void main() {
       },
     ];
   });
+  for (final conflict in ['name', 'id']) {
+    test(
+      'a changed tool $conflict at the same index rejects the attempt',
+      () async {
+        final client = OpenAiChatClient(
+          'fixture',
+          'fixture',
+          (p, h, b, s, c) => const Stream.empty(),
+          true,
+          null,
+        );
+        Json chunk(String? name, String id, String arguments) => {
+          'choices': [
+            {
+              'delta': {
+                'tool_calls': [
+                  {
+                    'index': 1,
+                    'id': id,
+                    'function': {
+                      if (name != null) 'name': name,
+                      'arguments': arguments,
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+        final frames = Stream.fromIterable([
+          chunk('search_text', 'a', '{'),
+          chunk(
+            conflict == 'name' ? 'edit_file' : null,
+            conflict == 'id' ? 'b' : 'a',
+            '}',
+          ),
+        ]);
+        await expectLater(
+          client.decode(frames).drain<void>(),
+          throwsA(isA<ModelError>().having((e) => e.kind, 'kind', 'protocol')),
+        );
+      },
+    );
+  }
 }

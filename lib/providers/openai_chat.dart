@@ -70,6 +70,7 @@ class OpenAiChatClient extends WireClient {
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
     String? reason;
     var refusal = false;
+    final started = <int, (String?, String?)>{};
     await for (final frame in frames) {
       if (frame['error'] != null) throw mappedError(frame['error']);
       final usage = frame['usage'];
@@ -98,11 +99,21 @@ class OpenAiChatClient extends WireClient {
         var index = 0;
         for (final call in m['tool_calls'] ?? []) {
           final f = call['function'];
+          final position = call['index'] as int? ?? index;
+          final name = f['name'] as String?, id = call['id'] as String?;
+          final previous = started[position];
+          if (previous == null) {
+            started[position] = (name, id);
+          } else if (!streaming ||
+              (name != null && name != previous.$1) ||
+              (id != null && id != previous.$2)) {
+            throw const ModelError('protocol');
+          }
           yield CallFragment(
-            call['index'] ?? index,
+            position,
             f['arguments'] ?? '',
-            name: f['name'],
-            id: call['id'],
+            name: previous == null ? name : null,
+            id: previous == null ? id : null,
           );
           index++;
         }

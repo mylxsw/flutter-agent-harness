@@ -148,35 +148,36 @@ class DurableSession {
       'requestId': request,
     };
     File? pending;
-    try {
-      while (true) {
-        final rows = transcript.events;
-        final existing = rows.where((r) => r['grantId'] == grant).lastOrNull;
-        if (existing == null) throw FormatException('Unknown grant');
-        if (existing['type'] == 'grantRevoked') return existing;
+    while (true) {
+      final rows = transcript.events;
+      final existing = rows.where((r) => r['grantId'] == grant).lastOrNull;
+      if (existing == null) throw FormatException('Unknown grant');
+      if (existing['type'] == 'grantRevoked') return existing;
+      try {
+        final writer = await SessionWriter.open(directory);
         try {
-          final writer = await SessionWriter.open(directory);
-          try {
-            final last = transcript.events
-                .where((r) => r['grantId'] == grant)
-                .last;
-            return last['type'] == 'grantRevoked' ? last : writer.record(event);
-          } finally {
-            writer.close();
-          }
-        } on SessionBusy {
-          if (pending == null) {
-            controls.createSync();
-            pending = File(p.join(controls.path, 'revoke-${newId()}'));
-            final temp = File(p.join(controls.path, newId()));
-            temp.writeAsStringSync(jsonEncode(event), flush: true);
-            temp.renameSync(pending.path);
-          }
-          await Future<void>.delayed(const Duration(milliseconds: 50));
+          final last = transcript.events
+              .where((r) => r['grantId'] == grant)
+              .last;
+          final result = last['type'] == 'grantRevoked'
+              ? last
+              : writer.record(event);
+          if (pending?.existsSync() == true) pending!.deleteSync();
+          return result;
+        } finally {
+          writer.close();
         }
+      } on SessionBusy {
+        if (pending == null) {
+          controls.createSync();
+          pending = File(p.join(controls.path, 'revoke-${newId()}'));
+          final temp = File(p.join(controls.path, newId()));
+          temp.writeAsStringSync(jsonEncode(event), flush: true);
+          // Once published, only the session writer consumes this file.
+          temp.renameSync(pending.path);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 50));
       }
-    } finally {
-      if (pending?.existsSync() == true) pending!.deleteSync();
     }
   }
 
