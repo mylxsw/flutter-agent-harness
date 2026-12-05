@@ -38,6 +38,8 @@ void main() {
       final target = ['--workspace', workspace.path];
       final id = (await cli(['new', ...target])).stdout.toString().trim();
       List<String> send(String task) => ['send', '--id', id, '--message', task];
+      final source = File(p.join(workspace.path, 'calc.dart'));
+      final original = source.readAsStringSync();
       final fix = await cli(
         send(
           'fix calc.dart replacing a - b with a + b then run dart check.dart',
@@ -49,8 +51,32 @@ void main() {
       expect(fix.stdout, contains('Check passed (exit 0)'));
       expect(
         File(p.join(workspace.path, 'calc.dart')).readAsStringSync(),
-        'int add(int a, int b) => a + b;\n',
+        original.replaceFirst('a - b', 'a + b'),
       );
+      expect(fix.exitCode, 0);
+      expect(
+        'OS-level isolation is unavailable'.allMatches(fix.stderr).length,
+        1,
+      );
+      Iterable<Map> events(String text) => const LineSplitter()
+          .convert(text)
+          .where((line) => line.startsWith('{'))
+          .map((line) => jsonDecode(line) as Map);
+      final steps = events(
+        fix.stdout,
+      ).where((e) => e['type'] == 'toolFinished').toList();
+      expect(steps.map((e) => e['name']), [
+        'run_command',
+        'search_text',
+        'read_file',
+        'edit_file',
+        'run_command',
+      ]);
+      expect(steps.first['result']['stdout'], contains('FAIL'));
+      expect(steps.first['result']['exitCode'], 1);
+      expect(steps.last['result']['exitCode'], 0);
+      expect(steps[2]['arguments']['startLine'], 1);
+      expect(steps[3]['arguments']['oldText'], 'a - b');
       final again = await cli(send('run dart check.dart'));
       expect(again.stdout, contains('exit 0: PASS'));
       expect(again.stdout, isNot(contains('approvalRequested')));
@@ -78,6 +104,18 @@ void main() {
         ])).exitCode,
         0,
       );
+      final explained = jsonDecode(
+        (await cli([
+          'policy',
+          'explain',
+          '--id',
+          id,
+          '--call',
+          steps.first['toolCallId'],
+        ])).stdout,
+      );
+      expect(explained['approval']['answer'], 'workspace');
+      expect(explained['outcome']['exitCode'], 1);
       final denied = await cli([
         ...send('run dart check.dart'),
         '--decision',
@@ -85,6 +123,31 @@ void main() {
       ]);
       expect(denied.exitCode, 2);
       expect(denied.stdout, isNot(contains('jobSpawned')));
+      final edit = await Process.start(Platform.resolvedExecutable, [
+        'example/harness.dart',
+        ...send('replace a + b with b + a'),
+        '--store',
+        p.join(root.path, 'store'),
+      ]);
+      final errors = edit.stderr.drain<void>();
+      final external = "${source.readAsStringSync().trimRight()} // external\n";
+      await for (final line
+          in utf8.decoder.bind(edit.stdout).transform(const LineSplitter())) {
+        if (line.startsWith('Approve this change?')) {
+          source.writeAsStringSync(external, flush: true);
+          edit.stdin.writeln('y');
+          await edit.stdin.close();
+        }
+      }
+      expect(await edit.exitCode, 4);
+      await errors;
+      expect(source.readAsStringSync(), external);
+      final history = File(
+        p.join(root.path, 'store', id, 'events.jsonl'),
+      ).readAsStringSync();
+      final feed = await cli(['events', '--id', id, '--after', '0']);
+      expect(feed.stdout, history);
+      expect((await cli(['show', '--id', id])).stdout, contains('jobFinished'));
     },
     timeout: const Timeout(Duration(minutes: 2)),
   );

@@ -2,7 +2,11 @@ import 'runtime.dart';
 
 bool isWrite(Json event) => ['write_file', 'edit_file'].contains(event['name']);
 
+bool isEffect(Json event) =>
+    isWrite(event) || ['exec', 'write'].contains(event['sideEffect']);
+
 class Transcript {
+  final jobs = <String, Json>{};
   final List<Json> events;
   final starts = <String, Json>{},
       finishes = <String, Json>{},
@@ -19,6 +23,8 @@ class Transcript {
           if (e['requestId'] != null) requests[e['requestId']] = e;
         case 'runFinished':
           finishes[e['runId']] = e;
+        case 'jobSpawned' || 'jobFinished' || 'jobReconciled':
+          jobs[e['jobId']] = e;
         case 'toolProposed' ||
             'approvalRequested' ||
             'approvalDecided' ||
@@ -29,8 +35,16 @@ class Transcript {
       }
     }
   }
-  Iterable<Json> get unresolved =>
-      calls.values.where((e) => e['type'] == 'toolStarted' && isWrite(e));
+  Iterable<Json> get unresolved => calls.values.where(
+    (e) =>
+        e['type'] == 'toolStarted' && isEffect(e) ||
+        e['type'] == 'toolFinished' &&
+            e['result']?['status'] == 'running' &&
+            jobs[e['result']['jobId']]?['type'] == 'jobSpawned',
+  );
+  Json? spawnFor(String id) => events
+      .where((e) => e['type'] == 'jobSpawned' && e['toolCallId'] == id)
+      .lastOrNull;
   Iterable<Json> get unfinished =>
       starts.values.where((e) => !finishes.containsKey(e['runId']));
   Iterable<Json> recoveryRecords() sync* {
