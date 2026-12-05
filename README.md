@@ -2,6 +2,14 @@
 
 A pure Dart runtime for adding tool-using agents to Flutter apps. The host supplies a model, tools, and an approval policy. Clients observe run events without managing the model loop.
 
+## Interactive CLI Quickstart
+
+From the repository root, run `dart pub get`, then `dart run bin/harness.dart init`. Choose a provider and model and enter the **name** of the environment variable containing your API key. Set that variable in your shell, then start chatting with `dart run bin/harness.dart`. For a credential-free trial, use `dart run bin/harness.dart --model scripted` and enter `hello`.
+
+Install the command with `dart pub global activate --source path .`. With the pub cache bin directory on your PATH, run `harness init` for setup and `harness` in your project. To build a standalone executable, run `dart compile exe bin/harness.dart -o harness`.
+
+Use `/help` for commands, `/model` and `/tier` to change the next turn, and Ctrl+C to cancel a running turn. Restart with `harness --resume` to continue the latest conversation for that workspace. `harness config path` shows where profiles and sessions are stored. Override these locations with `HARNESS_CONFIG` and `HARNESS_STORE`.
+
 ## Durable CLI sessions
 
 Run these commands from the repository root with Dart 3.14.2 and a POSIX shell. Fetch dependencies once with `dart pub get --enforce-lockfile`. The session commands below then run offline. Point `--workspace` at an existing project or use the small fixture below. Keep the store outside the workspace.
