@@ -8,6 +8,7 @@ dependencies:
   flutter_agent_harness:
     path: ../..
   crypto: ^3.0.6
+  markdown: ^7.3.1
   nocterm: ^0.9.0
   path: ^1.9.1
 dev_dependencies:

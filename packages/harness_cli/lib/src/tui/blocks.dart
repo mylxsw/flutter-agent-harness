@@ -38,14 +38,7 @@ extension _Blocks on _HarnessState {
     final text = ui.clean(b.text);
     switch (b.kind) {
       case BlockKind.assistant:
-        return MarkdownText(
-          text,
-          styleSheet: monochrome
-              ? const MarkdownStyleSheet(
-                  boldStyle: TextStyle(fontWeight: FontWeight.bold),
-                )
-              : null,
-        );
+        return AssistantMarkdown(text, monochrome: monochrome);
       case BlockKind.user:
         return Text(
           'You  $text',

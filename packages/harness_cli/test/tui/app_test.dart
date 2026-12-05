@@ -352,6 +352,51 @@ void main() {
       expect(t.terminalState, containsText('Ask harness to read'));
     }),
   );
+  test(
+    'ordered Markdown keeps its numbers during streaming and replay',
+    () => testNocterm('numbered Markdown', (t) async {
+      const first = '3. first\n1. **second**';
+      const rest =
+          '\n   - nested bullet\n1. third\n\n- plain bullet\n\n```text\n8. literal code\n```';
+      final row = {
+        'type': 'modelResponded',
+        'kind': 'answer',
+        'text': first + rest,
+      };
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      screen.delta(first);
+      await waitFor(t, () => t.terminalState.getText().contains('first'));
+      expect(t.terminalState, containsText('3. first'));
+      expect(t.terminalState, containsText('4. second'));
+      screen.delta(rest);
+      screen.event(row);
+      await t.pump();
+      void expectAnswer() {
+        for (final line in [
+          '3. first',
+          '4. second',
+          '5. third',
+          '• nested bullet',
+          '• plain bullet',
+          '8. literal code',
+        ]) {
+          expect(t.terminalState, containsText(line));
+        }
+        expect(t.terminalState, isNot(containsText('```')));
+      }
+
+      expectAnswer();
+      final writer = await SessionWriter.open(agent.ensure().directory);
+      try {
+        writer.record(row);
+      } finally {
+        writer.close();
+      }
+      screen.replay();
+      await t.pump();
+      expectAnswer();
+    }, size: const Size(90, 40)),
+  );
   test('terminal normalization cannot reveal a credential', () {
     expect(screen.clean('sentinel-\x1b[2Jsecret-123456'), '[redacted]');
     expect(screen.clean('broken \ud800'), 'broken \ufffd');

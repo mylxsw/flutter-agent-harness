@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'assistant_markdown.dart';
 import 'package:nocterm/nocterm.dart';
 import 'package:path/path.dart' as path;
 import '../app/conversation.dart';
