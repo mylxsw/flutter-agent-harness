@@ -1,37 +1,39 @@
 import 'dart:io';
 import 'package:flutter_agent_harness/model.dart';
 import 'package:flutter_agent_harness/http_io.dart';
-import 'package:flutter_agent_harness/providers/openai_chat.dart';
-import 'package:flutter_agent_harness/providers/openai_responses.dart';
-import 'package:flutter_agent_harness/providers/anthropic.dart';
-import 'package:flutter_agent_harness/providers/gemini.dart';
+import 'package:flutter_agent_harness/providers/openai_chat.dart'; // adapter:openai
+import 'package:flutter_agent_harness/providers/openai_responses.dart'; // adapter:openai
+import 'package:flutter_agent_harness/providers/anthropic.dart'; // adapter:anthropic
+import 'package:flutter_agent_harness/providers/gemini.dart'; // adapter:gemini
 
+// dart format off
 final providers = {
-  'openai': (
-    'OPENAI',
-    'https://api.openai.com/v1',
-    'gpt-4.1-mini',
-    OpenAiChatClient.new,
-  ),
-  'openai-responses': (
-    'OPENAI',
-    'https://api.openai.com/v1',
-    'gpt-4.1-mini',
-    OpenAiResponsesClient.new,
-  ),
-  'anthropic': (
-    'ANTHROPIC',
-    'https://api.anthropic.com',
-    'claude-sonnet-5-5',
-    AnthropicClient.new,
-  ),
-  'gemini': (
-    'GEMINI',
-    'https://generativelanguage.googleapis.com/v1beta',
-    'gemini-2.5-flash',
-    GeminiClient.new,
-  ),
+  'openai': ( // adapter:openai
+    'OPENAI', // adapter:openai
+    'https://api.openai.com/v1', // adapter:openai
+    'gpt-4.1-mini', // adapter:openai
+    OpenAiChatClient.new, // adapter:openai
+  ), // adapter:openai
+  'openai-responses': ( // adapter:openai
+    'OPENAI', // adapter:openai
+    'https://api.openai.com/v1', // adapter:openai
+    'gpt-4.1-mini', // adapter:openai
+    OpenAiResponsesClient.new, // adapter:openai
+  ), // adapter:openai
+  'anthropic': ( // adapter:anthropic
+    'ANTHROPIC', // adapter:anthropic
+    'https://api.anthropic.com', // adapter:anthropic
+    'claude-sonnet-5-5', // adapter:anthropic
+    AnthropicClient.new, // adapter:anthropic
+  ), // adapter:anthropic
+  'gemini': ( // adapter:gemini
+    'GEMINI', // adapter:gemini
+    'https://generativelanguage.googleapis.com/v1beta', // adapter:gemini
+    'gemini-2.5-flash', // adapter:gemini
+    GeminiClient.new, // adapter:gemini
+  ), // adapter:gemini
 };
+// dart format on
 ModelClient nativeClient(String? provider, Map<String, String> options) {
   final entry =
       providers[provider] ??

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_agent_harness/durable.dart';
 import 'providers.dart';
+import 'constraints.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/transcript.dart';
@@ -46,6 +47,13 @@ Future<void> main(List<String> args) async {
         continue;
       }
       if (![
+            '--cost-budget',
+            '--price-table',
+            '--add-cost',
+            '--stall-repeat',
+            '--deadline',
+            '--extend',
+            '--time-limit',
             '--context-window',
             '--compaction',
             '--source',
@@ -331,10 +339,15 @@ Future<void> main(List<String> args) async {
               (_) async => false,
               client: client,
               resume: resume,
-              contextWindow: int.tryParse(options['--context-window'] ?? ''),
-              tokenBudget: int.tryParse(options['--token-budget'] ?? ''),
-              outputReserve: int.tryParse(options['--max-output-tokens'] ?? ''),
-              addTokens: int.tryParse(options['--add-tokens'] ?? ''),
+              costLimit: micros(options['--cost-budget']),
+              addCost: micros(options['--add-cost']),
+              prices: pricesFor(options),
+              deadline: deadlineOption(options),
+              stallRepeat: integerOption(options, '--stall-repeat', minimum: 2),
+              contextWindow: integerOption(options, '--context-window'),
+              tokenBudget: integerOption(options, '--token-budget'),
+              outputReserve: integerOption(options, '--max-output-tokens'),
+              addTokens: integerOption(options, '--add-tokens'),
               policy: policyOptions(
                 options,
                 decide: (event) async {

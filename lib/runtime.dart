@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math';
+import 'dart:convert';
 import 'model.dart';
 import 'budget.dart';
 import 'context.dart';
@@ -176,6 +177,8 @@ class Run {
   final ModelClient? client;
   final List<Json> Function()? pendingInputs;
   final bool resumed;
+  final DateTime? deadline;
+  final int? stallRepeat;
   final ContextPlanner? planner;
   final BudgetLedger? ledger;
   final int outputReserve;
@@ -205,6 +208,8 @@ class Run {
     Map<String, Tool> tools = const {},
     this.pendingInputs,
     this.resumed = false,
+    this.deadline,
+    this.stallRepeat,
     this.planner,
     this.ledger,
     this.outputReserve = 8192,
@@ -256,6 +261,19 @@ class Run {
       return status;
     }
 
+    Future<String> pause(String reason) async {
+      await shutdown?.call();
+      emit('runPaused', {
+        'reason': reason,
+        'checkpoint': {
+          'next': {'kind': 'modelRequest'},
+        },
+      });
+      return 'paused';
+    }
+
+    String? lastFingerprint;
+    var repeats = 0;
     final history = <Json>[
       ...this.history,
       if (!resumed) {'role': 'user', 'text': message},
@@ -271,6 +289,8 @@ class Run {
     for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
       if (cancellation.cancelled) return finish('cancelled');
       if (pendingInputs != null) history.addAll(pendingInputs!());
+      if (deadline != null && !now().isBefore(deadline!))
+        return pause('deadline');
       final native = client;
       final attemptId = newId();
       final metadata = <String, dynamic>{
@@ -298,10 +318,14 @@ class Run {
       if (cancellation.cancelled) return finish('cancelled');
       final inputEstimate = native == null ? 0 : estimate(view, _schemas);
       if (ledger != null &&
-          !ledger!.reserve(attemptId, inputEstimate + outputReserve)) {
+          !ledger!.reserve(
+            attemptId,
+            inputEstimate + outputReserve,
+            output: outputReserve,
+          )) {
         await shutdown?.call();
         emit('runPaused', {
-          'reason': 'tokenBudget',
+          'reason': ledger!.shortfall,
           'remaining': ledger!.remaining,
           'checkpoint': {
             'next': {'kind': 'modelRequest'},
@@ -315,14 +339,23 @@ class Run {
       });
       late Reply reply;
       final assembler = ResponseAssembler();
+      final attemptCancel = Cancellation();
+      final remainingTime = deadline?.difference(now());
+      final timeout = remainingTime == null
+          ? null
+          : Timer(remainingTime, attemptCancel.cancel);
+      final completed = Completer<void>();
+      Future.any([completed.future, cancellation.signal]).then((_) {
+        if (cancellation.cancelled) attemptCancel.cancel();
+      });
       Future<Reply> request() async {
         if (native == null) return model!(List.unmodifiable(history), _schemas);
         await for (final event in native.stream(
           List.unmodifiable(view),
           _schemas,
-          cancellation,
+          attemptCancel,
         )) {
-          if (cancellation.cancelled) break;
+          if (attemptCancel.cancelled) break;
           assembler.add(event);
           if (event is TextDelta)
             emit('modelOutputDelta', {
@@ -336,17 +369,20 @@ class Run {
       try {
         final response = await Future.any<Reply?>([
           request(),
+          attemptCancel.signal.then((_) => null),
           cancellation.signal.then((_) => null),
         ]);
         if (response == null || cancellation.cancelled) {
           if (native != null)
             emit('modelAttemptAborted', {
               'attemptId': attemptId,
-              'reason': 'cancelled',
+              'reason': cancellation.cancelled ? 'cancelled' : 'deadline',
               'partial': {'textChars': assembler.text.length},
             });
           ledger?.settle(attemptId, inputEstimate);
-          return await finish('cancelled');
+          return cancellation.cancelled
+              ? await finish('cancelled')
+              : await pause('deadline');
         }
         reply = response;
       } catch (e) {
@@ -358,11 +394,15 @@ class Run {
           });
         ledger?.settle(attemptId, inputEstimate);
         return finish('failed', {'reason': e.toString()});
+      } finally {
+        timeout?.cancel();
+        completed.complete();
       }
       ledger?.settle(
         attemptId,
         (assembler.usage['inputTokens'] as int? ?? inputEstimate) +
             (assembler.usage['outputTokens'] as int? ?? tokens(reply.text)),
+        output: assembler.usage['outputTokens'] as int? ?? tokens(reply.text),
       );
       final continuation = assembler.terminal?.continuation;
       final preamble =
@@ -609,6 +649,12 @@ class Run {
         emit('toolFinished', {...call, 'result': result});
         if (cancellation.cancelled) return finish('cancelled');
         history.add({'role': 'tool', ...call, 'result': result});
+        if (stallRepeat != null) {
+          final fingerprint = jsonEncode([call['name'], arguments, result]);
+          repeats = fingerprint == lastFingerprint ? repeats + 1 : 1;
+          lastFingerprint = fingerprint;
+          if (repeats >= stallRepeat!) return pause('stall');
+        }
       }
     }
     return finish('incomplete', {'reason': 'Turn limit reached'});

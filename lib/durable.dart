@@ -275,6 +275,11 @@ class DurableSession {
     Future<bool> Function(Json) approve, {
     ModelClient? client,
     bool resume = false,
+    int? costLimit,
+    addCost,
+    stallRepeat,
+    DateTime? deadline,
+    Json? prices,
     int? contextWindow,
     int? tokenBudget,
     outputReserve,
@@ -401,17 +406,42 @@ class DurableSession {
           .lastOrNull;
       if (resume) {
         tokenBudget = limits?['tokenBudget'];
+        costLimit = limits?['costMicros'];
+        prices = limits?['prices'];
+        stallRepeat = limits?['stallRepeat'];
+        final previousDeadline = previousRows
+            .where((e) => e['deadline'] != null)
+            .lastOrNull?['deadline'];
+        if (deadline != null)
+          writer.record({
+            'type': 'budgetExtended',
+            'runId': turn,
+            'deadline': deadline.toIso8601String(),
+            'requestId': request,
+          });
+        deadline ??= previousDeadline == null
+            ? null
+            : DateTime.parse(previousDeadline);
         outputReserve = limits?['outputReserve'];
       }
-      if (tokenBudget != null && !resume)
+      if ((tokenBudget != null ||
+              costLimit != null ||
+              deadline != null ||
+              stallRepeat != null) &&
+          !resume)
         writer.record({
           'type': 'constraintsDeclared',
           'runId': turn,
-          'tokenBudget': tokenBudget,
+          if (tokenBudget != null) 'tokenBudget': tokenBudget,
+          if (costLimit != null) ...{'costMicros': costLimit, 'prices': prices},
+          if (deadline != null) 'deadline': deadline.toIso8601String(),
+          if (stallRepeat != null) 'stallRepeat': stallRepeat,
           'outputReserve': outputReserve ?? 8192,
         });
-      if (addTokens != null) {
-        if (!resume || tokenBudget == null || addTokens <= 0)
+      if (addTokens != null || addCost != null) {
+        if (!resume ||
+            addTokens != null && (tokenBudget == null || addTokens <= 0) ||
+            addCost != null && costLimit == null)
           throw FormatException(
             'Expected a positive top-up on a budgeted turn',
           );
@@ -422,7 +452,8 @@ class DurableSession {
             'type': 'budgetExtended',
             'runId': turn,
             'scope': 'turn:$turn',
-            'tokens': addTokens,
+            if (addTokens != null) 'tokens': addTokens,
+            if (addCost != null) 'costMicros': addCost,
             'requestId': request,
           });
       }
@@ -460,7 +491,7 @@ class DurableSession {
       final rows = state.events.where((e) => e['runId'] == turn);
       final extensions = rows
           .where((e) => e['type'] == 'budgetExtended')
-          .fold<int>(0, (v, e) => v + (e['tokens'] as int));
+          .fold<int>(0, (v, e) => v + (e['tokens'] as int? ?? 0));
       final ledger = client == null
           ? null
           : BudgetLedger(
@@ -469,8 +500,20 @@ class DurableSession {
               (type, data) =>
                   writer.record({'type': type, 'runId': turn, ...data}),
               rows,
+              prices: prices,
+              costLimit: costLimit == null
+                  ? null
+                  : costLimit +
+                        rows
+                            .where((e) => e['type'] == 'budgetExtended')
+                            .fold<int>(
+                              0,
+                              (s, e) => s + (e['costMicros'] as int? ?? 0),
+                            ),
             );
       final status = await Run(
+        deadline: deadline,
+        stallRepeat: stallRepeat,
         planner: client == null
             ? null
             : ContextPlanner(
