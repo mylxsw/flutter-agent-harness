@@ -390,21 +390,38 @@ class DurableSession {
       final pause = transcript.pause;
       if (pause == null) return null;
       final turn = pause['runId'], next = pause['checkpoint']['next'];
+      writer.record({
+        'type': 'cancelRequested',
+        'runId': turn,
+        'turnId': turn,
+        'requestId': request,
+      });
       if (next['kind'] == 'question') {
         final id = next['questionId'];
         final call = transcript.calls[next['toolCallId']]!;
-        writer.record({
-          'type': 'questionClosed',
-          'reason': 'cancelled',
-          'runId': turn,
-          'questionId': id,
-        });
+        final outcome = questions(
+          transcript.events,
+        ).singleWhere((e) => e['questionId'] == id);
+        if (outcome['status'] == 'pending' || outcome['status'] == 'expired')
+          writer.record({
+            'type': 'questionClosed',
+            'reason': outcome['status'] == 'expired' ? 'expired' : 'cancelled',
+            'runId': turn,
+            'questionId': id,
+          });
         writer.record({
           ...call,
           'type': 'toolFinished',
-          'result': {'status': 'cancelled'},
+          'result':
+              outcome['answer'] ??
+              {
+                'status': outcome['status'] == 'expired'
+                    ? 'expired'
+                    : 'cancelled',
+              },
         });
       }
+      InputInbox(directory).discardForTurn(writer, turn, 'cancelled');
       writer.record({
         'type': 'runFinished',
         'status': 'cancelled',
@@ -622,6 +639,9 @@ class DurableSession {
           }
         }
       } else {
+        for (final interrupted in state.unfinished) {
+          inbox.discardForTurn(writer, interrupted['runId'], 'interrupted');
+        }
         for (final event in state.recoveryRecords()) writer.record(event);
       }
       final previousRows = state.events.where((e) => e['runId'] == turn);
@@ -774,6 +794,18 @@ class DurableSession {
       final continuations = FileContinuations(directory);
       final status = await Run(
         steering: steering,
+        inputReceipt: state.events
+            .where(
+              (e) => e['type'] == 'inputReceived' && e['requestId'] == request,
+            )
+            .lastOrNull,
+        onFinished: client == null
+            ? null
+            : (status) {
+                inbox.poll(writer, turn);
+                if (status != 'completed')
+                  inbox.discardForTurn(writer, turn, status);
+              },
         checkpointCalls: checkpointCalls,
         logDeltas: logDeltas,
         onDelta: onDelta,

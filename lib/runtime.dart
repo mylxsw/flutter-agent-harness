@@ -194,6 +194,8 @@ class Run {
   final bool logDeltas;
   final void Function(Json)? onDelta;
   final List<Json> Function()? pendingInputs;
+  final Json? inputReceipt;
+  final void Function(String)? onFinished;
   final List<Json> checkpointCalls;
   final bool resumed;
   final Json Function(String, String, Object)? saveContinuation;
@@ -231,6 +233,8 @@ class Run {
     this.logDeltas = true,
     Map<String, Tool> tools = const {},
     this.pendingInputs,
+    this.inputReceipt,
+    this.onFinished,
     this.checkpointCalls = const [],
     this.resumed = false,
     this.saveContinuation,
@@ -284,6 +288,7 @@ class Run {
 
     Future<String> finish(String status, [Json details = const {}]) async {
       await shutdown?.call();
+      onFinished?.call(status);
       emit('runFinished', {'status': status, ...details});
       return status;
     }
@@ -310,6 +315,9 @@ class Run {
     } else
       emit('runStarted', {
         'message': message,
+        if (inputReceipt != null) ...{
+          for (final k in ['inputId', 'kind', 'origin']) k: inputReceipt![k],
+        },
         if (requestId != null) 'requestId': requestId,
       });
     if (!resumed && policy != null) emit('configSnapshot', policy!.snapshot());

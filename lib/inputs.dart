@@ -122,7 +122,7 @@ class InputInbox {
     poll(writer, turn);
     final history = rows;
     final applied = history
-        .where((r) => r['type'] == 'inputApplied')
+        .where((r) => ['inputApplied', 'inputDiscarded'].contains(r['type']))
         .map((r) => r['inputId'])
         .toSet();
     return [
@@ -144,13 +144,89 @@ class InputInbox {
     ];
   }
 
+  void discardForTurn(SessionWriter writer, String turn, String reason) {
+    final history = rows;
+    final consumed = history
+        .where(
+          (e) => [
+            'runStarted',
+            'inputApplied',
+            'inputDiscarded',
+          ].contains(e['type']),
+        )
+        .map((e) => e['inputId'])
+        .toSet();
+    for (final input in history.where(
+      (e) =>
+          e['type'] == 'inputReceived' &&
+          !consumed.contains(e['inputId']) &&
+          (e['kind'] == 'queue' || e['kind'] == 'steer' && e['runId'] == turn),
+    )) {
+      writer.record({
+        'type': 'inputDiscarded',
+        'runId': turn,
+        'inputId': input['inputId'],
+        'kind': input['kind'],
+        'reason': reason,
+      });
+    }
+  }
+
+  Future<Json> discard(String inputId, String request) async {
+    final writer = await SessionWriter.open(session);
+    try {
+      final history = rows;
+      final prior = history
+          .where(
+            (e) => e['type'] == 'inputDiscarded' && e['inputId'] == inputId,
+          )
+          .lastOrNull;
+      if (prior != null) return prior;
+      if (!history.any(
+            (e) => e['type'] == 'inputReceived' && e['inputId'] == inputId,
+          ) ||
+          history.any(
+            (e) =>
+                ['inputApplied', 'runStarted'].contains(e['type']) &&
+                e['inputId'] == inputId,
+          ))
+        throw StateError('Input is not pending');
+      return writer.record({
+        'type': 'inputDiscarded',
+        'inputId': inputId,
+        'reason': 'user',
+        'requestId': request,
+      });
+    } finally {
+      writer.close();
+    }
+  }
+
   Json? get queued {
     final history = rows;
     final requests = history
         .where((r) => r['type'] == 'runStarted')
         .map((r) => r['requestId'])
         .toSet();
-    return history
+    final consumed = history
+        .where(
+          (e) => [
+            'runStarted',
+            'inputDiscarded',
+            'inputApplied',
+          ].contains(e['type']),
+        )
+        .map((e) => e['inputId'])
+        .toSet();
+    final pending = history.where(
+      (e) =>
+          e['type'] == 'inputReceived' &&
+          !consumed.contains(e['inputId']) &&
+          !requests.contains(e['requestId']),
+    );
+    final promoted = pending.where((e) => e['kind'] == 'steer').firstOrNull;
+    if (promoted != null) return promoted;
+    return pending
         .where(
           (e) =>
               e['type'] == 'inputReceived' &&

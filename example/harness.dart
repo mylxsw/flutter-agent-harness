@@ -62,6 +62,7 @@ Future<void> main(List<String> args) async {
             '--on-question',
             '--context-window',
             '--compaction',
+            '--input',
             '--source',
             '--visibility',
             '--token-budget',
@@ -169,6 +170,10 @@ Future<void> main(List<String> args) async {
     var request = options['--request-id'] ?? newId();
     final inbox = InputInbox(dir);
     if (action == 'inputs') {
+      if (args[1] == 'discard') {
+        print(jsonEncode(await inbox.discard(need('--input'), request)));
+        return;
+      }
       for (final e in session.transcript.events.where(
         (e) => e['type'] == 'inputReceived',
       ))
