@@ -37,8 +37,14 @@ class Terminal:
         self.resize(80)
         self.before = termios.tcgetattr(self.slave)
         self.output = bytearray()
-        self.process = subprocess.Popen(args, stdin=self.slave, stdout=self.slave,
-                                        stderr=self.slave, preexec_fn=controlling_terminal, env=dict(os.environ, TERM="xterm-256color"))
+        # Darwin revokes the slave when its session leader exits. Keep a
+        # non-interactive controlling shell alive until termios is inspected.
+        command = 'set -m; "$@"; result=$?; printf "\nHARNESS_SMOKE_EXIT_%s\n" "$result"; IFS= read -r ack; exit "$result"'
+        self.process = subprocess.Popen(
+            ["/bin/sh", "-c", command, "pty-smoke", *args],
+            stdin=self.slave, stdout=self.slave, stderr=self.slave,
+            preexec_fn=controlling_terminal, env=dict(os.environ, TERM="xterm-256color"),
+        )
 
     def resize(self, columns):
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
@@ -58,7 +64,7 @@ class Terminal:
 
     def close(self):
         if self.process.poll() is None:
-            self.process.kill()
+            os.killpg(self.process.pid, signal.SIGKILL)
         self.process.wait()
         os.close(self.master)
         os.close(self.slave)
@@ -110,7 +116,7 @@ def main(executable):
                         terminal.expect(b"You said: hello")
                     if interactive:
                         terminal.resize(56)
-                        terminal.process.send_signal(signal.SIGWINCH)
+                        os.killpg(terminal.process.pid, signal.SIGWINCH)
                         time.sleep(0.1)
                     terminal.send(b"/exit")
                     time.sleep(0.15)
@@ -118,8 +124,11 @@ def main(executable):
                     if interactive:
                         terminal.expect(b"\x1b[?1049l")
                         terminal.expect(b"Resume with: harness --resume")
+                terminal.expect(b"HARNESS_SMOKE_EXIT_0")
+                after = termios.tcgetattr(terminal.slave)
+                assert after == terminal.before, (args, terminal.before, after)
+                terminal.send(b"\n")
                 assert terminal.process.wait(timeout=15) == 0
-                assert termios.tcgetattr(terminal.slave) == terminal.before, (args, terminal.before, termios.tcgetattr(terminal.slave))
             finally:
                 terminal.close()
 
