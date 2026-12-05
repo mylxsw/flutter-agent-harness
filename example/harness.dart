@@ -31,6 +31,8 @@ Future<void> main(List<String> args) async {
       final key = args[i];
       if ([
         '--pin',
+        '--interrupt',
+        '--wait',
         '--steer',
         '--queue',
         '--decline',
@@ -116,7 +118,8 @@ Future<void> main(List<String> args) async {
     ))
       return;
     if (action == 'providers') {
-      for (final provider in providers.keys) print(provider);
+      for (final provider in providers.keys)
+        print(jsonEncode(describeProvider(provider)));
       return;
     }
     if (action == 'new') {
@@ -185,6 +188,7 @@ Future<void> main(List<String> args) async {
         throw FormatException('Invalid visibility');
       final row = await inbox.send({
         'kind': kind,
+        if (options.containsKey('--interrupt')) 'interrupt': true,
         'requestId': request,
         'text': need(kind == 'context' ? '--text' : '--message'),
         if (kind == 'context') ...{
@@ -200,6 +204,36 @@ Future<void> main(List<String> args) async {
             ? 'Queued request $request as input ${row['inputId']}'
             : jsonEncode(row),
       );
+      if (kind == 'queue' &&
+          options.containsKey('--wait') &&
+          row['runId'] != null) {
+        String? queuedTurn;
+        await for (final event in SessionFeed(dir).events(follow: true)) {
+          if (event['type'] == 'runStarted' && event['requestId'] == request)
+            queuedTurn = event['runId'];
+          if (queuedTurn != null &&
+              event['runId'] == queuedTurn &&
+              ['runPaused', 'runFinished'].contains(event['type'])) {
+            exitCode = event['type'] == 'runPaused'
+                ? (event['reason'] == 'awaitingAnswer' ? 8 : 7)
+                : session
+                      .duplicate(
+                        session.transcript,
+                        request,
+                        need('--message'),
+                        active: false,
+                      )!
+                      .code;
+            break;
+          }
+          if (event['type'] == 'inputDiscarded' &&
+              event['inputId'] == row['inputId']) {
+            exitCode = 1;
+            break;
+          }
+        }
+        return;
+      }
       if (kind != 'queue' ||
           row['runId'] != null ||
           session.transcript.pause != null)

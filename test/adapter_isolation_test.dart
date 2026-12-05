@@ -48,7 +48,7 @@ void main() {
         await dart(['analyze', '--fatal-infos']);
         final registered = LineSplitter.split(
           await dart(['example/harness.dart', 'providers']),
-        ).toList();
+        ).map((line) => jsonDecode(line)['name']).toList();
         expect(registered, [
           for (final p in ['openai', 'openai-responses', 'anthropic', 'gemini'])
             if (!p.startsWith(family)) p,

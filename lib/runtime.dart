@@ -69,6 +69,15 @@ class Cancellation {
   Future<void> get signal => _signal.future;
 }
 
+class Steering {
+  String? inputId;
+  Cancellation? attempt;
+  void interrupt(String id) {
+    inputId = id;
+    attempt?.cancel();
+  }
+}
+
 class ToolFailure implements Exception {
   final String reason;
   final Json details;
@@ -181,6 +190,7 @@ class Run {
   final EventLog log;
   final Model? model;
   final ModelClient? client;
+  final Steering? steering;
   final bool logDeltas;
   final void Function(Json)? onDelta;
   final List<Json> Function()? pendingInputs;
@@ -216,6 +226,7 @@ class Run {
     required this.log,
     this.model,
     this.client,
+    this.steering,
     this.onDelta,
     this.logDeltas = true,
     Map<String, Tool> tools = const {},
@@ -304,6 +315,12 @@ class Run {
     if (!resumed && policy != null) emit('configSnapshot', policy!.snapshot());
     Future<String?> dispatch(List<Json> calls) async {
       for (final (index, call) in calls.indexed) {
+        if (steering?.inputId != null) {
+          final result = {'status': 'skipped', 'reason': 'steered'};
+          emit('toolFinished', {...call, 'result': result});
+          history.add({'role': 'tool', ...call, 'result': result});
+          continue;
+        }
         final exhausted = ledger?.exhausted;
         final expired = deadline != null && !now().isBefore(deadline!);
         if (expired || exhausted != null) {
@@ -613,6 +630,8 @@ class Run {
       late Reply reply;
       final assembler = ResponseAssembler();
       final attemptCancel = Cancellation();
+      steering?.attempt = attemptCancel;
+      if (steering?.inputId != null) attemptCancel.cancel();
       final remainingTime = deadline?.difference(now());
       final timeout = remainingTime == null
           ? null
@@ -691,10 +710,20 @@ class Run {
           if (native != null)
             emit('modelAttemptAborted', {
               'attemptId': attemptId,
-              'reason': cancellation.cancelled ? 'cancelled' : 'deadline',
+              'reason': cancellation.cancelled
+                  ? 'cancelled'
+                  : steering?.inputId != null
+                  ? 'superseded'
+                  : 'deadline',
+              if (steering?.inputId != null) 'inputId': steering!.inputId,
               'partial': {'textChars': assembler.text.length},
             });
           ledger?.settle(attemptId, inputEstimate);
+          if (!cancellation.cancelled && steering?.inputId != null) {
+            turn--;
+            attempt = 1;
+            continue;
+          }
           return cancellation.cancelled
               ? await finish('cancelled')
               : await pause('deadline');
@@ -751,6 +780,7 @@ class Run {
         turn--;
         continue;
       } finally {
+        steering?.attempt = null;
         flushTimer?.cancel();
         timeout?.cancel();
         completed.complete();

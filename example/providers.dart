@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter_agent_harness/model.dart';
+import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/http_io.dart';
 import 'package:flutter_agent_harness/providers/openai_chat.dart'; // adapter:openai
 import 'package:flutter_agent_harness/providers/openai_responses.dart'; // adapter:openai
@@ -34,6 +35,25 @@ final providers = {
   ), // adapter:gemini
 };
 // dart format on
+Json describeProvider(String provider) {
+  final entry =
+          providers[provider] ??
+          (throw FormatException('Unknown provider $provider')),
+      env = Platform.environment;
+  final origin = Uri.parse(env['${entry.$1}_BASE_URL'] ?? entry.$2).origin;
+  return {
+    'name': provider,
+    'provider': provider,
+    'adapter': provider == 'openai' ? 'openai-chat' : provider,
+    'apiKeyVariable': '${entry.$1}_API_KEY',
+    'configured': (env['${entry.$1}_API_KEY'] ?? '').isNotEmpty,
+    'model': env['${entry.$1}_MODEL'] ?? entry.$3,
+    'endpointOrigin': origin,
+    'endpointKind': origin == Uri.parse(entry.$2).origin ? 'native' : 'gateway',
+    'streamingDefault': provider != 'openai',
+  };
+}
+
 ModelClient nativeClient(String? provider, Map<String, String> options) {
   final entry =
       providers[provider] ??

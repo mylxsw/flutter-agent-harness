@@ -32,6 +32,19 @@ void runReadEditParity(
         final step = bodies.length;
         try {
           expect(req.uri.path, endsWith(endpoint));
+          final header = switch (prefix) {
+            'ANTHROPIC' => 'x-api-key',
+            'GEMINI' => 'x-goog-api-key',
+            _ => 'authorization',
+          };
+          expect(
+            req.headers.value(header),
+            prefix == 'OPENAI' ? 'Bearer $key' : key,
+          );
+          if (step == 5) {
+            expect(body, contains('I will search.'));
+            expect(body, contains('Changed note.txt from draft to ready.'));
+          }
           expect(req.uri.toString() + body, isNot(contains(key)));
           final version = RegExp(
             '[a-f0-9]{64}',
@@ -41,6 +54,7 @@ void runReadEditParity(
             'search_text',
             'read_file',
             'edit_file',
+            null,
             null,
           ][step];
           final arguments = switch (step) {
@@ -58,6 +72,8 @@ void runReadEditParity(
               ? 'I will search.'
               : step == 4
               ? 'Changed note.txt from draft to ready.'
+              : step == 5
+              ? 'Reported ready.'
               : '';
           req.response.headers.contentType = ContentType(
             'text',
@@ -117,6 +133,47 @@ void runReadEditParity(
       );
       expect(rows.last['answer'], 'Changed note.txt from draft to ready.');
       expect(jsonEncode(rows), isNot(contains(key)));
+      final cfg = rows.singleWhere((e) => e['type'] == 'configSnapshot');
+      expect(cfg['model']['provider'], provider);
+      expect(cfg['model']['endpointOrigin'], 'http://127.0.0.1:${server.port}');
+      final projection = [
+        for (final r in rows)
+          if (r['type'] == 'modelResponded')
+            {
+              'kind': r['kind'],
+              'stopReason': r['stopReason'],
+              'content': r['content'],
+              'tools': [for (final c in r['calls']) c['name']],
+            }
+          else if (r['type'] == 'toolFinished')
+            {'name': r['name'], 'status': r['result']['status'] ?? 'ok'}
+          else if (r['type'] == 'runFinished')
+            {'status': r['status'], 'answer': r['answer']},
+      ];
+      expect(
+        projection,
+        jsonDecode(
+          File(
+            'test/fixtures/phase4/read_edit_projection.json',
+          ).readAsStringSync(),
+        ),
+      );
+      final report = await cli([
+        'send',
+        '--id',
+        id,
+        '--model',
+        'live',
+        '--provider',
+        provider,
+        '--stream',
+        streaming ? 'on' : 'off',
+        '--message',
+        'report',
+      ]);
+      expect(report.exitCode, 0, reason: '${report.stdout} ${report.stderr}');
+      final events = await cli(['events', '--id', id]);
+      expect(events.stdout, File('$store/$id/events.jsonl').readAsStringSync());
     },
   );
 }

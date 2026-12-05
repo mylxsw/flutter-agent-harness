@@ -502,7 +502,14 @@ class DurableSession {
       token.cancel();
     }
 
-    final inbox = InputInbox(directory);
+    final steering = Steering();
+    final inbox = InputInbox(
+      directory,
+      onReceive: (e) {
+        if (e['interrupt'] == true) steering.interrupt(e['inputId']);
+        onEvent?.call(e);
+      },
+    );
     void poll() {
       if (client != null) inbox.poll(writer, turn);
       if (!controls.existsSync()) return;
@@ -761,6 +768,7 @@ class DurableSession {
             );
       final continuations = FileContinuations(directory);
       final status = await Run(
+        steering: steering,
         checkpointCalls: checkpointCalls,
         logDeltas: logDeltas,
         onDelta: onDelta,
@@ -819,7 +827,13 @@ class DurableSession {
                 record,
                 client,
               ),
-        pendingInputs: client == null ? null : () => inbox.apply(writer, turn),
+        pendingInputs: client == null
+            ? null
+            : () {
+                final inputs = inbox.apply(writer, turn);
+                steering.inputId = null;
+                return inputs;
+              },
         resumed: resume,
         ledger: ledger,
         outputReserve: outputReserve ?? 8192,

@@ -6,7 +6,8 @@ import 'session.dart';
 
 class InputInbox {
   final Directory session;
-  InputInbox(this.session);
+  final void Function(Json)? onReceive;
+  InputInbox(this.session, {this.onReceive});
   Directory get directory => Directory(p.join(session.path, 'control'));
   List<Json> get rows => Session.history(session).toList();
   Json? received(List<Json> events, Json input) {
@@ -18,7 +19,14 @@ class InputInbox {
         )
         .lastOrNull;
     if (existing != null) {
-      for (final key in ['kind', 'text', 'source', 'visibility', 'pin']) {
+      for (final key in [
+        'kind',
+        'text',
+        'source',
+        'visibility',
+        'pin',
+        'interrupt',
+      ]) {
         if (existing[key] != input[key])
           throw FormatException('Request id reused with different input');
       }
@@ -26,19 +34,26 @@ class InputInbox {
     return existing;
   }
 
-  Json record(SessionWriter writer, Json input, String? turn) =>
-      received(rows, input) ??
-      writer.record({
-        ...input,
-        'type': 'inputReceived',
-        'inputId': newId(),
-        if (turn != null) 'runId': turn,
-        'origin': {
-          'kind': input['kind'] == 'context' ? 'host' : 'user',
-          'client': 'cli',
-        },
-      });
+  Json record(SessionWriter writer, Json input, String? turn) {
+    final existing = received(rows, input);
+    if (existing != null) return existing;
+    final row = writer.record({
+      ...input,
+      'type': 'inputReceived',
+      'inputId': newId(),
+      if (turn != null) 'runId': turn,
+      'origin': {
+        'kind': input['kind'] == 'context' ? 'host' : 'user',
+        'client': 'cli',
+      },
+    });
+    onReceive?.call(row);
+    return row;
+  }
+
   Future<Json> send(Json input) async {
+    if (utf8.encode(input['text'] as String).length > 65536)
+      throw FormatException('Input too large (limit 65536 bytes)');
     final previous = received(rows, input);
     if (previous != null) return previous;
     try {
@@ -95,6 +110,8 @@ class InputInbox {
         final input = jsonDecode(claimed.readAsStringSync()) as Json;
         if (input['target'] == null || input['target'] == turn)
           record(writer, input, turn);
+      } on FormatException {
+        /* A conflicting receipt remains available to the sender. */
       } finally {
         claimed.deleteSync();
       }
