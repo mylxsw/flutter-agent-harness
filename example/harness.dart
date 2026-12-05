@@ -42,6 +42,7 @@ Future<void> main(List<String> args) async {
         '--stop-after-run',
         '--prefix',
         '--all',
+        '--mechanical',
         '--dry-run',
         '--non-interactive',
         '--terminate',
@@ -334,13 +335,23 @@ Future<void> main(List<String> args) async {
         } else {
           throw FormatException('Choose budget set or show');
         }
-      case 'context':
+      case 'context' || 'compact':
         print(
           jsonEncode(
-            session.inspectContext(
+            await session.inspectContext(
               integerOption(options, '--context-window') ?? 128000,
               integerOption(options, '--max-output-tokens') ?? 8192,
               policyOptions(options),
+              compact: action == 'compact',
+              dryRun: options.containsKey('--dry-run'),
+              summarizer:
+                  action == 'compact' &&
+                      !options.containsKey('--mechanical') &&
+                      !options.containsKey('--dry-run')
+                  ? (options['--model'] == 'live'
+                        ? nativeClient(options['--provider'], options)
+                        : ScriptedStream())
+                  : null,
             ),
           ),
         );

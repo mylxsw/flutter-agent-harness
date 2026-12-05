@@ -115,7 +115,7 @@ class ContextPlanner {
   final int window, reserve;
   final List<Json> Function() rows;
   final Emit emit;
-  final ModelClient client;
+  final ModelClient? client;
   final BudgetLedger? ledger;
   ContextPlanner(
     this.window,
@@ -129,8 +129,10 @@ class ContextPlanner {
   Future<List<Json>> prepare(
     List<Json> history,
     Map<String, Json> tools,
-    Cancellation cancel,
-  ) async {
+    Cancellation cancel, {
+    bool force = false,
+    bool inspect = false,
+  }) async {
     final events = rows();
     final results = {
       for (final e in events.where(
@@ -204,7 +206,7 @@ class ContextPlanner {
     var messages = view();
     int size() => estimate(messages, tools);
     final before = size();
-    if (before <= usable) return messages;
+    if (inspect || !force && before <= usable) return messages;
     final added = <String>[];
     for (final m in messages) {
       if (m['role'] == 'tool' &&
@@ -224,7 +226,7 @@ class ContextPlanner {
         'thresholdBytes': 8192,
       });
     }
-    if (size() <= usable) return messages;
+    if (!force && size() <= usable) return messages;
     // End the prefix at a complete tool exchange, keeping the newest exchange intact.
     final steps = messages
         .where((m) => m['role'] == 'assistant' && m['calls'] != null)
@@ -309,82 +311,95 @@ class ContextPlanner {
           'toSequence': cut,
           'estimateBefore': size(),
         });
-        emit('modelRequested', {
-          'attemptId': attempt,
-          'purpose': 'compaction',
-          'provider': {'adapter': client.adapter},
-        });
-        String method = 'model';
+        Json mechanicalSummary() => {
+          'goal': prompt['message'],
+          'progress': [
+            for (final e
+                in covered
+                    .where((e) => e['type'] == 'toolFinished')
+                    .toList()
+                    .reversed
+                    .take(20))
+              '[${e['sequence']}] ${e['name']}: ${e['result']['status'] ?? 'ok'}',
+          ],
+          'decisions': [],
+          'files': [],
+          'openItems': [],
+          'notes': 'See history_search for the original results.',
+        };
+        String method = 'mechanical';
         late Json summary;
-        final assembler = ResponseAssembler();
-        try {
-          await for (final delta in client.stream(summaryRequest, {}, cancel)) {
-            if (cancel.cancelled) break;
-            assembler.add(delta);
-          }
-          if (cancel.cancelled) throw StateError('cancelled');
-          final reply = assembler.finish();
-          if (reply.kind != 'answer' || utf8.encode(reply.text).length > 16000)
-            throw FormatException('Invalid summary length or kind');
-          summary = jsonDecode(reply.text) as Json;
-          if (summary.length != 6 ||
-              summary['goal'] is! String ||
-              summary['notes'] is! String ||
-              [
-                'progress',
-                'decisions',
-                'openItems',
-                'files',
-              ].any((k) => summary[k] is! List))
-            throw FormatException('Invalid summary fields');
-          emit('modelResponded', {
+        final summarizer = client;
+        if (summarizer == null) {
+          summary = mechanicalSummary();
+        } else {
+          emit('modelRequested', {
             'attemptId': attempt,
             'purpose': 'compaction',
-            'kind': 'answer',
-            'usage': assembler.usage,
+            'provider': {'adapter': summarizer.adapter},
           });
-        } catch (e) {
-          emit(
-            cancel.cancelled ? 'modelAttemptAborted' : 'modelAttemptFailed',
-            {
+          method = 'model';
+          final assembler = ResponseAssembler();
+          try {
+            await for (final delta in summarizer.stream(
+              summaryRequest,
+              {},
+              cancel,
+            )) {
+              if (cancel.cancelled) break;
+              assembler.add(delta);
+            }
+            if (cancel.cancelled) throw StateError('cancelled');
+            final reply = assembler.finish();
+            if (reply.kind != 'answer' ||
+                utf8.encode(reply.text).length > 16000)
+              throw FormatException('Invalid summary length or kind');
+            summary = jsonDecode(reply.text) as Json;
+            if (summary.length != 6 ||
+                summary['goal'] is! String ||
+                summary['notes'] is! String ||
+                [
+                  'progress',
+                  'decisions',
+                  'openItems',
+                  'files',
+                ].any((k) => summary[k] is! List))
+              throw FormatException('Invalid summary fields');
+            emit('modelResponded', {
               'attemptId': attempt,
               'purpose': 'compaction',
-              'reason': cancel.cancelled ? 'cancelled' : 'invalidSummary',
+              'kind': 'answer',
               'usage': assembler.usage,
-            },
-          );
-          emit('compactionFailed', {
-            'compactionId': id,
-            'reason': cancel.cancelled ? 'cancelled' : e.toString(),
-            if (!cancel.cancelled) 'fallback': 'mechanical',
-          });
-          if (cancel.cancelled) return messages;
-          method = 'mechanical';
-          summary = {
-            'goal': prompt['message'],
-            'progress': [
-              for (final e
-                  in covered
-                      .where((e) => e['type'] == 'toolFinished')
-                      .toList()
-                      .reversed
-                      .take(20))
-                '[${e['sequence']}] ${e['name']}: ${e['result']['status'] ?? 'ok'}',
-            ],
-            'decisions': [],
-            'files': [],
-            'openItems': [],
-            'notes': 'See history_search for the original results.',
-          };
-        } finally {
-          final output =
-              assembler.usage['outputTokens'] as int? ??
-              tokens(assembler.text.toString());
-          ledger?.settle(
-            attempt,
-            (assembler.usage['inputTokens'] as int? ?? inputEstimate) + output,
-            output: output,
-          );
+            });
+          } catch (e) {
+            emit(
+              cancel.cancelled ? 'modelAttemptAborted' : 'modelAttemptFailed',
+              {
+                'attemptId': attempt,
+                'purpose': 'compaction',
+                'reason': cancel.cancelled ? 'cancelled' : 'invalidSummary',
+                'usage': assembler.usage,
+              },
+            );
+            emit('compactionFailed', {
+              'compactionId': id,
+              'reason': cancel.cancelled ? 'cancelled' : e.toString(),
+              if (!cancel.cancelled) 'fallback': 'mechanical',
+            });
+            if (cancel.cancelled) return messages;
+            method = 'mechanical';
+            summary = mechanicalSummary();
+          } finally {
+            final output =
+                assembler.usage['outputTokens'] as int? ??
+                tokens(assembler.text.toString());
+            ledger?.settle(
+              attempt,
+              (assembler.usage['inputTokens'] as int? ?? inputEstimate) +
+                  output,
+              output: output,
+            );
+          }
         }
         commit = {
           'compactionId': id,

@@ -213,42 +213,76 @@ class DurableSession {
     }
   }
 
-  Json inspectContext(int window, int reserve, PolicyOptions options) {
-    final state = transcript;
-    final gate = createPolicy(
-      options,
-      files(state),
-      store?.directory,
-      directory,
-      state.events,
-      (_) {},
-    );
-    final schemas = {
-      for (final e in {
-        ...gate.tools,
-        'ask_user': askUser,
-        'history_search': historySearch(() => state.events),
-      }.entries)
-        if (e.value.metaFor(e.key).visibility == ToolVisibility.model)
-          e.key: e.value.schema,
-    };
-    final history = state.modelHistory();
-    final total = estimate(history, schemas),
-        usable = window - (window / 10).ceil() - reserve;
-    return {
-      'estimate': {
-        'method': 'heuristic',
-        'total': total,
-        'window': window,
-        'outputReserve': reserve,
-        'usable': usable,
-      },
-      'units': history.length,
-      'action': total > usable ? 'reduce' : 'send',
-      'latestCompaction': state.events
-          .where((e) => e['type'] == 'compactionCommitted')
-          .lastOrNull?['compactionId'],
-    };
+  Future<Json> inspectContext(
+    int window,
+    int reserve,
+    PolicyOptions options, {
+    bool compact = false,
+    bool dryRun = false,
+    ModelClient? summarizer,
+  }) async {
+    final writer = compact && !dryRun
+        ? await SessionWriter.open(directory)
+        : null;
+    try {
+      final state = transcript;
+      final gate = createPolicy(
+        options,
+        files(state),
+        store?.directory,
+        directory,
+        state.events,
+        (_) {},
+      );
+      final schemas = {
+        for (final e in {
+          ...gate.tools,
+          'ask_user': askUser,
+          'history_search': historySearch(() => state.events),
+        }.entries)
+          if (e.value.metaFor(e.key).visibility == ToolVisibility.model)
+            e.key: e.value.schema,
+      };
+      Json? latest;
+      final planner = ContextPlanner(window, reserve, () => state.events, (
+        type,
+        data,
+      ) {
+        if (type == 'compactionCommitted') latest = data;
+        writer?.record({
+          'type': type,
+          ...data,
+          if (state.starts.isNotEmpty) 'runId': state.starts.keys.last,
+        });
+      }, dryRun ? null : summarizer);
+      final history = await planner.prepare(
+        state.modelHistory(),
+        schemas,
+        Cancellation(),
+        force: compact,
+        inspect: !compact,
+      );
+      final total = estimate(history, schemas),
+          usable = window - (window / 10).ceil() - reserve;
+      return {
+        'estimate': {
+          'method': 'heuristic',
+          'total': total,
+          'window': window,
+          'outputReserve': reserve,
+          'usable': usable,
+        },
+        'units': history.length,
+        'action': total > usable ? 'reduce' : 'send',
+        'latestCompaction':
+            latest?['compactionId'] ??
+            state.events
+                .where((e) => e['type'] == 'compactionCommitted')
+                .lastOrNull?['compactionId'],
+      };
+    } finally {
+      writer?.close();
+    }
   }
 
   Future<Json> answer(
