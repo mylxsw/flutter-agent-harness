@@ -5,7 +5,6 @@ from pathlib import Path
 import pty
 import json
 import select
-import signal
 import struct
 import subprocess
 import sys
@@ -17,18 +16,6 @@ import time
 def controlling_terminal():
     os.setsid()
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-
-
-def await_event(store, kind, predicate):
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        for journal in store.glob("*/events.jsonl"):
-            for line in journal.read_bytes().split(b"\n")[:-1]:
-                row = json.loads(line)
-                if row["type"] == kind and predicate(row):
-                    return row
-        time.sleep(0.05)
-    raise AssertionError(f"Missing journal event {kind}")
 
 
 class Terminal:
@@ -62,23 +49,42 @@ class Terminal:
     def send(self, data):
         os.write(self.master, data)
 
+    def drain(self, timeout):
+        if select.select([self.master], [], [], timeout)[0]:
+            self.output.extend(os.read(self.master, 65536))
+            del self.output[:-131072]
+
+    def await_event(self, store, kind, predicate):
+        deadline = time.monotonic() + 20
+        recent = []
+        while time.monotonic() < deadline:
+            for journal in store.glob("*/events.jsonl"):
+                rows = [json.loads(line) for line in journal.read_bytes().split(b"\n")[:-1]]
+                for row in rows:
+                    if row["type"] == kind and predicate(row):
+                        return row
+                recent = [(r["type"], r.get("message"), r.get("status")) for r in rows[-8:]]
+            # PTYs have bounded output queues. Keep consuming frames just as a
+            # terminal emulator would while the agent is writing its journal.
+            self.drain(0.05)
+        raise AssertionError(f"Missing {kind}; recent events {recent}; terminal tail {self.output[-1200:]!r}")
+
     def expect(self, needle):
         deadline = time.monotonic() + 20
         while needle not in self.output:
             if time.monotonic() >= deadline:
                 raise AssertionError(f"Missing {needle!r} in {self.output[-2000:]!r}")
-            if select.select([self.master], [], [], 0.1)[0]:
-                self.output.extend(os.read(self.master, 65536))
+            self.drain(0.1)
         end = self.output.index(needle) + len(needle)
         del self.output[:end]
 
     def close(self):
         os.close(self.release_fd)
+        os.close(self.master)
+        os.close(self.slave)
         if self.process.poll() is None:
             self.process.kill()
         self.process.wait(timeout=5)
-        os.close(self.master)
-        os.close(self.slave)
 
 
 def main(executable):
@@ -111,13 +117,13 @@ def main(executable):
                     terminal.send(b"\r")
                     if interactive:
                         store = Path(directory, "interactive")
-                        await_event(store, "runFinished", lambda r: r.get("answer") == "You said: hello")
+                        terminal.await_event(store, "runFinished", lambda r: r.get("answer") == "You said: hello")
                         terminal.send(b"run sleep 30")
                         time.sleep(0.15)
                         terminal.send(b"\r")
-                        child = await_event(store, "jobSpawned", lambda r: True)["pid"]
+                        child = terminal.await_event(store, "jobSpawned", lambda r: True)["pid"]
                         terminal.send(b"\x03")
-                        await_event(store, "runFinished", lambda r: r["status"] == "cancelled")
+                        terminal.await_event(store, "runFinished", lambda r: r["status"] == "cancelled")
                         try:
                             os.kill(child, 0)
                         except ProcessLookupError:
