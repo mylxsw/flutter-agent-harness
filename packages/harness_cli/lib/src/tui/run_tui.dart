@@ -11,9 +11,40 @@ class _Backend extends StdioBackend {
   _Backend(this.host);
   // Keep POSIX stdin open while raw mode is restored. Plain fallback can
   // subscribe to the same byte stream after a failed initialization.
-  late final Stream<List<int>>? _input = !Platform.isWindows && host != null
+  late final Stream<List<int>>? _source = !Platform.isWindows && host != null
       ? host!.bytes
       : super.inputStream?.asBroadcastStream();
+  late final _input = _source?.expand(_keyPackets);
+  bool _pasting = false;
+  int _markerIndex = 0;
+
+  // Nocterm batches every character in a single read as a paste, including
+  // Enter and Tab. Deliver those keys independently outside bracketed paste.
+  Iterable<List<int>> _keyPackets(List<int> bytes) sync* {
+    const startPaste = [27, 91, 50, 48, 48, 126];
+    const endPaste = [27, 91, 50, 48, 49, 126];
+    var start = 0;
+    for (var i = 0; i < bytes.length; i++) {
+      final byte = bytes[i];
+      final marker = _pasting ? endPaste : startPaste;
+      if (byte == marker[_markerIndex]) {
+        if (++_markerIndex == marker.length) {
+          _pasting = !_pasting;
+          _markerIndex = 0;
+        }
+      } else {
+        _markerIndex = byte == 27 ? 1 : 0;
+      }
+      if (_pasting || (byte != 9 && byte != 10 && byte != 13)) continue;
+      // Preserve the escape prefix for an Alt-modified key.
+      final keyStart = i > start && bytes[i - 1] == 27 ? i - 1 : i;
+      if (start < keyStart) yield bytes.sublist(start, keyStart);
+      yield bytes.sublist(keyStart, i + 1);
+      start = i + 1;
+    }
+    if (start < bytes.length) yield start == 0 ? bytes : bytes.sublist(start);
+  }
+
   @override
   Stream<List<int>>? get inputStream => _input;
   bool restored = false;

@@ -149,15 +149,14 @@ def main(executable):
                     terminal.expect(b'Saved profile "test".')
                 if "--model" in args:
                     terminal.expect(b"Ready" if interactive else b"you> ")
-                    terminal.send(b"hello")
-                    time.sleep(0.15)
-                    terminal.send(b"\r")
+                    terminal.send(b"hello\r")
                     if interactive:
                         store = Path(directory, "interactive")
                         terminal.await_event(store, "runFinished", lambda r: r.get("answer") == "You said: hello")
-                        terminal.send(b"run sleep 30")
-                        time.sleep(0.15)
-                        terminal.send(b"\r")
+                        terminal.send(b"\x1b[200~remember first\nsecond\x1b[201~\r")
+                        terminal.await_event(store, "runStarted", lambda r: r.get("message") == "remember first\nsecond")
+                        terminal.await_event(store, "runFinished", lambda r: r.get("answer") == "OK")
+                        terminal.send(b"run sleep 30\r")
                         job = terminal.await_event(store, "jobSpawned", lambda r: True)
                         sleep_pid = wait_for_sleep(job)
                         terminal.send(b"\x03")
@@ -168,9 +167,7 @@ def main(executable):
                     if interactive:
                         terminal.resize(56)
                         time.sleep(0.1)
-                    terminal.send(b"/exit")
-                    time.sleep(0.15)
-                    terminal.send(b"\r")
+                    terminal.send(b"/exit\r")
                     if interactive:
                         terminal.expect(b"\x1b[?1049l")
                         terminal.expect(b"Resume with: harness --resume")
