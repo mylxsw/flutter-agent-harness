@@ -54,6 +54,11 @@ class BudgetLedger {
       }
     }
   }
+  String? get exhausted => remaining != null && remaining! <= 0
+      ? 'tokenBudget'
+      : costLimit != null && spent >= costLimit!
+      ? 'costBudget'
+      : null;
   int get reserved => _reserved.values.fold(0, (a, b) => a + b);
   int? get remaining =>
       tokenLimit == null ? null : tokenLimit! - settled - reserved;

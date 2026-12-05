@@ -367,6 +367,34 @@ class DurableSession {
     void Function(Json)? onEvent,
     void Function(Json)? afterEffect,
   }) async {
+    TurnOutcome? duplicateResume(Transcript state, bool active) {
+      if (!resume) return null;
+      final row = state.events
+          .where((e) => e['type'] == 'runResumed' && e['requestId'] == request)
+          .lastOrNull;
+      if (row == null) return null;
+      final id = row['runId'] as String;
+      final status =
+          state.finishes[id]?['status'] ??
+          (state.pause?['runId'] == id
+              ? 'paused'
+              : active
+              ? 'active'
+              : 'interrupted');
+      return TurnOutcome(
+        id,
+        status,
+        _code(state, id, status),
+        duplicate: true,
+        answer: state.finishes[id]?['answer'],
+      );
+    }
+
+    final resumedAlready = duplicateResume(
+      transcript,
+      SessionWriter.active(directory),
+    );
+    if (resumedAlready != null) return resumedAlready;
     final previous = duplicate(
       transcript,
       request,
@@ -457,19 +485,25 @@ class DurableSession {
 
     try {
       var state = transcript;
-      final prior = duplicate(state, request, task, active: false);
+      final prior =
+          duplicateResume(state, false) ??
+          duplicate(state, request, task, active: false);
       if (prior != null) return prior;
       final workspace = files(state);
       guard(state, workspace);
       if (state.workspace == null)
         writer.record({'type': 'sessionAttached', 'workspace': workspace.root});
       final pause = state.pause;
+      List<Json> checkpointCalls = [];
       if (resume && pause == null) throw StateError('No paused turn');
       if (!resume && pause != null)
         throw StateError('Resume or cancel the paused turn');
       if (resume) {
         turn = pause!['runId'];
         final next = pause['checkpoint']['next'];
+        checkpointCalls =
+            ((next['calls'] ?? next['remainingCalls']) as List? ?? [])
+                .cast<Json>();
         if (next['kind'] == 'question') {
           final q = questions(
             state.events,
@@ -617,6 +651,7 @@ class DurableSession {
             );
       final continuations = FileContinuations(directory);
       final status = await Run(
+        checkpointCalls: checkpointCalls,
         respond: promptQuestion == null
             ? null
             : (q) async {

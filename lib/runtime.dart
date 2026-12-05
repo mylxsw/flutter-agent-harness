@@ -176,6 +176,7 @@ class Run {
   final Model? model;
   final ModelClient? client;
   final List<Json> Function()? pendingInputs;
+  final List<Json> checkpointCalls;
   final bool resumed;
   final Json Function(String, String, Object)? saveContinuation;
   final Future<Json?> Function(Json)? respond;
@@ -209,6 +210,7 @@ class Run {
     this.client,
     Map<String, Tool> tools = const {},
     this.pendingInputs,
+    this.checkpointCalls = const [],
     this.resumed = false,
     this.saveContinuation,
     this.respond,
@@ -290,6 +292,250 @@ class Run {
         if (requestId != null) 'requestId': requestId,
       });
     if (!resumed && policy != null) emit('configSnapshot', policy!.snapshot());
+    Future<String?> dispatch(List<Json> calls) async {
+      for (final (index, call) in calls.indexed) {
+        final exhausted = ledger?.exhausted;
+        final expired = deadline != null && !now().isBefore(deadline!);
+        if (expired || exhausted != null) {
+          await shutdown?.call();
+          emit('runPaused', {
+            'reason': expired ? 'deadline' : exhausted,
+            'checkpoint': {
+              'next': {
+                'kind': 'toolCalls',
+                'calls': calls.sublist(index),
+                'toolCallIds': [
+                  for (final c in calls.skip(index)) c['toolCallId'],
+                ],
+              },
+            },
+          });
+          return 'paused';
+        }
+        final arguments = call['arguments'] as Json;
+        emit('toolProposed', {
+          ...call,
+          if (policy != null && _tools[call['name']] != null)
+            'tool': _tools[call['name']]!.metaFor(call['name']).toJson(),
+        });
+        final tool = _tools[call['name']];
+        Json result = {'status': 'unavailable'};
+        if (tool != null) {
+          try {
+            final gate = policy;
+            final name = call['name'] as String;
+            Json? decidePhase(String phase) {
+              try {
+                return gate?.decision(name, tool, arguments);
+              } on ToolFailure catch (e) {
+                emit('policyEvaluated', {
+                  ...call,
+                  'phase': phase,
+                  'verdict': 'deny',
+                  'deciding': {'code': e.reason},
+                });
+                rethrow;
+              }
+            }
+
+            Json? resource;
+            final proposal = decidePhase('proposal');
+            final binding = proposal == null
+                ? null
+                : {
+                    'fingerprint': proposal['fingerprint'],
+                    'tier': proposal['tier'],
+                    'basis': proposal['verdict'] == 'ask'
+                        ? 'human'
+                        : proposal['deciding']['code'],
+                    'sessionSequence': log.length,
+                    'ruleRevision': proposal['ruleRevision'],
+                    for (final key in ['ruleId', 'grantId'])
+                      if (proposal['deciding'][key] != null)
+                        key: proposal['deciding'][key],
+                  };
+            if (proposal != null)
+              emit('policyEvaluated', {
+                'binding': binding,
+                ...call,
+                ...proposal,
+                'phase': 'proposal',
+              });
+            if (proposal?['verdict'] == 'deny') {
+              throw PolicyDenied({
+                'reason': 'policy',
+                ...proposal!['deciding'],
+              });
+            }
+            final diff = tool.diff?.call(arguments);
+            final ask = proposal == null
+                ? diff != null
+                : proposal['verdict'] == 'ask';
+            var allowed = true;
+            Json saved = {};
+            if (ask) {
+              final offers = gate?.offers(proposal!) ?? ['once'];
+              final request = {
+                ...call,
+                'runId': runId,
+                if (diff != null) 'diff': diff,
+                if (gate != null) ...{
+                  'offers': offers,
+                  'role': gate.role,
+                  'binding': binding,
+                  if (name == 'run_command') 'command': proposal?['resource'],
+                  ...proposal!,
+                },
+              };
+              emit('approvalRequested', request);
+              final answer = await Future.any([
+                decide?.call(request) ??
+                    (approve?.call(request) ?? Future.value(false)).then(
+                      (yes) => yes ? 'once' : 'deny',
+                    ),
+                cancellation.signal.then((_) => 'deny'),
+              ]);
+              allowed = offers.contains(answer);
+              if (!cancellation.cancelled) {
+                if (allowed && gate != null)
+                  saved = gate.persist(answer, name, proposal!, {
+                    ...call,
+                    'sessionId': log.sessionId,
+                  });
+                emit('approvalDecided', {
+                  ...call,
+                  'approved': allowed,
+                  if (gate != null && allowed) 'grant': answer,
+                  ...saved,
+                });
+              }
+            } else if (diff != null && gate != null) {
+              emit('effectPreviewed', {
+                ...call,
+                'diff': diff,
+                if (tool.proposedVersion != null)
+                  'proposedVersion': tool.proposedVersion!(arguments),
+              });
+            }
+            if (allowed && gate != null) {
+              await gate.beforeExecution(call);
+              final execution = decidePhase('execution')!;
+              resource = execution['resource'];
+              final stale = _stale(proposal!, execution, saved, human: ask);
+              emit('policyEvaluated', {
+                ...call,
+                ...execution,
+                'phase': 'execution',
+                'verdict': stale == null ? 'allow' : 'deny',
+                'basis': ask ? 'human' : execution['deciding']['code'],
+                if (stale != null) 'stale': {'cause': stale},
+              });
+              if (stale != null)
+                throw PolicyDenied({'reason': 'stale', 'cause': stale});
+            }
+            if (cancellation.cancelled) {
+              result = {'status': 'cancelled'};
+            } else if (!allowed) {
+              result = {'status': 'denied'};
+            } else {
+              tool.validate?.call(arguments);
+              Json? answer;
+              if (name == 'ask_user' && client != null) {
+                final id = newId(), timeout = arguments['timeoutMs'] as int?;
+                final question = {
+                  'questionId': id,
+                  'toolCallId': call['toolCallId'],
+                  ...arguments,
+                  if (timeout != null)
+                    'expiresAt': now()
+                        .toUtc()
+                        .add(Duration(milliseconds: timeout))
+                        .toIso8601String(),
+                };
+                emit('questionAsked', question);
+                answer = await respond?.call(question);
+                if (answer == null) {
+                  await shutdown?.call();
+                  emit('runPaused', {
+                    'reason': 'awaitingAnswer',
+                    'checkpoint': {
+                      'next': {
+                        'kind': 'question',
+                        'remainingCalls': calls.sublist(index + 1),
+                        'questionId': id,
+                        'toolCallId': call['toolCallId'],
+                      },
+                    },
+                  });
+                  return 'paused';
+                }
+              }
+              if (tool.diff != null) beforeEffect?.call(call);
+              if (cancellation.cancelled) {
+                result = {'status': 'cancelled'};
+              } else {
+                emit('toolStarted', {
+                  ...call,
+                  if (policy != null)
+                    'sideEffect': tool.metaFor(name).sideEffect.name,
+                  if (policy != null &&
+                      tool.metaFor(name).sideEffect == SideEffect.write)
+                    'expectedVersion': arguments['expectedVersion'] ?? 'absent',
+                  if (policy != null && tool.proposedVersion != null)
+                    'proposedVersion': tool.proposedVersion!(arguments),
+                  if (policy != null && name == 'run_command')
+                    'isolation': 'none',
+                });
+                result =
+                    answer ??
+                    (tool.start == null
+                        ? tool.execute(arguments)
+                        : await tool.start!(
+                            arguments,
+                            ToolContext(
+                              cancellation,
+                              (type, data) => emit(type, {
+                                'toolCallId': call['toolCallId'],
+                                ...data,
+                              }),
+                              resource,
+                            ),
+                          ));
+                if (tool.diff != null) afterEffect?.call(call);
+              }
+            }
+          } on PolicyDenied catch (e) {
+            result = {'status': 'denied', ...e.details};
+          } on ToolFailure catch (e) {
+            result = {'status': 'rejected', 'reason': e.reason, ...e.details};
+          } on Conflict {
+            result = {'status': 'conflict'};
+          } catch (e) {
+            result = {'status': 'rejected', 'reason': e.toString()};
+          }
+        }
+        emit('toolFinished', {...call, 'result': result});
+        if (cancellation.cancelled) return finish('cancelled');
+        history.add({'role': 'tool', ...call, 'result': result});
+        if (stallRepeat != null) {
+          final fingerprint = jsonEncode([call['name'], arguments, result]);
+          repeats = fingerprint == lastFingerprint ? repeats + 1 : 1;
+          lastFingerprint = fingerprint;
+          if (repeats >= stallRepeat!) return pause('stall');
+        }
+      }
+      return null;
+    }
+
+    if (checkpointCalls.isNotEmpty) {
+      history.add({
+        'role': 'assistant',
+        'calls': checkpointCalls,
+        if (checkpointCalls.length == 1) ...checkpointCalls.first,
+      });
+      final outcome = await dispatch(checkpointCalls);
+      if (outcome != null) return outcome;
+    }
     for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
       if (cancellation.cancelled) return finish('cancelled');
       if (pendingInputs != null) history.addAll(pendingInputs!());
@@ -501,220 +747,8 @@ class Run {
         if (calls.length == 1) ...calls.first,
         'calls': calls,
       });
-      for (final call in calls) {
-        final arguments = call['arguments'] as Json;
-        emit('toolProposed', {
-          ...call,
-          if (policy != null && _tools[call['name']] != null)
-            'tool': _tools[call['name']]!.metaFor(call['name']).toJson(),
-        });
-        final tool = _tools[call['name']];
-        Json result = {'status': 'unavailable'};
-        if (tool != null) {
-          try {
-            final gate = policy;
-            final name = call['name'] as String;
-            Json? decidePhase(String phase) {
-              try {
-                return gate?.decision(name, tool, arguments);
-              } on ToolFailure catch (e) {
-                emit('policyEvaluated', {
-                  ...call,
-                  'phase': phase,
-                  'verdict': 'deny',
-                  'deciding': {'code': e.reason},
-                });
-                rethrow;
-              }
-            }
-
-            Json? resource;
-            final proposal = decidePhase('proposal');
-            final binding = proposal == null
-                ? null
-                : {
-                    'fingerprint': proposal['fingerprint'],
-                    'tier': proposal['tier'],
-                    'basis': proposal['verdict'] == 'ask'
-                        ? 'human'
-                        : proposal['deciding']['code'],
-                    'sessionSequence': log.length,
-                    'ruleRevision': proposal['ruleRevision'],
-                    for (final key in ['ruleId', 'grantId'])
-                      if (proposal['deciding'][key] != null)
-                        key: proposal['deciding'][key],
-                  };
-            if (proposal != null)
-              emit('policyEvaluated', {
-                'binding': binding,
-                ...call,
-                ...proposal,
-                'phase': 'proposal',
-              });
-            if (proposal?['verdict'] == 'deny') {
-              throw PolicyDenied({
-                'reason': 'policy',
-                ...proposal!['deciding'],
-              });
-            }
-            final diff = tool.diff?.call(arguments);
-            final ask = proposal == null
-                ? diff != null
-                : proposal['verdict'] == 'ask';
-            var allowed = true;
-            Json saved = {};
-            if (ask) {
-              final offers = gate?.offers(proposal!) ?? ['once'];
-              final request = {
-                ...call,
-                'runId': runId,
-                if (diff != null) 'diff': diff,
-                if (gate != null) ...{
-                  'offers': offers,
-                  'role': gate.role,
-                  'binding': binding,
-                  if (name == 'run_command') 'command': proposal?['resource'],
-                  ...proposal!,
-                },
-              };
-              emit('approvalRequested', request);
-              final answer = await Future.any([
-                decide?.call(request) ??
-                    (approve?.call(request) ?? Future.value(false)).then(
-                      (yes) => yes ? 'once' : 'deny',
-                    ),
-                cancellation.signal.then((_) => 'deny'),
-              ]);
-              allowed = offers.contains(answer);
-              if (!cancellation.cancelled) {
-                if (allowed && gate != null)
-                  saved = gate.persist(answer, name, proposal!, {
-                    ...call,
-                    'sessionId': log.sessionId,
-                  });
-                emit('approvalDecided', {
-                  ...call,
-                  'approved': allowed,
-                  if (gate != null && allowed) 'grant': answer,
-                  ...saved,
-                });
-              }
-            } else if (diff != null && gate != null) {
-              emit('effectPreviewed', {
-                ...call,
-                'diff': diff,
-                if (tool.proposedVersion != null)
-                  'proposedVersion': tool.proposedVersion!(arguments),
-              });
-            }
-            if (allowed && gate != null) {
-              await gate.beforeExecution(call);
-              final execution = decidePhase('execution')!;
-              resource = execution['resource'];
-              final stale = _stale(proposal!, execution, saved, human: ask);
-              emit('policyEvaluated', {
-                ...call,
-                ...execution,
-                'phase': 'execution',
-                'verdict': stale == null ? 'allow' : 'deny',
-                'basis': ask ? 'human' : execution['deciding']['code'],
-                if (stale != null) 'stale': {'cause': stale},
-              });
-              if (stale != null)
-                throw PolicyDenied({'reason': 'stale', 'cause': stale});
-            }
-            if (cancellation.cancelled) {
-              result = {'status': 'cancelled'};
-            } else if (!allowed) {
-              result = {'status': 'denied'};
-            } else {
-              tool.validate?.call(arguments);
-              Json? answer;
-              if (name == 'ask_user' && native != null) {
-                if (calls.length != 1)
-                  throw ToolFailure('questionRequiresSingleCall');
-                final id = newId(), timeout = arguments['timeoutMs'] as int?;
-                final question = {
-                  'questionId': id,
-                  'toolCallId': call['toolCallId'],
-                  ...arguments,
-                  if (timeout != null)
-                    'expiresAt': now()
-                        .toUtc()
-                        .add(Duration(milliseconds: timeout))
-                        .toIso8601String(),
-                };
-                emit('questionAsked', question);
-                answer = await respond?.call(question);
-                if (answer == null) {
-                  await shutdown?.call();
-                  emit('runPaused', {
-                    'reason': 'awaitingAnswer',
-                    'checkpoint': {
-                      'next': {
-                        'kind': 'question',
-                        'questionId': id,
-                        'toolCallId': call['toolCallId'],
-                      },
-                    },
-                  });
-                  return 'paused';
-                }
-              }
-              if (tool.diff != null) beforeEffect?.call(call);
-              if (cancellation.cancelled) {
-                result = {'status': 'cancelled'};
-              } else {
-                emit('toolStarted', {
-                  ...call,
-                  if (policy != null)
-                    'sideEffect': tool.metaFor(name).sideEffect.name,
-                  if (policy != null &&
-                      tool.metaFor(name).sideEffect == SideEffect.write)
-                    'expectedVersion': arguments['expectedVersion'] ?? 'absent',
-                  if (policy != null && tool.proposedVersion != null)
-                    'proposedVersion': tool.proposedVersion!(arguments),
-                  if (policy != null && name == 'run_command')
-                    'isolation': 'none',
-                });
-                result =
-                    answer ??
-                    (tool.start == null
-                        ? tool.execute(arguments)
-                        : await tool.start!(
-                            arguments,
-                            ToolContext(
-                              cancellation,
-                              (type, data) => emit(type, {
-                                'toolCallId': call['toolCallId'],
-                                ...data,
-                              }),
-                              resource,
-                            ),
-                          ));
-                if (tool.diff != null) afterEffect?.call(call);
-              }
-            }
-          } on PolicyDenied catch (e) {
-            result = {'status': 'denied', ...e.details};
-          } on ToolFailure catch (e) {
-            result = {'status': 'rejected', 'reason': e.reason, ...e.details};
-          } on Conflict {
-            result = {'status': 'conflict'};
-          } catch (e) {
-            result = {'status': 'rejected', 'reason': e.toString()};
-          }
-        }
-        emit('toolFinished', {...call, 'result': result});
-        if (cancellation.cancelled) return finish('cancelled');
-        history.add({'role': 'tool', ...call, 'result': result});
-        if (stallRepeat != null) {
-          final fingerprint = jsonEncode([call['name'], arguments, result]);
-          repeats = fingerprint == lastFingerprint ? repeats + 1 : 1;
-          lastFingerprint = fingerprint;
-          if (repeats >= stallRepeat!) return pause('stall');
-        }
-      }
+      final status = await dispatch(calls);
+      if (status != null) return status;
     }
     return finish('incomplete', {'reason': 'Turn limit reached'});
   }
