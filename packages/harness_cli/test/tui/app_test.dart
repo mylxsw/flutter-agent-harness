@@ -338,10 +338,18 @@ void main() {
       );
       await waitFor(t, () => agent.active == null);
       expect(agent.rows.any((e) => e['type'] == 'cancelRequested'), isTrue);
+      expect(t.terminalState, containsText('Ask harness to read'));
+      expect(t.terminalState, isNot(containsText('Type to queue a follow-up')));
+      await t.enterText('/model');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title == 'Select model');
+      await t.sendKey(LogicalKey.end);
+      await t.sendEnter();
       await t.enterText('hello');
       await t.sendEnter();
       await waitFor(t, () => agent.active == null);
       expect(t.terminalState, containsText('You said: hello'));
+      expect(t.terminalState, containsText('Ask harness to read'));
     }),
   );
   test('terminal normalization cannot reveal a credential', () {

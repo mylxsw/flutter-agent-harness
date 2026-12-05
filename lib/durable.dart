@@ -251,7 +251,7 @@ class DurableSession {
           'history_search': historySearch(() => state.events),
         }.entries)
           if (e.value.metaFor(e.key).visibility == ToolVisibility.model)
-            e.key: e.value.schema,
+            e.key: e.value.modelSchema,
       };
       Json? latest;
       final planner = ContextPlanner(window, reserve, () => state.events, (

@@ -201,23 +201,21 @@ class _HarnessState extends State<HarnessApp> {
       final tier = agent.tier.toUpperCase().replaceAll('_', '-');
       final header =
           ' · ${path.basename(agent.workspace.path)}${width >= 55 ? ' · ${agent.profile['model']} · ${id == null ? 'new' : path.basename(id).substring(0, 8)} · no sandbox' : ''}';
-      final field = TextField(
+      final placeholder = picker?.textInput == true
+          ? 'Type your answer…'
+          : agent.active != null
+          ? 'Type to queue a follow-up · Ctrl+C to cancel'
+          : pauseReason != null
+          ? 'Turn paused · Enter on empty input to review'
+          : 'Ask harness to read, change or run code · / for commands';
+      final controller = picker?.textInput == true ? answer : composer;
+      final input = TextField(
         key: ValueKey(picker?.textInput == true),
-        controller: picker?.textInput == true ? answer : composer,
+        controller: controller,
         focused: true,
         maxLines: 8,
         minLines: 1,
-        placeholderStyle: monochrome
-            ? const TextStyle(fontWeight: FontWeight.dim)
-            : null,
         showCursor: !monochrome,
-        placeholder: picker?.textInput == true
-            ? 'Type your answer…'
-            : agent.active != null
-            ? 'Type to queue a follow-up · Ctrl+C to cancel'
-            : pauseReason != null
-            ? 'Turn paused · Enter on empty input to review'
-            : 'Ask harness to read, change or run code · / for commands',
         onKeyEvent: key,
         onSubmitted: submit,
         onChanged: (s) {
@@ -243,6 +241,21 @@ class _HarnessState extends State<HarnessApp> {
           refresh();
           return true;
         },
+      );
+      // Nocterm 0.9 caches placeholder text during layout. Paint the hint
+      // independently so changing turn state preserves the active editor.
+      final field = Stack(
+        key: const ValueKey('composer'),
+        children: [
+          Text(
+            controller.text.isEmpty ? ' $placeholder' : '',
+            style: TextStyle(
+              color: monochrome ? null : Colors.gray,
+              fontWeight: FontWeight.dim,
+            ),
+          ),
+          input,
+        ],
       );
       if (width < 40 || c.maxHeight < 10)
         return Column(

@@ -64,6 +64,10 @@ void runReadEditParity(
               'path': 'note.txt',
               'oldText': 'draft',
               'newText': 'ready',
+              if (endpoint == '/chat/completions') ...{
+                'content': '',
+                'replaceAll': false,
+              },
               'expectedVersion': version,
             },
             _ => <String, dynamic>{},
@@ -124,6 +128,19 @@ void runReadEditParity(
       expect(send.exitCode, 0, reason: '${send.stdout} ${send.stderr}');
       expect(note.readAsStringSync(), 'Status: ready\n');
       expect(bodies, hasLength(4));
+      if (endpoint == '/chat/completions') {
+        final functions = (jsonDecode(bodies.first)['tools'] as List).map(
+          (t) => t['function'],
+        );
+        final edit = functions.singleWhere((f) => f['name'] == 'edit_file');
+        expect(edit['strict'], false);
+        expect(edit['description'], contains('omit content'));
+        expect(
+          edit['parameters']['required'],
+          unorderedEquals(['expectedVersion', 'path', 'oldText', 'newText']),
+        );
+        expect(edit['parameters']['properties'], isNot(contains('content')));
+      }
       expect(bodies.last, contains('I will search.'));
       final rows = Session.history(Directory('$store/$id')).toList();
       expect(rows.where((e) => e['type'] == 'modelResponded'), hasLength(4));

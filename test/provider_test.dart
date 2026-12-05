@@ -249,6 +249,7 @@ void main() {
       );
     },
     tags: 'live',
+    timeout: const Timeout(Duration(minutes: 10)),
     skip: Platform.environment.containsKey('OPENAI_API_KEY')
         ? false
         : 'OPENAI_API_KEY is absent',

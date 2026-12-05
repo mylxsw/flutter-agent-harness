@@ -32,15 +32,19 @@ void main() {
           Platform.environment,
           work,
         );
-        final agent = AgentController(
-          Settings(host, {
-            '--model': "$provider/${profile['model']}",
-            '--tier': 'semi_auto',
-            '--config': '${root.path}/config',
-            '--store': '${root.path}/store',
-          }),
-          work,
-        );
+        final settings = Settings(host, {
+          '--profile': 'live-stream',
+          '--tier': 'semi_auto',
+          '--config': '${root.path}/config',
+          '--store': '${root.path}/store',
+        });
+        // Keep the gateway URL and key in the environment.
+        settings.profiles['live-stream'] = {
+          'provider': provider,
+          'model': profile['model'],
+          'stream': true,
+        };
+        final agent = AgentController(settings, work);
         final screen = ConversationScreen(agent);
         agent.view = screen;
         agent.initialize();
@@ -101,7 +105,10 @@ void main() {
         await t.sendEnter();
         await until(() => agent.active == null);
         await send('Count from 1 to 300, one number per line.');
-        await until(() => screen.partial != null);
+        await until(
+          () => screen.partial?.text.isNotEmpty == true && agent.active != null,
+        );
+        expect(agent.profile['stream'], isTrue);
         await t.sendKeyEvent(
           const KeyboardEvent(
             logicalKey: LogicalKey.keyC,
@@ -117,9 +124,27 @@ void main() {
         await until(() => screen.picker != null);
         await t.sendKey(LogicalKey.end);
         await t.sendEnter();
-        await until(() => agent.profile['provider'] == 'scripted');
+        await until(
+          () =>
+              agent.profile['provider'] == 'scripted' &&
+              screen.picker == null &&
+              t.terminalState.getText().contains('Ctrl+C exit'),
+        );
         await send('hello');
-        await until(() => agent.active == null);
+        await until(
+          () => agent.rows.any(
+            (r) => r['type'] == 'runStarted' && r['message'] == 'hello',
+          ),
+        );
+        await until(
+          () =>
+              agent.active == null &&
+              agent.rows.any(
+                (r) =>
+                    r['type'] == 'runFinished' &&
+                    r['answer'] == 'You said: hello',
+              ),
+        );
         expect(t.terminalState, containsText('You said: hello'));
       }, size: const Size(120, 40)),
       skip: (Platform.environment[variable] ?? '').isEmpty

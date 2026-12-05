@@ -43,17 +43,23 @@ void main() {
       ]);
       expect(turn.exitCode, 0, reason: turn.stderr.toString());
       expect(check.readAsBytesSync(), original);
-      expect(
-        (await Process.run(Platform.resolvedExecutable, [
-          'check.dart',
-        ], workingDirectory: work.path)).exitCode,
-        0,
-      );
       final results = File(p.join(root.path, 'store', id, 'events.jsonl'))
           .readAsLinesSync()
           .map(jsonDecode)
           .where((e) => e['type'] == 'toolFinished')
           .toList();
+      final verification = await Process.run(Platform.resolvedExecutable, [
+        'check.dart',
+      ], workingDirectory: work.path);
+      expect(
+        verification.exitCode,
+        0,
+        reason: [
+          'The independent post-edit check failed.',
+          for (final r in results)
+            "${r['name']}: ${r['result']['status']} (${r['result']['reason'] ?? r['result']['exitCode'] ?? '-'})",
+        ].join('\n'),
+      );
       final failed = results.indexWhere(
         (e) => e['name'] == 'run_command' && e['result']['exitCode'] == 1,
       );

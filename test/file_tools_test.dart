@@ -34,6 +34,11 @@ void main() {
     for (final n in ['b', 'c', 'd'])
       File('${dir.path}/$n').writeAsStringSync('hit');
     final page = tools['list_dir']!.execute({'limit': 2});
+    expect(tools['list_dir']!.execute({'limit': 2, 'cursor': ''}), page);
+    expect(
+      () => tools['list_dir']!.execute({'cursor': ' '}),
+      throwsA(isA<ToolFailure>()),
+    );
     expect(page['entries'], ['b', 'c']);
     File('${dir.path}/a').createSync();
     expect(
@@ -47,6 +52,32 @@ void main() {
       }),
       throwsA(anything),
     );
+  });
+  test('redundant edit arguments agree with preview and guarded execution', () {
+    final f = File('${dir.path}/a')..writeAsStringSync('Status: draft\n');
+    final tool = tools['edit_file']!;
+    final args = {
+      'path': 'a',
+      'expectedVersion': Workspace(dir).observe('a'),
+      'oldText': 'draft',
+      'newText': 'ready',
+      'replaceAll': false,
+    };
+    for (final content in ['different', 'ready']) {
+      final conflict = {...args, 'content': content};
+      expect(() => tool.diff!(conflict), throwsA(isA<ToolFailure>()));
+      expect(() => tool.execute(conflict), throwsA(isA<ToolFailure>()));
+      expect(f.readAsStringSync(), 'Status: draft\n');
+    }
+    for (final content in ['', 'Status: ready\n']) {
+      final redundant = {...args, 'content': content};
+      expect(tool.diff!(redundant), tool.diff!(args));
+      expect(tool.proposedVersion!(redundant), tool.proposedVersion!(args));
+      expect(tool.execute(redundant)['replacements'], 1);
+      expect(f.readAsStringSync(), 'Status: ready\n');
+      expect(() => tool.execute(redundant), throwsA(isA<Conflict>()));
+      f.writeAsStringSync('Status: draft\n');
+    }
   });
   test('range keeps original terminators and whole-file version', () {
     File('${dir.path}/a').writeAsStringSync('one\r\ntwo\nthree');

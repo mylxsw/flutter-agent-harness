@@ -96,7 +96,7 @@ class Workspace {
     Object key(dynamic row) =>
         field == 'entries' ? row : [row['path'], row['line']];
     var start = 0;
-    if (args.containsKey('cursor')) {
+    if (args.containsKey('cursor') && args['cursor'] != '') {
       try {
         final cursor = jsonDecode(
           utf8.decode(base64Url.decode(args['cursor'])),
@@ -181,13 +181,13 @@ class Workspace {
 
     (String, int?) replacement(Json args) {
       validate(args);
-      if (args.containsKey('content')) {
-        if (args['content'] is! String ||
-            args.containsKey('oldText') ||
-            args.containsKey('newText'))
-          throw ToolFailure('invalidArguments');
-        return (args['content'] as String, null);
-      }
+      final content = args['content'];
+      if (args.containsKey('content') && content is! String)
+        throw ToolFailure('invalidArguments');
+      if (content is String &&
+          !args.containsKey('oldText') &&
+          !args.containsKey('newText'))
+        return (content, null);
       final old = args['oldText'], updated = args['newText'];
       if (create || old is! String || old.isEmpty || updated is! String)
         throw ToolFailure('invalidArguments');
@@ -197,7 +197,12 @@ class Workspace {
       if (count == 0) throw ToolFailure('noMatch');
       if (count > 1 && args['replaceAll'] != true)
         throw ToolFailure('ambiguousMatch', {'count': count});
-      return (original.replaceAll(old, updated), count);
+      final result = original.replaceAll(old, updated);
+      // Some gateways fill unused optional fields. Never grant a mixed call
+      // if its nonempty full-file proposal differs from the targeted result.
+      if (content is String && content.isNotEmpty && content != result)
+        throw ToolFailure('invalidArguments');
+      return (result, count);
     }
 
     return Tool(
@@ -265,6 +270,13 @@ class Workspace {
       },
       proposedVersion: (args) =>
           sha256.convert(utf8.encode(replacement(args).$1)).toString(),
+      modelSchema: create
+          ? null
+          : schema(
+              'Replace exact oldText with newText using the version from read_file; omit content. Use write_file with expectedVersion for a whole-file replacement.',
+              ['path', 'expectedVersion', 'oldText', 'newText', 'replaceAll'],
+              ['path', 'expectedVersion', 'oldText', 'newText'],
+            ),
       schema: schema(
         create ? 'Create or replace a versioned file' : 'Edit a versioned file',
         [
@@ -342,6 +354,9 @@ class Workspace {
           'minimum': 1,
           if (n == 'limit') 'maximum': 1000,
         };
+      if (n == 'cursor')
+        result['properties'][n]['description'] =
+            'Omit on the first page. For subsequent pages use the returned nextCursor.';
       if (n == 'replaceAll') result['properties'][n] = {'type': 'boolean'};
     }
     return result;
