@@ -1,10 +1,66 @@
 import 'runtime.dart';
+import 'workspace.dart' show observationPath;
 import 'inputs.dart' show renderInput;
 
 bool isWrite(Json event) => ['write_file', 'edit_file'].contains(event['name']);
 
 bool isEffect(Json event) =>
     isWrite(event) || ['exec', 'write'].contains(event['sideEffect']);
+
+/// A completed turn may have retried a rejected directory listing or search.
+/// Keep effect, access and availability failures visible to shell callers.
+int completedToolExitCode(Iterable<Json> events) {
+  final pending = <(String, String, String?)>{};
+  var failure = 0;
+  for (final event in events.where((e) => e['type'] == 'toolFinished')) {
+    final name = event['name'];
+    final args = event['arguments'];
+    final result = event['result'];
+    final status = result?['status'];
+    if ((name == 'list_dir' || name == 'search_text') &&
+        args is Json &&
+        (args['path'] == null || args['path'] is String) &&
+        (name == 'list_dir' || args['query'] is String)) {
+      final target = (
+        name as String,
+        observationPath(args),
+        name == 'search_text' ? args['query'] as String : null,
+      );
+      final reason = result?['reason'];
+      // Older journals can describe an empty root as a path resolution error.
+      final emptyRoot =
+          args['path'] == '' &&
+          (reason == 'outsideWorkspace' ||
+              reason ==
+                  'Invalid argument(s): Expected a workspace-relative path');
+      if (status == 'rejected' &&
+          (emptyRoot ||
+              const {
+                'invalidCursor',
+                'invalidLimit',
+                'invalidArguments',
+              }.contains(reason))) {
+        pending.add(target);
+        continue;
+      }
+      if (status == 'ok' ||
+          (status == null &&
+              result?[name == 'list_dir' ? 'entries' : 'matches'] is List)) {
+        pending.remove(target);
+      }
+    }
+    if (failure == 0) {
+      failure = switch (status) {
+        'denied' => 2,
+        'conflict' => 4,
+        'unavailable' || 'rejected' => 1,
+        _ => 0,
+      };
+    }
+  }
+  if (failure != 0) return failure;
+  return pending.isEmpty ? 0 : 1;
+}
 
 class Transcript {
   final jobs = <String, Json>{};

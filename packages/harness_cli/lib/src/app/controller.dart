@@ -1,0 +1,355 @@
+import 'interactions.dart';
+import 'slash.dart';
+import 'redaction.dart';
+import 'package:flutter_agent_harness/inputs.dart';
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'package:path/path.dart' as p;
+import 'package:flutter_agent_harness/command.dart';
+import 'package:flutter_agent_harness/durable.dart';
+import 'package:flutter_agent_harness/model.dart';
+import 'package:flutter_agent_harness/policy.dart';
+import 'package:flutter_agent_harness/policy_host.dart';
+import 'package:flutter_agent_harness/rules.dart';
+import 'package:flutter_agent_harness/runtime.dart';
+import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/transcript.dart';
+import 'config.dart';
+import 'providers.dart';
+
+part 'commands.dart';
+
+const commands = '''/help                         Show commands.
+/model [PROFILE|PROVIDER/MODEL] List or switch models.
+/provider [NAME]              List or switch providers.
+/tier [safe|semi_auto|yolo]   Inspect or change permission tier.
+/rules [list|revoke ID]       Inspect or revoke permissions.
+/sessions                     List workspace sessions.
+/new                          Start a fresh conversation.
+/resume ID                    Open a workspace session.
+/status                       Show session and usage.
+/config                       Show effective configuration.
+/compact [now]                Inspect or compact context.
+/resolve CALL [--terminate]   Reconcile an interrupted effect.
+/exit, /quit                  Leave harness.''';
+
+class AgentController {
+  final Settings config;
+
+  final Directory workspace;
+  late final store = SessionStore(config.store);
+  DurableSession? session;
+  late Json profile;
+  late String tier;
+  ModelClient? client;
+  Cancellation? active;
+  String? lastTurnStatus;
+  bool exiting = false;
+  bool deferredPause = false;
+
+  late AgentView view;
+  AgentController(this.config, Directory workspace)
+    : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
+    // Session identity requires the canonical path to be recorded verbatim.
+    if (config.redact(this.workspace.path) != this.workspace.path) {
+      throw const FormatException(
+        'The workspace path contains a credential. Choose a workspace path without it.',
+      );
+    }
+  }
+  Map<String, String> get env => config.host.environment;
+  List<Json> get rows => session?.transcript.events ?? [];
+  void write(String text) => view.notice(text);
+  void line(String s) => write('$s\n');
+  String get modelName => "${profile['provider']}/${profile['model']}";
+  List<Directory> get sessions => store
+      .list()
+      .where((dir) => Session.history(dir).first['workspace'] == workspace.path)
+      .toList();
+  DurableSession bind(Directory d) {
+    deferredPause = false;
+    return session = DurableSession(
+      d,
+      store: store,
+      suppliedWorkspace: workspace,
+      redactJournal: config.redact,
+    );
+  }
+
+  DurableSession ensure() => session ?? bind(store.create(workspace));
+  void select(String spec, {bool startup = false}) {
+    Json chosen;
+    if (startup &&
+        config.flags.containsKey('--profile') &&
+        !config.profiles.containsKey(spec))
+      throw FormatException('Unknown profile $spec.');
+    if (spec.trim().isEmpty || spec.endsWith('/'))
+      throw const FormatException('Expected a model ID or profile name.');
+    if (spec == 'scripted') {
+      chosen = {
+        'provider': 'scripted',
+        'model': 'scripted',
+        'tier': 'safe',
+        'stream': true,
+      };
+    } else if (config.profiles.containsKey(spec)) {
+      final named = config.profiles[spec];
+      chosen = {...defaults(named['provider'], env), ...named, 'profile': spec};
+    } else if (spec.contains('/')) {
+      final i = spec.indexOf('/');
+      chosen = {
+        ...defaults(spec.substring(0, i), env),
+        'model': spec.substring(i + 1),
+      };
+    } else {
+      if (startup) {
+        final name =
+            config.data['defaultProfile'] ??
+            (config.profiles.length == 1 ? config.profiles.keys.single : null);
+        final named = config.profiles[name];
+        final provider =
+            named?['provider'] ??
+            providers.keys
+                .where(
+                  (n) => (env[defaults(n, env)['apiKeyEnv']] ?? '').isNotEmpty,
+                )
+                .firstOrNull;
+        if (provider == null)
+          throw FormatException('Unknown provider for model $spec.');
+        chosen = {...defaults(provider, env), ...?named, 'model': spec};
+      } else {
+        chosen = {...profile, 'model': spec, 'profile': null};
+      }
+    }
+    if (chosen['instructionsFile'] != null)
+      chosen['instructionsFile'] = config.paths.absolute(
+        chosen['instructionsFile'],
+      );
+    ModelClient? next;
+    if (!startup ||
+        config.flags.containsKey('--model') ||
+        config.flags.containsKey('--profile') ||
+        chosen['provider'] == 'scripted' ||
+        (env[chosen['apiKeyEnv']] ?? '').isNotEmpty)
+      next = config.host.clients.build(chosen, env);
+    profile = chosen;
+    client = next;
+  }
+
+  void open(String id) {
+    final matches = sessions
+        .where((d) => p.basename(d.path).startsWith(id))
+        .toList();
+    if (matches.isEmpty) {
+      final other = store
+          .list()
+          .where((d) => p.basename(d.path) == id)
+          .firstOrNull;
+      if (other != null) {
+        final path = Transcript.fold(Session.history(other)).workspace;
+        throw FormatException(
+          'Session $id belongs to workspace $path. Run harness there, or pass --workspace $path.',
+        );
+      }
+    }
+    if (matches.length != 1)
+      throw FormatException(
+        matches.isEmpty
+            ? 'Unknown session $id.'
+            : 'Ambiguous session: ${matches.map((d) => p.basename(d.path)).join(', ')}',
+      );
+    bind(matches.single);
+    recoveryNotice();
+  }
+
+  void recoveryNotice() {
+    final state = session?.transcript;
+    if (state == null || state.pause != null) return;
+    final interrupted = state.unfinished.lastOrNull;
+    if (interrupted != null)
+      line(
+        "Turn ${interrupted['runId']} was interrupted; its recovery is recorded on the next message.",
+      );
+  }
+
+  void initialize() {
+    final flags = config.flags;
+    for (final warning in config.warnings) line(warning);
+    String? inferred;
+    var spec =
+        flags['--profile'] ??
+        flags['--model'] ??
+        config.data['defaultProfile'] as String?;
+    if (spec == null && config.profiles.length == 1)
+      spec = config.profiles.keys.single;
+    if (spec == null) {
+      for (final n in providers.keys) {
+        final d = defaults(n, env);
+        if ((env[d['apiKeyEnv']] ?? '').isNotEmpty) {
+          inferred = d['apiKeyEnv'];
+          spec = "$n/${d['model']}";
+          break;
+        }
+      }
+    }
+    if (spec == null)
+      throw const FormatException(
+        'no model configured. Run harness init, set OPENAI_API_KEY, ANTHROPIC_API_KEY or GEMINI_API_KEY, or start offline with harness --model scripted.',
+      );
+    select(spec, startup: true);
+    tier = parseTier(flags['--tier'] ?? profile['tier']);
+    if (flags['--session'] != null) {
+      open(flags['--session']!);
+    } else if (flags.containsKey('--resume')) {
+      if (sessions.isEmpty) {
+        line('No previous session for this workspace; starting a new one.');
+      } else {
+        bind(sessions.first);
+        recoveryNotice();
+      }
+    }
+    line(
+      'harness 0.2.0\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${session!.transcript.starts.length} turns)'}\n  model      $modelName${inferred == null ? '' : ' (from $inferred, no config file)'}\n  tier       $tier\n  store      ${store.directory.path}\n  note       $isolationWarning\nType a message, or /help.',
+    );
+    if (client == null)
+      line("Set ${profile['apiKeyEnv']} before sending a message.");
+    for (final d in sessions) {
+      final state = Transcript.fold(Session.history(d));
+      if (state.pause != null && session?.directory.path != d.path)
+        line(
+          'Session ${p.basename(d.path)} has a paused turn (${state.pause!['reason']}). Type /resume ${p.basename(d.path)} to continue it.',
+        );
+      for (final call in state.unresolved)
+        line(
+          'Interrupted ${call['name']}. Open session ${p.basename(d.path)} and resolve it with /resolve ${call['toolCallId']}.',
+        );
+    }
+  }
+
+  Json get description => {
+    'mode': profile['provider'] == 'scripted' ? 'scripted' : 'live',
+    'provider': profile['provider'],
+    'model': profile['model'],
+    'profile': profile['profile'],
+    'adapter': client?.adapter,
+    'apiKeyVariable': profile['apiKeyEnv'],
+    'stream': profile['stream'],
+    'contextWindow': profile['contextWindow'] ?? 128000,
+    'maxOutputTokens': profile['maxOutputTokens'] ?? 8192,
+    if (profile['baseUrl'] != null) ...{
+      'endpointOrigin': Uri.parse(profile['baseUrl']).origin,
+      'endpointKind':
+          Uri.parse(profile['baseUrl']).origin ==
+              Uri.parse(providers[profile['provider']]!.$2).origin
+          ? 'native'
+          : 'gateway',
+    },
+  };
+  PolicyOptions get policy => PolicyOptions(
+    tier: tier,
+    decide: view.approve,
+    filterOutput: config.secrets.isEmpty
+        ? null
+        : (stream) => redactCommandOutput(stream, config.secrets),
+    model: description,
+    passEnv: Set<String>.from(config.data['policy']?['passEnv'] ?? []),
+    block: Set<String>.from(config.data['policy']?['block'] ?? []),
+  );
+  (int, int) usage([String? turn]) {
+    var incoming = 0, outgoing = 0;
+    for (final row in rows.where((r) => turn == null || r['runId'] == turn)) {
+      if (![
+        'modelResponded',
+        'modelAttemptAborted',
+        'modelAttemptFailed',
+      ].contains(row['type']))
+        continue;
+      incoming += row['usage']?['inputTokens'] as int? ?? 0;
+      outgoing += row['usage']?['outputTokens'] as int? ?? 0;
+    }
+    return (incoming, outgoing);
+  }
+
+  Future<void> turn(
+    String message, {
+    String? requestId,
+    bool resume = false,
+    int? addTokens,
+    int? addCost,
+  }) async {
+    lastTurnStatus = null;
+    client ??= config.host.clients.build(profile, env);
+    final s = ensure();
+    active = Cancellation();
+    var streamed = false;
+    Json? queued;
+    try {
+      final outcome = await s.submit(
+        requestId ?? newId(),
+        message,
+        null,
+        (_) async => false,
+        client: client,
+        logDeltas: config.secrets.isEmpty,
+        cancel: active,
+        policy: policy,
+        resume: resume,
+        outputReserve: profile['maxOutputTokens'],
+        contextWindow: profile['contextWindow'],
+        tokenBudget: profile['limits']?['turnTokens'],
+        costLimit: micros(profile['limits']?['turnCost']),
+        prices: profile['prices'] == null
+            ? null
+            : {...profile['prices'], 'key': modelName},
+        addTokens: addTokens,
+        addCost: addCost,
+        promptQuestion: view.ask,
+        onDelta: (e) {
+          view.delta(e['text']);
+          streamed = true;
+        },
+        onEvent: (e) {
+          if (e['type'] == 'modelAttemptFailed' ||
+              e['type'] == 'modelAttemptAborted')
+            streamed = false;
+          view.event(e);
+        },
+      );
+      lastTurnStatus = outcome.status;
+      view.finishStream();
+      if (outcome.status == 'paused') return;
+      if (outcome.status == 'cancelled') {
+        line('Turn cancelled.');
+      } else if (outcome.status != 'completed') {
+        final reason =
+            s.transcript.finishes[outcome.turnId]?['reason'] ??
+            outcome.answer ??
+            'unknown reason';
+        line('error: turn ${outcome.status}: $reason');
+      } else if (!streamed && outcome.answer != null)
+        line(outcome.answer!);
+      if (outcome.code == 0) queued = InputInbox(s.directory).queued;
+      final (a, b) = usage(outcome.turnId);
+      final (x, y) = usage();
+      final prices = profile['prices'];
+      final cost = prices == null
+          ? ''
+          : ', cost ${prices['currency']} ${((a * prices['inputPerMillion'] + b * prices['outputPerMillion']) / 1000000).toStringAsFixed(4)} (estimate)';
+      line(
+        a + b == 0
+            ? '  usage: not reported by provider'
+            : '  usage: $a in / $b out tokens (turn), ${x + y} total (session)$cost',
+      );
+    } finally {
+      active = null;
+      view.turnEnded();
+    }
+    if (queued != null) {
+      line("you (queued)> ${queued['text']}");
+      await turn(queued['text'], requestId: queued['requestId']);
+    }
+  }
+
+  int? micros(num? n) => n == null ? null : (n * 1000000).round();
+}

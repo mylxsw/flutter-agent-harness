@@ -147,6 +147,9 @@ abstract interface class PolicyGate {
 class Tool {
   final Json Function(Json) execute;
   final Json schema;
+
+  /// Canonical arguments offered to models. Validation can also accept legacy calls.
+  final Json modelSchema;
   final ToolMeta? meta;
   final Future<Json> Function(Json, ToolContext)? start;
   ToolMeta metaFor(String name) =>
@@ -162,12 +165,13 @@ class Tool {
   Tool(
     this.execute, {
     this.schema = const {},
+    Json? modelSchema,
     this.meta,
     this.start,
     this.diff,
     this.proposedVersion,
     this.validate,
-  });
+  }) : modelSchema = modelSchema ?? schema;
 }
 
 abstract interface class EventLog {
@@ -217,7 +221,9 @@ class Run {
   final Map<String, Tool> _tools;
   final String? parentRunId;
   late final Map<String, Json> _schemas = Map.unmodifiable(
-    _tools.map((name, tool) => MapEntry(name, _freeze(tool.schema) as Json)),
+    _tools.map(
+      (name, tool) => MapEntry(name, _freeze(tool.modelSchema) as Json),
+    ),
   );
   final void Function(Json)? observe;
   final Cancellation cancellation;

@@ -57,7 +57,13 @@ class OpenAiChatClient extends WireClient {
       for (final t in tools.entries)
         {
           'type': 'function',
-          'function': {'name': t.key, 'parameters': t.value},
+          'function': {
+            'name': t.key,
+            if (t.value['description'] != null)
+              'description': t.value['description'],
+            'parameters': t.value,
+            'strict': false,
+          },
         },
     ],
     if (streaming) ...{

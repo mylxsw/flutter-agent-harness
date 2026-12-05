@@ -42,6 +42,7 @@ class SessionBusy implements Exception {
 class SessionWriter implements EventLog {
   static final _claimed = <String>{};
   final String key;
+  final String Function(String)? redact;
   final RandomAccessFile lock, journal;
   @override
   final String sessionId;
@@ -49,6 +50,7 @@ class SessionWriter implements EventLog {
   int length;
   SessionWriter._(
     this.key,
+    this.redact,
     this.lock,
     this.journal,
     this.sessionId,
@@ -69,7 +71,10 @@ class SessionWriter implements EventLog {
     }
   }
 
-  static Future<SessionWriter> open(Directory dir) async {
+  static Future<SessionWriter> open(
+    Directory dir, {
+    String Function(String)? redact,
+  }) async {
     final key = dir.resolveSymbolicLinksSync();
     if (!_claimed.add(key)) throw SessionBusy();
     RandomAccessFile? lock, journal;
@@ -101,6 +106,7 @@ class SessionWriter implements EventLog {
       }
       return SessionWriter._(
         key,
+        redact,
         lock,
         journal,
         rows.first['sessionId'] as String,
@@ -116,7 +122,18 @@ class SessionWriter implements EventLog {
 
   @override
   void append(Json event) {
-    journal.writeStringSync('${jsonEncode(event)}\n');
+    Object? sanitized(Object? value) => switch (value) {
+      String text => redact!(text),
+      List items => items.map(sanitized).toList(),
+      Map fields => {
+        for (final entry in fields.entries)
+          redact!(entry.key as String): sanitized(entry.value),
+      },
+      _ => value,
+    };
+    journal.writeStringSync(
+      '${jsonEncode(redact == null ? event : sanitized(event))}\n',
+    );
     journal.flushSync();
     length++;
   }

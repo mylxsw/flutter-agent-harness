@@ -3,6 +3,68 @@ import 'package:flutter_agent_harness/transcript.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('completed exit codes recognize a corrected workspace observation', () {
+    Json result(
+      String status, {
+      String name = 'list_dir',
+      String path = '.',
+      String query = 'a',
+      String reason = 'invalidCursor',
+    }) => {
+      'type': 'toolFinished',
+      'name': name,
+      'arguments': {'path': path, 'query': query},
+      'result': status == 'success'
+          ? {
+              'entries': ['a'],
+            }
+          : {'status': status, if (status == 'rejected') 'reason': reason},
+    };
+    final bad = result('rejected', path: '');
+    final ok = result('success');
+    expect(completedToolExitCode([bad, ok]), 0);
+    expect(completedToolExitCode([ok, bad]), 1);
+    expect(
+      completedToolExitCode([
+        result('rejected', reason: 'outsideWorkspace'),
+        ok,
+      ]),
+      1,
+    );
+    expect(
+      completedToolExitCode([
+        result('rejected', path: '', reason: 'outsideWorkspace'),
+        ok,
+      ]),
+      0,
+    );
+    expect(completedToolExitCode([bad, result('success', path: 'other')]), 1);
+    expect(
+      completedToolExitCode([bad, result('success', name: 'read_file')]),
+      1,
+    );
+    expect(
+      completedToolExitCode([
+        result('rejected', name: 'search_text'),
+        result('ok', name: 'search_text', query: 'b'),
+      ]),
+      1,
+    );
+    for (final (status, code) in [
+      ('denied', 2),
+      ('conflict', 4),
+      ('unavailable', 1),
+    ]) {
+      expect(completedToolExitCode([bad, result(status), ok]), code);
+    }
+    expect(
+      completedToolExitCode([
+        result('rejected', name: 'edit_file'),
+        result('ok', name: 'edit_file'),
+      ]),
+      1,
+    );
+  });
   const run = {
     'type': 'runStarted',
     'runId': 'r',

@@ -86,7 +86,13 @@ class OpenAiModel {
         for (final e in tools.entries)
           {
             'type': 'function',
-            'function': {'name': e.key, 'parameters': e.value},
+            'function': {
+              'name': e.key,
+              if (e.value['description'] != null)
+                'description': e.value['description'],
+              'parameters': e.value,
+              'strict': false,
+            },
           },
       ],
     });
