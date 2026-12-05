@@ -11,10 +11,11 @@ void runReadEditParity(
   String provider,
   String prefix,
   String endpoint,
-  FixtureEncoder encode,
-) {
+  FixtureEncoder encode, {
+  bool streaming = true,
+}) {
   test(
-    '$provider edits from observed bytes and retains the tool exchanges',
+    '$provider (streaming $streaming) edits from observed bytes and retains the tool exchanges',
     () async {
       final root = Directory.systemTemp.createTempSync();
       addTearDown(() => root.deleteSync(recursive: true));
@@ -62,9 +63,15 @@ void runReadEditParity(
             'text',
             'event-stream',
           );
-          for (final frame in encode(text, name, arguments, step)) {
-            req.response.write('data: ${jsonEncode(frame)}\n\n');
-          }
+          if (!streaming) {
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode(encode(text, name, arguments, step).single),
+            );
+          } else
+            for (final frame in encode(text, name, arguments, step)) {
+              req.response.write('data: ${jsonEncode(frame)}\n\n');
+            }
         } finally {
           await req.response.close();
         }
@@ -92,7 +99,7 @@ void runReadEditParity(
         '--provider',
         provider,
         '--stream',
-        'on',
+        streaming ? 'on' : 'off',
         '--decision',
         'approve',
         '--message',

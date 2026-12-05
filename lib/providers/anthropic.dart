@@ -75,6 +75,32 @@ class AnthropicClient extends WireClient {
     String? reason;
     final thinking = <Json>[];
     await for (final frame in frames) {
+      if (!streaming && frame['type'] == 'message') {
+        for (final (index, block) in (frame['content'] as List).indexed) {
+          switch (block['type']) {
+            case 'text':
+              yield TextDelta(block['text']);
+            case 'thinking' || 'redacted_thinking':
+              thinking.add(block);
+            case 'tool_use':
+              yield CallFragment(
+                index,
+                jsonEncode(block['input']),
+                name: block['name'],
+                id: block['id'],
+              );
+          }
+        }
+        final usage = frame['usage'];
+        if (usage != null)
+          yield UsageReported({
+            'inputTokens': usage['input_tokens'],
+            'outputTokens': usage['output_tokens'],
+          });
+        reason = frame['stop_reason'];
+        yield terminal(reason, thinking);
+        continue;
+      }
       final delta = frame['delta'], block = frame['content_block'];
       switch (frame['type']) {
         case 'message_start':
@@ -110,20 +136,23 @@ class AnthropicClient extends WireClient {
           });
         case 'message_stop':
           if (reason == null) throw FormatException('Missing stop reason');
-          yield AttemptCompleted(
-            switch (reason) {
-              'end_turn' || 'stop_sequence' => 'endTurn',
-              'tool_use' => 'toolUse',
-              'max_tokens' => 'maxOutputTokens',
-              'refusal' => 'refusal',
-              _ => 'other',
-            },
-            reason,
-            continuation: thinking.isEmpty ? null : thinking,
-          );
+          yield terminal(reason, thinking);
         case 'error':
           throw FormatException('Provider error');
       }
     }
   }
+
+  AttemptCompleted terminal(String? reason, List<Json> thinking) =>
+      AttemptCompleted(
+        switch (reason) {
+          'end_turn' || 'stop_sequence' => 'endTurn',
+          'tool_use' => 'toolUse',
+          'max_tokens' => 'maxOutputTokens',
+          'refusal' => 'refusal',
+          _ => 'other',
+        },
+        reason ?? 'unknown',
+        continuation: thinking.isEmpty ? null : thinking,
+      );
 }

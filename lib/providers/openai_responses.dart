@@ -70,6 +70,51 @@ class OpenAiResponsesClient extends WireClient {
     final reasoning = <Json>[], fragments = <int, StringBuffer>{};
     bool refusal = false;
     await for (final frame in frames) {
+      if (!streaming && frame['output'] is List) {
+        for (final (i, item) in (frame['output'] as List).indexed) {
+          switch (item['type']) {
+            case 'function_call':
+              fragments[i] = StringBuffer(item['arguments']);
+              yield CallFragment(
+                i,
+                item['arguments'],
+                name: item['name'],
+                id: item['call_id'],
+              );
+            case 'reasoning':
+              reasoning.add(item);
+            case 'message':
+              for (final part in item['content']) {
+                if (part['type'] == 'refusal') {
+                  refusal = true;
+                  yield TextDelta(part['refusal']);
+                }
+                if (part['type'] == 'output_text')
+                  yield TextDelta(part['text']);
+              }
+          }
+        }
+        final usage = frame['usage'];
+        if (usage != null)
+          yield UsageReported({
+            'inputTokens': usage['input_tokens'],
+            'outputTokens': usage['output_tokens'],
+          });
+        final raw = frame['incomplete_details']?['reason'] ?? frame['status'];
+        yield AttemptCompleted(
+          refusal
+              ? 'refusal'
+              : switch (raw) {
+                  'completed' => fragments.isEmpty ? 'endTurn' : 'toolUse',
+                  'max_output_tokens' => 'maxOutputTokens',
+                  'content_filter' => 'contentFilter',
+                  _ => 'other',
+                },
+          raw,
+          continuation: reasoning.isEmpty ? null : reasoning,
+        );
+        continue;
+      }
       final item = frame['item'], index = frame['output_index'] as int? ?? 0;
       switch (frame['type']) {
         case 'response.output_text.delta':
