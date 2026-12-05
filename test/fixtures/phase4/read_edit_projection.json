@@ -1,0 +1,10 @@
+[
+  {"kind":"call","stopReason":"toolUse","content":"I will search.","tools":["search_text"]},
+  {"name":"search_text","status":"ok"},
+  {"kind":"call","stopReason":"toolUse","content":"","tools":["read_file"]},
+  {"name":"read_file","status":"ok"},
+  {"kind":"call","stopReason":"toolUse","content":"","tools":["edit_file"]},
+  {"name":"edit_file","status":"ok"},
+  {"kind":"answer","stopReason":"endTurn","content":"Changed note.txt from draft to ready.","tools":[]},
+  {"status":"completed","answer":"Changed note.txt from draft to ready."}
+]

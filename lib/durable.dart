@@ -1,9 +1,16 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
+import 'model.dart';
+import 'questions.dart';
+import 'inputs.dart';
+import 'budget.dart';
+import 'context.dart';
+import 'continuations.dart';
 import 'policy_host.dart';
 import 'command.dart';
 import 'session.dart';
@@ -75,6 +82,8 @@ class DurableSession {
   }
 
   int _code(Transcript state, String id, String status) {
+    if (status == 'paused')
+      return state.pause?['reason'] == 'awaitingAnswer' ? 8 : 7;
     if (status == 'active') return 6;
     if (status == 'cancelled') return 3;
     if (status != 'completed') return 1;
@@ -139,48 +148,385 @@ class DurableSession {
       'requestId': request,
     };
     File? pending;
-    try {
-      while (true) {
-        final rows = transcript.events;
-        final existing = rows.where((r) => r['grantId'] == grant).lastOrNull;
-        if (existing == null) throw FormatException('Unknown grant');
-        if (existing['type'] == 'grantRevoked') return existing;
+    while (true) {
+      final rows = transcript.events;
+      final existing = rows.where((r) => r['grantId'] == grant).lastOrNull;
+      if (existing == null) throw FormatException('Unknown grant');
+      if (existing['type'] == 'grantRevoked') return existing;
+      try {
+        final writer = await SessionWriter.open(directory);
         try {
-          final writer = await SessionWriter.open(directory);
-          try {
-            final last = transcript.events
-                .where((r) => r['grantId'] == grant)
-                .last;
-            return last['type'] == 'grantRevoked' ? last : writer.record(event);
-          } finally {
-            writer.close();
+          final last = transcript.events
+              .where((r) => r['grantId'] == grant)
+              .last;
+          final result = last['type'] == 'grantRevoked'
+              ? last
+              : writer.record(event);
+          if (pending?.existsSync() == true) pending!.deleteSync();
+          return result;
+        } finally {
+          writer.close();
+        }
+      } on SessionBusy {
+        if (pending == null) {
+          controls.createSync();
+          pending = File(p.join(controls.path, 'revoke-${newId()}'));
+          final temp = File(p.join(controls.path, newId()));
+          temp.writeAsStringSync(jsonEncode(event), flush: true);
+          // Once published, only the session writer consumes this file.
+          temp.renameSync(pending.path);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+    }
+  }
+
+  Future<Json> setBudget(
+    String request,
+    int? tokens,
+    int? cost,
+    Json? prices,
+  ) async {
+    if (tokens == null && cost == null)
+      throw FormatException('Supply a session token or cost limit');
+    final writer = await SessionWriter.open(directory);
+    try {
+      final data = {
+        'type': 'constraintsDeclared',
+        'scope': 'session',
+        'requestId': request,
+        if (tokens != null) 'tokenBudget': tokens,
+        if (cost != null) ...{'costMicros': cost, 'prices': prices},
+      };
+      final previous = transcript.events
+          .where((e) => e['scope'] == 'session' && e['requestId'] == request)
+          .lastOrNull;
+      if (previous != null) {
+        if (data.entries.any(
+          (e) => jsonEncode(previous[e.key]) != jsonEncode(e.value),
+        ))
+          throw FormatException('Request id reused with different limits');
+        return previous;
+      }
+      return writer.record(data);
+    } finally {
+      writer.close();
+    }
+  }
+
+  Future<Json> inspectContext(
+    int window,
+    int reserve,
+    PolicyOptions options, {
+    bool compact = false,
+    bool dryRun = false,
+    ModelClient? summarizer,
+  }) async {
+    final writer = compact && !dryRun
+        ? await SessionWriter.open(directory)
+        : null;
+    try {
+      final state = transcript;
+      final gate = createPolicy(
+        options,
+        files(state),
+        store?.directory,
+        directory,
+        state.events,
+        (_) {},
+      );
+      final schemas = {
+        for (final e in {
+          ...gate.tools,
+          'ask_user': askUser,
+          'history_search': historySearch(() => state.events),
+        }.entries)
+          if (e.value.metaFor(e.key).visibility == ToolVisibility.model)
+            e.key: e.value.schema,
+      };
+      Json? latest;
+      final planner = ContextPlanner(window, reserve, () => state.events, (
+        type,
+        data,
+      ) {
+        if (type == 'compactionCommitted') latest = data;
+        writer?.record({
+          'type': type,
+          ...data,
+          if (state.starts.isNotEmpty) 'runId': state.starts.keys.last,
+        });
+      }, dryRun ? null : summarizer);
+      final history = await planner.prepare(
+        state.modelHistory(),
+        schemas,
+        Cancellation(),
+        force: compact,
+        inspect: !compact,
+      );
+      final total = planner.calibratedSize(history, schemas),
+          usable = window - (window / 10).ceil() - reserve;
+      return {
+        'estimate': {
+          'method': 'heuristic',
+          'total': total,
+          'window': window,
+          'outputReserve': reserve,
+          'usable': usable,
+        },
+        'units': history.length,
+        'action': total > usable ? 'reduce' : 'send',
+        'latestCompaction':
+            latest?['compactionId'] ??
+            state.events
+                .where((e) => e['type'] == 'compactionCommitted')
+                .lastOrNull?['compactionId'],
+      };
+    } finally {
+      writer?.close();
+    }
+  }
+
+  Future<Json> answer(
+    String questionId,
+    String request, {
+    String? choice,
+    String? text,
+    bool decline = false,
+  }) async {
+    SessionWriter writer;
+    try {
+      writer = await SessionWriter.open(directory);
+    } on SessionBusy {
+      final q = questions(
+        transcript.events,
+      ).where((e) => e['questionId'] == questionId).firstOrNull;
+      if (q == null || q['status'] != 'pending')
+        throw StateError('Question is closed');
+      controls.createSync();
+      final tmp = File(p.join(controls.path, newId()));
+      tmp.writeAsStringSync(
+        jsonEncode({
+          'requestId': request,
+          'questionId': questionId,
+          'choice': choice,
+          'text': text,
+          'decline': decline,
+        }),
+        flush: true,
+      );
+      final file = tmp.renameSync(
+        p.join(controls.path, 'answer-${newId()}.json'),
+      );
+      final watch = Stopwatch()..start();
+      try {
+        while (watch.elapsed < const Duration(seconds: 10)) {
+          // The writer flushes its receipt before removing the mailbox file.
+          // Observe its state first so a concurrent commit cannot look rejected.
+          final pending = file.existsSync();
+          final active = SessionWriter.active(directory);
+          final event = transcript.events
+              .where(
+                (e) =>
+                    e['questionId'] == questionId &&
+                    e['type'] == 'questionAnswered',
+              )
+              .lastOrNull;
+          if (event != null) {
+            if (event['requestId'] == request) return event;
+            throw StateError('Already answered');
           }
-        } on SessionBusy {
-          if (pending == null) {
-            controls.createSync();
-            pending = File(p.join(controls.path, 'revoke-${newId()}'));
-            final temp = File(p.join(controls.path, newId()));
-            temp.writeAsStringSync(jsonEncode(event), flush: true);
-            temp.renameSync(pending.path);
-          }
+          if (!pending) throw StateError('Answer was rejected');
+          if (!active) break;
           await Future<void>.delayed(const Duration(milliseconds: 50));
         }
+      } finally {
+        if (file.existsSync()) file.deleteSync();
       }
+      throw SessionBusy();
+    }
+    try {
+      return _answer(
+        writer,
+        questionId,
+        request,
+        choice: choice,
+        text: text,
+        decline: decline,
+      );
     } finally {
-      if (pending?.existsSync() == true) pending!.deleteSync();
+      writer.close();
+    }
+  }
+
+  Json _answer(
+    SessionWriter writer,
+    String questionId,
+    String request, {
+    String? choice,
+    String? text,
+    bool decline = false,
+    String client = 'cli',
+  }) {
+    final rows = transcript.events;
+    final question = questions(
+      rows,
+    ).where((q) => q['questionId'] == questionId).single;
+    final choices = choice?.split(',');
+    final responder = {'kind': 'user', 'client': client};
+    final result = {
+      'status': decline ? 'declined' : 'answered',
+      'responder': responder,
+      if (choices != null) 'choiceIds': choices,
+      if (text != null) 'text': text,
+    };
+    final duplicate = rows
+        .where(
+          (r) => r['type'] == 'questionAnswered' && r['requestId'] == request,
+        )
+        .lastOrNull;
+    if (duplicate != null &&
+        duplicate['questionId'] == questionId &&
+        jsonEncode(duplicate['answer']) == jsonEncode(result))
+      return duplicate;
+    if (duplicate != null) throw FormatException('Request id already used');
+    if (question['status'] == 'expired' &&
+        !rows.any(
+          (r) => r['type'] == 'questionClosed' && r['questionId'] == questionId,
+        ))
+      writer.record({
+        'type': 'questionClosed',
+        'runId': question['runId'],
+        'questionId': questionId,
+        'reason': 'expired',
+      });
+    if (question['status'] != 'pending')
+      throw StateError('Question is ${question['status']}');
+    if ([choice != null, text != null, decline].where((b) => b).length != 1)
+      throw FormatException('Choose one answer format');
+    final ids = (question['options'] as List? ?? [])
+        .map((o) => o['id'])
+        .toSet();
+    if (choices != null &&
+        (choices.any((id) => !ids.contains(id)) ||
+            choices.length > 1 && question['multiSelect'] != true))
+      throw FormatException('Invalid choice');
+    if (text != null &&
+        (!(question['allowFreeText'] ?? ids.isEmpty) || text.trim().isEmpty))
+      throw FormatException('Free text unavailable');
+    return writer.record({
+      'type': 'questionAnswered',
+      'runId': question['runId'],
+      'requestId': request,
+      'questionId': questionId,
+      'answer': result,
+      'responder': responder,
+    });
+  }
+
+  Future<String?> cancelPaused(String request) async {
+    final writer = await SessionWriter.open(directory);
+    try {
+      final pause = transcript.pause;
+      if (pause == null) return null;
+      final turn = pause['runId'], next = pause['checkpoint']['next'];
+      writer.record({
+        'type': 'cancelRequested',
+        'runId': turn,
+        'turnId': turn,
+        'requestId': request,
+      });
+      if (next['kind'] == 'question') {
+        final id = next['questionId'];
+        final call = transcript.calls[next['toolCallId']]!;
+        final outcome = questions(
+          transcript.events,
+        ).singleWhere((e) => e['questionId'] == id);
+        if (outcome['status'] == 'pending' || outcome['status'] == 'expired')
+          writer.record({
+            'type': 'questionClosed',
+            'reason': outcome['status'] == 'expired' ? 'expired' : 'cancelled',
+            'runId': turn,
+            'questionId': id,
+          });
+        writer.record({
+          ...call,
+          'type': 'toolFinished',
+          'result':
+              outcome['answer'] ??
+              {
+                'status': outcome['status'] == 'expired'
+                    ? 'expired'
+                    : 'cancelled',
+              },
+        });
+      }
+      InputInbox(directory).discardForTurn(writer, turn, 'cancelled');
+      writer.record({
+        'type': 'runFinished',
+        'status': 'cancelled',
+        'runId': turn,
+        'requestId': request,
+      });
+      return turn;
+    } finally {
+      writer.close();
     }
   }
 
   Future<TurnOutcome> submit(
     String request,
     String task,
-    Model model,
+    Model? model,
     Future<bool> Function(Json) approve, {
+    ModelClient? client,
+    bool resume = false,
+    bool logDeltas = true,
+    void Function(Json)? onDelta,
+    int? costLimit,
+    addCost,
+    stallRepeat,
+    DateTime? deadline,
+    Json? prices,
+    Set<String> disabled = const {},
+    Duration? questionTimeout,
+    Future<Json?> Function(Json)? promptQuestion,
+    int? contextWindow,
+    int? tokenBudget,
+    outputReserve,
+    addTokens,
     PolicyOptions? policy,
     Cancellation? cancel,
     void Function(Json)? onEvent,
     void Function(Json)? afterEffect,
   }) async {
+    TurnOutcome? duplicateResume(Transcript state, bool active) {
+      if (!resume) return null;
+      final row = state.events
+          .where((e) => e['type'] == 'runResumed' && e['requestId'] == request)
+          .lastOrNull;
+      if (row == null) return null;
+      final id = row['runId'] as String;
+      final status =
+          state.finishes[id]?['status'] ??
+          (state.pause?['runId'] == id
+              ? 'paused'
+              : active
+              ? 'active'
+              : 'interrupted');
+      return TurnOutcome(
+        id,
+        status,
+        _code(state, id, status),
+        duplicate: true,
+        answer: state.finishes[id]?['answer'],
+      );
+    }
+
+    final resumedAlready = duplicateResume(
+      transcript,
+      SessionWriter.active(directory),
+    );
+    if (resumedAlready != null) return resumedAlready;
     final previous = duplicate(
       transcript,
       request,
@@ -197,7 +543,8 @@ class DurableSession {
       if (result != null) return result;
       rethrow;
     }
-    final turn = newId(), token = cancel ?? Cancellation();
+    var turn = newId();
+    final token = cancel ?? Cancellation();
     Timer? timer;
     HarnessPolicy? gate;
     var active = false;
@@ -213,9 +560,39 @@ class DurableSession {
       token.cancel();
     }
 
+    final steering = Steering();
+    final inbox = InputInbox(
+      directory,
+      onReceive: (e) {
+        if (e['interrupt'] == true) steering.interrupt(e['inputId']);
+        onEvent?.call(e);
+      },
+    );
     void poll() {
+      if (client != null) inbox.poll(writer, turn);
       if (!controls.existsSync()) return;
       for (final f in controls.listSync().whereType<File>()) {
+        if (p.basename(f.path).startsWith('answer-')) {
+          try {
+            final data = jsonDecode(f.readAsStringSync()) as Json;
+            _answer(
+              writer,
+              data['questionId'],
+              data['requestId'],
+              choice: data['choice'],
+              text: data['text'],
+              decline: data['decline'] ?? false,
+            );
+          } on StateError {
+            /* The first durable outcome wins. */
+          } on FormatException {
+            /* The submitting client observes rejection. */
+          } on FileSystemException {
+            /* The client withdrew its request. */
+          }
+          if (f.existsSync()) f.deleteSync();
+          continue;
+        }
         if (p.basename(f.path).startsWith('revoke-') && gate != null) {
           final data = jsonDecode(f.readAsStringSync()) as Json;
           if (gate.grants.any((g) => g['grantId'] == data['grantId'])) {
@@ -247,13 +624,124 @@ class DurableSession {
 
     try {
       var state = transcript;
-      final prior = duplicate(state, request, task, active: false);
+      final prior =
+          duplicateResume(state, false) ??
+          duplicate(state, request, task, active: false);
       if (prior != null) return prior;
       final workspace = files(state);
       guard(state, workspace);
       if (state.workspace == null)
         writer.record({'type': 'sessionAttached', 'workspace': workspace.root});
-      for (final event in state.recoveryRecords()) writer.record(event);
+      final pause = state.pause;
+      List<Json> checkpointCalls = [];
+      if (resume && pause == null) throw StateError('No paused turn');
+      if (!resume && pause != null)
+        return TurnOutcome(
+          pause['runId'],
+          'paused',
+          pause['reason'] == 'awaitingAnswer' ? 8 : 7,
+          answer: 'Resume or cancel the paused turn',
+        );
+      if (resume) {
+        turn = pause!['runId'];
+        final next = pause['checkpoint']['next'];
+        checkpointCalls =
+            ((next['calls'] ?? next['remainingCalls']) as List? ?? [])
+                .cast<Json>();
+        if (next['kind'] == 'question') {
+          final q = questions(
+            state.events,
+          ).singleWhere((q) => q['questionId'] == next['questionId']);
+          if (q['status'] == 'pending') return TurnOutcome(turn, 'paused', 8);
+          final call = state.calls[q['toolCallId']]!;
+          if (call['type'] != 'toolFinished') {
+            if (q['status'] == 'expired' &&
+                !state.events.any(
+                  (e) =>
+                      e['type'] == 'questionClosed' &&
+                      e['questionId'] == q['questionId'],
+                ))
+              writer.record({
+                'type': 'questionClosed',
+                'reason': 'expired',
+                'questionId': q['questionId'],
+                'runId': turn,
+              });
+            writer.record({
+              ...call,
+              'type': 'toolStarted',
+              'sideEffect': 'read',
+            });
+            writer.record({
+              ...call,
+              'type': 'toolFinished',
+              'result': q['answer'] ?? {'status': q['status']},
+            });
+          }
+        }
+      } else {
+        for (final interrupted in state.unfinished) {
+          inbox.discardForTurn(writer, interrupted['runId'], 'interrupted');
+        }
+        for (final event in state.recoveryRecords()) writer.record(event);
+      }
+      final previousRows = state.events.where((e) => e['runId'] == turn);
+      final limits = previousRows
+          .where((e) => e['type'] == 'constraintsDeclared')
+          .lastOrNull;
+      if (resume) {
+        tokenBudget = limits?['tokenBudget'];
+        costLimit = limits?['costMicros'];
+        prices = limits?['prices'];
+        stallRepeat = limits?['stallRepeat'];
+        final previousDeadline = previousRows
+            .where((e) => e['deadline'] != null)
+            .lastOrNull?['deadline'];
+        if (deadline != null)
+          writer.record({
+            'type': 'budgetExtended',
+            'runId': turn,
+            'deadline': deadline.toIso8601String(),
+            'requestId': request,
+          });
+        deadline ??= previousDeadline == null
+            ? null
+            : DateTime.parse(previousDeadline);
+        outputReserve ??= limits?['outputReserve'];
+      }
+      if ((tokenBudget != null ||
+              costLimit != null ||
+              deadline != null ||
+              stallRepeat != null) &&
+          !resume)
+        writer.record({
+          'type': 'constraintsDeclared',
+          'runId': turn,
+          if (tokenBudget != null) 'tokenBudget': tokenBudget,
+          if (costLimit != null) ...{'costMicros': costLimit, 'prices': prices},
+          if (deadline != null) 'deadline': deadline.toIso8601String(),
+          if (stallRepeat != null) 'stallRepeat': stallRepeat,
+          'outputReserve': outputReserve ?? 8192,
+        });
+      if (addTokens != null || addCost != null) {
+        if (!resume ||
+            addTokens != null && (tokenBudget == null || addTokens <= 0) ||
+            addCost != null && costLimit == null)
+          throw FormatException(
+            'Expected a positive top-up on a budgeted turn',
+          );
+        if (!previousRows.any(
+          (e) => e['type'] == 'budgetExtended' && e['requestId'] == request,
+        ))
+          writer.record({
+            'type': 'budgetExtended',
+            'runId': turn,
+            'scope': 'turn:$turn',
+            if (addTokens != null) 'tokens': addTokens,
+            if (addCost != null) 'costMicros': addCost,
+            'requestId': request,
+          });
+      }
       state = transcript;
       active = true;
       token.signal.then((_) {
@@ -285,15 +773,173 @@ class DurableSession {
         );
       }
       gate?.rules?.history();
+      final rows = state.events.where((e) => e['runId'] == turn);
+      final extensions = rows
+          .where((e) => e['type'] == 'budgetExtended')
+          .fold<int>(0, (v, e) => v + (e['tokens'] as int? ?? 0));
+      final sessionLimit = state.events
+          .where(
+            (e) =>
+                e['type'] == 'constraintsDeclared' && e['scope'] == 'session',
+          )
+          .lastOrNull;
+      final otherTurns = state.events.where(
+        (e) => e['runId'] != turn && e['type'] == 'budgetSettled',
+      );
+      int? bound(int? child, int? parent, String field) {
+        if (parent == null) return child;
+        final remaining =
+            parent -
+            otherTurns.fold<int>(
+              0,
+              (sum, e) => sum + (e['actual'][field] as int? ?? 0),
+            );
+        return child == null ? remaining : min(child, remaining);
+      }
+
+      final tokenLimit = bound(
+        tokenBudget == null ? null : tokenBudget + extensions,
+        sessionLimit?['tokenBudget'],
+        'tokens',
+      );
+      final extendedCost = costLimit == null
+          ? null
+          : costLimit +
+                rows
+                    .where((e) => e['type'] == 'budgetExtended')
+                    .fold<int>(0, (n, e) => n + (e['costMicros'] as int? ?? 0));
+      final effectiveCost = bound(
+        extendedCost,
+        sessionLimit?['costMicros'],
+        'costMicros',
+      );
+      void record(String type, Json data) {
+        final e = writer.record({'type': type, 'runId': turn, ...data});
+        onEvent?.call(e);
+      }
+
+      final ledger =
+          client == null || tokenLimit == null && effectiveCost == null
+          ? null
+          : BudgetLedger(
+              'turn:$turn',
+              tokenLimit,
+              record,
+              rows,
+              parentScope: sessionLimit == null
+                  ? null
+                  : 'session:${writer.sessionId}',
+              prices: prices ?? sessionLimit?['prices'],
+              costLimit: effectiveCost,
+            );
+      final continuations = FileContinuations(directory);
       final status = await Run(
+        steering: steering,
+        questionTimeout: questionTimeout,
+        inputReceipt: state.events
+            .where(
+              (e) => e['type'] == 'inputReceived' && e['requestId'] == request,
+            )
+            .lastOrNull,
+        onFinished: client == null
+            ? null
+            : (status) {
+                inbox.poll(writer, turn);
+                if (status != 'completed')
+                  inbox.discardForTurn(writer, turn, status);
+              },
+        checkpointCalls: checkpointCalls,
+        logDeltas: logDeltas,
+        onDelta: onDelta,
+        respond: promptQuestion == null
+            ? null
+            : (q) async {
+                final answer = promptQuestion(q);
+                while (true) {
+                  final result = await Future.any<Object?>([
+                    answer,
+                    Future.delayed(
+                      const Duration(milliseconds: 100),
+                      () => false,
+                    ),
+                    token.signal.then((_) => false),
+                  ]);
+                  poll();
+                  final current = questions(
+                    transcript.events,
+                  ).singleWhere((row) => row['questionId'] == q['questionId']);
+                  if (current['answer'] != null)
+                    return current['answer'] as Json;
+                  if (current['status'] == 'expired' || token.cancelled) {
+                    final reason = token.cancelled ? 'cancelled' : 'expired';
+                    writer.record({
+                      'type': 'questionClosed',
+                      'questionId': q['questionId'],
+                      'reason': reason,
+                      'runId': turn,
+                    });
+                    return {'status': reason};
+                  }
+                  if (result == null) return null;
+                  if (result is Json)
+                    return _answer(
+                          writer,
+                          q['questionId'],
+                          newId(),
+                          client: 'cli-prompt',
+                          choice: result['choice'],
+                          text: result['text'],
+                          decline: result['decline'] ?? false,
+                        )['answer']
+                        as Json;
+                }
+              },
+        saveContinuation: continuations.save,
+        deadline: deadline,
+        stallRepeat: stallRepeat,
+        planner: client == null
+            ? null
+            : ContextPlanner(
+                contextWindow ?? 128000,
+                outputReserve ?? 8192,
+                () => transcript.events,
+                record,
+                client,
+                ledger: ledger,
+              ),
+        pendingInputs: client == null
+            ? null
+            : () {
+                final inputs = inbox.apply(writer, turn);
+                steering.inputId = null;
+                return inputs;
+              },
+        resumed: resume,
+        ledger: ledger,
+        outputReserve: outputReserve ?? 8192,
+        clock: wallClock,
         policy: gate,
         decide: policy?.decide,
         shutdown: gate?.commands.shutdown,
+        onPause: gate == null
+            ? null
+            : () => gate!.commands.shutdown('turnPaused'),
         log: writer,
         model: model,
-        history: state.modelHistory(),
+        client: client,
+        history: state.modelHistory(
+          restoreContinuation: (e) => continuations.read(e, client?.adapter),
+        ),
         requestId: request,
-        tools: gate?.tools ?? workspace.tools(writable: true),
+        tools: {
+          ...?gate?.tools,
+          if (gate == null) ...workspace.tools(writable: true),
+          if (client != null) ...{
+            if (!disabled.contains('ask_user')) 'ask_user': askUser,
+            if (!disabled.contains('history_search'))
+              'history_search': historySearch(() => transcript.events),
+          },
+        },
         approve: (proposal) async {
           final decision = await approve(proposal);
           if (active) poll();

@@ -1,0 +1,71 @@
+@Tags(['isolation'])
+library;
+
+import 'dart:convert';
+import 'dart:io';
+import 'package:path/path.dart' as p;
+import 'package:test/test.dart';
+
+void main() {
+  for (final family in ['openai', 'anthropic', 'gemini']) {
+    test(
+      'a checkout without $family analyzes and passes the remaining offline suite',
+      () async {
+        final manifest = jsonDecode(
+          File('tool/adapters.json').readAsStringSync(),
+        );
+        final removed = (manifest[family]['paths'] as List)
+            .cast<String>()
+            .toSet();
+        final copy = Directory.systemTemp.createTempSync();
+        addTearDown(() => copy.deleteSync(recursive: true));
+        final paths = (await Process.run('git', [
+          'ls-files',
+          '-z',
+        ])).stdout.toString().split('\x00').where((s) => s.isNotEmpty);
+        for (final path in paths) {
+          final file = File(path);
+          final destination = File(p.join(copy.path, path));
+          destination.parent.createSync(recursive: true);
+          if (path == 'example/providers.dart') {
+            destination.writeAsStringSync(
+              file
+                  .readAsLinesSync()
+                  .where((s) => !s.contains('// adapter:$family'))
+                  .join('\n'),
+            );
+          } else if (!removed.contains(path)) {
+            file.copySync(destination.path);
+          }
+        }
+        Future<String> dart(List<String> args) async {
+          final r = await Process.run(
+            Platform.resolvedExecutable,
+            args,
+            workingDirectory: copy.path,
+          );
+          expect(r.exitCode, 0, reason: '${r.stdout}\n${r.stderr}');
+          return r.stdout.toString();
+        }
+
+        await dart(['pub', 'get', '--offline', '--enforce-lockfile']);
+        await dart(['analyze', '--fatal-infos']);
+        final registered = LineSplitter.split(
+          await dart(['example/harness.dart', 'providers']),
+        ).map((line) => jsonDecode(line)['name']).toList();
+        expect(registered, [
+          for (final p in ['openai', 'openai-responses', 'anthropic', 'gemini'])
+            if (!p.startsWith(family)) p,
+        ]);
+        await dart([
+          'test',
+          '--exclude-tags',
+          'live,isolation',
+          '-r',
+          'expanded',
+        ]);
+      },
+      timeout: const Timeout(Duration(minutes: 15)),
+    );
+  }
+}

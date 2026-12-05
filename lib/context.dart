@@ -1,0 +1,520 @@
+import 'dart:convert';
+import 'package:crypto/crypto.dart';
+import 'runtime.dart';
+import 'model.dart';
+import 'budget.dart';
+
+String? visibleText(Json e) => switch (e['type']) {
+  'runStarted' => e['message'],
+  'inputReceived' when e['visibility'] != 'host' => e['text'],
+  'modelResponded'
+      when e['purpose'] != 'compaction' && e['kind'] != 'incomplete' =>
+    e['content'] ?? e['text'],
+  'toolFinished' || 'toolReconciled' => jsonEncode(e['result']),
+  'toolProposed' => jsonEncode({
+    'name': e['name'],
+    'arguments': e['arguments'],
+  }),
+  'compactionCommitted' => jsonEncode(e['summary']),
+  _ => null,
+};
+String? historyKind(Json event) => switch (event['type']) {
+  'runStarted' => 'user',
+  'inputReceived' => event['kind'],
+  'modelResponded' => 'assistant',
+  'toolFinished' || 'toolReconciled' => 'toolResult',
+  'toolProposed' => 'toolCall',
+  'compactionCommitted' => 'summary',
+  _ => null,
+};
+
+Tool historySearch(List<Json> Function() rows) => Tool(
+  (args) {
+    final records = rows(), ref = args['ref'];
+    final applied = records
+        .where((e) => e['type'] == 'inputApplied')
+        .map((e) => e['inputId'])
+        .toSet();
+    final events = records
+        .where(
+          (e) => e['type'] != 'inputReceived' || applied.contains(e['inputId']),
+        )
+        .toList();
+    if (ref is Json) {
+      final row = events
+          .where((e) => e['sequence'] == ref['sequence'])
+          .firstOrNull;
+      final text = row == null ? null : visibleText(row);
+      if (text == null) throw ToolFailure('unknownReference');
+      final bytes = utf8.encode(text),
+          offset = args['offset'] ?? 0,
+          length = args['length'] ?? 16384;
+      if (offset is! int ||
+          offset < 0 ||
+          offset > bytes.length ||
+          length is! int ||
+          length < 1 ||
+          length > 16384)
+        throw ToolFailure('invalidPage');
+      final end = (offset + length).clamp(offset, bytes.length);
+      return {
+        'sequence': ref['sequence'],
+        'kind': historyKind(row!),
+        'offset': offset,
+        'length': end - offset,
+        'bytes': bytes.length,
+        'data': base64Encode(bytes.sublist(offset, end)),
+        'encoding': 'base64',
+        'eof': end == bytes.length,
+        if (end < bytes.length) 'nextOffset': end,
+      };
+    }
+    final query = args['query'], limit = args['limit'] ?? 20;
+    if (query is! String ||
+        query.isEmpty ||
+        query.length > 200 ||
+        limit is! int ||
+        limit < 1 ||
+        limit > 100)
+      throw ToolFailure('invalidQuery');
+    final kinds = args['kinds'], rawCursor = args['cursor'];
+    if (kinds != null &&
+        (kinds is! List ||
+            kinds.any(
+              (k) => !const [
+                'user',
+                'steer',
+                'context',
+                'assistant',
+                'toolCall',
+                'toolResult',
+                'summary',
+              ].contains(k),
+            )))
+      throw ToolFailure('invalidKinds');
+    final cursor = rawCursor is String ? int.tryParse(rawCursor) : null;
+    if (rawCursor != null && (cursor == null || cursor < 1))
+      throw ToolFailure('invalidCursor');
+    var total = 0, usedBytes = 0, hasMore = false;
+    final matches = <Json>[];
+    for (final e in events.reversed) {
+      final text = visibleText(e);
+      if (text == null) continue;
+      final index = text.toLowerCase().indexOf(query.toLowerCase());
+      final kind = historyKind(e);
+      if (index < 0 || kinds is List && !kinds.contains(kind)) continue;
+      total++;
+      if (cursor != null && e['sequence'] >= cursor) continue;
+      final start = (index - 50).clamp(0, index);
+      final excerpt = String.fromCharCodes(
+        text.substring(start).runes.take(300),
+      );
+      final match = {
+        'sequence': e['sequence'],
+        'runId': e['runId'],
+        'kind': kind,
+        if (e['toolCallId'] != null) 'toolCallId': e['toolCallId'],
+        if (e['name'] != null) 'name': e['name'],
+        'excerpt': excerpt,
+        'truncated': excerpt.length < text.length,
+      };
+      usedBytes += utf8.encode(jsonEncode(match)).length + 1;
+      if (matches.length == limit || usedBytes > 15800) {
+        hasMore = true;
+      } else {
+        matches.add(match);
+      }
+    }
+    return {
+      'matches': matches,
+      'total': total,
+      'hasMore': hasMore,
+      if (hasMore && matches.isNotEmpty)
+        'nextCursor': matches.last['sequence'].toString(),
+    };
+  },
+  meta: const ToolMeta(
+    'history_search',
+    '1.0.0',
+    SideEffect.read,
+    resourceKind: 'history',
+  ),
+  schema: {
+    'type': 'object',
+    'properties': {
+      'query': {'type': 'string'},
+      'cursor': {'type': 'string'},
+      'kinds': {
+        'type': 'array',
+        'items': {'type': 'string'},
+      },
+      'ref': {
+        'type': 'object',
+        'properties': {
+          'sequence': {'type': 'integer'},
+        },
+      },
+      'offset': {'type': 'integer'},
+      'length': {'type': 'integer'},
+      'limit': {'type': 'integer'},
+    },
+  },
+);
+
+class CompactionBudget implements Exception {
+  final String reason;
+  CompactionBudget(this.reason);
+}
+
+class ContextOverflow implements Exception {
+  final int usable, requiredTokens;
+  ContextOverflow(this.usable, this.requiredTokens);
+}
+
+class ContextPlanner {
+  final int window, reserve;
+  final List<Json> Function() rows;
+  final Emit emit;
+  final ModelClient? client;
+  final BudgetLedger? ledger;
+  ContextPlanner(
+    this.window,
+    this.reserve,
+    this.rows,
+    this.emit,
+    this.client, {
+    this.ledger,
+  });
+  late double calibration = () {
+    for (final event in rows().reversed) {
+      if (client != null && event['provider']?['adapter'] != client!.adapter)
+        continue;
+      final value =
+          event['nextCalibration'] ?? event['estimate']?['calibration'];
+      if (value is num) return value.toDouble();
+    }
+    return 1.0;
+  }();
+  Map<String, int> parts(List<Json> view, Map<String, Json> tools) =>
+      estimateParts(
+        view,
+        tools,
+        instructions: client is ModelInstructions
+            ? (client as ModelInstructions).instructions
+            : null,
+      );
+  int rawSize(List<Json> view, Map<String, Json> tools) =>
+      parts(view, tools).values.fold(0, (sum, n) => sum + n);
+  int calibratedSize(List<Json> view, Map<String, Json> tools) =>
+      (rawSize(view, tools) * calibration).ceil();
+
+  int get usable => window - reserve - (window / 10).ceil();
+  Future<List<Json>> prepare(
+    List<Json> history,
+    Map<String, Json> tools,
+    Cancellation cancel, {
+    bool force = false,
+    bool inspect = false,
+  }) async {
+    final events = rows();
+    final results = {
+      for (final e in events.where(
+        (e) => ['toolFinished', 'toolReconciled'].contains(e['type']),
+      ))
+        e['toolCallId']: e,
+    };
+    final inputs = events
+        .where((e) => e['type'] == 'runStarted' || e['type'] == 'inputApplied')
+        .iterator;
+    int seq = 0;
+    final full = <Json>[];
+    for (final m in history) {
+      if (m['role'] == 'user' && inputs.moveNext())
+        seq = inputs.current['sequence'];
+      if (m['role'] == 'assistant' && m['calls'] is List)
+        seq = results[m['calls'][0]['toolCallId']]?['sequence'] ?? seq;
+      if (m['role'] == 'tool')
+        seq = results[m['toolCallId']]?['sequence'] ?? seq;
+      full.add({...m, 'sourceSequence': seq});
+    }
+    var commit = events
+        .where((e) => e['type'] == 'compactionCommitted')
+        .lastOrNull;
+    final reduced = <String>{
+      for (final e in events.where((e) => e['type'] == 'contextReduced'))
+        ...(e['toolCallIds'] as List).cast<String>(),
+    };
+    Json stub(Json m) {
+      final raw = jsonEncode(m['result']), bytes = utf8.encode(raw);
+      return {
+        ...m,
+        'result': {
+          'status': m['result']['status'] ?? 'ok',
+          'elided': true,
+          'originalBytes': bytes.length,
+          'sha256': sha256.convert(bytes).toString(),
+          'ref': {
+            'sequence': m['sourceSequence'],
+            'toolCallId': m['toolCallId'],
+          },
+          'head': String.fromCharCodes(raw.runes.take(512)),
+          'retrieve':
+              'Call history_search with ref.sequence ${m['sourceSequence']}.',
+        },
+      };
+    }
+
+    List<Json> view() {
+      final c = commit;
+      return [
+        if (c != null)
+          {
+            'role': 'user',
+            'origin': 'summary',
+            'text':
+                '<conversation-summary sequences="1-${c['toSequence']}">\n${jsonEncode(c['summary'])}\nTask state: ${jsonEncode(c['taskState'])}\n</conversation-summary>',
+            'taskState': c['taskState'],
+          },
+        for (final m in full)
+          if (c == null ||
+              m['sourceSequence'] > c['toSequence'] ||
+              m['role'] == 'user' &&
+                  (c['pinned'] as List).contains(m['sourceSequence']))
+            reduced.contains(m['toolCallId']) && m['role'] == 'tool'
+                ? stub(m)
+                : m,
+      ];
+    }
+
+    var messages = view();
+    int size() => calibratedSize(messages, tools);
+    final before = size();
+    if (inspect || !force && before <= usable) return messages;
+    final added = <String>[];
+    for (final m in messages) {
+      if (m['role'] == 'tool' &&
+          !reduced.contains(m['toolCallId']) &&
+          utf8.encode(jsonEncode(m['result'])).length > 8192) {
+        added.add(m['toolCallId']);
+        reduced.add(m['toolCallId']);
+      }
+    }
+    if (added.isNotEmpty) {
+      messages = view();
+      emit('contextReduced', {
+        'stage': 'elide',
+        'toolCallIds': added,
+        'before': before,
+        'after': size(),
+        'thresholdBytes': 8192,
+      });
+    }
+    if (!force && size() <= usable) return messages;
+    // End the prefix at a complete tool exchange, keeping the newest exchange intact.
+    final steps = messages
+        .where((m) => m['role'] == 'assistant' && m['calls'] != null)
+        .toList();
+    if (steps.length >= 2) {
+      final starts = [
+        for (var i = 0; i < messages.length; i++)
+          if (messages[i]['role'] == 'assistant' &&
+              messages[i]['calls'] != null)
+            i,
+      ];
+      var boundaryIndex = starts.last;
+      var tailTokens = estimate(messages.sublist(boundaryIndex), {});
+      for (var j = starts.length - 2; j >= 0; j--) {
+        final next = estimate(messages.sublist(starts[j], boundaryIndex), {});
+        if ((tailTokens + next) * calibration > usable * 0.3) break;
+        boundaryIndex = starts[j];
+        tailTokens += next;
+      }
+      final boundary = messages[boundaryIndex]['sourceSequence'] as int;
+      final cut =
+          full
+                  .where((m) => m['sourceSequence'] < boundary)
+                  .lastOrNull?['sourceSequence']
+              as int?;
+      if (boundaryIndex > starts.first &&
+          cut != null &&
+          cut > (commit?['toSequence'] ?? 0)) {
+        final id = newId(), attempt = newId();
+        final pinned = full
+            .where((m) => m['role'] == 'user' && m['sourceSequence'] <= cut)
+            .map((m) => m['sourceSequence'])
+            .toSet()
+            .toList();
+        final covered = events.where((e) => e['sequence'] <= cut).toList();
+        final prompt = events.lastWhere((e) => e['type'] == 'runStarted');
+        final taskState = {
+          'prompt': prompt['message'],
+          'promptSequence': prompt['sequence'],
+          'completedEdits': covered
+              .where(
+                (e) =>
+                    e['type'] == 'toolFinished' &&
+                    e['runId'] == prompt['runId'] &&
+                    e['name'] == 'edit_file' &&
+                    e['result']?['status'] == 'ok',
+              )
+              .length,
+          'runId': prompt['runId'],
+          'completedReads': covered
+              .where(
+                (e) =>
+                    e['type'] == 'toolFinished' &&
+                    e['runId'] == prompt['runId'] &&
+                    e['name'] == 'read_file',
+              )
+              .length,
+          'files': {
+            for (final e in covered.where(
+              (e) =>
+                  e['type'] == 'toolFinished' &&
+                  e['result']?['version'] != null &&
+                  e['arguments']?['path'] != null,
+            ))
+              e['arguments']['path']: e['result']['version'],
+          },
+        };
+        final instruction =
+            'You are compacting a coding conversation. Return only a JSON object with goal and notes strings and progress, decisions, files and openItems arrays.';
+        final range = messages
+            .where((m) => (m['sourceSequence'] ?? 0) <= cut)
+            .toList();
+        final summaryRequest = [
+          {
+            'role': 'user',
+            'origin': 'compaction',
+            'text':
+                '$instruction\n${jsonEncode([for (final item in range) Map.of(item)..remove('continuation')])}',
+          },
+        ];
+        final inputEstimate = estimate(summaryRequest, {});
+        if (ledger != null &&
+            !ledger!.reserve(
+              attempt,
+              inputEstimate + 4000,
+              output: 4000,
+              purpose: 'compaction',
+            ))
+          throw CompactionBudget(ledger!.shortfall);
+        emit('compactionStarted', {
+          'compactionId': id,
+          'fromSequence': 1,
+          'toSequence': cut,
+          'estimateBefore': size(),
+        });
+        Json mechanicalSummary() => {
+          'goal': prompt['message'],
+          'progress': [
+            for (final e
+                in covered
+                    .where((e) => e['type'] == 'toolFinished')
+                    .toList()
+                    .reversed
+                    .take(20))
+              '[${e['sequence']}] ${e['name']}: ${e['result']['status'] ?? 'ok'}',
+          ],
+          'decisions': [],
+          'files': [],
+          'openItems': [],
+          'notes': 'See history_search for the original results.',
+        };
+        String method = 'mechanical';
+        late Json summary;
+        final summarizer = client;
+        if (summarizer == null) {
+          summary = mechanicalSummary();
+        } else {
+          emit('modelRequested', {
+            'attemptId': attempt,
+            'purpose': 'compaction',
+            'provider': {'adapter': summarizer.adapter},
+          });
+          method = 'model';
+          final assembler = ResponseAssembler();
+          try {
+            await for (final delta in summarizer.stream(
+              summaryRequest,
+              {},
+              cancel,
+            )) {
+              if (cancel.cancelled) break;
+              assembler.add(delta);
+            }
+            if (cancel.cancelled) throw StateError('cancelled');
+            final reply = assembler.finish();
+            if (reply.kind != 'answer' ||
+                utf8.encode(reply.text).length > 16000)
+              throw FormatException('Invalid summary length or kind');
+            summary = jsonDecode(reply.text) as Json;
+            if (summary.length != 6 ||
+                summary['goal'] is! String ||
+                summary['notes'] is! String ||
+                [
+                  'progress',
+                  'decisions',
+                  'openItems',
+                  'files',
+                ].any((k) => summary[k] is! List))
+              throw FormatException('Invalid summary fields');
+            emit('modelResponded', {
+              'attemptId': attempt,
+              'purpose': 'compaction',
+              'kind': 'answer',
+              'usage': assembler.usage,
+            });
+          } catch (e) {
+            emit(
+              cancel.cancelled ? 'modelAttemptAborted' : 'modelAttemptFailed',
+              {
+                'attemptId': attempt,
+                'purpose': 'compaction',
+                'reason': cancel.cancelled ? 'cancelled' : 'invalidSummary',
+                'usage': assembler.usage,
+              },
+            );
+            emit('compactionFailed', {
+              'compactionId': id,
+              'reason': cancel.cancelled ? 'cancelled' : e.toString(),
+              if (!cancel.cancelled) 'fallback': 'mechanical',
+            });
+            if (cancel.cancelled) return messages;
+            method = 'mechanical';
+            summary = mechanicalSummary();
+          } finally {
+            final output =
+                assembler.usage['outputTokens'] as int? ??
+                tokens(assembler.text.toString());
+            ledger?.settle(
+              attempt,
+              (assembler.usage['inputTokens'] as int? ?? inputEstimate) +
+                  output,
+              output: output,
+            );
+          }
+        }
+        commit = {
+          'compactionId': id,
+          'fromSequence': 1,
+          'toSequence': cut,
+          'sourceSha256': sha256
+              .convert(
+                utf8.encode(covered.map((e) => '${jsonEncode(e)}\n').join()),
+              )
+              .toString(),
+          'summary': summary,
+          'taskState': taskState,
+          'method': method,
+          'pinned': pinned,
+        };
+        messages = view();
+        emit('compactionCommitted', {...commit, 'estimateAfter': size()});
+      }
+    }
+    final needed = size();
+    if (needed > usable) throw ContextOverflow(usable, needed);
+    return messages;
+  }
+}

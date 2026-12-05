@@ -2,8 +2,43 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:test/test.dart';
+import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/durable.dart';
 
 void main() {
+  test(
+    'acknowledging revocation lets the active writer finish consuming its request',
+    () async {
+      final root = Directory.systemTemp.createTempSync();
+      addTearDown(() => root.deleteSync(recursive: true));
+      final workspace = Directory('${root.path}/work')..createSync();
+      final dir = SessionStore(
+        Directory('${root.path}/store'),
+      ).create(workspace);
+      final writer = await SessionWriter.open(dir);
+      addTearDown(writer.close);
+      writer.record({'type': 'grantRecorded', 'grantId': 'g'});
+      final session = DurableSession(dir);
+      final receipt = session.revokeGrant('g', 'r');
+      final pending = await Stream.periodic(const Duration(milliseconds: 10))
+          .map(
+            (_) => session.controls.existsSync()
+                ? session.controls
+                      .listSync()
+                      .whereType<File>()
+                      .where((f) => f.path.contains('revoke-'))
+                      .firstOrNull
+                : null,
+          )
+          .firstWhere((f) => f != null)
+          .timeout(const Duration(seconds: 5));
+      writer.record(jsonDecode(pending!.readAsStringSync()));
+      expect((await receipt)['grantId'], 'g');
+      // Force the submitter to observe the receipt before the writer unlinks it.
+      pending.deleteSync();
+    },
+  );
+
   test(
     'revocation after proposal prevents spawning, even after a restart',
     () async {
@@ -46,7 +81,7 @@ void main() {
         environment: {'HARNESS_TEST_HOLD_BEFORE': 'execution'},
       );
       final output = utf8.decoder.bind(held.stdout).join(),
-          errors = held.stderr.drain<void>();
+          errors = utf8.decoder.bind(held.stderr).join();
       final control = Directory('$store/$id/control');
       File? marker;
       final deadline = DateTime.now().add(const Duration(seconds: 15));
@@ -74,9 +109,8 @@ void main() {
         marker?.deleteSync();
         await held.stdin.close();
         await held.exitCode;
-        await errors;
       }
-      expect(await held.exitCode, 2);
+      expect(await held.exitCode, 2, reason: await errors);
       final text = await output;
       expect(text, contains('grantRevoked'));
       expect(text, isNot(contains('jobSpawned')));

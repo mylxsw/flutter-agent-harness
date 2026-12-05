@@ -70,6 +70,8 @@ class HarnessPolicy implements PolicyGate {
   String get role => options.role;
   bool get fold => Platform.isMacOS || Platform.isWindows;
   Json resource(String name, Json args) {
+    if (name == 'ask_user') return {'kind': 'question'};
+    if (name == 'history_search') return {'kind': 'history'};
     if (name == 'run_command') return commands.resolve(args);
     if (name == 'job_status' || name == 'job_cancel') {
       if (!commands.jobs.containsKey(args['jobId']))
@@ -188,8 +190,17 @@ class HarnessPolicy implements PolicyGate {
         'dartVersion': Platform.version.split(' ').first,
       },
       'model': {
-        for (final k in ['mode', 'model', 'provider'])
+        for (final k in [
+          'mode',
+          'model',
+          'provider',
+          'stream',
+          'adapter',
+          'endpointKind',
+        ])
           if (options.model[k] is String) k: options.model[k],
+        for (final k in ['contextWindow', 'maxOutputTokens'])
+          if (options.model[k] is int) k: options.model[k],
         if (options.model['endpointOrigin'] != null)
           'endpointOrigin': Uri.parse(options.model['endpointOrigin']).origin,
       },

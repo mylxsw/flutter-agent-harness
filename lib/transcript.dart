@@ -1,4 +1,5 @@
 import 'runtime.dart';
+import 'inputs.dart' show renderInput;
 
 bool isWrite(Json event) => ['write_file', 'edit_file'].contains(event['name']);
 
@@ -45,11 +46,92 @@ class Transcript {
   Json? spawnFor(String id) => events
       .where((e) => e['type'] == 'jobSpawned' && e['toolCallId'] == id)
       .lastOrNull;
+  Json? get pause {
+    final last = events
+        .where(
+          (e) => [
+            'runStarted',
+            'runPaused',
+            'runResumed',
+            'runFinished',
+          ].contains(e['type']),
+        )
+        .lastOrNull;
+    return last?['type'] == 'runPaused' ? last : null;
+  }
+
   Iterable<Json> get unfinished =>
       starts.values.where((e) => !finishes.containsKey(e['runId']));
   Iterable<Json> recoveryRecords() sync* {
     if (unresolved.isNotEmpty) throw StateError('Unresolved effect');
     for (final run in unfinished) {
+      final rows = events.where((e) => e['runId'] == run['runId']);
+      for (final start in rows) {
+        String? end, key;
+        Json extra = {};
+        switch (start['type']) {
+          case 'budgetReserved':
+            if (rows.any(
+              (e) =>
+                  e['reservationId'] == start['reservationId'] &&
+                  ['budgetSettled', 'budgetReleased'].contains(e['type']),
+            ))
+              continue;
+            end = 'budgetSettled';
+            key = 'reservationId';
+            extra = {
+              'actual': {
+                'tokens': start['tokens'],
+                if (start['costMicros'] != null)
+                  'costMicros': start['costMicros'],
+              },
+              'bound': 'estimate',
+            };
+          case 'compactionStarted':
+            if (rows.any(
+              (e) =>
+                  e['compactionId'] == start['compactionId'] &&
+                  [
+                    'compactionFailed',
+                    'compactionCommitted',
+                  ].contains(e['type']),
+            ))
+              continue;
+            end = 'compactionFailed';
+            key = 'compactionId';
+          case 'questionAsked':
+            if (rows.any(
+              (e) =>
+                  e['questionId'] == start['questionId'] &&
+                  ['questionAnswered', 'questionClosed'].contains(e['type']),
+            ))
+              continue;
+            end = 'questionClosed';
+            key = 'questionId';
+          case 'modelRequested' when start['attemptId'] != null:
+            if (rows.any(
+              (e) =>
+                  e['attemptId'] == start['attemptId'] &&
+                  [
+                    'modelResponded',
+                    'modelAttemptAborted',
+                    'modelAttemptFailed',
+                  ].contains(e['type']),
+            ))
+              continue;
+            end = 'modelAttemptAborted';
+            key = 'attemptId';
+        }
+        if (end != null)
+          yield {
+            'runId': run['runId'],
+            'type': end,
+            key!: start[key],
+            'reason': 'interrupted',
+            'recovered': true,
+            ...extra,
+          };
+      }
       for (final e in calls.values.where((e) => e['runId'] == run['runId'])) {
         if (['toolFinished', 'toolReconciled'].contains(e['type'])) continue;
         final status = switch (e['type']) {
@@ -73,9 +155,11 @@ class Transcript {
     }
   }
 
-  List<Json> modelHistory() {
+  List<Json> modelHistory({Json? Function(Json)? restoreContinuation}) {
     final history = <Json>[], group = <Json>[];
     final seen = <String>{};
+    String? preamble;
+    Json? continuation;
     void flush() {
       if (group.isEmpty) return;
       final messages = <Json>[], results = <Json>[];
@@ -95,7 +179,12 @@ class Transcript {
       }
       if (messages.isNotEmpty)
         history.addAll([
-          {'role': 'assistant', 'calls': messages},
+          {
+            'role': 'assistant',
+            if (continuation != null) 'continuation': continuation,
+            if (preamble != null) 'preamble': preamble,
+            'calls': messages,
+          },
           ...results,
         ]);
       group.clear();
@@ -106,8 +195,19 @@ class Transcript {
         case 'runStarted':
           flush();
           history.add({'role': 'user', 'text': event['message']});
-        case 'modelResponded':
+        case 'inputApplied':
           flush();
+          history.add(renderInput(event));
+        case 'modelResponded':
+          if (event['purpose'] == 'compaction') continue;
+          flush();
+          continuation = restoreContinuation?.call(event);
+          preamble =
+              event['kind'] == 'call' &&
+                  event['content'] is String &&
+                  event['content'] != ''
+              ? event['content']
+              : null;
         case 'toolProposed' || 'toolFinished' || 'toolReconciled':
           if (seen.add(event['toolCallId'])) group.add(event);
         case 'runFinished':

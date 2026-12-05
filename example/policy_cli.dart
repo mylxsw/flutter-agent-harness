@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'providers.dart';
 import 'dart:io';
 import 'package:flutter_agent_harness/command.dart';
 import 'package:flutter_agent_harness/durable.dart';
@@ -26,15 +27,13 @@ PolicyOptions policyOptions(
     decisionSource: o['--decision'] ?? 'prompt',
     decide: decide,
     model: {
-      'mode': live ? 'live' : 'scripted',
-      if (live) ...{
-        'provider': 'openai',
-        'model': Platform.environment['OPENAI_MODEL'] ?? 'gpt-4.1-mini',
-        'endpointOrigin': Uri.parse(
-          Platform.environment['OPENAI_BASE_URL'] ??
-              'https://api.openai.com/v1',
-        ).origin,
-      },
+      'mode': o['--model'] ?? 'scripted',
+      if (o['--stream'] != null) 'stream': o['--stream'],
+      if (o['--context-window'] != null)
+        'contextWindow': int.parse(o['--context-window']!),
+      if (o['--max-output-tokens'] != null)
+        'maxOutputTokens': int.parse(o['--max-output-tokens']!),
+      if (live) ...describeProvider(o['--provider'] ?? 'openai'),
     },
   );
 }

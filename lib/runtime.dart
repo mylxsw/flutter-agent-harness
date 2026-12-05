@@ -1,5 +1,9 @@
 import 'dart:async';
 import 'dart:math';
+import 'dart:convert';
+import 'model.dart';
+import 'budget.dart';
+import 'context.dart';
 
 typedef Json = Map<String, dynamic>;
 typedef Model =
@@ -28,7 +32,13 @@ class RequestedTool {
   final String name;
   final Json arguments;
   final String? providerId;
-  RequestedTool(this.name, this.arguments, {this.providerId});
+  final Json? argumentsError;
+  RequestedTool(
+    this.name,
+    this.arguments, {
+    this.providerId,
+    this.argumentsError,
+  });
 }
 
 class Reply {
@@ -57,6 +67,15 @@ class Cancellation {
 
   bool get cancelled => _signal.isCompleted;
   Future<void> get signal => _signal.future;
+}
+
+class Steering {
+  String? inputId;
+  Cancellation? attempt;
+  void interrupt(String id) {
+    inputId = id;
+    attempt?.cancel();
+  }
 }
 
 class ToolFailure implements Exception {
@@ -107,7 +126,13 @@ class ToolContext {
   final Cancellation cancellation;
   final void Function(String, Json) emit;
   final Json? resource;
-  ToolContext(this.cancellation, this.emit, [this.resource]);
+  final int? effectiveTimeoutMs;
+  ToolContext(
+    this.cancellation,
+    this.emit, [
+    this.resource,
+    this.effectiveTimeoutMs,
+  ]);
 }
 
 abstract interface class PolicyGate {
@@ -167,9 +192,27 @@ class Run {
   final void Function(Json)? beforeEffect, afterEffect;
   final PolicyGate? policy;
   final Future<String> Function(Json)? decide;
-  final Future<void> Function()? shutdown;
+  final Future<void> Function()? shutdown, onPause;
   final EventLog log;
-  final Model model;
+  final Model? model;
+  final ModelClient? client;
+  final Steering? steering;
+  final bool logDeltas;
+  final void Function(Json)? onDelta;
+  final List<Json> Function()? pendingInputs;
+  final Json? inputReceipt;
+  final void Function(String)? onFinished;
+  final List<Json> checkpointCalls;
+  final bool resumed;
+  final Json Function(String, String, Object)? saveContinuation;
+  final Future<Json?> Function(Json)? respond;
+  final DateTime? deadline;
+  final Duration? questionTimeout;
+  final int? stallRepeat;
+  final ContextPlanner? planner;
+  final BudgetLedger? ledger;
+  final int outputReserve;
+  final DateTime Function() now;
   final int? maxTurns;
   final Map<String, Tool> _tools;
   final String? parentRunId;
@@ -186,16 +229,36 @@ class Run {
     this.policy,
     this.decide,
     this.shutdown,
+    this.onPause,
     this.beforeEffect,
     this.afterEffect,
     this.approve,
     required this.log,
-    required this.model,
+    this.model,
+    this.client,
+    this.steering,
+    this.onDelta,
+    this.logDeltas = true,
     Map<String, Tool> tools = const {},
+    this.pendingInputs,
+    this.inputReceipt,
+    this.onFinished,
+    this.checkpointCalls = const [],
+    this.resumed = false,
+    this.saveContinuation,
+    this.respond,
+    this.deadline,
+    this.questionTimeout,
+    this.stallRepeat,
+    this.planner,
+    this.ledger,
+    this.outputReserve = 8192,
+    DateTime Function()? clock,
     this.maxTurns,
     this.parentRunId,
     this.observe,
-  }) : cancellation = cancellation ?? Cancellation(),
+  }) : now = clock ?? DateTime.now,
+       cancellation = cancellation ?? Cancellation(),
        _tools = Map.unmodifiable(
          Map.fromEntries(
            tools.entries.where(
@@ -203,6 +266,8 @@ class Run {
            ),
          ),
        ) {
+    if ((model == null) == (client == null))
+      throw ArgumentError('Supply exactly one model or client');
     if (maxTurns != null && maxTurns! < 1)
       throw ArgumentError.value(maxTurns, 'maxTurns', 'Must be positive');
   }
@@ -232,54 +297,70 @@ class Run {
 
     Future<String> finish(String status, [Json details = const {}]) async {
       await shutdown?.call();
+      onFinished?.call(status);
       emit('runFinished', {'status': status, ...details});
       return status;
     }
 
+    Future<String> pause(String reason) async {
+      await (onPause ?? shutdown)?.call();
+      emit('runPaused', {
+        'reason': reason,
+        'checkpoint': {
+          'next': {'kind': 'modelRequest'},
+        },
+      });
+      return 'paused';
+    }
+
+    String? lastFingerprint;
+    var repeats = 0, attempt = 1;
+    var forceReduce = false;
+    ContinuationRecovery? recovery;
     final history = <Json>[
       ...this.history,
-      {'role': 'user', 'text': message},
+      if (!resumed) {'role': 'user', 'text': message},
     ];
-    emit('runStarted', {
-      'message': message,
-      if (requestId != null) 'requestId': requestId,
-    });
-    if (policy != null) emit('configSnapshot', policy!.snapshot());
-    for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
-      if (cancellation.cancelled) return finish('cancelled');
-      emit('modelRequested');
-      late Reply reply;
-      try {
-        final response = await Future.any<Reply?>([
-          model(List.unmodifiable(history), _schemas),
-          cancellation.signal.then((_) => null),
-        ]);
-        if (response == null) return await finish('cancelled');
-        reply = response;
-      } catch (e) {
-        return finish('failed', {'reason': e.toString()});
-      }
-      emit('modelResponded', {'kind': reply.kind, 'text': reply.text});
-      if (cancellation.cancelled) return finish('cancelled');
-      if (reply.kind == 'answer')
-        return finish('completed', {'answer': reply.text});
-      if (reply.kind == 'incomplete')
-        return finish('incomplete', {'reason': reply.text});
-      final calls = <Json>[
-        for (final request in reply.calls)
-          {
-            'toolCallId': newId(),
-            'name': request.name,
-            'arguments': _freeze(request.arguments),
-            'providerId': request.providerId,
-          },
-      ];
-      history.add({
-        'role': 'assistant',
-        if (calls.length == 1) ...calls.first,
-        'calls': calls,
+    if (resumed) {
+      emit('runResumed', {'requestId': requestId});
+    } else
+      emit('runStarted', {
+        'message': message,
+        if (inputReceipt != null) ...{
+          for (final k in ['inputId', 'kind', 'origin']) k: inputReceipt![k],
+        },
+        if (requestId != null) 'requestId': requestId,
       });
-      for (final call in calls) {
+    if (!resumed && policy != null) emit('configSnapshot', policy!.snapshot());
+    Future<String?> dispatch(List<Json> calls) async {
+      for (final (index, call) in calls.indexed) {
+        if (steering?.inputId != null) {
+          final result = {'status': 'skipped', 'reason': 'steered'};
+          emit('toolFinished', {...call, 'result': result});
+          history.add({'role': 'tool', ...call, 'result': result});
+          continue;
+        }
+        Future<String> pauseCalls(String reason) async {
+          await (onPause ?? shutdown)?.call();
+          emit('runPaused', {
+            'reason': reason,
+            'checkpoint': {
+              'next': {
+                'kind': 'toolCalls',
+                'calls': calls.sublist(index),
+                'toolCallIds': [
+                  for (final c in calls.skip(index)) c['toolCallId'],
+                ],
+              },
+            },
+          });
+          return 'paused';
+        }
+
+        final exhausted = ledger?.exhausted;
+        if (deadline != null && !now().isBefore(deadline!))
+          return await pauseCalls('deadline');
+        if (exhausted != null) return pauseCalls(exhausted);
         final arguments = call['arguments'] as Json;
         emit('toolProposed', {
           ...call,
@@ -290,6 +371,18 @@ class Run {
         Json result = {'status': 'unavailable'};
         if (tool != null) {
           try {
+            if (client != null) {
+              final error = call['argumentsError'];
+              if (error != null)
+                throw ToolFailure('invalidArguments', {
+                  'detail': error['code'] == 'invalidJson'
+                      ? 'Arguments are not valid JSON'
+                      : 'Arguments must be a JSON object',
+                });
+              final errors = schemaErrors(tool.schema, arguments);
+              if (errors.isNotEmpty)
+                throw ToolFailure('invalidArguments', {'errors': errors});
+            }
             final gate = policy;
             final name = call['name'] as String;
             Json? decidePhase(String phase) {
@@ -363,6 +456,10 @@ class Run {
                     ),
                 cancellation.signal.then((_) => 'deny'),
               ]);
+              if (!cancellation.cancelled &&
+                  deadline != null &&
+                  !now().isBefore(deadline!))
+                return await pauseCalls('deadline');
               allowed = offers.contains(answer);
               if (!cancellation.cancelled) {
                 if (allowed && gate != null)
@@ -407,11 +504,59 @@ class Run {
               result = {'status': 'denied'};
             } else {
               tool.validate?.call(arguments);
+              Json? answer;
+              if (name == 'ask_user' && client != null) {
+                final id = newId(), hostLimit = questionTimeout?.inMilliseconds;
+                final requested = arguments['timeoutMs'] as int?;
+                final timeout = hostLimit == null
+                    ? requested
+                    : requested == null
+                    ? hostLimit
+                    : min(requested, hostLimit);
+                final question = {
+                  'questionId': id,
+                  'toolCallId': call['toolCallId'],
+                  ...arguments,
+                  if (timeout != null)
+                    'expiresAt': now()
+                        .toUtc()
+                        .add(Duration(milliseconds: timeout))
+                        .toIso8601String(),
+                };
+                emit('questionAsked', question);
+                answer = await respond?.call(question);
+                if (answer == null) {
+                  await (onPause ?? shutdown)?.call();
+                  emit('runPaused', {
+                    'reason': 'awaitingAnswer',
+                    'checkpoint': {
+                      'next': {
+                        'kind': 'question',
+                        'remainingCalls': calls.sublist(index + 1),
+                        'questionId': id,
+                        'toolCallId': call['toolCallId'],
+                      },
+                    },
+                  });
+                  return 'paused';
+                }
+              }
               if (tool.diff != null) beforeEffect?.call(call);
               if (cancellation.cancelled) {
                 result = {'status': 'cancelled'};
               } else {
+                final effectiveTimeout =
+                    name == 'run_command' && deadline != null
+                    ? min(
+                        arguments['timeoutMs'] as int? ?? 600000,
+                        deadline!.difference(now()).inMilliseconds,
+                      )
+                    : null;
+                if (effectiveTimeout != null && effectiveTimeout <= 0)
+                  return await pauseCalls('deadline');
                 emit('toolStarted', {
+                  if (effectiveTimeout != null)
+                    'effectiveTimeoutMs': effectiveTimeout,
                   ...call,
                   if (policy != null)
                     'sideEffect': tool.metaFor(name).sideEffect.name,
@@ -423,19 +568,22 @@ class Run {
                   if (policy != null && name == 'run_command')
                     'isolation': 'none',
                 });
-                result = tool.start == null
-                    ? tool.execute(arguments)
-                    : await tool.start!(
-                        arguments,
-                        ToolContext(
-                          cancellation,
-                          (type, data) => emit(type, {
-                            'toolCallId': call['toolCallId'],
-                            ...data,
-                          }),
-                          resource,
-                        ),
-                      );
+                result =
+                    answer ??
+                    (tool.start == null
+                        ? tool.execute(arguments)
+                        : await tool.start!(
+                            arguments,
+                            ToolContext(
+                              cancellation,
+                              (type, data) => emit(type, {
+                                'toolCallId': call['toolCallId'],
+                                ...data,
+                              }),
+                              resource,
+                              effectiveTimeout,
+                            ),
+                          ));
                 if (tool.diff != null) afterEffect?.call(call);
               }
             }
@@ -452,7 +600,383 @@ class Run {
         emit('toolFinished', {...call, 'result': result});
         if (cancellation.cancelled) return finish('cancelled');
         history.add({'role': 'tool', ...call, 'result': result});
+        if (stallRepeat != null) {
+          final fingerprint = jsonEncode([call['name'], arguments, result]);
+          repeats = fingerprint == lastFingerprint ? repeats + 1 : 1;
+          lastFingerprint = fingerprint;
+          if (repeats >= stallRepeat!) return pause('stall');
+        }
       }
+      return null;
+    }
+
+    if (checkpointCalls.isNotEmpty) {
+      history.add({
+        'role': 'assistant',
+        'calls': checkpointCalls,
+        if (checkpointCalls.length == 1) ...checkpointCalls.first,
+      });
+      final outcome = await dispatch(checkpointCalls);
+      if (outcome != null) return outcome;
+    }
+    for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
+      if (cancellation.cancelled) return finish('cancelled');
+      if (pendingInputs != null) history.addAll(pendingInputs!());
+      if (deadline != null && !now().isBefore(deadline!))
+        return pause('deadline');
+      final native = client;
+      final attemptId = newId();
+      final metadata = <String, dynamic>{
+        if (native != null) ...{
+          'attemptId': attemptId,
+          'attempt': attempt,
+          'purpose': 'turn',
+          if (recovery != null) 'continuations': {'flattened': true},
+          'provider': {'adapter': native.adapter},
+        },
+      };
+      var view = history;
+      try {
+        if (planner != null)
+          view = await planner!.prepare(
+            history,
+            _schemas,
+            cancellation,
+            force: forceReduce,
+          );
+      } on CompactionBudget catch (e) {
+        return pause(e.reason);
+      } on ContextOverflow catch (e) {
+        await (onPause ?? shutdown)?.call();
+        emit('runPaused', {
+          'reason': 'contextOverflow',
+          'detail': {'usable': e.usable, 'required': e.requiredTokens},
+          'checkpoint': {
+            'next': {'kind': 'modelRequest'},
+          },
+        });
+        return 'paused';
+      }
+      if (cancellation.cancelled) return finish('cancelled');
+      if (recovery != null) view = recovery.rebuild(view);
+      int? counted;
+      if (native is TokenCounter) {
+        try {
+          counted = await (native as TokenCounter).countInput(
+            view,
+            _schemas,
+            cancellation,
+          );
+        } on ModelError catch (e) {
+          if (cancellation.cancelled) return finish('cancelled');
+          return e.retryable
+              ? await pause('providerUnavailable')
+              : await finish('failed', {'reason': e.kind});
+        }
+      }
+      if (cancellation.cancelled) return finish('cancelled');
+      final inputEstimate =
+          counted ??
+          (native == null
+              ? 0
+              : planner?.calibratedSize(view, _schemas) ??
+                    estimate(view, _schemas));
+      if (planner != null && inputEstimate > planner!.usable) {
+        if (!forceReduce) {
+          forceReduce = true;
+          turn--;
+          continue;
+        }
+        return pause('contextOverflow');
+      }
+      if (ledger != null &&
+          !ledger!.reserve(
+            attemptId,
+            inputEstimate + outputReserve,
+            output: outputReserve,
+          )) {
+        await (onPause ?? shutdown)?.call();
+        emit('runPaused', {
+          'reason': ledger!.shortfall,
+          'remaining': ledger!.remaining,
+          'checkpoint': {
+            'next': {'kind': 'modelRequest'},
+          },
+        });
+        return 'paused';
+      }
+      emit('modelRequested', {
+        ...metadata,
+        if (native != null)
+          'estimate': {
+            ...?planner?.parts(view, _schemas),
+            'total': inputEstimate,
+            'method': counted == null ? 'heuristic' : 'counted',
+            'calibration': planner?.calibration ?? 1.0,
+            if (planner != null) ...{
+              'window': planner!.window,
+              'usable': planner!.usable,
+              'outputReserve': outputReserve,
+              'margin': (planner!.window / 10).ceil(),
+            },
+          },
+      });
+      late Reply reply;
+      final assembler = ResponseAssembler();
+      final attemptCancel = Cancellation();
+      steering?.attempt = attemptCancel;
+      if (steering?.inputId != null) attemptCancel.cancel();
+      final remainingTime = deadline?.difference(now());
+      final timeout = remainingTime == null
+          ? null
+          : Timer(remainingTime, attemptCancel.cancel);
+      final completed = Completer<void>();
+      Future.any([completed.future, cancellation.signal]).then((_) {
+        if (cancellation.cancelled) attemptCancel.cancel();
+      });
+      final streaming =
+          native is! StreamingMode || (native as StreamingMode).streaming;
+      final buffered = StringBuffer();
+      final progress = <int, Json>{};
+      var deltaIndex = 0;
+      Timer? flushTimer;
+      void flush() {
+        flushTimer?.cancel();
+        flushTimer = null;
+        if (buffered.isEmpty && progress.isEmpty) return;
+        emit('modelOutputDelta', {
+          'attemptId': attemptId,
+          'index': deltaIndex++,
+          'text': buffered.toString(),
+          if (progress.isNotEmpty) 'toolCalls': progress.values.toList(),
+        });
+        buffered.clear();
+        progress.clear();
+      }
+
+      Future<Reply> request() async {
+        if (native == null) return model!(List.unmodifiable(history), _schemas);
+        await for (final event in native.stream(
+          List.unmodifiable(view),
+          _schemas,
+          attemptCancel,
+        )) {
+          if (attemptCancel.cancelled) break;
+          assembler.add(event);
+          if (streaming && event is TextDelta)
+            onDelta?.call({
+              'type': 'textDelta',
+              'ephemeral': true,
+              'attemptId': attemptId,
+              'text': event.text,
+            });
+          if (streaming && logDeltas) {
+            if (event is TextDelta) buffered.write(event.text);
+            if (event is CallFragment) {
+              final previous = progress[event.index];
+              progress[event.index] = {
+                'index': event.index,
+                if ((event.name ?? previous?['name']) != null)
+                  'name': event.name ?? previous?['name'],
+                'argumentBytes':
+                    (previous?['argumentBytes'] ?? 0) +
+                    utf8.encode(event.arguments).length,
+              };
+            }
+            if (buffered.length >= 4096)
+              flush();
+            else if (buffered.isNotEmpty || progress.isNotEmpty)
+              flushTimer ??= Timer(const Duration(milliseconds: 250), flush);
+          }
+        }
+        flush();
+        return assembler.finish();
+      }
+
+      try {
+        final response = await Future.any<Reply?>([
+          request(),
+          attemptCancel.signal.then((_) => null),
+          cancellation.signal.then((_) => null),
+        ]);
+        if (response == null || cancellation.cancelled) {
+          flush();
+          if (native != null)
+            emit('modelAttemptAborted', {
+              'attemptId': attemptId,
+              'reason': cancellation.cancelled
+                  ? 'cancelled'
+                  : steering?.inputId != null
+                  ? 'superseded'
+                  : 'deadline',
+              if (steering?.inputId != null) 'inputId': steering!.inputId,
+              'partial': {'textChars': assembler.text.length},
+            });
+          ledger?.settle(attemptId, inputEstimate);
+          if (!cancellation.cancelled && steering?.inputId != null) {
+            turn--;
+            attempt = 1;
+            continue;
+          }
+          return cancellation.cancelled
+              ? await finish('cancelled')
+              : await pause('deadline');
+        }
+        reply = response;
+      } catch (e) {
+        flush();
+        ledger?.settle(
+          attemptId,
+          inputEstimate + tokens(assembler.text.toString()),
+        );
+        if (native == null) return finish('failed', {'reason': e.toString()});
+        final error = e is ModelError ? e : const ModelError('protocol');
+        if (error is ContinuationRecovery && recovery == null) {
+          emit('modelAttemptFailed', {
+            ...metadata,
+            'error': error.toJson(),
+            'disposition': 'retry',
+          });
+          recovery = error;
+          attempt++;
+          turn--;
+          continue;
+        }
+        if (error.kind == 'contextOverflow') {
+          final retry = !forceReduce;
+          if (planner != null)
+            planner!.calibration = max(1, planner!.calibration * 1.25);
+          emit('modelAttemptFailed', {
+            ...metadata,
+            'error': error.toJson(),
+            'disposition': retry ? 'retry' : 'pause',
+            if (planner != null) 'nextCalibration': planner!.calibration,
+          });
+          if (!retry) return pause('contextOverflow');
+          forceReduce = true;
+          attempt++;
+          turn--;
+          continue;
+        }
+        final limit = error.retryable
+            ? 4
+            : ['protocol', 'emptyResponse'].contains(error.kind)
+            ? 2
+            : 1;
+        final delay =
+            error.retryAfter ??
+            Duration(
+              milliseconds: Random().nextInt(1000 * (1 << (attempt - 1))),
+            );
+        final retry = attempt < limit && delay <= const Duration(seconds: 60);
+        emit('modelAttemptFailed', {
+          ...metadata,
+          'error': error.toJson(),
+          'disposition': retry
+              ? 'retry'
+              : error.retryable
+              ? 'pause'
+              : 'fail',
+          'partial': {'textChars': assembler.text.length},
+          'usage': {
+            'inputTokens': inputEstimate,
+            'outputTokens': tokens(assembler.text.toString()),
+            'source': 'estimated',
+            'partial': true,
+          },
+        });
+        if (!retry)
+          return error.retryable
+              ? await pause('providerUnavailable')
+              : await finish(
+                  error.kind == 'emptyResponse' ? 'incomplete' : 'failed',
+                  {'reason': error.kind},
+                );
+        await Future.any([
+          Future<void>.delayed(delay),
+          cancellation.signal,
+          attemptCancel.signal,
+        ]);
+        attempt++;
+        turn--;
+        continue;
+      } finally {
+        steering?.attempt = null;
+        flushTimer?.cancel();
+        timeout?.cancel();
+        completed.complete();
+      }
+      ledger?.settle(
+        attemptId,
+        (assembler.usage['inputTokens'] as int? ?? inputEstimate) +
+            (assembler.usage['outputTokens'] as int? ?? tokens(reply.text)),
+        output: assembler.usage['outputTokens'] as int? ?? tokens(reply.text),
+      );
+      attempt = 1;
+      forceReduce = false;
+      recovery = null;
+      final continuation = assembler.terminal?.continuation;
+      final preamble =
+          native != null && reply.kind == 'call' && assembler.text.isNotEmpty
+          ? assembler.text.toString()
+          : null;
+      final actualInput = assembler.usage['inputTokens'];
+      if (planner != null && actualInput is int && actualInput > 0) {
+        final ratio = actualInput / max(1, planner!.rawSize(view, _schemas));
+        planner!.calibration =
+            (planner!.calibration + ratio.clamp(0.5, 2.0)) / 2;
+      }
+      emit('modelResponded', {
+        ...metadata,
+        if (planner != null) 'nextCalibration': planner!.calibration,
+        if (continuation != null && saveContinuation != null)
+          'continuation': saveContinuation!(
+            attemptId,
+            native!.adapter,
+            continuation,
+          ),
+        'kind': reply.kind,
+        'text': reply.text,
+        if (native != null) ...{
+          'content': assembler.text.toString(),
+          'stopReason': assembler.terminal!.reason,
+          'rawStopReason': assembler.terminal!.raw,
+          'usage': {
+            ...assembler.usage,
+            'source': assembler.usage.isEmpty ? 'estimated' : 'provider',
+          },
+          'calls': [
+            for (final c in reply.calls)
+              {'name': c.name, 'arguments': c.arguments},
+          ],
+        },
+      });
+      if (cancellation.cancelled) return finish('cancelled');
+      if (reply.kind == 'answer')
+        return finish('completed', {'answer': reply.text});
+      if (reply.kind == 'incomplete')
+        return finish('incomplete', {'reason': reply.text});
+      final calls = <Json>[
+        for (final request in reply.calls)
+          {
+            'toolCallId': newId(),
+            'name': request.name,
+            'arguments': _freeze(request.arguments),
+            'providerId': request.providerId,
+            if (request.argumentsError != null)
+              'argumentsError': request.argumentsError,
+          },
+      ];
+      history.add({
+        'role': 'assistant',
+        if (preamble != null) 'preamble': preamble,
+        if (continuation != null)
+          'continuation': {'adapter': native!.adapter, 'data': continuation},
+        if (calls.length == 1) ...calls.first,
+        'calls': calls,
+      });
+      final status = await dispatch(calls);
+      if (status != null) return status;
     }
     return finish('incomplete', {'reason': 'Turn limit reached'});
   }

@@ -1,0 +1,140 @@
+import 'dart:convert';
+import 'runtime.dart';
+
+int tokens(Object? value) =>
+    (utf8.encode(value is String ? value : jsonEncode(value)).length + 2) ~/ 3;
+Map<String, int> estimateParts(
+  List<Json> history,
+  Map<String, Json> schemas, {
+  String? instructions,
+}) {
+  var messages = 0, toolResults = 0, tools = 0;
+  for (final m in history) {
+    if (m['role'] == 'tool') {
+      toolResults += 8 + tokens(m['result']);
+    } else {
+      messages +=
+          8 +
+          tokens(m['text'] ?? m['calls'] ?? '') +
+          tokens(m['preamble'] ?? '');
+    }
+  }
+  for (final entry in schemas.entries) {
+    tools += 16 + tokens(entry.key) + tokens(entry.value);
+  }
+  return {
+    'instructions': tokens(instructions ?? ''),
+    'tools': tools,
+    'messages': messages,
+    'toolResults': toolResults,
+  };
+}
+
+int estimate(List<Json> history, Map<String, Json> schemas) =>
+    estimateParts(history, schemas).values.fold(0, (sum, n) => sum + n);
+
+class BudgetLedger {
+  final int? tokenLimit, costLimit;
+  final Json? prices;
+  final _heldCosts = <String, int>{};
+  int spent = 0;
+  String shortfall = 'tokenBudget';
+  int cost(int input, int output) => prices == null
+      ? 0
+      : ((prices!['inputPerMillion'] as num) * input +
+                (prices!['outputPerMillion'] as num) * output)
+            .ceil();
+  final void Function(String, Json) emit;
+  final String scope;
+  final String? parentScope;
+  int settled = 0;
+  final _reserved = <String, int>{};
+  BudgetLedger(
+    this.scope,
+    this.tokenLimit,
+    this.emit,
+    Iterable<Json> history, {
+    this.parentScope,
+    this.costLimit,
+    this.prices,
+  }) {
+    for (final e in history) {
+      final id = e['reservationId'];
+      switch (e['type']) {
+        case 'budgetReserved':
+          _reserved[id] = e['tokens'];
+          _heldCosts[id] = e['costMicros'] ?? 0;
+        case 'budgetSettled':
+          _heldCosts.remove(id);
+          spent += e['actual']['costMicros'] as int? ?? 0;
+          if (_reserved.remove(id) != null)
+            settled += e['actual']['tokens'] as int;
+        case 'budgetReleased':
+          _heldCosts.remove(id);
+          _reserved.remove(id);
+      }
+    }
+  }
+  String? get exhausted => remaining != null && remaining! <= 0
+      ? 'tokenBudget'
+      : costLimit != null && spent >= costLimit!
+      ? 'costBudget'
+      : null;
+  int get reserved => _reserved.values.fold(0, (a, b) => a + b);
+  int? get remaining =>
+      tokenLimit == null ? null : tokenLimit! - settled - reserved;
+  bool reserve(
+    String id,
+    int claim, {
+    int output = 0,
+    String purpose = 'turn',
+  }) {
+    if (claim < 0 || _reserved.containsKey(id))
+      throw ArgumentError('Invalid reservation');
+    final projected = cost(claim - output, output);
+    if (costLimit != null &&
+        spent + _heldCosts.values.fold<int>(0, (a, b) => a + b) + projected >
+            costLimit!) {
+      shortfall = 'costBudget';
+      return false;
+    }
+    shortfall = 'tokenBudget';
+    if (remaining != null && claim > remaining!) return false;
+    emit('budgetReserved', {
+      'attemptId': id,
+      'reservationId': id,
+      'tokens': claim,
+      if (prices != null) 'costMicros': projected,
+      'purpose': purpose,
+      'scopes': [scope, if (parentScope != null) parentScope],
+      'bound': 'estimate',
+    });
+    _reserved[id] = claim;
+    _heldCosts[id] = projected;
+    return true;
+  }
+
+  void settle(String id, int actual, {int output = 0}) {
+    final claim = _reserved[id] ?? (throw StateError('Unknown reservation'));
+    emit('budgetSettled', {
+      'reservationId': id,
+      'actual': {
+        'tokens': actual,
+        if (prices != null) 'costMicros': cost(actual - output, output),
+      },
+      'overrun': actual > claim ? actual - claim : 0,
+      'bound': 'estimate',
+    });
+    _reserved.remove(id);
+    settled += actual;
+    spent += cost(actual - output, output);
+    _heldCosts.remove(id);
+  }
+
+  void release(String id, String reason) {
+    if (!_reserved.containsKey(id)) throw StateError('Unknown reservation');
+    _heldCosts.remove(id);
+    emit('budgetReleased', {'reservationId': id, 'reason': reason});
+    _reserved.remove(id);
+  }
+}
