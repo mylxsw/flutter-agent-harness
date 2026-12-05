@@ -7,6 +7,8 @@ import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/transcript.dart';
 import 'scripted_agent.dart';
+import 'policy_cli.dart';
+import 'package:flutter_agent_harness/command.dart';
 
 Future<void> main(List<String> args) async {
   try {
@@ -15,9 +17,18 @@ Future<void> main(List<String> args) async {
         'Choose new, list, show, events, send, cancel or resolve',
       );
     final options = <String, String>{};
-    for (var i = 1; i < args.length; i++) {
+    final nested = ['policy', 'rules'].contains(args.first);
+    for (var i = nested ? 2 : 1; i < args.length; i++) {
       final key = args[i];
-      if (['--follow', '--stop-after-run'].contains(key)) {
+      if ([
+        '--follow',
+        '--stop-after-run',
+        '--prefix',
+        '--all',
+        '--dry-run',
+        '--non-interactive',
+        '--terminate',
+      ].contains(key)) {
         options[key] = 'true';
         continue;
       }
@@ -33,6 +44,23 @@ Future<void> main(List<String> args) async {
             '--model',
             '--provider',
             '--decision',
+            '--tier',
+            '--role',
+            '--policy-home',
+            '--pass-env',
+            '--block',
+            '--tool',
+            '--path',
+            '--command',
+            '--args',
+            '--cwd',
+            '--effect',
+            '--rule',
+            '--grant',
+            '--arguments',
+            '--with-rule',
+            '--turn',
+            '--set',
           ].contains(key) ||
           i + 1 >= args.length)
         throw FormatException('Invalid option $key');
@@ -44,6 +72,13 @@ Future<void> main(List<String> args) async {
         ? null
         : SessionStore(Directory(need('--store')));
     final action = args.first;
+    if (await policyAction(
+      action,
+      nested ? args.skip(1).firstOrNull : null,
+      options,
+      store,
+    ))
+      return;
     if (action == 'new') {
       final dir = (store ?? (throw FormatException('Missing --store'))).create(
         Directory(need('--workspace')),
@@ -109,6 +144,19 @@ Future<void> main(List<String> args) async {
             print('Interrupted approval: ${call['arguments']['path']}');
         }
         for (final call in state.unresolved) {
+          if (call['name'] == 'run_command') {
+            final spawn = state.spawnFor(call['toolCallId']),
+                args = call['arguments'];
+            final alive = commandObservation(spawn)['processAlive'];
+            print(
+              'Unresolved command: ${args['executable']} ${jsonEncode(args['args'] ?? [])} (${spawn == null ? 'no pid recorded' : 'pid ${spawn['pid']}, ${alive == true
+                        ? 'alive'
+                        : alive == false
+                        ? 'exited'
+                        : alive}'})',
+            );
+            continue;
+          }
           if (state.workspace == null && session.suppliedWorkspace == null) {
             print(
               'Unresolved write: ${call['arguments']['path']} (supply --workspace to inspect current version)',
@@ -121,7 +169,15 @@ Future<void> main(List<String> args) async {
           );
         }
       case 'resolve':
-        print(jsonEncode(await session.reconcile(need('--call'), request)));
+        print(
+          jsonEncode(
+            await session.reconcile(
+              need('--call'),
+              request,
+              terminate: options.containsKey('--terminate'),
+            ),
+          ),
+        );
       case 'cancel':
         final turn = session.cancel(request);
         print(
@@ -145,31 +201,82 @@ Future<void> main(List<String> args) async {
             ? null
             : ProcessSignal.sigint.watch().listen((_) => token.cancel());
         StreamIterator<String>? input;
+        final term = Platform.isWindows
+            ? null
+            : ProcessSignal.sigterm.watch().listen((_) => token.cancel());
         final crash = Platform.environment['HARNESS_TEST_EXIT_AFTER'];
+        var warned = false;
         try {
           final result = await session.submit(
             request,
             task,
             model,
-            (event) async {
-              print(event['diff']);
-              if (decision != 'prompt') return decision == 'approve';
-              print('Approve this change? [y/N/cancel]');
-              input ??= StreamIterator(
-                stdin.transform(utf8.decoder).transform(const LineSplitter()),
-              );
-              if (!await input!.moveNext()) return false;
-              final line = input!.current.trim().toLowerCase();
-              if (line == 'cancel') token.cancel();
-              return ['y', 'yes', 'approve'].contains(line);
-            },
+            (_) async => false,
+            policy: policyOptions(
+              options,
+              decide: (event) async {
+                final command = event['name'] == 'run_command';
+                if (event['diff'] != null) print(event['diff']);
+                final resource = event['resource'],
+                    offers = event['offers'] as List;
+                final summary = command
+                    ? "command ${resource['executable']} ${jsonEncode(resource['argsPrefix'])} in cwd ${resource['cwd']}"
+                    : "file ${resource['path']}";
+                if (decision != 'prompt')
+                  return decision == 'approve' ? 'once' : 'deny';
+                print(
+                  "Approval required\n  Principal: agent (role: ${event['role']})\n  Tool: ${event['name']}@1 (${command ? 'exec' : 'write'})\n  Resource: $summary\n  Tier: ${event['tier']}",
+                );
+                final scopeText = command
+                    ? 'executable ${resource['resolved']}, arguments starting with ${jsonEncode(resource['argsPrefix'])}, cwd ${resource['cwd']}'
+                    : 'exact path ${resource['path']}';
+                print('  [y] once: this call only');
+                if (offers.contains('session'))
+                  print('  [s] session: allow $scopeText in this session');
+                if (offers.contains('workspace'))
+                  print(
+                    '  [a] always in workspace ${event['workspace']}: allow $scopeText until revoked. Saved in ${event['ruleStore']}. Revoke with rules revoke --rule <id>.',
+                  );
+                print(
+                  "Approve this ${command ? 'command' : 'change'}? [y/N${offers.contains('session') ? '/s' : ''}${offers.contains('workspace') ? '/a' : ''}/cancel]",
+                );
+                input ??= StreamIterator(
+                  stdin.transform(utf8.decoder).transform(const LineSplitter()),
+                );
+                if (!await input!.moveNext()) return 'deny';
+                final answer = switch (input!.current.trim().toLowerCase()) {
+                  'y' || 'yes' || 'approve' => 'once',
+                  's' || 'session' => 'session',
+                  'a' || 'always' => 'workspace',
+                  'cancel' => 'cancel',
+                  _ => 'deny',
+                };
+                if (answer == 'cancel') token.cancel();
+                if (['session', 'workspace'].contains(answer) &&
+                    !offers.contains(answer))
+                  print('Option not offered; denied.');
+                return answer;
+              },
+            ),
             cancel: token,
             onEvent: (e) {
+              if (e['type'] == 'toolStarted' &&
+                  e['name'] == 'run_command' &&
+                  !warned) {
+                stderr.writeln(isolationWarning);
+                warned = true;
+              }
+              if (e['type'] == 'effectPreviewed') print(e['diff']);
               if (e['type'] == 'runStarted') {
                 print('Accepted request $request as turn ${e['runId']}');
               }
               print(jsonEncode(e));
-              if (isWrite(e) && e['type'] == crash) exit(99);
+              if ((isEffect(e) ||
+                      e['type'] == 'jobSpawned' ||
+                      e['type'] == 'policyEvaluated' &&
+                          e['phase'] == 'execution') &&
+                  e['type'] == crash)
+                exit(99);
             },
             afterEffect: (_) {
               if (crash == 'effectApplied') exit(99);
@@ -182,6 +289,7 @@ Future<void> main(List<String> args) async {
           exitCode = result.code;
         } finally {
           await signal?.cancel();
+          await term?.cancel();
           await input?.cancel();
         }
       default:

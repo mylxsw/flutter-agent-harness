@@ -59,14 +59,90 @@ class Cancellation {
   Future<void> get signal => _signal.future;
 }
 
+class ToolFailure implements Exception {
+  final String reason;
+  final Json details;
+  ToolFailure(this.reason, [this.details = const {}]);
+  @override
+  String toString() => reason;
+}
+
 class Conflict implements Exception {}
+
+enum SideEffect { read, write, exec }
+
+enum ToolVisibility { model, host }
+
+class Principal {
+  final String role;
+  const Principal.agent(this.role);
+  Json toJson() => {'kind': 'agent', 'role': role};
+}
+
+class ToolMeta {
+  final String name, version, resourceKind;
+  final SideEffect sideEffect;
+  final ToolVisibility visibility;
+  final bool idempotent;
+  const ToolMeta(
+    this.name,
+    this.version,
+    this.sideEffect, {
+    this.resourceKind = 'none',
+    this.visibility = ToolVisibility.model,
+    this.idempotent = false,
+  });
+  int get major => int.parse(version.split('.').first);
+  Json toJson() => {
+    'name': name,
+    'version': version,
+    'sideEffect': sideEffect.name,
+    'visibility': visibility.name,
+    'resourceKind': resourceKind,
+    'idempotent': idempotent,
+  };
+}
+
+class ToolContext {
+  final Cancellation cancellation;
+  final void Function(String, Json) emit;
+  final Json? resource;
+  ToolContext(this.cancellation, this.emit, [this.resource]);
+}
+
+abstract interface class PolicyGate {
+  Json decision(String name, Tool tool, Json args);
+  List<String> offers(Json decision);
+  Json persist(String answer, String name, Json decision, Json call);
+  Json snapshot();
+  Future<void> beforeExecution(Json call);
+  String get role;
+}
 
 class Tool {
   final Json Function(Json) execute;
   final Json schema;
-  final String Function(Json)? diff;
+  final ToolMeta? meta;
+  final Future<Json> Function(Json, ToolContext)? start;
+  ToolMeta metaFor(String name) =>
+      meta ??
+      ToolMeta(
+        name,
+        '0.0.0',
+        diff == null ? SideEffect.read : SideEffect.write,
+        idempotent: diff == null,
+      );
+  final String Function(Json)? diff, proposedVersion;
   final void Function(Json)? validate;
-  Tool(this.execute, {this.schema = const {}, this.diff, this.validate});
+  Tool(
+    this.execute, {
+    this.schema = const {},
+    this.meta,
+    this.start,
+    this.diff,
+    this.proposedVersion,
+    this.validate,
+  });
 }
 
 abstract interface class EventLog {
@@ -89,6 +165,9 @@ class Run {
   final List<Json> history;
   final String? requestId;
   final void Function(Json)? beforeEffect, afterEffect;
+  final PolicyGate? policy;
+  final Future<String> Function(Json)? decide;
+  final Future<void> Function()? shutdown;
   final EventLog log;
   final Model model;
   final int? maxTurns;
@@ -104,6 +183,9 @@ class Run {
     Cancellation? cancellation,
     this.requestId,
     this.history = const [],
+    this.policy,
+    this.decide,
+    this.shutdown,
     this.beforeEffect,
     this.afterEffect,
     this.approve,
@@ -114,7 +196,13 @@ class Run {
     this.parentRunId,
     this.observe,
   }) : cancellation = cancellation ?? Cancellation(),
-       _tools = Map.unmodifiable(tools) {
+       _tools = Map.unmodifiable(
+         Map.fromEntries(
+           tools.entries.where(
+             (e) => e.value.metaFor(e.key).visibility == ToolVisibility.model,
+           ),
+         ),
+       ) {
     if (maxTurns != null && maxTurns! < 1)
       throw ArgumentError.value(maxTurns, 'maxTurns', 'Must be positive');
   }
@@ -128,13 +216,22 @@ class Run {
         'runId': runId,
         'sequence': log.length + 1,
         'type': type,
+        if ([
+          'jobSpawned',
+          'jobProgress',
+          'jobFinished',
+          'policyEvaluated',
+          'effectPreviewed',
+        ].contains(type))
+          'at': DateTime.now().toUtc().toIso8601String(),
         ...data,
       };
       log.append(event);
       observe?.call(event);
     }
 
-    String finish(String status, [Json details = const {}]) {
+    Future<String> finish(String status, [Json details = const {}]) async {
+      await shutdown?.call();
       emit('runFinished', {'status': status, ...details});
       return status;
     }
@@ -147,6 +244,7 @@ class Run {
       'message': message,
       if (requestId != null) 'requestId': requestId,
     });
+    if (policy != null) emit('configSnapshot', policy!.snapshot());
     for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
       if (cancellation.cancelled) return finish('cancelled');
       emit('modelRequested');
@@ -156,7 +254,7 @@ class Run {
           model(List.unmodifiable(history), _schemas),
           cancellation.signal.then((_) => null),
         ]);
-        if (response == null) return finish('cancelled');
+        if (response == null) return await finish('cancelled');
         reply = response;
       } catch (e) {
         return finish('failed', {'reason': e.toString()});
@@ -183,25 +281,125 @@ class Run {
       });
       for (final call in calls) {
         final arguments = call['arguments'] as Json;
-        emit('toolProposed', call);
+        emit('toolProposed', {
+          ...call,
+          if (policy != null && _tools[call['name']] != null)
+            'tool': _tools[call['name']]!.metaFor(call['name']).toJson(),
+        });
         final tool = _tools[call['name']];
         Json result = {'status': 'unavailable'};
         if (tool != null) {
           try {
+            final gate = policy;
+            final name = call['name'] as String;
+            Json? decidePhase(String phase) {
+              try {
+                return gate?.decision(name, tool, arguments);
+              } on ToolFailure catch (e) {
+                emit('policyEvaluated', {
+                  ...call,
+                  'phase': phase,
+                  'verdict': 'deny',
+                  'deciding': {'code': e.reason},
+                });
+                rethrow;
+              }
+            }
+
+            Json? resource;
+            final proposal = decidePhase('proposal');
+            final binding = proposal == null
+                ? null
+                : {
+                    'fingerprint': proposal['fingerprint'],
+                    'tier': proposal['tier'],
+                    'basis': proposal['verdict'] == 'ask'
+                        ? 'human'
+                        : proposal['deciding']['code'],
+                    'sessionSequence': log.length,
+                    'ruleRevision': proposal['ruleRevision'],
+                    for (final key in ['ruleId', 'grantId'])
+                      if (proposal['deciding'][key] != null)
+                        key: proposal['deciding'][key],
+                  };
+            if (proposal != null)
+              emit('policyEvaluated', {
+                'binding': binding,
+                ...call,
+                ...proposal,
+                'phase': 'proposal',
+              });
+            if (proposal?['verdict'] == 'deny') {
+              throw PolicyDenied({
+                'reason': 'policy',
+                ...proposal!['deciding'],
+              });
+            }
+            final diff = tool.diff?.call(arguments);
+            final ask = proposal == null
+                ? diff != null
+                : proposal['verdict'] == 'ask';
             var allowed = true;
-            if (tool.diff != null) {
+            Json saved = {};
+            if (ask) {
+              final offers = gate?.offers(proposal!) ?? ['once'];
               final request = {
                 ...call,
                 'runId': runId,
-                'diff': tool.diff!(arguments),
+                if (diff != null) 'diff': diff,
+                if (gate != null) ...{
+                  'offers': offers,
+                  'role': gate.role,
+                  'binding': binding,
+                  if (name == 'run_command') 'command': proposal?['resource'],
+                  ...proposal!,
+                },
               };
               emit('approvalRequested', request);
-              allowed = await Future.any([
-                approve?.call(request) ?? Future.value(false),
-                cancellation.signal.then((_) => false),
+              final answer = await Future.any([
+                decide?.call(request) ??
+                    (approve?.call(request) ?? Future.value(false)).then(
+                      (yes) => yes ? 'once' : 'deny',
+                    ),
+                cancellation.signal.then((_) => 'deny'),
               ]);
-              if (!cancellation.cancelled)
-                emit('approvalDecided', {...call, 'approved': allowed});
+              allowed = offers.contains(answer);
+              if (!cancellation.cancelled) {
+                if (allowed && gate != null)
+                  saved = gate.persist(answer, name, proposal!, {
+                    ...call,
+                    'sessionId': log.sessionId,
+                  });
+                emit('approvalDecided', {
+                  ...call,
+                  'approved': allowed,
+                  if (gate != null && allowed) 'grant': answer,
+                  ...saved,
+                });
+              }
+            } else if (diff != null && gate != null) {
+              emit('effectPreviewed', {
+                ...call,
+                'diff': diff,
+                if (tool.proposedVersion != null)
+                  'proposedVersion': tool.proposedVersion!(arguments),
+              });
+            }
+            if (allowed && gate != null) {
+              await gate.beforeExecution(call);
+              final execution = decidePhase('execution')!;
+              resource = execution['resource'];
+              final stale = _stale(proposal!, execution, saved, human: ask);
+              emit('policyEvaluated', {
+                ...call,
+                ...execution,
+                'phase': 'execution',
+                'verdict': stale == null ? 'allow' : 'deny',
+                'basis': ask ? 'human' : execution['deciding']['code'],
+                if (stale != null) 'stale': {'cause': stale},
+              });
+              if (stale != null)
+                throw PolicyDenied({'reason': 'stale', 'cause': stale});
             }
             if (cancellation.cancelled) {
               result = {'status': 'cancelled'};
@@ -213,11 +411,38 @@ class Run {
               if (cancellation.cancelled) {
                 result = {'status': 'cancelled'};
               } else {
-                emit('toolStarted', call);
-                result = tool.execute(arguments);
+                emit('toolStarted', {
+                  ...call,
+                  if (policy != null)
+                    'sideEffect': tool.metaFor(name).sideEffect.name,
+                  if (policy != null &&
+                      tool.metaFor(name).sideEffect == SideEffect.write)
+                    'expectedVersion': arguments['expectedVersion'] ?? 'absent',
+                  if (policy != null && tool.proposedVersion != null)
+                    'proposedVersion': tool.proposedVersion!(arguments),
+                  if (policy != null && name == 'run_command')
+                    'isolation': 'none',
+                });
+                result = tool.start == null
+                    ? tool.execute(arguments)
+                    : await tool.start!(
+                        arguments,
+                        ToolContext(
+                          cancellation,
+                          (type, data) => emit(type, {
+                            'toolCallId': call['toolCallId'],
+                            ...data,
+                          }),
+                          resource,
+                        ),
+                      );
                 if (tool.diff != null) afterEffect?.call(call);
               }
             }
+          } on PolicyDenied catch (e) {
+            result = {'status': 'denied', ...e.details};
+          } on ToolFailure catch (e) {
+            result = {'status': 'rejected', 'reason': e.reason, ...e.details};
           } on Conflict {
             result = {'status': 'conflict'};
           } catch (e) {
@@ -231,4 +456,33 @@ class Run {
     }
     return finish('incomplete', {'reason': 'Turn limit reached'});
   }
+}
+
+class PolicyDenied implements Exception {
+  final Json details;
+  PolicyDenied(this.details);
+}
+
+String? _stale(
+  Json proposal,
+  Json execution,
+  Json saved, {
+  required bool human,
+}) {
+  if (execution['verdict'] == 'deny')
+    return execution['deciding']['code'] == 'blocklisted'
+        ? 'blocklisted'
+        : 'denyRuleAdded';
+  if (proposal['fingerprint'] != execution['fingerprint'])
+    return 'fingerprintChanged';
+  if (proposal['tierRevision'] != execution['tierRevision'])
+    return 'tierTightened';
+  for (final key in ['ruleId', 'grantId']) {
+    final bound = saved[key] ?? proposal['deciding'][key];
+    if (bound != null &&
+        !(execution['matches'] as List).any((r) => r[key] == bound))
+      return key == 'ruleId' ? 'ruleRevoked' : 'grantRevoked';
+  }
+  if (!human && execution['verdict'] != 'allow') return 'policyChanged';
+  return null;
 }

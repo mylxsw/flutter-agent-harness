@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
+import 'policy_host.dart';
+import 'command.dart';
 import 'session.dart';
 import 'transcript.dart';
 import 'workspace.dart';
@@ -130,11 +132,51 @@ class DurableSession {
     return turn;
   }
 
+  Future<Json> revokeGrant(String grant, String request) async {
+    final event = {
+      'type': 'grantRevoked',
+      'grantId': grant,
+      'requestId': request,
+    };
+    File? pending;
+    try {
+      while (true) {
+        final rows = transcript.events;
+        final existing = rows.where((r) => r['grantId'] == grant).lastOrNull;
+        if (existing == null) throw FormatException('Unknown grant');
+        if (existing['type'] == 'grantRevoked') return existing;
+        try {
+          final writer = await SessionWriter.open(directory);
+          try {
+            final last = transcript.events
+                .where((r) => r['grantId'] == grant)
+                .last;
+            return last['type'] == 'grantRevoked' ? last : writer.record(event);
+          } finally {
+            writer.close();
+          }
+        } on SessionBusy {
+          if (pending == null) {
+            controls.createSync();
+            pending = File(p.join(controls.path, 'revoke-${newId()}'));
+            final temp = File(p.join(controls.path, newId()));
+            temp.writeAsStringSync(jsonEncode(event), flush: true);
+            temp.renameSync(pending.path);
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+      }
+    } finally {
+      if (pending?.existsSync() == true) pending!.deleteSync();
+    }
+  }
+
   Future<TurnOutcome> submit(
     String request,
     String task,
     Model model,
     Future<bool> Function(Json) approve, {
+    PolicyOptions? policy,
     Cancellation? cancel,
     void Function(Json)? onEvent,
     void Function(Json)? afterEffect,
@@ -157,6 +199,7 @@ class DurableSession {
     }
     final turn = newId(), token = cancel ?? Cancellation();
     Timer? timer;
+    HarnessPolicy? gate;
     var active = false;
     final seen = <String>{};
     void recordCancel(String id) {
@@ -173,6 +216,28 @@ class DurableSession {
     void poll() {
       if (!controls.existsSync()) return;
       for (final f in controls.listSync().whereType<File>()) {
+        if (p.basename(f.path).startsWith('revoke-') && gate != null) {
+          final data = jsonDecode(f.readAsStringSync()) as Json;
+          if (gate.grants.any((g) => g['grantId'] == data['grantId'])) {
+            writer.record({...data, 'runId': turn});
+            gate.grants.removeWhere((g) => g['grantId'] == data['grantId']);
+          }
+          if (f.existsSync()) f.deleteSync();
+          continue;
+        }
+        if (p.basename(f.path).startsWith('tier-$turn-') && gate != null) {
+          final data = jsonDecode(f.readAsStringSync());
+          writer.record({
+            'type': 'tierChanged',
+            'runId': turn,
+            'from': gate.tier,
+            'to': data['tier'],
+            'requestId': data['requestId'],
+          });
+          gate.tier = data['tier'];
+          f.deleteSync();
+          continue;
+        }
         if (p.basename(f.path).startsWith('cancel-$turn-')) {
           recordCancel(jsonDecode(f.readAsStringSync()) as String);
           f.deleteSync();
@@ -195,12 +260,40 @@ class DurableSession {
         if (active && seen.isEmpty) recordCancel(newId());
       });
       timer = Timer.periodic(const Duration(milliseconds: 100), (_) => poll());
+      if (policy != null) {
+        gate = createPolicy(
+          policy,
+          workspace,
+          store?.directory,
+          directory,
+          state.events,
+          (e) => writer.record({'runId': turn, ...e}),
+          check: (call) async {
+            poll();
+            if (Platform.environment['HARNESS_TEST_HOLD_BEFORE'] ==
+                'execution') {
+              controls.createSync();
+              final marker = File(
+                p.join(controls.path, 'held-${call['toolCallId']}'),
+              )..createSync();
+              while (marker.existsSync() && !token.cancelled) {
+                await Future<void>.delayed(const Duration(milliseconds: 50));
+              }
+            }
+            poll();
+          },
+        );
+      }
+      gate?.rules?.history();
       final status = await Run(
+        policy: gate,
+        decide: policy?.decide,
+        shutdown: gate?.commands.shutdown,
         log: writer,
         model: model,
         history: state.modelHistory(),
         requestId: request,
-        tools: workspace.tools(writable: true),
+        tools: gate?.tools ?? workspace.tools(writable: true),
         approve: (proposal) async {
           final decision = await approve(proposal);
           if (active) poll();
@@ -236,7 +329,9 @@ class DurableSession {
   Json observation(Json call, Workspace workspace) {
     final args = call['arguments'];
     final expected = args['expectedVersion'] ?? 'absent',
-        proposed = sha256.convert(utf8.encode(args['content'])).toString(),
+        proposed =
+            call['proposedVersion'] ??
+            sha256.convert(utf8.encode(args['content'])).toString(),
         observed = workspace.observe(args['path']);
     return {
       'expectedVersion': expected,
@@ -250,7 +345,11 @@ class DurableSession {
     };
   }
 
-  Future<Json> reconcile(String callId, String request) async {
+  Future<Json> reconcile(
+    String callId,
+    String request, {
+    bool terminate = false,
+  }) async {
     final writer = await SessionWriter.open(directory);
     try {
       final state = transcript;
@@ -259,7 +358,26 @@ class DurableSession {
       if (call == null || !state.unresolved.contains(call))
         throw StateError('No unresolved write with that ID');
       final workspace = files(state);
-      final evidence = observation(call, workspace);
+      final command = call['name'] == 'run_command';
+      final spawn = state.spawnFor(callId);
+      final evidence = command
+          ? commandObservation(spawn)
+          : observation(call, workspace);
+      if (command && terminate) {
+        if (Platform.isWindows)
+          throw StateError('Process identity cannot be verified on Windows');
+        if (evidence['processAlive'] != true ||
+            spawn?['processGroup'] == null ||
+            processGroup(spawn!['pid']) != spawn['processGroup'])
+          throw StateError('Process identity could not be verified');
+        evidence['cleanup'] = {
+          'remaining': await terminateGroup(spawn['processGroup']),
+        };
+        evidence['terminated'] = true;
+      }
+      if (command && spawn != null && call['result']?['status'] == 'running') {
+        writer.record({...spawn, 'type': 'jobReconciled', ...evidence});
+      }
       if (state.workspace == null)
         writer.record({'type': 'sessionAttached', 'workspace': workspace.root});
       final result = {
@@ -269,8 +387,12 @@ class DurableSession {
         'requestId': request,
         'result': {
           'status': 'unknown',
-          'reconciliation': evidence['outcome'],
-          'version': evidence['observedVersion'],
+          if (command)
+            ...evidence
+          else ...{
+            'reconciliation': evidence['outcome'],
+            'version': evidence['observedVersion'],
+          },
         },
       };
       final recorded = writer.record(result);

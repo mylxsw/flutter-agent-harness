@@ -109,3 +109,54 @@ Use test-driven development. Start with a failing test at the public entry point
 For each test, identify the user-visible regression it catches and the relevant failure or boundary case. Deliver an increment only when the complete test suite passes. Keep all project files, examples, and contributor-facing text in English.
 
 Run `dart format --output=none --set-exit-if-changed .`, `dart analyze --fatal-infos`, and `dart test`. CI runs these on Linux, macOS and Windows. The credentialed scenario is tagged `live` and skips when its key is absent.
+
+## Coding agent and permissions
+
+Run the following from the repository root with Dart on your PATH and package dependencies installed. The scripted model and the sample Dart check run offline. This POSIX shell example uses Python 3 to read JSON. The first command approval saves a rule for `dart check.dart` in the fixture workspace. The edit approval applies once.
+
+```sh
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+cp -R test/fixtures/phase3 "$d/work"
+h() { dart run example/harness.dart "$@"; }
+id=$(h new --store "$d/store" --workspace "$d/work")
+turn() { h send --store "$d/store" --id "$id" "$@"; }
+rules() { h rules "$@" --store "$d/store" --workspace "$d/work"; }
+
+printf 'a\ny\n' | turn --message 'fix calc.dart replacing a - b with a + b then run dart check.dart'
+turn --message 'run dart check.dart' </dev/null
+rules list
+ruleId=$(rules list | python3 -c 'import json,sys; print(json.load(sys.stdin)["ruleId"])')
+h policy simulate --store "$d/store" --workspace "$d/work" --tool run_command \
+  --arguments '{"executable":"dart","args":["check.dart"]}'
+rules revoke --rule "$ruleId"
+code=0
+turn --message 'run dart check.dart' --decision deny || code=$?
+test "$code" -eq 2
+turn --tier semi_auto --message 'replace a + b with b + a' </dev/null
+
+turn --tier yolo --message 'run dart slow.dart' >"$d/long-turn" &
+holder=$!
+while ! grep -q '"type":"jobProgress"' "$d/long-turn"; do
+  kill -0 "$holder" || exit 1
+  sleep 1
+done
+h cancel --store "$d/store" --id "$id"
+code=0
+wait "$holder" || code=$?
+test "$code" -eq 3
+callId=$(python3 -c 'import json,sys; print(next(e["toolCallId"] for e in map(json.loads,sys.stdin) if e.get("type")=="jobSpawned"))' <"$d/store/$id/events.jsonl")
+h policy explain --store "$d/store" --id "$id" --call "$callId"
+h config --store "$d/store" --id "$id"
+h capabilities
+```
+
+| Turn tier | Read files | Write or edit files | Run commands |
+| --- | --- | --- | --- |
+| `safe` (default) | Allow | Ask | Ask |
+| `semi_auto` | Allow | Allow | Ask |
+| `yolo` | Allow | Allow | Allow |
+
+Workspace bounds, deny rules and the direct executable blocklist apply in every tier. Answer `y` to approve once, `s` for this session, or `a` for this workspace when offered. A workspace rule binds the role and tool to a file path or a resolved executable, working directory and argument prefix. Use `rules list --all` to inspect revoked rules. An execution check reloads rules before each call. File replacements also recheck the expected whole-file version.
+
+Commands run with the host account's OS permissions. The CLI prints an isolation warning, records it in the turn snapshot and marks command starts with `isolation: none`. Application-level checks constrain tool arguments. A launched program can access resources available to the account. Child processes receive an allowlisted environment and closed stdin. Results include the last 16 KiB per stream. The spool under `<session>/jobs/<jobId>/` retains the first 8 MiB per stream. POSIX cleanup targets the process group, and Windows uses best-effort tree termination. Descendants that detach from the group or lose their Windows parent can escape cleanup.
