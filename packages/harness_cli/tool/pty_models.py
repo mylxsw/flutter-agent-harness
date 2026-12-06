@@ -182,11 +182,20 @@ def step(name):
     print(f"PTY models: {name}", flush=True)
 
 
-def wait_chat(fixture, count):
+def settle(terminal, seconds):
+    """Waits while still reading the terminal, so the harness never blocks."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        terminal.drain(max(0.0, min(0.05, deadline - time.monotonic())))
+
+
+def wait_chat(fixture, count, terminal):
+    # Keep reading the terminal: a full pty (small on macOS) blocks the
+    # harness before it can send the request.
     deadline = time.monotonic() + 20
     while len(fixture.chats()) < count:
-        assert time.monotonic() < deadline, fixture.requests()
-        time.sleep(0.1)
+        assert time.monotonic() < deadline, (fixture.requests(), terminal.screen.text())
+        terminal.drain(0.1)
     return fixture.chats()[count - 1]
 
 
@@ -196,10 +205,10 @@ def submit(terminal, text):
     The composer may still be settling after a picker closes, and a burst
     that ends in Enter can be read as a paste, so type, settle, then send.
     """
-    terminal.drain(0.3)
+    settle(terminal, 0.3)
     type_slowly(terminal, text)
     terminal.see(text)
-    terminal.drain(0.2)
+    settle(terminal, 0.2)
     terminal.send(b"\r")
 
 
@@ -255,14 +264,14 @@ def main(executable):
                 terminal.expect(b"Default model: gw/acme/coder-small")
                 terminal.see("Describe a task")
                 submit(terminal, "hello")
-                chat = wait_chat(fixture, 1)
+                chat = wait_chat(fixture, 1, terminal)
                 assert chat["path"] == "/gw/v1/chat/completions", chat
                 assert chat["body"]["model"] == "acme/coder-small", chat
                 assert chat["authorization"] == "Bearer gw-key", chat
                 terminal.see("Hello from acme/coder-small via gw")
 
                 step("C daily switching: /model search, Ctrl+P")
-                time.sleep(0.3)
+                settle(terminal, 0.3)
                 type_slowly(terminal, "/model")
                 terminal.send(b"\r")
                 terminal.see("this conversation is kept")
@@ -271,10 +280,10 @@ def main(executable):
                 terminal.send(b"\r")
                 terminal.see("Model: gw/acme/coder-large")
                 submit(terminal, "again")
-                chat = wait_chat(fixture, 2)
+                chat = wait_chat(fixture, 2, terminal)
                 assert chat["body"]["model"] == "acme/coder-large", chat
                 terminal.see("Hello from acme/coder-large via gw")
-                time.sleep(0.3)
+                settle(terminal, 0.3)
                 terminal.send(b"\x10")  # Ctrl+P: the only favorite so far
                 terminal.see("1/1 gw/acme/coder-small")
 
@@ -285,7 +294,7 @@ def main(executable):
                 type_slowly(terminal, fixture.url("/nolist/v1"))
                 terminal.send(b"\r")
                 terminal.see("Protocol")
-                time.sleep(0.2)
+                settle(terminal, 0.2)
                 terminal.send(b"\r")
                 terminal.see("Connection name")
                 type_slowly(terminal, "corp")
@@ -298,19 +307,19 @@ def main(executable):
                 type_slowly(terminal, "corp-a")
                 terminal.send(b"\r")
                 terminal.see("Check this model?")
-                time.sleep(0.2)
+                settle(terminal, 0.2)
                 before = len(fixture.chats())
                 terminal.send(b"\r")  # the default is Skip
                 terminal.see("Model: corp/corp-a")
                 assert len(fixture.chats()) == before, "a check was sent without being chosen"
                 submit(terminal, "yo")
-                chat = wait_chat(fixture, before + 1)
+                chat = wait_chat(fixture, before + 1, terminal)
                 assert chat["path"] == "/nolist/v1/chat/completions", chat
                 assert chat["authorization"] == "Bearer corp-key", chat
                 terminal.see("Hello from corp-a via nolist")
 
                 step("E custom ID typed into /model")
-                time.sleep(0.3)
+                settle(terminal, 0.3)
                 type_slowly(terminal, "/model")
                 terminal.send(b"\r")
                 terminal.see("this conversation is kept")
@@ -336,7 +345,7 @@ def main(executable):
             terminal = ScreenTerminal(base, env)
             try:
                 terminal.see("Describe a task")
-                time.sleep(0.3)
+                settle(terminal, 0.3)
                 type_slowly(terminal, "/model")
                 terminal.send(b"\r")
                 terminal.see("this conversation is kept")
@@ -344,7 +353,7 @@ def main(executable):
                 terminal.see("offline")
                 terminal.see("acme/coder-large")
                 terminal.send(b"\x1b")
-                time.sleep(0.3)
+                settle(terminal, 0.3)
                 finish(terminal)
             finally:
                 terminal.close()
@@ -364,7 +373,7 @@ def main(executable):
             try:
                 terminal.see("Describe a task")
                 submit(terminal, "hello")
-                chat = wait_chat(fixture, 1)
+                chat = wait_chat(fixture, 1, terminal)
                 assert chat["body"]["model"] == "acme/coder-large" and chat["authorization"] == "Bearer gw-key", chat
                 terminal.see("Hello from acme/coder-large via gw")
                 finish(terminal)
