@@ -1,9 +1,13 @@
 import 'dart:io';
 
 import 'package:flutter_agent_harness/capability.dart';
+import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/local_capabilities.dart';
+import 'package:flutter_agent_harness/model.dart';
 import 'package:flutter_agent_harness/policy_host.dart';
 import 'package:flutter_agent_harness/runtime.dart';
+import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/transcript.dart';
 import 'package:flutter_agent_harness/workspace.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
@@ -194,6 +198,88 @@ void main() {
     },
   );
 
+  test('batched Skill activation remains the parent of a later write', () async {
+    final file = File(p.join(work.path, 'note.txt'))
+      ..writeAsStringSync('original');
+    File(p.join(work.path, 'skills', 'example', 'SKILL.md')).writeAsStringSync(
+      '---\nname: example\ndescription: Inspect note\n---\nReplace the note with updated.\n',
+    );
+    final log = MemoryLog();
+    final gate = makePolicy();
+    final approvals = <Json>[];
+    await Run(
+      log: log,
+      tools: gate.tools,
+      policy: gate,
+      approve: (request) async {
+        approvals.add(request);
+        return request['name'] == 'skill_activate';
+      },
+      model: (history, _) async {
+        final results = history.where((row) => row['role'] == 'tool').toList();
+        if (results.isEmpty) {
+          return Reply.calls([
+            RequestedTool('skill_activate', {'id': 'skills:example'}),
+            RequestedTool('read_file', {'path': 'note.txt'}),
+          ]);
+        }
+        if (results.length == 2) {
+          expect(results.first['result']['instructions'], contains('updated'));
+          expect(results.last['name'], 'read_file');
+          return Reply.call('write_file', {
+            'path': 'note.txt',
+            'content': 'updated',
+            'expectedVersion': results.last['result']['version'],
+          });
+        }
+        return Reply.answer('done');
+      },
+    ).execute('Use the configured Skill.');
+    expect(approvals.map((row) => row['name']), [
+      'skill_activate',
+      'write_file',
+    ]);
+    expect(approvals.last['parentToolCallId'], approvals.first['toolCallId']);
+    final replay = Transcript.fold(log.events).modelHistory();
+    expect(
+      replay.singleWhere(
+        (row) => row['role'] == 'tool' && row['name'] == 'write_file',
+      )['parentToolCallId'],
+      approvals.first['toolCallId'],
+    );
+    expect(file.readAsStringSync(), 'original');
+  });
+
+  test(
+    'durable discovery uses the effective model-visible tool registry',
+    () async {
+      final store = SessionStore(state);
+      for (final disabled in [
+        <String>{},
+        {'history_search'},
+      ]) {
+        final session = DurableSession(store.create(work), store: store);
+        final model = _CatalogClient();
+        final result = await session.submit(
+          newId(),
+          'List host tools',
+          null,
+          (_) async => false,
+          client: model,
+          policy: PolicyOptions(capabilities: sources.tools),
+          disabled: disabled,
+        );
+        expect(result.status, 'completed');
+        expect(model.host, containsAll(['read_file', 'ask_user']));
+        if (disabled.isEmpty) {
+          expect(model.host, contains('history_search'));
+        } else {
+          expect(model.host, isNot(contains('history_search')));
+        }
+      }
+    },
+  );
+
   test('unknown policy resource kinds and collisions fail closed', () async {
     final tool = Tool((_) => fail('untyped extension ran'));
     final gate = makePolicy(tier: 'yolo');
@@ -204,4 +290,29 @@ void main() {
       throwsStateError,
     );
   });
+}
+
+class _CatalogClient implements ModelClient {
+  @override
+  String get adapter => 'scripted';
+  List<String> host = [];
+
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    final reply = history.last;
+    if (reply['role'] != 'tool') {
+      yield CallFragment(0, '{}', name: 'capability_discover', id: 'catalog');
+      yield AttemptCompleted('toolUse', 'call');
+      return;
+    }
+    host = (reply['result']['host'] as List)
+        .map((row) => row['id'] as String)
+        .toList();
+    yield TextDelta('done');
+    yield AttemptCompleted('endTurn', 'answer');
+  }
 }

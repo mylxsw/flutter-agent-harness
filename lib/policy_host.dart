@@ -165,6 +165,8 @@ class HarnessPolicy implements PolicyGate {
     }
     return {
       ...decision,
+      if (capability?.launchPreview != null)
+        'launchPreview': capability!.launchPreview,
       'principal': Principal.agent(role).toJson(),
       'workspace': workspace.root,
       'ruleStore': rules?.file.path,

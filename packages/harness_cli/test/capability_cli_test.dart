@@ -70,8 +70,17 @@ void main() {
                   'interrupt',
                   'unknown',
                   'drift',
+                  'invalid-result',
                 ])
                   mode: source(mode),
+                'preview': {
+                  ...source('preview'),
+                  'args': ['preview', '--api-key=synthetic-launch-value'],
+                },
+                'flag': {
+                  ...source('flag'),
+                  'passEnv': ['HARNESS_FIXTURE_FLAG'],
+                },
                 'absent': {'executable': 'missing-mcp-fixture'},
                 'blocked': {'executable': 'sudo'},
                 'broken': {'executable': false},
@@ -121,6 +130,7 @@ void main() {
           '${build.path}${Platform.isWindows ? ';' : ':'}${Platform.environment['PATH'] ?? ''}',
       'HARNESS_LANG': 'en',
       'HARNESS_FIXTURE_SECRET': _secret,
+      'HARNESS_FIXTURE_FLAG': '1',
     },
   );
 
@@ -207,6 +217,8 @@ void main() {
         send('original', '/exit'),
       ]);
       expect(output, contains('"id":"read_file"'));
+      expect(output, contains('"id":"ask_user"'));
+      expect(output, contains('"id":"history_search"'));
       expect(output, contains('Inspect a note'));
       expect(output, isNot(contains('Untrusted instructions')));
       expect(output, isNot(contains('PRIVATE')));
@@ -236,6 +248,7 @@ void main() {
           'headers': [
             'Bearer synthetic-header-token',
             'content-type: text/plain',
+            {'name': 'X-API-Key', 'value': 'opaque-synthetic-header-value'},
           ],
           'notes': 'x' * 210,
         },
@@ -274,11 +287,110 @@ void main() {
           contains('metadata.headers[1] = "content-type: text/plain"'),
         );
         expect(preview, contains('metadata.notes = [omitted]'));
+        expect(preview, contains('metadata.headers[2].name = "X-API-Key"'));
+        expect(preview, contains('metadata.headers[2].value = [redacted]'));
         expect(preview, isNot(contains('synthetic-nested-token')));
         expect(preview, isNot(contains('synthetic-header-token')));
+        expect(preview, isNot(contains('opaque-synthetic-header-value')));
       }
       expect(log('echo'), ['launch', 'launch', 'call']);
       expect(jsonDecode(receipt.readAsStringSync()), intended);
+    },
+  );
+
+  void editSources(void Function(Json) update) {
+    final settings = jsonDecode(config.readAsStringSync()) as Json;
+    update(settings['capabilities'][work.resolveSymbolicLinksSync()] as Json);
+    config.writeAsStringSync(jsonEncode(settings), flush: true);
+  }
+
+  for (final (withdraw, label) in [
+    (true, 'withdrawal'),
+    (false, 'environment narrowing'),
+  ]) {
+    test('pending launch rejects source $label', () async {
+      await drive([
+        send('> ', 'mcp list echo'),
+        (
+          'approve> ',
+          () {
+            editSources((sources) {
+              final mcp = sources['mcp'] as Json;
+              if (withdraw) {
+                mcp.remove('echo');
+              } else {
+                mcp['echo']['passEnv'] = [];
+              }
+            });
+            return 'y';
+          },
+        ),
+        send(withdraw ? 'unknownCapability' : 'fingerprintChanged', '/exit'),
+      ]);
+      expect(log('echo'), isEmpty);
+    });
+  }
+
+  test('discovery approval shows a sanitized process launch', () async {
+    final output = await drive([
+      send('> ', 'mcp list preview'),
+      send('approve> ', 'n'),
+      send('"status":"denied"', '/exit'),
+    ]);
+    final preview = output
+        .split('Process launch')
+        .last
+        .split('approve> ')
+        .first;
+    expect(preview, contains('executable = "$fixture"'));
+    expect(preview, contains('cwd = "."'));
+    expect(preview, contains('args[0] = "preview"'));
+    expect(preview, contains('args[1] = "--api-key=[redacted]"'));
+    expect(output, isNot(contains('synthetic-launch-value')));
+    expect(jsonEncode(events()), isNot(contains('synthetic-launch-value')));
+    expect(log('preview'), isEmpty);
+  });
+
+  test(
+    'a short environment flag leaves discovery IDs and schemas round-trippable',
+    () async {
+      final output = await drive([
+        send('> ', 'mcp list flag'),
+        send('approve> ', 'y'),
+        send(
+          '"id":"mcp:flag:echo"',
+          'mcp call flag echo {"text":"flag round trip","version1":"intact"}',
+        ),
+        send('approve> ', 'y'),
+        send('"content":["flag round trip"]', '/exit'),
+      ]);
+      expect(
+        output,
+        contains(RegExp(r'"revision":"[a-f0-9]{64}\.[a-f0-9]{64}"')),
+      );
+      expect(output, contains('"version1":{"type":"string"}'));
+      expect(log('flag'), ['launch', 'launch', 'call']);
+    },
+  );
+
+  test(
+    'a malformed text result leaves the dispatched outcome unknown',
+    () async {
+      await drive([
+        send('> ', 'mcp list invalid-result'),
+        send('approve> ', 'y'),
+        send(
+          '"id":"mcp:invalid-result:echo"',
+          'mcp call invalid-result echo {"text":"once"}',
+        ),
+        send('approve> ', 'y'),
+        send('mcpOutcomeUnknown', '/exit'),
+      ]);
+      final result = events().singleWhere(
+        (row) => row['type'] == 'toolFinished' && row['name'] == 'mcp_invoke',
+      )['result'];
+      expect(result, {'status': 'unknown', 'reason': 'mcpOutcomeUnknown'});
+      expect(log('invalid-result'), ['launch', 'launch', 'call']);
     },
   );
 

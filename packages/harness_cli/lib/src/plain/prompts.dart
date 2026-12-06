@@ -18,9 +18,13 @@ extension _Prompts on Repl {
     line(
       "  ! approval required\n    role      ${event['role']}\n    tool      ${event['name']}\n    target    ${jsonEncode(resource)}\n    tier      $tier",
     );
-    final arguments = mcpApprovalArguments(event, config.redact);
+    final arguments = mcpApprovalPreview(event, config.redact);
     if (arguments != null) {
-      line('    Invocation arguments');
+      line(
+        event['name'] == 'mcp_discover'
+            ? '    Process launch'
+            : '    Invocation arguments',
+      );
       for (final row in arguments) {
         line('      $row');
       }

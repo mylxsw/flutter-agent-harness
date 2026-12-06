@@ -13,7 +13,7 @@ void main() {
       value.replaceAll('configured-test-secret', 'hidden');
 
   test('redacts credentials anywhere in a structured argument', () {
-    final preview = mcpApprovalArguments(
+    final preview = mcpApprovalPreview(
       request({
         'options': [
           {'display': 'list', 'private_key': 'synthetic-key'},
@@ -34,12 +34,12 @@ void main() {
   });
 
   test('escapes terminal controls and bounds depth, width and row count', () {
-    final escaped = mcpApprovalArguments(
+    final escaped = mcpApprovalPreview(
       request({'text': 'before\x1b[2J\n\u202eafter'}),
       redact,
     )!;
     expect(escaped.single, r'text = "before\u001b[2J\n\u202eafter"');
-    final bounded = mcpApprovalArguments(
+    final bounded = mcpApprovalPreview(
       request({
         'tooWide': 'x' * 150,
         'options': {
@@ -56,7 +56,7 @@ void main() {
       maxLines: 2,
     )!;
     expect(bounded, ['tooWide = [omitted]', '[omitted: more fields]']);
-    final narrow = mcpApprovalArguments(
+    final narrow = mcpApprovalPreview(
       request({'long_argument_name': true}),
       redact,
       width: 14,

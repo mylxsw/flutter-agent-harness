@@ -718,14 +718,17 @@ extension _Panels on _HarnessState {
         ]),
       );
     }
-    final arguments = mcpApprovalArguments(
+    final arguments = mcpApprovalPreview(
       e,
       ui.agent.config.redact,
       maxLines: (height - rows.length - picker.options.length - 5).clamp(1, 10),
       width: width - 4,
     );
     if (arguments != null) {
-      rows.add(Text('  ${l('Invocation arguments', '调用参数')}'));
+      final heading = e['name'] == 'mcp_discover'
+          ? l('Process launch', '进程启动')
+          : l('Invocation arguments', '调用参数');
+      rows.add(Text('  $heading'));
       for (final row in arguments) {
         rows.add(Text('    ${fitCells(row, width - 4)}'));
       }

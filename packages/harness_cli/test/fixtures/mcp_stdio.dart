@@ -19,6 +19,7 @@ Future<void> main(List<String> args) async {
       'properties': {
         'text': {'type': 'string'},
         'metadata': {'type': 'object'},
+        if (mode == 'flag') 'version1': {'type': 'string'},
       },
       'required': ['text'],
       'additionalProperties': false,
@@ -71,6 +72,7 @@ Future<void> main(List<String> args) async {
       },
       'tools/call' => {
         'content': [
+          if (mode == 'invalid-result') {'type': 'text', 'text': false},
           {'type': 'text', 'text': request['params']['arguments']['text']},
           if (secret != null) {'type': 'text', 'text': secret},
         ],

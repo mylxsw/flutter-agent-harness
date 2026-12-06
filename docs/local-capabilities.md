@@ -40,13 +40,17 @@ configured source and a single-line `description`. Activation loads the
 bounded local file as untrusted guidance. Any tool action suggested by the
 Skill runs through the normal dispatcher with its own policy decision.
 
-`mcp_discover` starts an approved stdio process and returns qualified IDs, input
-schemas and revision tokens. `mcp_invoke` uses one ID, its revision token and
-an argument object. The invocation approval covers starting a fresh process
-and making that call. Both CLI approval prompts show a bounded preview of the
-pending arguments. The preview labels sensitive values as `[redacted]` and fields
-cut by display limits as `[omitted]`. Harness checks the live descriptor and launch identity
-before sending any tool request. Run discovery again when either changes.
+`mcp_discover` shows the executable, arguments and working directory before it
+starts an approved stdio process. It returns qualified IDs, input schemas and
+revision tokens. `mcp_invoke` uses one ID, its revision token and an argument
+object. The invocation approval covers starting a fresh process and making that
+call. Both CLI approval prompts show a bounded preview of the pending arguments.
+The preview labels sensitive values as `[redacted]` and fields cut by display
+limits as `[omitted]`.
+
+Harness checks the live descriptor and launch identity before sending any tool
+request. Removing a source or changing its allowed environment invalidates a
+pending launch. Run discovery again after a source or descriptor changes.
 
 The safe tier asks for one-time approval for Skill activation, MCP discovery
 and every MCP invocation. MCP tool annotations cannot lower the effect level.

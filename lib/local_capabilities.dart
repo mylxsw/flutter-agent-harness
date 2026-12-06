@@ -26,6 +26,16 @@ final _blockedEnv = RegExp(
   r'^(PATH$|PATHEXT$|COMSPEC$|SHELL$|LD_|DYLD_)',
   caseSensitive: false,
 );
+final _credentialFlag = RegExp(
+  r'password|passwd|passphrase|secret|token|credential|api[-_]?key|authorization|cookie|private[-_]?key',
+  caseSensitive: false,
+);
+final _authenticationText = RegExp(
+  r'^\s*(?:bearer|basic)\s+\S+|://[^/\s@]+:[^/\s@]+@'
+  r'|^\s*(?:authorization|proxy-authorization|x-api-key|x-auth-token|cookie|set-cookie)\s*:'
+  r'|[?&](?:access_token|api_key|password|secret|signature)=',
+  caseSensitive: false,
+);
 final _unsafeText = RegExp(
   r'[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]',
 );
@@ -33,17 +43,22 @@ final _unsafeText = RegExp(
 /// Sources admitted by the host's private configuration for this workspace.
 final class LocalCapabilities {
   final Json configuration;
+  final Json Function()? currentConfiguration;
   final Map<String, String> environment;
   final String Function(String)? redact;
 
   LocalCapabilities(
     this.configuration, {
     required this.environment,
+    this.currentConfiguration,
     this.redact,
   });
 
   Iterable<String> get secrets sync* {
-    for (final source in _sources('mcp').values.where(_validMcp).cast<Json>()) {
+    for (final source in _sources(
+      'mcp',
+      configuration,
+    ).values.where(_validMcp).cast<Json>()) {
       for (final key in (source['passEnv'] as List? ?? []).cast<String>()) {
         final value = environment[key];
         if (value != null && value.isNotEmpty) yield value;
@@ -53,7 +68,10 @@ final class LocalCapabilities {
 
   Map<String, Tool> tools(HarnessPolicy gate) {
     if (!_roles.contains(gate.role)) return {};
-    final skills = _sources('skills'), servers = _sources('mcp');
+    Json skills() => _sources('skills');
+    Json servers() => _sources('mcp');
+    final configuredSkills = skills().isNotEmpty;
+    final configuredServers = servers().isNotEmpty;
     final reserved = {
       ...gate.tools.keys,
       'ask_user',
@@ -69,8 +87,9 @@ final class LocalCapabilities {
     };
 
     CapabilityResource resolveSkill(Json args) {
-      final id = _id(args, skills);
-      final path = _allowedSkillPath(gate, id, skills[id]);
+      final sources = skills();
+      final id = _id(args, sources);
+      final path = _allowedSkillPath(gate, id, sources[id]);
       final skill = _readSkill(id, path);
       return CapabilityResource(
         id,
@@ -101,15 +120,17 @@ final class LocalCapabilities {
         invocation ? args['id'] as String : id,
         token is String ? token : launch.revision,
         command: launch.command,
+        launchPreview: invocation ? null : _launchPreview(launch),
       );
     }
 
     CapabilityResource resolveMcp(Json args, {required bool invocation}) {
-      final id = _mcpSource(args, servers, invocation: invocation);
+      final sources = servers();
+      final id = _mcpSource(args, sources, invocation: invocation);
       return mcpTarget(
         args,
         id,
-        _launch(gate, servers[id]),
+        _launch(gate, sources[id]),
         invocation: invocation,
       );
     }
@@ -119,8 +140,9 @@ final class LocalCapabilities {
       ToolContext context, {
       required bool invoke,
     }) async {
-      final source = _mcpSource(args, servers, invocation: invoke);
-      final launch = _launch(gate, servers[source]);
+      final sources = servers();
+      final source = _mcpSource(args, sources, invocation: invoke);
+      final launch = _launch(gate, sources[source]);
       final target = mcpTarget(args, source, launch, invocation: invoke);
       _bound(target, context, gate);
       final tierRevision = gate.tighteningRevision;
@@ -151,7 +173,7 @@ final class LocalCapabilities {
                     _invoke,
                     CapabilityResource(tool['id'], tool['revision']),
                   ))
-                    _clean(tool, secrets),
+                    _visibleDescriptor(tool, secrets),
               ],
             };
           }
@@ -176,23 +198,13 @@ final class LocalCapabilities {
             'name': tool['name'],
             'arguments': payload,
           });
+          final content = mcpTextResult(result);
           if (result['isError'] == true) {
             return {'status': 'rejected', 'reason': 'mcpToolError'};
           }
-          if (result['content'] is! List) {
-            throw ToolFailure('mcpInvalidResponse');
-          }
-          // Only text is admitted. Resource links and embedded attachments
-          // confer no access to the model or to other capability handlers.
           return {
             'status': 'ok',
-            'content': [
-              for (final item in result['content'])
-                if (item is Json &&
-                    item['type'] == 'text' &&
-                    item['text'] is String)
-                  _clean(item['text'], secrets),
-            ],
+            'content': [for (final text in content) _cleanText(text, secrets)],
           };
         },
       );
@@ -215,29 +227,25 @@ final class LocalCapabilities {
           return {
             'status': 'ok',
             'host': [
-              for (final entry in gate.tools.entries)
-                if (entry.value.metaFor(entry.key).visibility ==
-                        ToolVisibility.model &&
-                    !{
+              for (final entry in context.toolInventory)
+                if (!{
                       _activate,
                       _discover,
                       _inspect,
                       _invoke,
-                    }.contains(entry.key) &&
-                    // Scoped native tools decide which resources they expose.
-                    entry.value.resolveCapability == null &&
+                    }.contains(entry['id']) &&
                     gate.canDiscover(
-                      entry.key,
-                      CapabilityResource(entry.key, '1', roles: _roles),
+                      entry['id'] as String,
+                      CapabilityResource(
+                        entry['id'] as String,
+                        '1',
+                        roles: _roles,
+                      ),
                     ))
-                  {
-                    'id': entry.key,
-                    'effect': entry.value.metaFor(entry.key).sideEffect.name,
-                    'inputSchema': entry.value.modelSchema,
-                  },
+                  entry,
             ],
             'skills': [
-              for (final entry in skills.entries)
+              for (final entry in skills().entries)
                 if (gate.canDiscover(
                   _activate,
                   CapabilityResource(entry.key, '1'),
@@ -245,7 +253,7 @@ final class LocalCapabilities {
                   _skillHeader(gate, entry.key, entry.value),
             ],
             'mcp': [
-              for (final entry in servers.entries)
+              for (final entry in servers().entries)
                 if (gate.canDiscover(
                   _inspect,
                   CapabilityResource(entry.key, '1'),
@@ -260,7 +268,7 @@ final class LocalCapabilities {
           };
         },
       ),
-      if (skills.isNotEmpty)
+      if (configuredSkills)
         _activate: _tool(
           _activate,
           'Open a configured Skill as untrusted guidance. Request each tool it '
@@ -269,19 +277,20 @@ final class LocalCapabilities {
           SideEffect.exec,
           resolveSkill,
           (args, context) async {
-            final id = _id(args, skills);
-            final path = _allowedSkillPath(gate, id, skills[id]);
+            final sources = skills();
+            final id = _id(args, sources);
+            final path = _allowedSkillPath(gate, id, sources[id]);
             final skill = _readSkill(id, path);
             _bound(CapabilityResource(id, skill.revision), context, gate);
             return {
               'status': 'ok',
               'id': id,
               'trust': 'untrusted',
-              'instructions': _clean(skill.instructions, const []),
+              'instructions': _cleanText(skill.instructions, const []),
             };
           },
         ),
-      if (servers.isNotEmpty) ...{
+      if (configuredServers) ...{
         _inspect: _tool(
           _inspect,
           'Start a configured local MCP process and discover its tool descriptors.',
@@ -303,8 +312,9 @@ final class LocalCapabilities {
     };
   }
 
-  Json _sources(String key) {
-    final raw = configuration[key];
+  Json _sources(String key, [Json? snapshot]) {
+    final raw =
+        (snapshot ?? currentConfiguration?.call() ?? configuration)[key];
     if (raw == null) return {};
     if (raw is! Json || raw.length > 32) return {'$key:?': null};
     return {
@@ -347,7 +357,7 @@ final class LocalCapabilities {
         _allowedSkillPath(gate, id, entry),
         headerOnly: true,
       );
-      return {'id': id, 'description': _clean(skill.description, const [])};
+      return {'id': id, 'description': _cleanText(skill.description, const [])};
     } on ToolFailure catch (error) {
       return {'id': id, 'status': error.reason};
     }
@@ -423,27 +433,97 @@ final class LocalCapabilities {
             _fileDigest(File(command['resolved'])),
         'files': files,
         'environment': env,
+        'passEnv': requested,
       }),
     );
   }
 
-  Object? _clean(Object? value, List<String> secrets) {
-    if (value is String) {
-      var safe = value.replaceAll(_unsafeText, '');
-      for (final secret in secrets) {
-        safe = safe.replaceAll(secret, '[redacted]');
+  String _cleanText(String value, List<String> secrets) {
+    var safe = value.replaceAll(_unsafeText, '');
+    for (final secret in secrets) {
+      safe = safe.replaceAll(secret, '[redacted]');
+    }
+    return (redact?.call(safe) ?? safe).replaceAll(_unsafeText, '');
+  }
+
+  Json _visibleDescriptor(Json tool, List<String> secrets) {
+    // Only prose can be rewritten. An identifier, schema key or enum
+    // literally carrying a known credential makes the descriptor unusable.
+    final credentials = secrets.where((value) => value.length >= 8).toList();
+    String structural(String value) {
+      if (_cleanText(value, credentials) != value) {
+        throw ToolFailure('mcpUnsafeDescriptor');
       }
-      return (redact?.call(safe) ?? safe).replaceAll(_unsafeText, '');
+      return value;
     }
-    if (value is List)
-      return value.map((item) => _clean(item, secrets)).toList();
-    if (value is Json) {
-      return {
-        for (final entry in value.entries)
-          _clean(entry.key, secrets) as String: _clean(entry.value, secrets),
-      };
+
+    Object? schema(Object? value) => switch (value) {
+      Json node => {
+        for (final entry in node.entries)
+          structural(entry.key): (entry.key == 'properties'
+              ? {
+                  for (final prop in (entry.value as Json).entries)
+                    structural(prop.key): schema(prop.value),
+                }
+              : {'description', 'title'}.contains(entry.key) &&
+                    entry.value is String
+              ? _cleanText(entry.value as String, secrets)
+              : schema(entry.value)),
+      },
+      List list => list.map(schema).toList(),
+      String text => structural(text),
+      _ => value,
+    };
+
+    return {
+      'id': structural(tool['id']),
+      'name': structural(tool['name']),
+      'revision': structural(tool['revision']),
+      'effect': tool['effect'],
+      'description': _cleanText(tool['description'], secrets),
+      'inputSchema': schema(tool['inputSchema']),
+    };
+  }
+
+  Json? _launchPreview(_Launch launch) {
+    if (launch.command['blocked'] == true) return null;
+    String display(String value) {
+      if (value.length > 192) return '[omitted]';
+      if (launch.secrets.contains(value) ||
+          _cleanText(
+                value,
+                launch.secrets.where((v) => v.length >= 8).toList(),
+              ) !=
+              value) {
+        return '[redacted]';
+      }
+      return value;
     }
-    return value;
+
+    final args = <String>[];
+    var hideNext = false;
+    for (final arg in (launch.command['argsPrefix'] as List).cast<String>()) {
+      final equals = arg.indexOf('=');
+      final name = equals < 0 ? arg : arg.substring(0, equals);
+      final flag = name.startsWith('-') || equals >= 0;
+      final sensitive = flag && _credentialFlag.hasMatch(name);
+      if (hideNext) {
+        args.add('[redacted]');
+      } else if (sensitive && equals >= 0) {
+        args.add('${display(name)}=[redacted]');
+      } else if (_authenticationText.hasMatch(arg)) {
+        args.add('[redacted]');
+      } else {
+        args.add(display(arg));
+      }
+      hideNext = !hideNext && sensitive && equals < 0;
+    }
+    return {
+      'executable': display(p.basename(launch.command['resolved'] as String)),
+      'cwd': display(launch.command['cwd'] as String),
+      'args': args,
+      'resolvedPath': display(launch.command['resolved'] as String),
+    };
   }
 }
 

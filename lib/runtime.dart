@@ -135,12 +135,16 @@ class ToolContext {
   final Json? resource;
   final int? effectiveTimeoutMs;
   final CapabilityInvocation? invocation;
+
+  /// Metadata from the model-visible tool registry for this run.
+  final List<Json> toolInventory;
   ToolContext(
     this.cancellation,
     this.emit, [
     this.resource,
     this.effectiveTimeoutMs,
     this.invocation,
+    this.toolInventory = const [],
   ]);
 }
 
@@ -247,6 +251,15 @@ class Run {
       (name, tool) => MapEntry(name, _freeze(tool.modelSchema) as Json),
     ),
   );
+  late final List<Json> _inventory = List.unmodifiable([
+    for (final entry in _tools.entries)
+      _freeze({
+            'id': entry.key,
+            'effect': entry.value.metaFor(entry.key).sideEffect.name,
+            'inputSchema': _schemas[entry.key],
+          })
+          as Json,
+  ]);
   final void Function(Json)? observe;
   final Cancellation cancellation;
   final Future<bool> Function(Json)? approve;
@@ -655,6 +668,7 @@ class Run {
                                 workspace: proposal?['workspace'] as String?,
                                 role: gate?.role,
                               ),
+                              _inventory,
                             ),
                           ));
                 if (tool.diff != null) afterEffect?.call(call);
@@ -1035,13 +1049,22 @@ class Run {
         return finish('completed', {'answer': reply.text});
       if (reply.kind == 'incomplete')
         return finish('incomplete', {'reason': reply.text});
-      final previous = history.lastOrNull;
+      final previousTools = history.reversed.takeWhile(
+        (row) => row['role'] == 'tool',
+      );
       final guidance =
-          previous?['role'] == 'tool' &&
-              previous?['name'] == 'skill_activate' &&
-              previous?['result']?['trust'] == 'untrusted'
-          ? (previous?['toolCallId'])
-          : (previous?['parentToolCallId']);
+          previousTools
+              .where(
+                (row) =>
+                    row['name'] == 'skill_activate' &&
+                    row['result']?['trust'] == 'untrusted' &&
+                    row['result']?['status'] == 'ok',
+              )
+              .firstOrNull?['toolCallId'] ??
+          previousTools
+              .map((row) => row['parentToolCallId'])
+              .whereType<String>()
+              .firstOrNull;
       final calls = <Json>[
         for (final request in reply.calls)
           {

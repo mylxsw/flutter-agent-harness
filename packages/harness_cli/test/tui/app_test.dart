@@ -94,6 +94,9 @@ void main() {
               'text': 'visible message',
               'meta': {'format': 'plain', 'apiKey': 'synthetic-nested-key'},
               'reference': 'known-test-secret',
+              'headers': [
+                {'name': 'X-Api-Key', 'value': 'opaque-test-header'},
+              ],
               'notes': 'x' * 210,
             },
           },
@@ -106,13 +109,39 @@ void main() {
         expect(t.terminalState, containsText('meta.apiKey = [redacted]'));
         expect(t.terminalState, containsText('reference = [redacted]'));
         expect(t.terminalState, containsText('notes = [omitted]'));
+        expect(t.terminalState, containsText('headers[0].value = [redacted]'));
         expect(t.terminalState, isNot(containsText('synthetic-nested-key')));
         expect(t.terminalState, isNot(containsText('known-test-secret')));
+        expect(t.terminalState, isNot(containsText('opaque-test-header')));
         await t.sendKey(LogicalKey.escape);
         expect((await discussion).grant, 'deny');
       });
     },
   );
+
+  test('full-screen MCP discovery displays the launch details', () async {
+    await testNocterm('MCP process launch', (t) async {
+      agent.config.data['ui'] = {'approvalArmMs': 0};
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      final decision = screen.approve({
+        'offers': ['once'],
+        'name': 'mcp_discover',
+        'resource': {'kind': 'capability', 'id': 'mcp:fixture'},
+        'launchPreview': {
+          'executable': 'mcp-fixture',
+          'cwd': 'work',
+          'args': ['--stdio', '--api-key=[redacted]'],
+        },
+      });
+      await waitFor(t, () => screen.picker?.kind == PickerKind.approval);
+      expect(t.terminalState, containsText('Process launch'));
+      expect(t.terminalState, containsText('executable = "mcp-fixture"'));
+      expect(t.terminalState, containsText('cwd = "work"'));
+      expect(t.terminalState, containsText('args[1] = "--api-key=[redacted]"'));
+      await t.sendKey(LogicalKey.escape);
+      expect((await decision).grant, 'deny');
+    });
+  });
 
   const red = Color.fromRGB(0xF0, 0x7A, 0x7A);
   const green = Color.fromRGB(0x7B, 0xC7, 0x7E);

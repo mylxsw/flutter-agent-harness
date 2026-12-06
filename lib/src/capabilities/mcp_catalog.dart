@@ -132,3 +132,32 @@ bool _schema(Object? raw, {int depth = 0, bool root = false}) {
           additional is bool ||
           _schema(additional, depth: depth + 1));
 }
+
+/// Validate the wire shape before admitting text and discarding other media.
+List<String> mcpTextResult(Json result) {
+  final content = result['content'];
+  if (content is! List ||
+      (result.containsKey('isError') && result['isError'] is! bool)) {
+    throw ToolFailure('mcpInvalidResponse');
+  }
+  final text = <String>[];
+  for (final item in content) {
+    if (item is! Json) throw ToolFailure('mcpInvalidResponse');
+    final type = item['type'];
+    final valid = switch (type) {
+      'text' => item['text'] is String,
+      'image' ||
+      'audio' => item['data'] is String && item['mimeType'] is String,
+      'resource_link' => item['uri'] is String && item['name'] is String,
+      'resource' =>
+        item['resource'] is Json &&
+            item['resource']['uri'] is String &&
+            (item['resource']['text'] is String ||
+                item['resource']['blob'] is String),
+      _ => false,
+    };
+    if (!valid) throw ToolFailure('mcpInvalidResponse');
+    if (type == 'text') text.add(item['text']);
+  }
+  return text;
+}

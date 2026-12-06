@@ -12,12 +12,16 @@ final class CapabilityResource {
   /// and deliberately omitted from the public authorization resource.
   final Map<String, dynamic>? command;
 
+  /// Display-safe launch details prepared by the trusted host.
+  final Map<String, dynamic>? launchPreview;
+
   CapabilityResource(
     this.id,
     this.revision, {
     Set<String> roles = const {'coding'},
     this.readPath,
     Map<String, dynamic>? command,
+    this.launchPreview,
   }) : roles = Set.unmodifiable(roles),
        command = command == null ? null : Map.unmodifiable(command);
 

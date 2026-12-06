@@ -282,6 +282,8 @@ class Transcript {
           'arguments': call['arguments'],
           'providerId': call['providerId'] ?? call['toolCallId'],
           'toolCallId': call['toolCallId'],
+          if (call['parentToolCallId'] != null)
+            'parentToolCallId': call['parentToolCallId'],
         };
         messages.add(payload);
         results.add({'role': 'tool', ...payload, 'result': result['result']});

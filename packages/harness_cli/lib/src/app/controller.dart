@@ -101,7 +101,9 @@ class AgentController {
   late AgentView view;
   AgentController(this.config, Directory workspace)
     : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
-    config.secrets.addAll(capabilities.secrets);
+    config.secrets.addAll(
+      capabilities.secrets.where((value) => value.length >= 8),
+    );
     // Session identity requires the canonical path to be recorded verbatim.
     if (config.redact(this.workspace.path) != this.workspace.path) {
       throw const FormatException(
@@ -111,14 +113,32 @@ class AgentController {
   }
   LocalCapabilities _localCapabilities() {
     final workspaces = config.data['capabilities'];
-    if (workspaces is! Json || !workspaces.containsKey(workspace.path))
-      return LocalCapabilities(
-        const {},
-        environment: env,
-        redact: config.redact,
+    final initial = workspaces is Json ? workspaces[workspace.path] : null;
+    if (initial != null && initial is! Json) {
+      throw const FormatException(
+        'Expected an object for workspace capabilities.',
       );
-    // A workspace file is model-writable and cannot authorize a process on
-    // the next CLI start. Check both the configured and resolved locations.
+    }
+    var trusted = true;
+    if (config.file.existsSync()) {
+      try {
+        _trustedCapabilityFile();
+      } on FormatException {
+        if (initial != null) rethrow;
+        // A project settings file can configure a regular CLI session.
+        // Only an operator-owned settings file can register capabilities.
+        trusted = false;
+      }
+    }
+    return LocalCapabilities(
+      initial as Json? ?? const {},
+      currentConfiguration: trusted ? _readCapabilitySettings : null,
+      environment: env,
+      redact: config.redact,
+    );
+  }
+
+  File _trustedCapabilityFile() {
     final configured = p.normalize(p.absolute(config.file.path));
     final resolved = config.file.resolveSymbolicLinksSync();
     if ([configured, resolved].any(
@@ -129,13 +149,30 @@ class AgentController {
         'Capability configuration must be outside the workspace.',
       );
     }
-    final sources = workspaces[workspace.path];
-    if (sources is! Json) {
-      throw const FormatException(
-        'Expected an object for workspace capabilities.',
-      );
+    return File(resolved);
+  }
+
+  Json _readCapabilitySettings() {
+    if (!config.file.existsSync()) return const {};
+    try {
+      // A settings link can change after startup. Resolve it again before
+      // admitting any source or reopening an approval.
+      final settings = jsonDecode(_trustedCapabilityFile().readAsStringSync());
+      if (settings is! Json) throw const FormatException();
+      final workspaces = settings['capabilities'];
+      if (workspaces == null) return const {};
+      if (settings['schemaVersion'] != 2 || workspaces is! Json) {
+        throw const FormatException();
+      }
+      final source = workspaces[workspace.path];
+      if (source == null) return const {};
+      if (source is! Json) throw const FormatException();
+      return source;
+    } on FormatException {
+      throw ToolFailure('capabilityConfigurationUnavailable');
+    } on FileSystemException {
+      throw ToolFailure('capabilityConfigurationUnavailable');
     }
-    return LocalCapabilities(sources, environment: env, redact: config.redact);
   }
 
   Map<String, String> get env => config.host.environment;
