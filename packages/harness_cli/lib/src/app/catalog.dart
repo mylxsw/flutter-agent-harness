@@ -594,8 +594,30 @@ class ModelCache {
         data = Json.from(decoded);
     } on Object {
       // A missing or damaged cache is rebuilt on the next fetch.
+      return;
+    }
+    // A cache written before scrubbing, or before a key was known, may
+    // hold a key an endpoint echoed. Clean it before anything reads it,
+    // keep every other record, and rewrite the file only if it changed.
+    final before = jsonEncode(data);
+    final clean = _scrub(data) as Json;
+    if (jsonEncode(clean) == before) return;
+    data = clean;
+    try {
+      _write();
+    } on FileSystemException {
+      // Read-only store: the cleaned copy is still what this run uses.
     }
   }
+
+  Object? _scrub(Object? v) => switch (v) {
+    String s => redact(s),
+    Map m => <String, dynamic>{
+      for (final e in m.entries) redact('${e.key}'): _scrub(e.value),
+    },
+    List l => [for (final x in l) _scrub(x)],
+    _ => v,
+  };
   Json get _all => data['connections'];
 
   /// The entry for [c], unless it was fetched from a different endpoint
@@ -680,18 +702,15 @@ class ModelCache {
   }
 
   void save() {
-    Object? scrub(Object? v) => switch (v) {
-      String s => redact(s),
-      Map m => <String, dynamic>{
-        for (final e in m.entries) redact('${e.key}'): scrub(e.value),
-      },
-      List l => [for (final x in l) scrub(x)],
-      _ => v,
-    };
-    data = scrub(data) as Json;
+    data = _scrub(data) as Json;
+    _write();
+  }
+
+  /// Replaces the file in one step: a temporary file, then a rename.
+  void _write() {
     file.parent.createSync(recursive: true);
     final temp = File('${file.path}.$pid.tmp');
-    temp.writeAsStringSync(jsonEncode(data));
+    temp.writeAsStringSync(jsonEncode(data), flush: true);
     temp.renameSync(file.path);
   }
 }

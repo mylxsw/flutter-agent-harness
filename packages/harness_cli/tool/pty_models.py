@@ -20,6 +20,7 @@ import subprocess
 import unicodedata
 import sys
 import tempfile
+import termios
 import time
 from pathlib import Path
 
@@ -210,6 +211,91 @@ def assert_hidden(terminal):
     assert PASTED.encode() not in raw, "the pasted key reached the terminal output"
     assert b"[DEBUG]" not in raw, "debug output reached the terminal"
     assert PASTED not in terminal.screen.text(), "the pasted key is on screen"
+
+
+class LineTerminal(Terminal):
+    """A plain terminal that also keeps everything the process wrote."""
+
+    def __init__(self, args, env=None):
+        super().__init__(args, env)
+        self.everything = bytearray()
+
+    def drain(self, timeout):
+        if select.select([self.master], [], [], timeout)[0]:
+            data = os.read(self.master, 65536)
+            self.output.extend(data)
+            self.everything.extend(data)
+            del self.output[:-131072]
+
+    def echo_on(self):
+        return bool(termios.tcgetattr(self.slave)[3] & termios.ECHO)
+
+
+def init_in_line_mode(executable, directory, work, fixture, env):
+    """harness init, the line-mode entry: a key pasted at the variable-name
+    prompt the moment it appears is not echoed; echo is back afterwards,
+    after Ctrl+C too; piped input keeps working (see the CI smoke step)."""
+    config = Path(directory, "init.json")
+    args = [executable, "init", "--workspace", str(work), "--store", directory + "/init-store",
+            "--config", str(config)]
+    terminal = LineTerminal(args, env)
+    try:
+        assert terminal.echo_on()
+        terminal.expect(b"Choose [")
+        terminal.send(b":custom\r")
+        terminal.expect(b"Base URL")
+        terminal.send(fixture.url("/gw/v1").encode() + b"\r")
+        terminal.expect(b"Choose [1]")  # protocol, guessed
+        terminal.send(b"\r")
+        terminal.expect(b"Connection name")
+        terminal.send(b"gw\r")
+        terminal.expect(b"API key variable")
+        terminal.expect(b": ")
+        # Pasted as soon as the prompt is on screen.
+        terminal.send(PASTED.encode() + b"\r")
+        terminal.expect(b"looks like a key")
+        terminal.expect(b"API key variable")
+        terminal.expect(b": ")
+        terminal.send(b"GW_TOKEN\r")
+        terminal.expect(b"GW_TOKEN")  # a variable name is shown back
+        terminal.expect(b"Number, search or model ID")
+        terminal.send(b"1\r")
+        terminal.expect(b"HARNESS_SMOKE_EXIT_0")
+        assert terminal.echo_on(), "echo was not restored"
+        assert PASTED.encode() not in terminal.everything, "the pasted key was echoed"
+        os.write(terminal.release_fd, b"verified\n")
+        assert terminal.process.wait(timeout=15) == 0
+    finally:
+        terminal.close()
+    saved = config.read_text()
+    assert '"apiKeyEnv":"GW_TOKEN"' in saved.replace(" ", "") and PASTED not in saved
+
+    # Ctrl+C at the hidden prompt cancels and gives the echo back.
+    config.unlink()
+    terminal = LineTerminal(args, env)
+    try:
+        terminal.expect(b"Choose [")
+        terminal.send(b":custom\r")
+        terminal.expect(b"Base URL")
+        terminal.send(fixture.url("/gw/v1").encode() + b"\r")
+        terminal.expect(b"Choose [1]")
+        terminal.send(b"\r")
+        terminal.expect(b"Connection name")
+        terminal.send(b"gw\r")
+        terminal.expect(b"API key variable")
+        terminal.expect(b": ")
+        terminal.send(PASTED[:12].encode())
+        settle(terminal, 0.3)
+        assert not terminal.echo_on(), "echo is on at the variable-name prompt"
+        terminal.send(b"\x03")
+        terminal.expect(b"HARNESS_SMOKE_EXIT_")
+        assert terminal.echo_on(), "echo was not restored after Ctrl+C"
+        assert PASTED[:12].encode() not in terminal.everything
+        os.write(terminal.release_fd, b"verified\n")
+        terminal.process.wait(timeout=15)
+    finally:
+        terminal.close()
+    assert not config.exists() or PASTED not in config.read_text()
 
 
 def step(name):
@@ -520,8 +606,18 @@ def main(executable):
                 expected = "Bearer corp-key" if r["path"].startswith("/nolist") else "Bearer gw-key"
                 assert r["authorization"] == expected, r
 
-            step("D offline: the cached list stays usable")
+            step("I harness init in line mode hides a key pasted as the variable name")
+            init_in_line_mode(executable, directory, work, fixture, env)
+
+            step("D offline: the cached list stays usable; an old cache holding a key is cleaned first")
             fixture.stop()
+            cache_file = Path(directory, "store", "models-cache.json")
+            old = json.loads(cache_file.read_text())
+            # As an older harness could have written it: the gateway echoed
+            # the (synthetic) key in a model name.
+            old["connections"]["gw"]["models"][0]["name"] = "Large, served for gw-key"
+            cache_file.write_text(json.dumps(old, indent=2))
+            assert "gw-key" in cache_file.read_text()
             terminal = ScreenTerminal(base, env)
             try:
                 terminal.see("Describe a task")
@@ -529,6 +625,10 @@ def main(executable):
                 type_slowly(terminal, "/model")
                 terminal.send(b"\r")
                 terminal.see("this conversation is kept")
+                cleaned = cache_file.read_text()
+                assert "gw-key" not in cleaned, "the old cache still holds the key"
+                assert "Large, served for [redacted]" in cleaned
+                assert json.loads(cleaned)["verified"]["corp"]["models"], "safe records were dropped"
                 terminal.send(b"\x12")  # Ctrl+R
                 terminal.see("offline")
                 terminal.see("acme/coder-large")

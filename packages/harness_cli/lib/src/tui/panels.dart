@@ -754,8 +754,3 @@ extension _Panels on _HarnessState {
     );
   }
 }
-
-/// Whether [s] reads as an environment variable's name, which is safe to
-/// show: upper case, digits and underscores, and not shaped like a key.
-bool variableName(String s) =>
-    RegExp(r'^[A-Z_][A-Z0-9_]*$').hasMatch(s) && goodVariable(s);

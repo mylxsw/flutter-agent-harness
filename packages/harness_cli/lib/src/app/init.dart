@@ -87,6 +87,29 @@ class LineSetupUi implements SetupUi {
     String? ctrlT,
     bool variable = false,
   }) async {
+    if (variable) {
+      // Echo is off before the prompt is written: a key pasted here (even
+      // as soon as the prompt appears) is not shown. The answer is shown
+      // back only when it reads as a variable name.
+      return withoutEcho(t, (hidden) async {
+        t.write(
+          config.redact(
+            fallback.isEmpty ? '$prompt: ' : '$prompt [$fallback]: ',
+          ),
+        );
+        final line = (await input.next())?.trim();
+        if (hidden) {
+          final shown = line == null || line.isEmpty
+              ? (line == null ? '' : fallback)
+              : variableName(line)
+              ? line
+              : '•' * 8;
+          t.write('$shown\n');
+        }
+        if (line == null) return null;
+        return line.isEmpty ? fallback : line;
+      }, onInterrupt: input.interrupt);
+    }
     t.write(
       config.redact(fallback.isEmpty ? '$prompt: ' : '$prompt [$fallback]: '),
     );

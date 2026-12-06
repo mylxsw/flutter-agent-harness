@@ -12,6 +12,11 @@ bool goodVariable(String s) =>
     RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$').hasMatch(s) &&
     !RegExp(r'^(sk[-_]|AIza|xai-|ghp_)').hasMatch(s) &&
     !(s.length > 40 && s.contains(RegExp('[0-9]')));
+
+/// Whether [s] reads as an environment variable's name, which is safe to
+/// show: upper case, digits and underscores, and not shaped like a key.
+bool variableName(String s) =>
+    RegExp(r'^[A-Z_][A-Z0-9_]*$').hasMatch(s) && goodVariable(s);
 const variableHint =
     'That looks like a key, not a variable name. Enter the NAME of the environment variable that holds your key.';
 String checkedName(String s) {

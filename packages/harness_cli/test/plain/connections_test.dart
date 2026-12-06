@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:harness_cli/harness_cli.dart';
 import 'package:harness_cli/src/app/catalog.dart';
 import 'package:harness_cli/src/app/config.dart';
+import 'package:harness_cli/src/app/host.dart';
 import 'package:harness_cli/src/app/init.dart';
 import 'package:harness_cli/src/app/providers.dart';
 import 'package:test/test.dart';
@@ -260,6 +261,113 @@ void main() {
             .models(catalog.connection('echo')!, all: true)
             .map((m) => '${m.info.id} ${m.info.name}'),
         everyElement(isNot(contains(key))),
+      );
+    },
+  );
+
+  test(
+    'piped input keeps its echo setting at a variable-name prompt',
+    () async {
+      // Not a terminal: nothing is hidden or changed, and the answer is read.
+      expect(
+        await withoutEcho(TestTerminal([]), (hidden) async => hidden),
+        false,
+      );
+      if (!stdin.hasTerminal) {
+        expect(
+          await withoutEcho(IoTerminal(), (hidden) async => hidden),
+          false,
+        );
+      }
+    },
+  );
+
+  openaiTest(
+    'an old cache holding a known key is cleaned before its first offline read',
+    () async {
+      const key = ModelFixture.echoKey;
+      config.writeAsStringSync(
+        jsonEncode({
+          'schemaVersion': 2,
+          'connections': {
+            'echo': {
+              'protocol': 'openai',
+              'baseUrl': fx.url('/echo/v1'),
+              'apiKeyEnv': 'ECHO_TOKEN',
+            },
+          },
+        }),
+      );
+      final s = settings({'ECHO_TOKEN': key});
+      final echo = Catalog(s).connection('echo')!;
+      final file = File('${root.path}/store/models-cache.json')
+        ..parent.createSync(recursive: true);
+      final other = {
+        'fingerprint': 'openai http://127.0.0.1:1/v1 OTHER_TOKEN',
+        'status': 'ok',
+        'models': [
+          {'id': 'safe/model', 'contextWindow': 8192},
+        ],
+      };
+      // As an older harness wrote it, before the cache was scrubbed.
+      file.writeAsStringSync(
+        jsonEncode({
+          'version': 1,
+          'connections': {
+            'echo': {
+              'fingerprint': echo.fingerprint,
+              'fetchedAt': '2026-12-01T00:00:00.000Z',
+              'checkedAt': '2026-12-01T00:00:00.000Z',
+              'status': 'ok',
+              'models': [
+                {'id': 'acme/echo', 'name': 'Echo for $key'},
+              ],
+              'others': [
+                {'id': 'acme/notools-$key', 'hidden': 'tools'},
+              ],
+              'attempts': ['GET /v1/models?key=$key → 200'],
+            },
+            'other': other,
+          },
+          'verified': {
+            'echo': {
+              'fingerprint': echo.checkFingerprint,
+              'models': {'acme/echo': '2026-12-01T00:00:00.000Z'},
+            },
+          },
+        }),
+      );
+      // The first read is offline: nothing is fetched.
+      final catalog = Catalog(
+        s,
+        get: (_, _) async => throw const SocketException('down'),
+      );
+      final text = file.readAsStringSync();
+      expect(text, isNot(contains(key)));
+      final saved = jsonDecode(text);
+      expect(saved['connections']['other'], other);
+      expect(saved['connections']['echo']['models'].single, {
+        'id': 'acme/echo',
+        'name': 'Echo for [redacted]',
+      });
+      expect(
+        saved['connections']['echo']['others'].single['id'],
+        'acme/notools-[redacted]',
+      );
+      expect(catalog.verified(echo, 'acme/echo'), isTrue);
+      expect(catalog.models(echo, all: true).map((m) => m.info.id), [
+        'acme/echo',
+        'acme/notools-[redacted]',
+      ]);
+      expect(fx.requests, hasLength(0));
+      // A clean cache is not rewritten.
+      final pretty = const JsonEncoder.withIndent('  ').convert(saved);
+      file.writeAsStringSync(pretty);
+      Catalog(s);
+      expect(file.readAsStringSync(), pretty);
+      expect(
+        Directory('${root.path}/store').listSync().map((e) => e.path),
+        everyElement(isNot(endsWith('.tmp'))),
       );
     },
   );

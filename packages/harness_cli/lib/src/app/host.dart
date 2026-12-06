@@ -76,6 +76,61 @@ class IoTerminal implements Terminal {
   void writeError(String text) => stderr.write(text);
 }
 
+/// Runs [body] with the terminal's echo off, for a prompt where a key may
+/// be pasted by mistake. Echo is turned off before anything is written for
+/// the prompt, so text pasted as soon as it appears is not echoed, and it
+/// is restored however the read ends: an answer, end of input, Ctrl+C
+/// ([onInterrupt] then cancels the read) or SIGTERM. [body] learns whether
+/// input is hidden; piped input is left exactly as it is.
+Future<T> withoutEcho<T>(
+  Terminal terminal,
+  Future<T> Function(bool hidden) body, {
+  void Function()? onInterrupt,
+}) async {
+  if (terminal is! IoTerminal || !stdin.hasTerminal) return body(false);
+  bool was;
+  try {
+    was = stdin.echoMode;
+    stdin.echoMode = false;
+  } on Object {
+    return body(false);
+  }
+  void restore() {
+    try {
+      stdin.echoMode = was;
+    } on Object {
+      // The terminal went away; nothing left to restore.
+    }
+  }
+
+  final signals = <StreamSubscription<ProcessSignal>>[];
+  try {
+    signals.add(
+      ProcessSignal.sigint.watch().listen((_) {
+        restore();
+        onInterrupt?.call();
+      }),
+    );
+    if (!Platform.isWindows)
+      signals.add(
+        ProcessSignal.sigterm.watch().listen((_) {
+          restore();
+          exit(143);
+        }),
+      );
+  } on SignalException {
+    // Without signal handling the default action still ends the process.
+  }
+  try {
+    return await body(true);
+  } finally {
+    for (final s in signals) {
+      await s.cancel();
+    }
+    restore();
+  }
+}
+
 class HarnessHost {
   final Terminal terminal;
   final String os;
