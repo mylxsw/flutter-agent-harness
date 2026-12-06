@@ -5,6 +5,7 @@ import 'assistant_markdown.dart';
 import 'demo.dart';
 import 'theme.dart';
 import 'package:nocterm/nocterm.dart';
+import '../app/approval_preview.dart';
 import '../app/controller.dart' show harnessVersion;
 import '../app/conversation.dart';
 import '../app/pickers.dart';

@@ -718,6 +718,18 @@ extension _Panels on _HarnessState {
         ]),
       );
     }
+    final arguments = mcpApprovalArguments(
+      e,
+      ui.agent.config.redact,
+      maxLines: (height - rows.length - picker.options.length - 5).clamp(1, 10),
+      width: width - 4,
+    );
+    if (arguments != null) {
+      rows.add(Text('  ${l('Invocation arguments', '调用参数')}'));
+      for (final row in arguments) {
+        rows.add(Text('    ${fitCells(row, width - 4)}'));
+      }
+    }
     final question = switch (e['name']) {
       'edit_file' ||
       'write_file' => l('Allow changing $resource?', '允许修改 $resource？'),

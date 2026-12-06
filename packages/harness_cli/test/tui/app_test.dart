@@ -77,6 +77,43 @@ void main() {
         ? 'Creating symlinks requires Windows developer mode.'
         : false,
   );
+  test(
+    'full-screen MCP approval shows bounded and redacted arguments',
+    () async {
+      await testNocterm('MCP approval arguments', (t) async {
+        agent.config.data['ui'] = {'approvalArmMs': 0};
+        agent.config.secrets.add('known-test-secret');
+        await t.pumpComponent(HarnessApp(screen, (_) {}));
+        final discussion = screen.approve({
+          'offers': ['once'],
+          'name': 'mcp_invoke',
+          'resource': {'kind': 'capability', 'id': 'mcp:echo:echo'},
+          'arguments': {
+            'id': 'mcp:echo:echo',
+            'arguments': {
+              'text': 'visible message',
+              'meta': {'format': 'plain', 'apiKey': 'synthetic-nested-key'},
+              'reference': 'known-test-secret',
+              'notes': 'x' * 210,
+            },
+          },
+        });
+        await waitFor(t, () => screen.picker?.kind == PickerKind.approval);
+        expect(t.terminalState, containsText('mcp:echo:echo'));
+        expect(t.terminalState, containsText('Invocation arguments'));
+        expect(t.terminalState, containsText('text = "visible message"'));
+        expect(t.terminalState, containsText('meta.format = "plain"'));
+        expect(t.terminalState, containsText('meta.apiKey = [redacted]'));
+        expect(t.terminalState, containsText('reference = [redacted]'));
+        expect(t.terminalState, containsText('notes = [omitted]'));
+        expect(t.terminalState, isNot(containsText('synthetic-nested-key')));
+        expect(t.terminalState, isNot(containsText('known-test-secret')));
+        await t.sendKey(LogicalKey.escape);
+        expect((await discussion).grant, 'deny');
+      });
+    },
+  );
+
   const red = Color.fromRGB(0xF0, 0x7A, 0x7A);
   const green = Color.fromRGB(0x7B, 0xC7, 0x7E);
   for (final monochrome in [false, true]) {

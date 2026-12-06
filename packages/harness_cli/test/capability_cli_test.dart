@@ -226,6 +226,63 @@ void main() {
   );
 
   test(
+    'approval previews the exact MCP payload with nested secrets redacted',
+    () async {
+      final intended = {
+        'text': 'visible message',
+        'metadata': {
+          'format': 'plain',
+          'accessToken': 'synthetic-nested-token',
+          'headers': [
+            'Bearer synthetic-header-token',
+            'content-type: text/plain',
+          ],
+          'notes': 'x' * 210,
+        },
+      };
+      final receipt = File(p.join(work.path, 'echo.arguments.json'));
+      final command = 'mcp call echo echo ${jsonEncode(intended)}';
+      final output = await drive([
+        send('> ', 'mcp list echo'),
+        send('approve> ', 'y'),
+        send('"id":"mcp:echo:echo"', command),
+        send('approve> ', 'n'),
+        (
+          '"status":"denied"',
+          () {
+            expect(log('echo'), ['launch']);
+            expect(receipt.existsSync(), isFalse);
+            return command;
+          },
+        ),
+        send('approve> ', 'y'),
+        send('"content":["visible message","[redacted]"]', '/exit'),
+      ]);
+      final approvals = output
+          .split('Invocation arguments')
+          .skip(1)
+          .map((part) => part.split('approve> ').first)
+          .toList();
+      expect(approvals, hasLength(2));
+      for (final preview in approvals) {
+        expect(preview, contains('text = "visible message"'));
+        expect(preview, contains('metadata.format = "plain"'));
+        expect(preview, contains('metadata.accessToken = [redacted]'));
+        expect(preview, contains('metadata.headers[0] = [redacted]'));
+        expect(
+          preview,
+          contains('metadata.headers[1] = "content-type: text/plain"'),
+        );
+        expect(preview, contains('metadata.notes = [omitted]'));
+        expect(preview, isNot(contains('synthetic-nested-token')));
+        expect(preview, isNot(contains('synthetic-header-token')));
+      }
+      expect(log('echo'), ['launch', 'launch', 'call']);
+      expect(jsonDecode(receipt.readAsStringSync()), intended);
+    },
+  );
+
+  test(
     'Skill guidance carries provenance and nested writes still need approval',
     () async {
       await drive([

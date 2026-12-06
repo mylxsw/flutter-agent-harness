@@ -18,6 +18,7 @@ Future<void> main(List<String> args) async {
       'type': 'object',
       'properties': {
         'text': {'type': 'string'},
+        'metadata': {'type': 'object'},
       },
       'required': ['text'],
       'additionalProperties': false,
@@ -44,6 +45,10 @@ Future<void> main(List<String> args) async {
     if (method == 'notifications/initialized' || mode == 'timeout') continue;
     if (method == 'tools/call') {
       record('call');
+      File('$mode.arguments.json').writeAsStringSync(
+        jsonEncode(request['params']['arguments']),
+        flush: true,
+      );
       if (mode == 'interrupt' || mode == 'unknown') {
         if (mode == 'unknown') return;
         continue;
