@@ -372,7 +372,7 @@ def main(executable):
                 terminal.see("Key variable")
                 press(terminal, DOWN, 2)
                 terminal.send(b"\r")
-                terminal.see("API key environment variable")
+                terminal.see("API key variable")
                 type_slowly(terminal, "CORP_TOKEN2")
                 terminal.send(b"\r")
                 terminal.see("CORP_TOKEN2")
