@@ -134,7 +134,9 @@ void main() {
         expectLine('- deep removal', red);
         expectLine('+ deep addition', green);
         await t.sendEscape();
-        expect(await decision, 'deny');
+        expect(screen.picker?.showDetail, isFalse);
+        await t.sendEscape();
+        expect((await decision).grant, 'deny');
       }, size: const Size(100, 40)),
     );
   }
@@ -206,7 +208,9 @@ void main() {
       ]);
       expect(t.terminalState, containsText('1–3 choose'));
       await t.enterText('3');
-      expect(await answer, 'deny');
+      await waitFor(t, () => screen.picker?.kind == PickerKind.approvalReason);
+      await t.sendEscape();
+      expect((await answer).grant, 'deny');
       // Without a session offer, 3 still means deny and 2 does nothing.
       answer = screen.approve({
         'offers': ['once'],
@@ -220,7 +224,9 @@ void main() {
       await t.pump();
       expect(screen.picker, isNotNull);
       await t.enterText('3');
-      expect(await answer, 'deny');
+      await waitFor(t, () => screen.picker?.kind == PickerKind.approvalReason);
+      await t.sendEscape();
+      expect((await answer).grant, 'deny');
     }),
   );
   test(
@@ -342,14 +348,17 @@ void main() {
           expect(rowsOf(denied, 'toolStarted'), hasLength(0));
           await t.enterText('3');
           await waitFor(t, () => view.picker?.textInput == true);
-          await t.sendEscape();
+          await t.enterText('Keep the original file.');
+          await t.sendEnter();
           await waitFor(t, () => denied.active == null);
         });
         expect(File('${project.path}/sample.txt').existsSync(), isFalse);
         expect(rowsOf(denied, 'toolStarted'), hasLength(0));
         expect(rowsOf(denied, 'grantRecorded'), hasLength(0));
         expect(denied.rules.list(), hasLength(0));
-        expect(rowsOf(denied, 'approvalDecided').last['approved'], isFalse);
+        final decision = rowsOf(denied, 'approvalDecided').last;
+        expect(decision['approved'], isFalse);
+        expect(decision['feedback'], 'Keep the original file.');
 
         // Same crash, approve once this time.
         final approved = reopen(stores[1]);
@@ -369,7 +378,7 @@ void main() {
     );
   });
   test(
-    'denying with a reason steers the running turn',
+    'denying with a reason attaches feedback to the tool result',
     () => testNocterm('deny with reason', (t) async {
       agent.config.data['ui'] = {'approvalArmMs': 0};
       await t.pumpComponent(HarnessApp(screen, (_) {}));
@@ -383,14 +392,15 @@ void main() {
       await t.sendEnter();
       await waitFor(t, () => agent.active == null);
       expect(File('${project.path}/sample.txt').existsSync(), false);
-      final steer = agent.rows.where(
-        (e) => e['type'] == 'inputReceived' && e['kind'] == 'steer',
-      );
-      expect(steer.single['text'], contains('write notes.md instead'));
-      expect(steer.single['interrupt'], isTrue);
-      await waitFor(
-        t,
-        () => t.terminalState.containsText('› write notes.md instead'),
+      expect(agent.rows.any((e) => e['type'] == 'inputReceived'), isFalse);
+      final result = agent.rows.lastWhere((e) => e['type'] == 'toolFinished');
+      expect(result['result'], {
+        'status': 'denied',
+        'feedback': 'write notes.md instead',
+      });
+      expect(
+        t.terminalState,
+        containsText('Rejection reason · write notes.md instead'),
       );
       expect(t.terminalState, containsText('✗ write_file'));
       expect(t.terminalState, containsText('denied'));
@@ -444,10 +454,15 @@ void main() {
       await t.enterText('stream 8 slow');
       await t.sendEnter();
       await waitFor(t, () => screen.partial != null);
-      await t.enterText('two');
-      await t.sendEnter();
-      await t.enterText('three');
-      await t.sendEnter();
+      for (final message in ['two', 'three']) {
+        await t.enterText(message);
+        await t.sendKeyEvent(
+          const KeyboardEvent(
+            logicalKey: LogicalKey.enter,
+            modifiers: ModifierKeys(alt: true),
+          ),
+        );
+      }
       await waitFor(
         t,
         () => agent.rows.any((e) => e['answer'] == 'You said: three'),
@@ -966,7 +981,12 @@ void main() {
       await t.sendEnter();
       await waitFor(t, () => screen.partial != null);
       await t.enterText('follow up');
-      await t.sendEnter();
+      await t.sendKeyEvent(
+        const KeyboardEvent(
+          logicalKey: LogicalKey.enter,
+          modifiers: ModifierKeys(alt: true),
+        ),
+      );
       await waitFor(t, () => t.terminalState.getText().contains('follow up'));
       expect(t.terminalState, containsText('Ctrl+U withdraw'));
       await t.sendEscape();

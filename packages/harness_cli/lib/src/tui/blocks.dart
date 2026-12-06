@@ -80,6 +80,8 @@ extension _Blocks on _HarnessState {
             text: TextSpan(
               children: [
                 span('› ', color: palette.blue, bold: true),
+                if (user?.label case final String label)
+                  span('$label · ', color: palette.dim),
                 span(text, color: palette.bright, bold: monochrome),
                 span(extra, color: palette.dim),
               ],

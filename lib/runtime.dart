@@ -190,12 +190,23 @@ class MemoryLog implements EventLog {
   void append(Json event) => events.add(event);
 }
 
+/// The host's answer to a single approval request.
+class ApprovalDecision {
+  final String grant;
+  final String? reason;
+  const ApprovalDecision(this.grant, {this.reason});
+}
+
 class Run {
   final List<Json> history;
   final String? requestId;
   final void Function(Json)? beforeEffect, afterEffect;
   final PolicyGate? policy;
   final Future<String> Function(Json)? decide;
+
+  /// When supplied, replaces [decide]. A denial returns the optional feedback
+  /// with the tool result and sends the remaining calls back as skipped.
+  final Future<ApprovalDecision> Function(Json)? decideWithReason;
   final Future<void> Function()? shutdown, onPause;
   final EventLog log;
   final Model? model;
@@ -234,6 +245,7 @@ class Run {
     this.history = const [],
     this.policy,
     this.decide,
+    this.decideWithReason,
     this.shutdown,
     this.onPause,
     this.beforeEffect,
@@ -339,9 +351,13 @@ class Run {
       });
     if (!resumed && policy != null) emit('configSnapshot', policy!.snapshot());
     Future<String?> dispatch(List<Json> calls) async {
+      var revise = false;
       for (final (index, call) in calls.indexed) {
-        if (steering?.inputId != null) {
-          final result = {'status': 'skipped', 'reason': 'steered'};
+        if (revise || steering?.inputId != null) {
+          final result = {
+            'status': 'skipped',
+            'reason': revise ? 'approvalDenied' : 'steered',
+          };
           emit('toolFinished', {...call, 'result': result});
           history.add({'role': 'tool', ...call, 'result': result});
           continue;
@@ -439,11 +455,22 @@ class Run {
                 ? diff != null
                 : proposal['verdict'] == 'ask';
             var allowed = true;
+            String? rejectionReason;
             Json saved = {};
             if (ask) {
               final offers = gate?.offers(proposal!) ?? ['once'];
+              final remainingEditPaths = <String>{
+                if (diff != null && arguments['path'] is String)
+                  for (final pending in calls.skip(index + 1))
+                    if (['edit_file', 'write_file'].contains(pending['name']) &&
+                        pending['arguments']['path'] is String &&
+                        pending['arguments']['path'] != arguments['path'])
+                      pending['arguments']['path'] as String,
+              };
               final request = {
                 ...call,
+                if (remainingEditPaths.isNotEmpty)
+                  'remainingEditPaths': remainingEditPaths.toList(),
                 'runId': runId,
                 if (diff != null) 'diff': diff,
                 if (gate != null) ...{
@@ -456,27 +483,36 @@ class Run {
               };
               emit('approvalRequested', request);
               final answer = await Future.any([
-                decide?.call(request) ??
-                    (approve?.call(request) ?? Future.value(false)).then(
-                      (yes) => yes ? 'once' : 'deny',
-                    ),
-                cancellation.signal.then((_) => 'deny'),
+                decideWithReason?.call(request) ??
+                    (decide?.call(request) ??
+                            (approve?.call(request) ?? Future.value(false))
+                                .then((yes) => yes ? 'once' : 'deny'))
+                        .then(ApprovalDecision.new),
+                cancellation.signal.then((_) => const ApprovalDecision('deny')),
               ]);
               if (!cancellation.cancelled &&
                   deadline != null &&
                   !now().isBefore(deadline!))
                 return await pauseCalls('deadline');
-              allowed = offers.contains(answer);
+              allowed = offers.contains(answer.grant);
               if (!cancellation.cancelled) {
+                final reason = answer.reason?.trim();
+                if (!allowed && decideWithReason != null) {
+                  revise = true;
+                  if (reason != null && reason.isNotEmpty) {
+                    rejectionReason = reason;
+                  }
+                }
                 if (allowed && gate != null)
-                  saved = gate.persist(answer, name, proposal!, {
+                  saved = gate.persist(answer.grant, name, proposal!, {
                     ...call,
                     'sessionId': log.sessionId,
                   });
                 emit('approvalDecided', {
                   ...call,
                   'approved': allowed,
-                  if (gate != null && allowed) 'grant': answer,
+                  if (gate != null && allowed) 'grant': answer.grant,
+                  if (rejectionReason != null) 'feedback': rejectionReason,
                   ...saved,
                 });
               }
@@ -507,7 +543,10 @@ class Run {
             if (cancellation.cancelled) {
               result = {'status': 'cancelled'};
             } else if (!allowed) {
-              result = {'status': 'denied'};
+              result = {
+                'status': 'denied',
+                if (rejectionReason != null) 'feedback': rejectionReason,
+              };
             } else {
               tool.validate?.call(arguments);
               Json? answer;

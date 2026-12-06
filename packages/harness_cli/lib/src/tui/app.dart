@@ -175,7 +175,7 @@ class _HarnessState extends State<HarnessApp> {
     }
   }
 
-  Future<void> submit(String raw) async {
+  Future<void> submit(String raw, {bool followUp = false}) async {
     final message = ui.clean(raw).trim();
     final isCommand =
         message.startsWith('/') && !message.startsWith('//') || message == '?';
@@ -202,7 +202,17 @@ class _HarnessState extends State<HarnessApp> {
     composer.clear();
     paletteIndex = 0;
     if (busy) {
-      if (message.isNotEmpty) {
+      if (!followUp &&
+          message.isNotEmpty &&
+          ui.agent.active != null &&
+          !ui.agent.demo) {
+        final text = message.startsWith('//') ? message.substring(1) : message;
+        try {
+          await ui.agent.steer(text);
+        } on Object {
+          restoreSteering([message]);
+        }
+      } else if (message.isNotEmpty) {
         hint = '';
         queued = message;
       }
@@ -237,16 +247,32 @@ class _HarnessState extends State<HarnessApp> {
       if (!ui.agent.deferredPause && ui.agent.session?.transcript.pause != null)
         await ui.handlePause();
     });
+    final drafts = [...ui.steeringDrafts];
+    ui.steeringDrafts.clear();
     if (queued.isNotEmpty) {
       final next = queued;
       queued = '';
       if (ui.agent.lastTurnStatus == 'completed' || ui.agent.demo) {
         await submit(next);
       } else {
-        composer.text = next;
+        composer.text = [
+          next,
+          if (composer.text.isNotEmpty) composer.text,
+        ].join('\n');
         refresh();
       }
     }
+    if (drafts.isNotEmpty) restoreSteering(drafts);
+  }
+
+  void restoreSteering(List<String> drafts) {
+    composer.text = [
+      ...drafts,
+      if (composer.text.isNotEmpty) composer.text,
+    ].join('\n');
+    ui.notice(
+      ui.l('Undelivered steering returned to the composer.', '未送达的引导已放回输入框。'),
+    );
   }
 
   /// Runs a slash command. Shell output waiting to go with the next message
@@ -539,7 +565,11 @@ class _HarnessState extends State<HarnessApp> {
                 onKeyEvent: key,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 1),
-                  child: pickerPanel(picker, width - 2),
+                  child: pickerPanel(
+                    picker,
+                    width - 2,
+                    (c.maxHeight - 4).floor(),
+                  ),
                 ),
               ),
             )

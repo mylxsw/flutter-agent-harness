@@ -87,6 +87,42 @@ class ModelFixture {
     {'id': 'text-embedding-3-small'},
   ];
 
+  Map<String, Object> _editReply(List messages) {
+    final last = messages.last as Map;
+    final offerEdits =
+        last['content'] == 'Prepare both files' ||
+        last['tool_call_id'] == 'original-2';
+    final revision = last['role'] == 'tool';
+    return {
+      'choices': [
+        {
+          'message': {
+            'role': 'assistant',
+            if (offerEdits)
+              'tool_calls': [
+                for (final (i, path) in ['first.txt', 'second.txt'].indexed)
+                  {
+                    'id': '${revision ? 'revised' : 'original'}-${i + 1}',
+                    'type': 'function',
+                    'function': {
+                      'name': 'write_file',
+                      'arguments': jsonEncode({
+                        'path': path,
+                        'content':
+                            '${revision ? 'revised' : 'original'} $path\n',
+                      }),
+                    },
+                  },
+              ]
+            else
+              'content': 'Fixture edits complete',
+          },
+          'finish_reason': offerEdits ? 'tool_calls' : 'stop',
+        },
+      ],
+    };
+  }
+
   Future<void> _handle(HttpRequest req) async {
     final body = await utf8.decoder.bind(req).join();
     final segments = req.uri.pathSegments;
@@ -122,6 +158,10 @@ class ModelFixture {
           json({
             'error': {'type': 'invalid_api_key'},
           }, 401);
+          return;
+        }
+        if (prefix == 'edits') {
+          json(_editReply((record['body'] as Map)['messages'] as List));
           return;
         }
         final model = (record['body'] as Map)['model'];

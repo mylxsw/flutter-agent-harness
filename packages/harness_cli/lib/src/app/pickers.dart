@@ -37,7 +37,8 @@ String tierName(String tier) => tier == 'semi_auto' ? 'semi' : tier;
 /// Keys shown by `?` and `/help`.
 String keyHelp(Lang l) {
   final rows = [
-    ('Enter', l('Send', '发送')),
+    ('Enter', l('Send or steer a running turn', '发送或引导当前轮')),
+    ('Alt+Enter', l('Queue a follow-up during a turn', '本轮结束后发送')),
     ('Shift+Enter', l('New line (or end the line with \\)', '换行（或行尾输入 \\）')),
     (
       'Esc',

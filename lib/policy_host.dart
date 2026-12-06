@@ -26,6 +26,7 @@ class PolicyOptions {
   final Set<String> passEnv, block;
   final Json model;
   final Future<String> Function(Json)? decide;
+  final Future<ApprovalDecision> Function(Json)? decideWithReason;
   PolicyOptions({
     this.filterOutput,
     String tier = 'safe',
@@ -36,6 +37,7 @@ class PolicyOptions {
     this.model = const {'mode': 'scripted'},
     this.decisionSource = 'prompt',
     this.decide,
+    this.decideWithReason,
   }) : tier = parseTier(tier);
 }
 

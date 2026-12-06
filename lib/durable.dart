@@ -591,6 +591,7 @@ class DurableSession {
     final steering = Steering();
     final inbox = InputInbox(
       directory,
+      onStatus: onEvent,
       onReceive: (e) {
         if (e['interrupt'] == true) steering.interrupt(e['inputId']);
         onEvent?.call(e);
@@ -877,8 +878,12 @@ class DurableSession {
             ? null
             : (status) {
                 inbox.poll(writer, turn);
-                if (status != 'completed')
-                  inbox.discardForTurn(writer, turn, status);
+                inbox.discardForTurn(
+                  writer,
+                  turn,
+                  status,
+                  keepFollowUps: status == 'completed',
+                );
               },
         checkpointCalls: checkpointCalls,
         logDeltas: logDeltas,
@@ -952,6 +957,7 @@ class DurableSession {
         clock: wallClock,
         policy: gate,
         decide: policy?.decide,
+        decideWithReason: policy?.decideWithReason,
         shutdown: gate?.commands.shutdown,
         onPause: gate == null
             ? null
