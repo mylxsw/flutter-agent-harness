@@ -240,6 +240,16 @@ void main() {
       expect(File('${project.path}/sample.txt').existsSync(), isFalse);
     }),
   );
+  test('the compaction line shows the size before and after', () {
+    screen.event({'type': 'compactionStarted', 'estimateBefore': 182400});
+    screen.event({'type': 'compactionCommitted', 'estimateAfter': 31200});
+    final line = screen.blocks.last;
+    expect(line.kind, BlockKind.compaction);
+    expect(line.text, contains('~182k → ~31k tok'));
+    // Without a start record only the new size is known.
+    screen.event({'type': 'compactionCommitted', 'estimateAfter': 31200});
+    expect(screen.blocks.last.text, contains('now ~31k tok'));
+  });
   group('exiting while an approval is pending', () {
     // Copy the store while the approval panel is open, leaving out the
     // writer lock: on disk this is exactly what a killed harness leaves.

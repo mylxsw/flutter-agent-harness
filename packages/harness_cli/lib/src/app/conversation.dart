@@ -180,6 +180,9 @@ class ConversationScreen implements AgentView {
   /// Blocks that stay at the top across `/new` and session switches.
   final intro = <Block>[];
   final tools = <String, ToolBlock>{};
+
+  /// Size before the compaction in progress, for the "before → after" line.
+  int? compactionBefore;
   void Function()? changed;
   final overlays = <Picker>[];
   Picker? get picker => overlays.lastOrNull;
@@ -517,14 +520,20 @@ class ConversationScreen implements AgentView {
             '没能总结较早的消息，已改为直接裁剪。',
           ),
         );
+      case 'compactionStarted':
+        compactionBefore = row['estimateBefore'] as int?;
       case 'compactionCommitted':
-        final after = row['estimateAfter'];
+        final after = row['estimateAfter'], before = compactionBefore;
+        compactionBefore = null;
+        String k(int n) => '~${(n / 1000).round()}k';
         add(
           BlockKind.compaction,
           [
             l('Context compacted', '上下文已压缩'),
-            if (after is int)
-              l('now ~${after ~/ 1000}k tok', '现在约 ${after ~/ 1000}k tok'),
+            if (after is int && before != null)
+              '${k(before)} → ${k(after)} tok'
+            else if (after is int)
+              l('now ${k(after)} tok', '现在约 ${k(after)} tok'),
             l('goal, changed files and open items kept', '保留目标、改动文件、待办'),
           ].join(' · '),
         );
