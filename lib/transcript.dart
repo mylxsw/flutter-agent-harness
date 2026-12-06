@@ -118,9 +118,39 @@ class Transcript {
 
   Iterable<Json> get unfinished =>
       starts.values.where((e) => !finishes.containsKey(e['runId']));
+
+  /// Unfinished turns a crash left open; the current pause is not one.
+  Iterable<Json> get interrupted {
+    final paused = pause?['runId'];
+    return unfinished.where((e) => e['runId'] != paused);
+  }
+
+  /// Calls of [runId] that asked for approval and never got a decision.
+  List<Json> awaitingApproval(String runId) => [
+    for (final e in calls.values)
+      if (e['runId'] == runId && e['type'] == 'approvalRequested')
+        {
+          for (final k in const [
+            'toolCallId',
+            'name',
+            'arguments',
+            'providerId',
+            'argumentsError',
+          ])
+            if (e.containsKey(k)) k: e[k],
+        },
+  ];
+
+  /// Closes turns a crash left open. A turn that stopped at an approval
+  /// nobody answered is paused instead, so resuming it asks again and only
+  /// an explicit decision runs the call.
   Iterable<Json> recoveryRecords() sync* {
     if (unresolved.isNotEmpty) throw StateError('Unresolved effect');
-    for (final run in unfinished) {
+    final last = interrupted.lastOrNull?['runId'];
+    for (final run in interrupted) {
+      final awaiting = run['runId'] == last
+          ? awaitingApproval(run['runId'])
+          : const <Json>[];
       final rows = events.where((e) => e['runId'] == run['runId']);
       for (final start in rows) {
         String? end, key;
@@ -190,6 +220,7 @@ class Transcript {
       }
       for (final e in calls.values.where((e) => e['runId'] == run['runId'])) {
         if (['toolFinished', 'toolReconciled'].contains(e['type'])) continue;
+        if (awaiting.any((a) => a['toolCallId'] == e['toolCallId'])) continue;
         final status = switch (e['type']) {
           'toolProposed' => 'notStarted',
           'approvalDecided' when e['approved'] == false => 'denied',
@@ -201,6 +232,22 @@ class Transcript {
           'result': {'status': status},
           'recovered': true,
         };
+      }
+      if (awaiting.isNotEmpty) {
+        yield {
+          'runId': run['runId'],
+          'type': 'runPaused',
+          'reason': 'awaitingApproval',
+          'recovered': true,
+          'checkpoint': {
+            'next': {
+              'kind': 'toolCalls',
+              'calls': awaiting,
+              'toolCallIds': [for (final c in awaiting) c['toolCallId']],
+            },
+          },
+        };
+        continue;
       }
       yield {
         'runId': run['runId'],

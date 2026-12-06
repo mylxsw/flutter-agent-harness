@@ -79,7 +79,7 @@ variable is set and changes no default.
 
 | ID | Crash point | On reopen (`show`) | On the next `send` | Resolution |
 | --- | --- | --- | --- | --- |
-| D1 Approval pending | SIGKILL while waiting at the prompt | `Interrupted approval: note.txt`. No prompt appears | Under the lock, it appends `toolFinished{status: interrupted, recovered: true}` and `runFinished{status: interrupted, recovered: true}`, then accepts the new turn. The old approval is never asked again or applied. File unchanged | Automatic, because the absence of a durable `toolStarted` proves no effect started |
+| D1 Approval pending | SIGKILL while waiting at the prompt | The session reopens paused at the approval. It is asked again, and nothing runs without a new decision | Under the lock, it appends `runPaused{reason: awaitingApproval, recovered: true}` with a `toolCalls` checkpoint holding the undecided call. A new message reports the pause instead of starting a turn. Resuming proposes the call again, re-evaluates policy and waits for an explicit decision; the old request is never treated as decided. File unchanged until approved | Automatic, because the absence of a durable `toolStarted` proves no effect started |
 | D2 Write started, result unknown | `toolStarted` | `Unresolved write: note.txt (expected <v0>, proposed <v1>, now <v0>)` | Exit 5 with `Unresolved effect <callId> blocks this session; run resolve`. Nothing is appended, and no model call or tool runs | `resolve --call <callId>` records `toolReconciled{outcome: notApplied, observedVersion: v0}`. Turn 1 is closed as interrupted. The next `send` proceeds and the model sees the reconciled result. The edit is **not** retried |
 | D3 Write applied, result unknown | `effectApplied` | Same as D2 with `now <v1>` | Exit 5 as in D2 | `resolve` records `outcome: applied, observedVersion: v1`. The file is not touched again |
 | D4 Diverged | D2, then the user edits `note.txt` by hand | `now <v2>` | Exit 5 | `resolve` records `outcome: diverged, observedVersion: v2`. A later edit must read the file again, because `expectedVersion` would conflict |
@@ -122,7 +122,7 @@ and only for states whose outcome the log proves.
 | Last durable record for the call | Derived state | Effect possible? | `show` | Next `send` | `resolve` |
 | --- | --- | --- | --- | --- | --- |
 | `toolProposed` only (crash before approval, or a later call in the same model reply) | `notStarted` | No | `Not started` | Appends `toolFinished{status: notStarted, recovered: true}` | Not needed |
-| `approvalRequested` | `approvalInterrupted` | No | `Interrupted approval` | Appends `toolFinished{status: interrupted, recovered: true}`. No prompt | Not needed |
+| `approvalRequested` | `approvalPending` | No | `Waiting for approval` | Not closed. When it belongs to the latest interrupted turn, the turn is paused with `runPaused{reason: awaitingApproval, recovered: true}` and the call is asked again on resume. Otherwise `toolFinished{status: interrupted, recovered: true}` | Not needed |
 | `approvalDecided{approved: true}` without `toolStarted` | `approvedNotStarted` | No: `toolStarted` is durable before every effect | `Approved, not started` | Appends `toolFinished{status: interrupted, recovered: true}`. The approval is **not** reused | Not needed |
 | `approvalDecided{approved: false}` without `toolFinished` | `deniedUnrecorded` | No | `Denied` | Appends `toolFinished{status: denied, recovered: true}` | Not needed |
 | `toolStarted`, read-only tool | `readInterrupted` | No: reads have no effect | `Interrupted read` | Appends `toolFinished{status: interrupted, recovered: true}` | Not needed |
@@ -135,7 +135,7 @@ Turn states:
 | Last durable turn record | State | Next `send` |
 | --- | --- | --- |
 | `runFinished` | Finished with its status | Proceeds |
-| `runStarted` with no `runFinished`, and the writer lock is free | `interrupted` (the writer died) | First closes the calls as in the table above. Then it appends `runFinished{status: interrupted, recovered: true}`, unless an `unknown` call remains (exit 5) |
+| `runStarted` with no `runFinished`, and the writer lock is free | `interrupted` (the writer died) | First closes the calls as in the table above. Then it appends `runFinished{status: interrupted, recovered: true}`, unless an `unknown` call remains (exit 5) or the turn stopped at an undecided approval, which becomes `runPaused{reason: awaitingApproval}` |
 | `runStarted` with no `runFinished`, and the writer lock is held | `active` | Exit 6 |
 | `sessionCreated` or `sessionAttached` only | Idle | Proceeds |
 
@@ -164,7 +164,7 @@ taking the next step.
 | --- | --- | --- |
 | `sessionCreated` | The session does not exist. `new` can be repeated | The session can be listed and opened |
 | `runStarted{requestId, message}` | The request was never accepted. A client may retry with the same request id | The request is accepted. Retries are deduplicated (C4, C6). Stdout prints `Accepted` only after this point |
-| `approvalRequested` | No prompt was shown | A crash here recovers as `approvalInterrupted` |
+| `approvalRequested` | No decision was recorded | A crash here recovers as a pause that asks again (`approvalPending`) |
 | `toolStarted` | The effect has not begun | The effect may have happened. Only a recorded `toolFinished` or `toolReconciled` closes it |
 | `toolFinished` | The model has not seen the result | The result is evidence for every later turn |
 | `cancelRequested` | The cancel file may exist but has not been acted on | The token is cancelled. A started effect still runs to completion (milestone 1 rule) |

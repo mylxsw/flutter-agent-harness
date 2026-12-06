@@ -5,6 +5,7 @@
   const switches = {
     '--plain',
     '--resume',
+    '--continue',
     '--color',
     '--no-color',
     '--help',
@@ -31,7 +32,9 @@
   };
   for (var i = 0; i < args.length; i++) {
     final original = args[i], key = original.split('=').first;
-    if (switches.contains(original)) {
+    if (original == '-c') {
+      flags['--continue'] = 'true';
+    } else if (switches.contains(original)) {
       flags[original] = 'true';
     } else if (values.contains(key)) {
       if (original.contains('=')) {

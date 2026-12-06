@@ -51,7 +51,7 @@ void main() {
 
   test('assistant chunks precede usage in separate terminal writes', () async {
     final t = await drive(
-      ['--model', 'scripted'],
+      ['--model', 'scripted:test'],
       [('you> ', 'stream 3'), ('you> ', '/exit')],
     );
     expect(
@@ -66,7 +66,7 @@ void main() {
   });
   test('typed-ahead approval and EOF cannot grant an edit', () async {
     final t = await drive(
-      ['--model', 'scripted'],
+      ['--model', 'scripted:test'],
       [('you> ', 'write note.txt secret\ny'), ('approve> ', '<EOF>')],
     );
     expect(t.writes.join(), contains('discarded'));
@@ -137,7 +137,7 @@ void main() {
     'unknown local commands and invalid tiers never start a conversation',
     () async {
       final t = await drive(
-        ['--model', 'scripted'],
+        ['--model', 'scripted:test'],
         [
           ('you> ', '/tier safe extra'),
           ('you> ', '/hlep'),
@@ -215,10 +215,10 @@ void main() {
   test(
     'an idle process creates no session and rejects stores inside the workspace',
     () async {
-      await drive(['--model', 'scripted'], [('you> ', '/quit')]);
+      await drive(['--model', 'scripted:test'], [('you> ', '/quit')]);
       expect(store.directory.existsSync(), isFalse);
       await drive(
-        ['--model', 'scripted', '--store', '${work.path}/sessions'],
+        ['--model', 'scripted:test', '--store', '${work.path}/sessions'],
         [],
         code: 1,
       );
@@ -229,7 +229,7 @@ void main() {
     'an existing workspace rule can be revoked from another session',
     () async {
       await drive(
-        ['--model', 'scripted'],
+        ['--model', 'scripted:test'],
         [
           ('you> ', 'write one.txt first'),
           ('approve> ', 'a'),
@@ -241,7 +241,7 @@ void main() {
       ).firstWhere((r) => r['type'] == 'approvalDecided')['ruleId'];
       File('${work.path}/one.txt').deleteSync();
       await drive(
-        ['--model', 'scripted'],
+        ['--model', 'scripted:test'],
         [
           ('you> ', '/rules revoke $id'),
           ('you> ', 'write one.txt second'),
@@ -256,7 +256,7 @@ void main() {
     'free text and declined questions return to the same conversation',
     () async {
       final t = await drive(
-        ['--model', 'scripted'],
+        ['--model', 'scripted:test'],
         [
           ('you> ', 'ask Your name?'),
           ('answer> ', 'Ada'),
@@ -273,7 +273,7 @@ void main() {
     () async {
       File('${work.path}/note.txt').writeAsStringSync('draft\n');
       final t = await drive(
-        ['--model', 'scripted'],
+        ['--model', 'scripted:test'],
         [
           ('you> ', 'edit note.txt draft ready'),
           ('approve> ', 's'),
@@ -328,7 +328,7 @@ void main() {
     'interrupting a question cancels the turn and accepts a new message',
     () async {
       await drive(
-        ['--model', 'scripted'],
+        ['--model', 'scripted:test'],
         [
           ('you> ', 'ask Color?'),
           ('answer> ', '<interrupt>'),

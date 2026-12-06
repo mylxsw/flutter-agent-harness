@@ -54,8 +54,9 @@ review must reject any change that does.
    default, interactively or entirely from flags. A new user with an API key in
    the environment is chatting in under 30 seconds. With no config at all,
    `harness` still starts when `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or
-   `GEMINI_API_KEY` is set, and `--model scripted` starts an offline,
-   deterministic agent.
+   `GEMINI_API_KEY` is set, and `--model scripted:test` starts an offline,
+   deterministic agent. (`--model scripted` is the offline demo, which
+   plays pre-written flows and changes nothing.)
 7. **Built on the runtime.** Every turn goes through
    `DurableSession.submit`. Approvals, questions, budgets, compaction, rules,
    grants, cancellation and recovery use the Phase 1 to 4 mechanisms and
@@ -128,7 +129,7 @@ review must reject any change that does.
   `windows`), an environment map, a home directory, a temp workspace and temp
   store, and a fixed clock.
 - **`ScriptedClient`** (`lib/cli/scripted_client.dart`): the offline model
-  behind `--model scripted`, specified in section 8. Tests can pass a
+  behind `--model scripted:test`, specified in section 8. Tests can pass a
   `Completer` gate to hold it mid-stream.
 - **Mock provider server**: the Phase 4 wire fixtures and local HTTP server in
   `test/support/` drive real adapters for the secret-redaction and
@@ -201,7 +202,7 @@ files and the session journal.
 
 ### 1.2 The first failing test, conversation (R1)
 
-`test/cli/repl_conversation_test.dart`, in-process, `--model scripted`:
+`test/cli/repl_conversation_test.dart`, in-process, `--model scripted:test`:
 
 ```text
 input:  line("hello")

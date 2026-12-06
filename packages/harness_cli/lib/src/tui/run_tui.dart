@@ -5,6 +5,8 @@ import '../app/controller.dart';
 import '../app/host.dart' show IoTerminal;
 import 'app.dart';
 import '../app/conversation.dart';
+import '../app/welcome.dart';
+import '../app/workspace_info.dart';
 
 class _Backend extends StdioBackend {
   final IoTerminal? host;
@@ -77,8 +79,13 @@ class TuiUnavailable implements Exception {}
 Future<int> runTui(AgentController agent) async {
   final ui = ConversationScreen(agent);
   agent.view = ui;
-  agent.initialize();
+  agent.usageLines = false;
+  agent.initialize(banner: false);
+  ui.intro.add(WelcomeBlock.of(agent));
+  final note = agent.startupNote;
+  if (note != null) ui.intro.add(Block(BlockKind.notice, note));
   ui.replay();
+  final title = homePath(agent.workspace.path, agent.env);
   final host = agent.config.host.terminal;
   final backend = _Backend(host is IoTerminal ? host : null);
   TerminalBinding? binding;
@@ -91,6 +98,8 @@ Future<int> runTui(AgentController agent) async {
     final terminal = TerminalBinding(_HarnessTerminal(backend));
     binding = terminal;
     terminal.initialize();
+    // Save the window title, then name it after the workspace.
+    backend.writeRaw('\x1b[22;0t\x1b]0;${ui.clean(title)} — harness\x07');
     terminal.addPostFrameCallback((_) {
       firstFrame = true;
     });
@@ -106,6 +115,10 @@ Future<int> runTui(AgentController agent) async {
     if (!firstFrame) throw TuiUnavailable();
     rethrow;
   } finally {
+    if (binding != null) {
+      backend.restored = false;
+      backend.writeRaw('\x1b[23;0t');
+    }
     binding?.shutdown();
     backend.dispose();
     if (lines != null) stdin.lineMode = lines;
@@ -113,9 +126,13 @@ Future<int> runTui(AgentController agent) async {
   }
   final session = agent.session;
   final (incoming, outgoing) = agent.usage();
+  final l = agent.l;
   final summary = session == null
-      ? 'Bye.'
-      : 'Session ${path.basename(session.directory.path).substring(0, 8)} saved (${session.transcript.starts.length} turns, ${incoming + outgoing} tokens). Resume with: harness --resume';
+      ? l('Bye.', '再见。')
+      : l(
+          'Session ${path.basename(session.directory.path).substring(0, 8)} saved (${session.transcript.starts.length} turns, ${incoming + outgoing} tokens). Resume with: harness -c, or pick one with harness --resume',
+          '会话 ${path.basename(session.directory.path).substring(0, 8)} 已保存（${session.transcript.starts.length} 轮，${incoming + outgoing} tok）。接着干：harness -c；选择会话：harness --resume',
+        );
   agent.config.host.terminal.write('${ui.clean(summary)}\n');
   return code;
 }

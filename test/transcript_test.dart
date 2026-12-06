@@ -80,7 +80,6 @@ void main() {
   };
   for (final (type, approved, name, status) in [
     ('toolProposed', false, 'edit_file', 'notStarted'),
-    ('approvalRequested', false, 'edit_file', 'interrupted'),
     ('approvalDecided', true, 'edit_file', 'interrupted'),
     ('approvalDecided', false, 'edit_file', 'denied'),
     ('toolStarted', false, 'read_file', 'interrupted'),
@@ -104,6 +103,35 @@ void main() {
       expect(h[1]['calls'].single['providerId'], h.last['providerId']);
     });
   }
+  test('an unanswered approval recovers as a pause, not an interruption', () {
+    final events = <Json>[
+      run,
+      {...call, 'type': 'toolProposed'},
+      {
+        ...call,
+        'type': 'approvalRequested',
+        'offers': ['once'],
+      },
+    ];
+    final recovery = Transcript.fold(events).recoveryRecords().toList();
+    expect(recovery.where((e) => e['type'] == 'toolFinished'), isEmpty);
+    expect(recovery.where((e) => e['type'] == 'runFinished'), isEmpty);
+    final pause = recovery.single;
+    expect(pause['type'], 'runPaused');
+    expect(pause['reason'], 'awaitingApproval');
+    expect(pause['checkpoint']['next']['calls'], [
+      {
+        'toolCallId': 'c',
+        'name': 'edit_file',
+        'arguments': {'path': 'a'},
+        'providerId': 'p',
+      },
+    ]);
+    final after = Transcript.fold([...events, ...recovery]);
+    expect(after.pause, isNotNull);
+    expect(after.interrupted, isEmpty);
+    expect(after.recoveryRecords(), isEmpty);
+  });
   test(
     'two tool results from one model reply stay grouped after reopening',
     () {

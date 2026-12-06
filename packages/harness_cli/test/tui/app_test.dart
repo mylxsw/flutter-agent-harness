@@ -5,9 +5,12 @@ import 'package:harness_cli/src/app/conversation.dart';
 import 'package:harness_cli/src/app/host.dart';
 import 'package:harness_cli/src/app/controller.dart';
 import 'package:harness_cli/src/tui/app.dart';
+import 'package:harness_cli/src/app/text_width.dart';
+import 'package:harness_cli/src/app/welcome.dart';
+import 'package:harness_cli/src/app/sessions.dart';
+import 'package:harness_cli/src/app/l10n.dart';
 import 'package:nocterm/nocterm_test.dart';
-import 'package:nocterm/nocterm.dart'
-    show Color, Colors, FontWeight, Size, TextStyle;
+import 'package:nocterm/nocterm.dart' show Color, FontWeight, Size, TextStyle;
 import 'package:test/test.dart';
 import '../support/cli_terminal.dart';
 
@@ -25,7 +28,7 @@ void main() {
       Settings(host, {
         '--store': '${root.path}/store',
         '--config': '${root.path}/config.json',
-        '--model': 'scripted',
+        '--model': 'scripted:test',
       }),
       project,
     );
@@ -35,13 +38,15 @@ void main() {
     screen.replay();
   });
   tearDown(() => root.deleteSync(recursive: true));
+  // Generous: CI runners are slow and the demo streams its replies.
   Future<void> waitFor(NoctermTester t, bool Function() ready) async {
-    for (var i = 0; i < 200 && !ready(); i++) {
+    final watch = Stopwatch()..start();
+    while (!ready() && watch.elapsed < const Duration(seconds: 15)) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
       await t.pump();
     }
     await t.pump();
-    expect(ready(), isTrue);
+    expect(ready(), isTrue, reason: t.terminalState.getText());
   }
 
   test(
@@ -57,6 +62,8 @@ void main() {
         ? 'Creating symlinks requires Windows developer mode.'
         : false,
   );
+  const red = Color.fromRGB(0xF0, 0x7A, 0x7A);
+  const green = Color.fromRGB(0x7B, 0xC7, 0x7E);
   for (final monochrome in [false, true]) {
     test(
       'approval diff previews in ${monochrome ? "monochrome" : "color"}',
@@ -68,8 +75,16 @@ void main() {
           'role': 'write',
           'name': 'edit_file',
           'resource': {'path': 'note.txt'},
-          'diff':
-              '-old line\n+new line\n context\n context\n context\n-deep removal\n+deep addition',
+          'diff': [
+            '--- a/note.txt',
+            '+++ b/note.txt',
+            '@@ -40,16 +40,16 @@',
+            '-old line',
+            '+new line',
+            for (var i = 0; i < 12; i++) ' context $i',
+            '-deep removal',
+            '+deep addition',
+          ].join('\n'),
         });
         await t.pump();
         void expectLine(String text, Color color) {
@@ -87,22 +102,32 @@ void main() {
           }
         }
 
-        expectLine('-old line', Colors.red);
-        expectLine('+new line', Colors.green);
-        expect(t.terminalState, isNot(containsText('+deep addition')));
-        await t.sendKey(LogicalKey.keyD);
+        expect(t.terminalState, containsText('◆ edit_file  note.txt'));
+        expect(t.terminalState, containsText('Allow changing note.txt?'));
+        expect(t.terminalState, containsText('waiting for your decision'));
+        expect(t.terminalState, containsText('40 - old line'));
+        expectLine('- old line', red);
+        expectLine('+ new line', green);
+        expect(t.terminalState, isNot(containsText('+ deep addition')));
+        expect(t.terminalState, containsText('more lines · Ctrl+O full diff'));
+        await t.sendKeyEvent(
+          const KeyboardEvent(
+            logicalKey: LogicalKey.keyO,
+            modifiers: ModifierKeys(ctrl: true),
+          ),
+        );
         await t.pump();
-        expectLine('-deep removal', Colors.red);
-        expectLine('+deep addition', Colors.green);
+        expectLine('- deep removal', red);
+        expectLine('+ deep addition', green);
         await t.sendEscape();
         expect(await decision, 'deny');
       }, size: const Size(100, 40)),
     );
   }
   test(
-    'modified keys and numbers cannot grant approval',
+    'modified keys and keys typed before arming cannot grant approval',
     () => testNocterm('approval keys', (t) async {
-      agent.config.data['ui'] = {'approvalArmMs': 0};
+      agent.config.data['ui'] = {'approvalArmMs': 2000};
       await t.pumpComponent(HarnessApp(screen, (_) {}));
       await t.enterText('write sample.txt private');
       await t.sendEnter();
@@ -113,13 +138,248 @@ void main() {
           modifiers: ModifierKeys(ctrl: true),
         ),
       );
+      await t.sendKeyEvent(
+        const KeyboardEvent(
+          logicalKey: LogicalKey.digit1,
+          character: '1',
+          modifiers: ModifierKeys(alt: true),
+        ),
+      );
       await t.enterText('1');
+      await t.sendEnter();
       await t.pump();
       expect(screen.picker?.title, 'Approval required');
       await t.sendEscape();
       await waitFor(t, () => agent.active == null);
       expect(File('${project.path}/sample.txt').existsSync(), false);
       expect(agent.rules.list(), hasLength(0));
+    }),
+  );
+  test(
+    'a digit grants the numbered choice once the approval is armed',
+    () => testNocterm('approval digits', (t) async {
+      agent.config.data['ui'] = {'approvalArmMs': 0};
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('write sample.txt hello');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker != null);
+      expect(t.terminalState, containsText('1  Allow once'));
+      expect(t.terminalState, containsText('3  No, and tell it'));
+      expect(t.terminalState, isNot(containsText('workspace')));
+      await t.enterText('1');
+      await waitFor(t, () => agent.active == null);
+      expect(File('${project.path}/sample.txt').readAsStringSync(), 'hello');
+      expect(t.terminalState, containsText('✓ write_file'));
+    }),
+  );
+  test(
+    'approval keys follow the design and never offer a workspace rule',
+    () => testNocterm('stable approval keys', (t) async {
+      agent.config.data['ui'] = {'approvalArmMs': 0};
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      // Even when the runtime offers a workspace rule, the panel does not.
+      var answer = screen.approve({
+        'offers': ['once', 'session', 'workspace'],
+        'name': 'write_file',
+        'resource': {'path': 'a.txt'},
+      });
+      await waitFor(t, () => screen.picker != null);
+      expect(screen.picker!.options.map((o) => o.key), ['1', '2', '3']);
+      expect(screen.picker!.options.map((o) => o.value), [
+        'once',
+        'session',
+        'explain',
+      ]);
+      expect(t.terminalState, containsText('1–3 choose'));
+      await t.enterText('3');
+      expect(await answer, 'deny');
+      // Without a session offer, 3 still means deny and 2 does nothing.
+      answer = screen.approve({
+        'offers': ['once'],
+        'name': 'run_command',
+        'resource': {'executable': 'ls'},
+      });
+      await waitFor(t, () => screen.picker != null);
+      expect(screen.picker!.options.map((o) => o.key), ['1', '3']);
+      expect(t.terminalState, containsText('1/3 choose'));
+      await t.enterText('2');
+      await t.pump();
+      expect(screen.picker, isNotNull);
+      await t.enterText('3');
+      expect(await answer, 'deny');
+    }),
+  );
+  test(
+    'pressing 3 denies: nothing is written and no permission is granted',
+    () => testNocterm('deny writes nothing', (t) async {
+      agent.config.data['ui'] = {'approvalArmMs': 0};
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('write sample.txt hello');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker != null);
+      await t.enterText('3');
+      await waitFor(t, () => screen.picker?.textInput == true);
+      await t.sendEscape();
+      await waitFor(t, () => agent.active == null);
+      expect(File('${project.path}/sample.txt').existsSync(), isFalse);
+      expect(agent.rules.list(), hasLength(0));
+      expect(
+        agent.rows.where((e) => e['type'] == 'grantRecorded'),
+        hasLength(0),
+      );
+      final decided = agent.rows.where((e) => e['type'] == 'approvalDecided');
+      expect(decided.single['approved'], isFalse);
+      expect(t.terminalState, containsText('✗ write_file'));
+      // The same request again still asks.
+      await t.enterText('write sample.txt hello');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker != null);
+      expect(screen.picker!.kind, PickerKind.approval);
+      await t.sendEscape();
+      await waitFor(t, () => agent.active == null);
+      expect(File('${project.path}/sample.txt').existsSync(), isFalse);
+    }),
+  );
+  test('the compaction line shows the size before and after', () {
+    screen.event({'type': 'compactionStarted', 'estimateBefore': 182400});
+    screen.event({'type': 'compactionCommitted', 'estimateAfter': 31200});
+    final line = screen.blocks.last;
+    expect(line.kind, BlockKind.compaction);
+    expect(line.text, contains('~182k → ~31k tok'));
+    // Without a start record only the new size is known.
+    screen.event({'type': 'compactionCommitted', 'estimateAfter': 31200});
+    expect(screen.blocks.last.text, contains('now ~31k tok'));
+  });
+  group('exiting while an approval is pending', () {
+    // Copy the store while the approval panel is open, leaving out the
+    // writer lock: on disk this is exactly what a killed harness leaves.
+    Future<List<String>> crashAtApproval(int copies) async {
+      final stores = <String>[];
+      await testNocterm('pending approval', (t) async {
+        agent.config.data['ui'] = {'approvalArmMs': 0};
+        await t.pumpComponent(HarnessApp(screen, (_) {}));
+        await t.enterText('write sample.txt hello');
+        await t.sendEnter();
+        await waitFor(t, () => screen.picker?.kind == PickerKind.approval);
+        for (var i = 0; i < copies; i++) {
+          final to = '${root.path}/crashed$i';
+          for (final f in Directory(
+            '${root.path}/store',
+          ).listSync(recursive: true).whereType<File>()) {
+            if (f.path.endsWith('writer.lock')) continue;
+            final rel = f.path.substring('${root.path}/store'.length);
+            File('$to$rel')
+              ..createSync(recursive: true)
+              ..writeAsBytesSync(f.readAsBytesSync());
+          }
+          stores.add(to);
+        }
+        // Leave the original turn without a decision as well.
+        await t.sendEscape();
+        await waitFor(t, () => agent.active == null);
+      });
+      return stores;
+    }
+
+    AgentController reopen(String store) {
+      final host = HarnessHost(TestTerminal([]), Platform.operatingSystem, {
+        'TEST_API_KEY': 'sentinel-secret-123456',
+      }, project);
+      final controller = AgentController(
+        Settings(host, {
+          '--store': store,
+          '--config': '${root.path}/config.json',
+          '--model': 'scripted:test',
+          '--continue': 'true',
+        }),
+        project,
+      );
+      final view = ConversationScreen(controller);
+      controller.view = view;
+      controller.initialize(banner: false);
+      view.replay();
+      controller.config.data['ui'] = {'approvalArmMs': 0};
+      return controller;
+    }
+
+    Iterable<Map<String, Object?>> rowsOf(AgentController a, String type) =>
+        a.rows.where((e) => e['type'] == type);
+
+    test(
+      'resuming asks again; 3 writes nothing, only an explicit 1 runs it',
+      () async {
+        final stores = await crashAtApproval(2);
+        expect(File('${project.path}/sample.txt').existsSync(), isFalse);
+
+        // Same workspace, deny this time.
+        final denied = reopen(stores[0]);
+        final summary = SessionSummary.read(denied.session!.directory, Lang.en);
+        expect(summary.paused, 'awaitingApproval');
+        expect(summary.interrupted, isFalse);
+        expect(summary.interruptedTool, 'write_file');
+        await testNocterm('resume and deny', (t) async {
+          final view = denied.view as ConversationScreen;
+          await t.pumpComponent(HarnessApp(view, (_) {}));
+          await waitFor(t, () => view.picker?.kind == PickerKind.approval);
+          expect(t.terminalState, containsText('waiting for your approval'));
+          expect(t.terminalState, containsText('sample.txt'));
+          // Not run just because the session was resumed.
+          expect(File('${project.path}/sample.txt').existsSync(), isFalse);
+          expect(rowsOf(denied, 'toolStarted'), hasLength(0));
+          await t.enterText('3');
+          await waitFor(t, () => view.picker?.textInput == true);
+          await t.sendEscape();
+          await waitFor(t, () => denied.active == null);
+        });
+        expect(File('${project.path}/sample.txt').existsSync(), isFalse);
+        expect(rowsOf(denied, 'toolStarted'), hasLength(0));
+        expect(rowsOf(denied, 'grantRecorded'), hasLength(0));
+        expect(denied.rules.list(), hasLength(0));
+        expect(rowsOf(denied, 'approvalDecided').last['approved'], isFalse);
+
+        // Same crash, approve once this time.
+        final approved = reopen(stores[1]);
+        await testNocterm('resume and approve', (t) async {
+          final view = approved.view as ConversationScreen;
+          await t.pumpComponent(HarnessApp(view, (_) {}));
+          await waitFor(t, () => view.picker?.kind == PickerKind.approval);
+          expect(File('${project.path}/sample.txt').existsSync(), isFalse);
+          await t.enterText('1');
+          await waitFor(t, () => approved.active == null);
+        });
+        expect(File('${project.path}/sample.txt').readAsStringSync(), 'hello');
+        expect(rowsOf(approved, 'toolStarted'), hasLength(1));
+        expect(rowsOf(approved, 'grantRecorded'), hasLength(0));
+        expect(approved.rules.list(), hasLength(0));
+      },
+    );
+  });
+  test(
+    'denying with a reason steers the running turn',
+    () => testNocterm('deny with reason', (t) async {
+      agent.config.data['ui'] = {'approvalArmMs': 0};
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('write sample.txt hello');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker != null);
+      expect(t.terminalState, containsText('3  No, and tell it'));
+      await t.enterText('3');
+      await waitFor(t, () => screen.picker?.textInput == true);
+      await t.enterText('write notes.md instead');
+      await t.sendEnter();
+      await waitFor(t, () => agent.active == null);
+      expect(File('${project.path}/sample.txt').existsSync(), false);
+      final steer = agent.rows.where(
+        (e) => e['type'] == 'inputReceived' && e['kind'] == 'steer',
+      );
+      expect(steer.single['text'], contains('write notes.md instead'));
+      expect(steer.single['interrupt'], isTrue);
+      await waitFor(
+        t,
+        () => t.terminalState.containsText('› write notes.md instead'),
+      );
+      expect(t.terminalState, containsText('✗ write_file'));
+      expect(t.terminalState, containsText('denied'));
     }),
   );
   test(
@@ -133,13 +393,21 @@ void main() {
       await waitFor(t, () => agent.active == null);
       expect(t.terminalState, containsText('✓ edit_file'));
       expect(t.terminalState, containsText('+1 −1'));
+      expect(t.terminalState, isNot(containsText('Status: draft')));
+      await t.sendKeyEvent(
+        const KeyboardEvent(
+          logicalKey: LogicalKey.keyO,
+          modifiers: ModifierKeys(ctrl: true),
+        ),
+      );
+      await t.pump();
       expect(
         t.terminalState,
-        hasStyledText('-Status: draft', const TextStyle(color: Colors.red)),
+        hasStyledText('- Status: draft', const TextStyle(color: red)),
       );
       expect(
         t.terminalState,
-        hasStyledText('+Status: ready', const TextStyle(color: Colors.green)),
+        hasStyledText('+ Status: ready', const TextStyle(color: green)),
       );
       final live = screen.blocks
           .where((b) => b.kind == BlockKind.tool || b.kind == BlockKind.diff)
@@ -234,12 +502,8 @@ void main() {
       expect(
         t.terminalState,
         hasStyledText(
-          'YOLO',
-          const TextStyle(
-            color: Colors.red,
-            reverse: true,
-            fontWeight: FontWeight.bold,
-          ),
+          'yolo',
+          const TextStyle(color: red, fontWeight: FontWeight.bold),
         ),
       );
     }),
@@ -249,11 +513,16 @@ void main() {
     () => testNocterm('rules', (t) async {
       agent.config.data['ui'] = {'approvalArmMs': 0};
       await t.pumpComponent(HarnessApp(screen, (_) {}));
-      await t.enterText('write sample.txt draft');
-      await t.sendEnter();
-      await waitFor(t, () => screen.picker != null);
-      await t.sendKey(LogicalKey.keyA);
-      await waitFor(t, () => agent.active == null);
+      // The approval panel never creates workspace rules; seed one as an
+      // earlier version or another client would have.
+      agent.rules.add({
+        'role': 'coding',
+        'effect': 'allow',
+        'tool': 'write_file',
+        'toolMajor': 1,
+        'scope': {'kind': 'path', 'path': 'sample.txt', 'match': 'exact'},
+        'source': 'approval',
+      }, 'seed');
       expect(agent.rules.list(), hasLength(1));
       await t.enterText('/rules');
       await t.sendEnter();
@@ -338,18 +607,19 @@ void main() {
       );
       await waitFor(t, () => agent.active == null);
       expect(agent.rows.any((e) => e['type'] == 'cancelRequested'), isTrue);
-      expect(t.terminalState, containsText('Ask harness to read'));
-      expect(t.terminalState, isNot(containsText('Type to queue a follow-up')));
+      expect(t.terminalState, containsText('Describe a task'));
+      expect(t.terminalState, isNot(containsText('Keep typing')));
       await t.enterText('/model');
       await t.sendEnter();
-      await waitFor(t, () => screen.picker?.title == 'Select model');
-      await t.sendKey(LogicalKey.end);
-      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title == 'Switch model');
+      expect(t.terminalState, containsText('calls no API'));
+      await t.sendEscape();
+      await waitFor(t, () => screen.picker == null);
       await t.enterText('hello');
       await t.sendEnter();
       await waitFor(t, () => agent.active == null);
       expect(t.terminalState, containsText('You said: hello'));
-      expect(t.terminalState, containsText('Ask harness to read'));
+      expect(t.terminalState, containsText('Describe a task'));
     }),
   );
   test(
@@ -448,7 +718,7 @@ void main() {
       'first frame names workspace, permissions and composer status',
       (tester) async {
         await tester.pumpComponent(HarnessApp(screen, (_) {}));
-        for (final label in ['project', 'SAFE', 'Ready', 'no sandbox']) {
+        for (final label in ['safe', '⇧Tab', '? for keys', 'Describe a task']) {
           expect(tester.terminalState, containsText(label));
         }
         await tester.enterText('/tier');
@@ -480,11 +750,11 @@ void main() {
         'Approval required',
         reason: agent.rows.map((e) => e['type']).join(', '),
       );
-      expect(tester.terminalState, containsText('Approval required'));
+      expect(tester.terminalState, containsText('Allow changing note.txt?'));
       final note = File('${project.path}/note.txt');
       expect(note.existsSync(), false);
       await Future<void>.delayed(const Duration(milliseconds: 420));
-      await tester.sendKey(LogicalKey.keyY);
+      await tester.enterText('1');
       for (var i = 0; i < 100 && agent.active != null; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 20));
         await tester.pump();
@@ -496,6 +766,238 @@ void main() {
         ).where((e) => e['type'] == 'approvalDecided').single['grant'],
         'once',
       );
+    }),
+  );
+
+  AgentController controllerFor(String model, {Map<String, String>? env}) {
+    final host = HarnessHost(
+      TestTerminal([]),
+      Platform.operatingSystem,
+      env ?? {'TEST_API_KEY': 'sentinel-secret-123456'},
+      project,
+    );
+    final controller = AgentController(
+      Settings(host, {
+        '--store': '${root.path}/store',
+        '--config': '${root.path}/config.json',
+        '--model': model,
+      }),
+      project,
+    );
+    final view = ConversationScreen(controller);
+    controller.view = view;
+    controller.initialize(banner: false);
+    view.intro.add(WelcomeBlock.of(controller));
+    view.replay();
+    return controller;
+  }
+
+  test(
+    'welcome card names workspace, model, tier and project instructions',
+    () => testNocterm('welcome', (t) async {
+      File(
+        '${project.path}/AGENTS.md',
+      ).writeAsStringSync('# Rules\nUse tabs.\n');
+      final a = controllerFor('scripted:test');
+      expect(a.notes?.lines, 2);
+      expect(a.instructions(null), contains('Use tabs.'));
+      await t.pumpComponent(HarnessApp(a.view as ConversationScreen, (_) {}));
+      for (final label in [
+        'harness $harnessVersion',
+        'workspace',
+        'model      scripted/test',
+        'tier       safe',
+        'AGENTS.md (2 lines) loaded',
+        'You could start with',
+      ]) {
+        expect(t.terminalState, containsText(label));
+      }
+    }, size: const Size(100, 40)),
+  );
+  test(
+    'Chinese labels keep table columns aligned',
+    () => testNocterm('cjk columns', (t) async {
+      final a = controllerFor(
+        'scripted:test',
+        env: {'HARNESS_LANG': 'zh', 'TEST_API_KEY': 'sentinel-secret-123456'},
+      );
+      final view = a.view as ConversationScreen;
+      await t.pumpComponent(HarnessApp(view, (_) {}));
+      for (final msg in ['修复分页参数校验', '/new', 'upgrade dio to 5.x']) {
+        await t.enterText(msg);
+        await t.sendEnter();
+        if (msg.startsWith('/')) {
+          await waitFor(t, () => a.session == null);
+        } else {
+          await waitFor(
+            t,
+            () =>
+                a.active == null &&
+                a.rows.any((e) => e['answer'] == 'You said: $msg'),
+          );
+          await t.pump();
+        }
+      }
+      await t.enterText('/resume');
+      await t.sendEnter();
+      await waitFor(t, () => view.picker != null);
+      expect(t.terminalState, containsText('恢复会话'));
+      final rows = t.terminalState
+          .getText()
+          .split('\n')
+          .where((l) => l.contains(' 1 轮'))
+          .toList();
+      expect(rows, hasLength(2));
+      int column(String row) => cells(row.substring(0, row.indexOf(' 1 轮')));
+      expect(column(rows[0]), column(rows[1]));
+      await t.sendEscape();
+      await waitFor(t, () => view.picker == null);
+      await t.enterText('/model');
+      await t.sendEnter();
+      await waitFor(t, () => view.picker != null);
+      expect(t.terminalState, containsText('内置演示模型'));
+      await t.sendEscape();
+    }, size: const Size(100, 40)),
+  );
+  test(
+    'demo mode explains itself, plays a flow and writes nothing',
+    () => testNocterm('demo', (t) async {
+      final a = controllerFor('scripted');
+      final view = a.view as ConversationScreen;
+      a.config.data['ui'] = {'approvalArmMs': 0};
+      expect(a.demo, isTrue);
+      await t.pumpComponent(HarnessApp(view, (_) {}));
+      expect(t.terminalState, containsText('DEMO'));
+      expect(t.terminalState, containsText('harness init'));
+      await t.enterText('hello there');
+      await t.sendEnter();
+      await waitFor(t, () => view.picker != null);
+      expect(t.terminalState, containsText('This is demo mode'));
+      expect(t.terminalState, isNot(containsText('You said')));
+      expect(t.terminalState, containsText('2  Change a file'));
+      await t.enterText('2');
+      await waitFor(t, () => view.picker?.kind == PickerKind.approval);
+      expect(
+        t.terminalState,
+        containsText('Allow changing lib/routes/orders.dart?'),
+      );
+      await t.enterText('1');
+      await waitFor(
+        t,
+        () => t.terminalState.getText().contains('Approvals appear right'),
+      );
+      expect(t.terminalState, containsText('✓ edit_file'));
+      expect(a.session, isNull);
+      expect(Directory('${project.path}/lib').existsSync(), isFalse);
+    }, size: const Size(100, 40)),
+  );
+  test(
+    'a shell command shows its output and goes with the next message',
+    () => testNocterm('shell', (t) async {
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('!echo shell-says-hi');
+      await t.sendEnter();
+      await waitFor(t, () => t.terminalState.getText().contains('✓ !'));
+      expect(t.terminalState, containsText('Output goes to the model'));
+      await t.enterText('remember this');
+      await t.sendEnter();
+      await waitFor(t, () => agent.active == null && agent.rows.isNotEmpty);
+      final start = agent.rows.firstWhere((e) => e['type'] == 'runStarted');
+      expect(start['message'], contains('shell-says-hi'));
+      expect(start['message'], endsWith('remember this'));
+      expect(t.terminalState, containsText('(+1 terminal output)'));
+    }, size: const Size(100, 30)),
+  );
+  test(
+    'shell commands survive stdin reads, bad bytes and interrupted pipelines',
+    () => testNocterm('shell edge cases', (t) async {
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('!cat');
+      await t.sendEnter();
+      await waitFor(t, () => t.terminalState.getText().contains('✓ !  cat'));
+      await t.enterText(r"!printf '\377bytes-ok\n'");
+      await t.sendEnter();
+      await waitFor(t, () => t.terminalState.getText().contains('✓ !  printf'));
+      await t.enterText('!sleep 31.5 | cat');
+      await t.sendEnter();
+      await waitFor(t, () => t.terminalState.getText().contains('sleep 31.5'));
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      await t.sendEscape();
+      await waitFor(t, () => t.terminalState.getText().contains('✗ !'));
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      final left = Process.runSync('pgrep', ['-f', 'sleep 31.5']);
+      expect(left.stdout.toString().trim(), '');
+    }, size: const Size(100, 30)),
+    skip: Platform.isWindows ? 'POSIX shell' : false,
+  );
+  test(
+    '@ completes workspace file paths',
+    () => testNocterm('mentions', (t) async {
+      Directory('${project.path}/lib').createSync();
+      File('${project.path}/lib/order_service.dart').writeAsStringSync('');
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('test @order');
+      await t.pump();
+      expect(t.terminalState, containsText('❯ @lib/order_service.dart'));
+      await t.sendKey(LogicalKey.tab);
+      await t.pump();
+      expect(t.terminalState, containsText('test @lib/order_service.dart'));
+    }),
+  );
+  test(
+    'Esc interrupts even with a queued message and gives the text back',
+    () => testNocterm('escape queued', (t) async {
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('stream 1000 slow');
+      await t.sendEnter();
+      await waitFor(t, () => screen.partial != null);
+      await t.enterText('follow up');
+      await t.sendEnter();
+      await waitFor(t, () => t.terminalState.getText().contains('follow up'));
+      expect(t.terminalState, containsText('Ctrl+U withdraw'));
+      await t.sendEscape();
+      await waitFor(t, () => agent.active == null);
+      expect(agent.rows.any((e) => e['type'] == 'cancelRequested'), isTrue);
+      expect(t.terminalState, containsText('› follow up'));
+      expect(agent.rows.where((e) => e['type'] == 'runStarted'), hasLength(1));
+    }),
+  );
+  test(
+    'Esc interrupts the turn and keeps the composer',
+    () => testNocterm('escape', (t) async {
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('stream 1000 slow');
+      await t.sendEnter();
+      await waitFor(t, () => screen.partial != null);
+      expect(t.terminalState, containsText('Esc to interrupt'));
+      await t.sendEscape();
+      await waitFor(t, () => agent.active == null);
+      expect(agent.rows.any((e) => e['type'] == 'cancelRequested'), isTrue);
+      expect(t.terminalState, containsText('■ Interrupted.'));
+      screen.replay();
+      expect(
+        screen.blocks.where((b) => b.kind == BlockKind.interrupt),
+        hasLength(1),
+      );
+    }),
+  );
+  test(
+    'Shift+Tab cycles the tier and YOLO still asks',
+    () => testNocterm('tier keys', (t) async {
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      const backTab = KeyboardEvent(
+        logicalKey: LogicalKey.tab,
+        modifiers: ModifierKeys(shift: true),
+      );
+      await t.sendKeyEvent(backTab);
+      await t.pump();
+      expect(agent.tier, 'semi_auto');
+      expect(t.terminalState, containsText('writes without asking'));
+      await t.sendKeyEvent(backTab);
+      await waitFor(t, () => screen.picker?.kind == PickerKind.confirm);
+      await t.sendEscape();
+      await waitFor(t, () => screen.picker == null);
+      expect(agent.tier, 'semi_auto');
     }),
   );
 }

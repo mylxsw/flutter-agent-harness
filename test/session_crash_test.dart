@@ -56,15 +56,73 @@ void main() {
           'absent',
         );
       }
+      if (boundary == 'approvalRequested') {
+        // An unanswered approval is not an ordinary interruption: the next
+        // message stops at it instead of running past it.
+        final paused = await submit('continue');
+        expect(paused.status, 'paused');
+        expect(s.transcript.pause!['reason'], 'awaitingApproval');
+        expect(receipt.existsSync(), isFalse);
+        expect((await s.cancelPaused('drop')), isNotNull);
+      }
       expect((await submit('continue')).status, 'completed');
       expect(receipt.existsSync(), boundary == 'toolFinished');
       expect(
         s.transcript.events.where((e) => e['type'] == 'toolStarted').length,
         boundary == 'approvalRequested' ? 0 : 1,
       );
+
       expect(
         journal.readAsLinesSync().map(jsonDecode).length,
         s.transcript.events.length,
+      );
+    });
+  }
+
+  for (final approve in [false, true]) {
+    test('an approval left open by a crash is asked again and runs only if '
+        '${approve ? 'approved' : 'denied stays unrun'}', () async {
+      final root = Directory.systemTemp.createTempSync();
+      addTearDown(() => root.deleteSync(recursive: true));
+      final store = Directory('${root.path}/store');
+      final work = Directory('${root.path}/work')..createSync();
+      final s = DurableSession(SessionStore(store).create(work));
+      final child = await Process.run(Platform.resolvedExecutable, [
+        'test/fixtures/crash_writer.dart',
+        store.path,
+        s.transcript.events.first['sessionId'] as String,
+        'approvalRequested',
+      ]);
+      expect(child.exitCode, Platform.isWindows ? 99 : -9);
+      final receipt = File('${work.path}/receipt');
+      // Opening the session records the pause; nothing runs.
+      expect(await s.recover(), isTrue);
+      expect(await s.recover(), isFalse);
+      final pause = s.transcript.pause!;
+      expect(pause['reason'], 'awaitingApproval');
+      expect(pause['checkpoint']['next']['calls'].single['name'], 'write_file');
+      expect(receipt.existsSync(), isFalse);
+      final asked = <Json>[];
+      final outcome = await s.submit(
+        'review',
+        '',
+        (h, t) async => Reply.answer('Done'),
+        (e) async {
+          asked.add(e);
+          return approve;
+        },
+        resume: true,
+      );
+      expect(outcome.status, 'completed');
+      expect(asked.single['name'], 'write_file');
+      expect(receipt.existsSync(), approve);
+      final decided = s.transcript.events.where(
+        (e) => e['type'] == 'approvalDecided',
+      );
+      expect(decided.single['approved'], approve);
+      expect(
+        s.transcript.events.where((e) => e['type'] == 'toolStarted').length,
+        approve ? 1 : 0,
       );
     });
   }

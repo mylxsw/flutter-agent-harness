@@ -4,6 +4,7 @@ import 'paths.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/policy.dart';
 import 'host.dart';
+import 'l10n.dart';
 import 'providers.dart';
 
 bool goodVariable(String s) =>
@@ -40,6 +41,7 @@ class Settings {
       ? 'config'
       : 'default';
   Json get profiles => data['profiles'];
+  Lang get lang => Lang.detect(host.environment, data['ui']?['language']);
   Settings(this.host, this.flags) {
     final env = host.environment;
     file = File(paths.config);
@@ -76,7 +78,8 @@ class Settings {
         preview is! int ||
         preview < 5 ||
         preview > 1000 ||
-        !['auto', 'never', 'always'].contains(ui['color'] ?? 'auto'))
+        !['auto', 'never', 'always'].contains(ui['color'] ?? 'auto') ||
+        !['auto', 'zh', 'en'].contains(ui['language'] ?? 'auto'))
       throw const FormatException('Invalid UI configuration.');
     if (data['store'] != null &&
         (data['store'] is! String ||

@@ -71,19 +71,20 @@ void main() {
         await until(() => agent.active == null);
         expect(note.readAsStringSync(), 'Status: ready\n');
         expect(
-          screen.blocks.any(
-            (b) =>
-                b.kind == BlockKind.diff && b.text.contains('+Status: ready'),
+          screen.blocks.whereType<ToolBlock>().any(
+            (b) => (b.diff ?? '').contains('+Status: ready'),
           ),
           isTrue,
         );
         await send('Run dart --version and report its output.');
         await until(() => screen.picker?.title == 'Approval required');
         await Future<void>.delayed(const Duration(milliseconds: 450));
-        await t.sendKey(LogicalKey.keyY);
+        await t.enterText('1');
         await until(() => agent.active == null);
         expect(
-          screen.tools.values.any((b) => b.text.contains('exit 0')),
+          screen.tools.values.any(
+            (b) => b.name == 'run_command' && b.state == ToolState.ok,
+          ),
           isTrue,
         );
         await send(
@@ -124,28 +125,14 @@ void main() {
         await until(() => screen.picker != null);
         await t.sendKey(LogicalKey.end);
         await t.sendEnter();
+        // The last entry is the offline demo, which takes over the session.
         await until(
           () =>
               agent.profile['provider'] == 'scripted' &&
-              screen.picker == null &&
-              t.terminalState.getText().contains('Ctrl+C exit'),
+              agent.demo &&
+              screen.picker == null,
         );
-        await send('hello');
-        await until(
-          () => agent.rows.any(
-            (r) => r['type'] == 'runStarted' && r['message'] == 'hello',
-          ),
-        );
-        await until(
-          () =>
-              agent.active == null &&
-              agent.rows.any(
-                (r) =>
-                    r['type'] == 'runFinished' &&
-                    r['answer'] == 'You said: hello',
-              ),
-        );
-        expect(t.terminalState, containsText('You said: hello'));
+        expect(t.terminalState, containsText('no model calls'));
       }, size: const Size(120, 40)),
       skip: (Platform.environment[variable] ?? '').isEmpty
           ? '$variable is absent'

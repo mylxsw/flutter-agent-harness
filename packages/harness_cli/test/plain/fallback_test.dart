@@ -24,7 +24,7 @@ void main() {
             tuiRunner: (_) async => throw TuiUnavailable(),
           ).run([
             '--model',
-            'scripted',
+            'scripted:test',
             '--config',
             '${root.path}/config',
             '--store',

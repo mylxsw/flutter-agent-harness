@@ -70,7 +70,10 @@ Json describeProvider(String name, Map<String, String> env) {
 class ClientFactory {
   const ClientFactory();
   ModelClient build(Json profile, Map<String, String> env) {
-    if (profile['provider'] == 'scripted') return ScriptedClient();
+    if (profile['provider'] == 'scripted')
+      return profile['model'] == 'test'
+          ? ScriptedClient()
+          : DemoClient(profile['uiLanguage'] == 'zh');
     final entry = providers[profile['provider']]!;
     final key = env[profile['apiKeyEnv']];
     if (key == null || key.isEmpty)

@@ -15,10 +15,20 @@ import 'package:flutter_agent_harness/rules.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/transcript.dart';
+import 'package:flutter_agent_harness/http_transport.dart';
 import 'config.dart';
+import 'l10n.dart';
 import 'providers.dart';
+import 'workspace_info.dart';
 
 part 'commands.dart';
+
+const harnessVersion = '0.3.0';
+
+String noModelMessage(Lang l) => l(
+  'no model configured. Run harness init (about 30 seconds), set OPENAI_API_KEY, ANTHROPIC_API_KEY or GEMINI_API_KEY, or try the offline demo with harness --model scripted.',
+  '还没有连接模型。运行 harness init（约 30 秒），或设置 OPENAI_API_KEY、ANTHROPIC_API_KEY、GEMINI_API_KEY；也可以先用 harness --model scripted 看看离线演示。',
+);
 
 const commands = '''/help                         Show commands.
 /model [PROFILE|PROVIDER/MODEL] List or switch models.
@@ -27,7 +37,7 @@ const commands = '''/help                         Show commands.
 /rules [list|revoke ID]       Inspect or revoke permissions.
 /sessions                     List workspace sessions.
 /new                          Start a fresh conversation.
-/resume ID                    Open a workspace session.
+/resume [ID]                  Open a workspace session.
 /status                       Show session and usage.
 /config                       Show effective configuration.
 /compact [now]                Inspect or compact context.
@@ -47,6 +57,22 @@ class AgentController {
   String? lastTurnStatus;
   bool exiting = false;
   bool deferredPause = false;
+
+  /// The TUI shows usage in its status bar instead of after every turn.
+  bool usageLines = true;
+
+  /// Set by `--resume` in the TUI, which opens the session list at startup.
+  bool resumePicker = false;
+
+  /// Shown under the welcome card in the TUI, which replaces startup lines.
+  String? startupNote;
+
+  /// The credential variable a model was inferred from, without a config file.
+  String? inferredFrom;
+  late final ProjectNotes? notes = ProjectNotes.find(workspace);
+  Lang get l => config.lang;
+  bool get demo =>
+      profile['provider'] == 'scripted' && profile['model'] == 'demo';
 
   late AgentView view;
   AgentController(this.config, Directory workspace)
@@ -86,12 +112,15 @@ class AgentController {
       throw FormatException('Unknown profile $spec.');
     if (spec.trim().isEmpty || spec.endsWith('/'))
       throw const FormatException('Expected a model ID or profile name.');
-    if (spec == 'scripted') {
+    if (spec == 'scripted' || spec == 'scripted:test') {
+      // `scripted` is the offline demo; `scripted:test` keeps the
+      // instruction-driven test model.
       chosen = {
         'provider': 'scripted',
-        'model': 'scripted',
+        'model': spec == 'scripted' ? 'demo' : 'test',
         'tier': 'safe',
         'stream': true,
+        'uiLanguage': l.zh ? 'zh' : 'en',
       };
     } else if (config.profiles.containsKey(spec)) {
       final named = config.profiles[spec];
@@ -133,8 +162,25 @@ class AgentController {
         chosen['provider'] == 'scripted' ||
         (env[chosen['apiKeyEnv']] ?? '').isNotEmpty)
       next = config.host.clients.build(chosen, env);
+    if (next is WireClient) next.instructions = instructions(next.instructions);
     profile = chosen;
     client = next;
+  }
+
+  /// The profile's instructions file, or a short default brief, followed by
+  /// the project's AGENTS.md or CLAUDE.md when the workspace has one. The
+  /// brief adds no workflow of its own, so approvals come up as often as
+  /// they did without it.
+  String instructions(String? configured) {
+    final parts = <String>[
+      configured ??
+          'You are harness, a coding agent working in the user\'s terminal. '
+              'Reply in the language the user writes in. Be concise and use '
+              'Markdown.',
+      if (notes != null)
+        'Project instructions from ${notes!.name}:\n\n${notes!.text}',
+    ];
+    return parts.join('\n\n');
   }
 
   void open(String id) {
@@ -173,10 +219,11 @@ class AgentController {
       );
   }
 
-  void initialize() {
+  void initialize({bool banner = true}) {
     final flags = config.flags;
     for (final warning in config.warnings) line(warning);
     String? inferred;
+    inferredFrom = null;
     var spec =
         flags['--profile'] ??
         flags['--model'] ??
@@ -193,15 +240,21 @@ class AgentController {
         }
       }
     }
-    if (spec == null)
-      throw const FormatException(
-        'no model configured. Run harness init, set OPENAI_API_KEY, ANTHROPIC_API_KEY or GEMINI_API_KEY, or start offline with harness --model scripted.',
-      );
+    if (spec == null) throw FormatException(noModelMessage(l));
     select(spec, startup: true);
+    inferredFrom = inferred;
     tier = parseTier(flags['--tier'] ?? profile['tier']);
     if (flags['--session'] != null) {
       open(flags['--session']!);
-    } else if (flags.containsKey('--resume')) {
+    } else if (flags.containsKey('--resume') && !banner) {
+      resumePicker = sessions.isNotEmpty;
+      if (!resumePicker)
+        startupNote = l(
+          'No previous session for this workspace; starting a new one.',
+          '这个目录还没有历史会话，已开始新会话。',
+        );
+    } else if (flags.containsKey('--resume') ||
+        flags.containsKey('--continue')) {
       if (sessions.isEmpty) {
         line('No previous session for this workspace; starting a new one.');
       } else {
@@ -209,10 +262,11 @@ class AgentController {
         recoveryNotice();
       }
     }
-    line(
-      'harness 0.2.0\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${session!.transcript.starts.length} turns)'}\n  model      $modelName${inferred == null ? '' : ' (from $inferred, no config file)'}\n  tier       $tier\n  store      ${store.directory.path}\n  note       $isolationWarning\nType a message, or /help.',
-    );
-    if (client == null)
+    if (banner)
+      line(
+        'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${session!.transcript.starts.length} turns)'}\n  model      $modelName${inferred == null ? '' : ' (from $inferred, no config file)'}\n  tier       $tier\n  store      ${store.directory.path}\n  note       $isolationWarning\nType a message, or /help.',
+      );
+    if (client == null && banner)
       line("Set ${profile['apiKeyEnv']} before sending a message.");
     for (final d in sessions) {
       final state = Transcript.fold(Session.history(d));
@@ -279,7 +333,13 @@ class AgentController {
     int? addCost,
   }) async {
     lastTurnStatus = null;
-    client ??= config.host.clients.build(profile, env);
+    if (client == null) {
+      final built = config.host.clients.build(profile, env);
+      if (built is WireClient) {
+        built.instructions = instructions(built.instructions);
+      }
+      client = built;
+    }
     final s = ensure();
     active = Cancellation();
     var streamed = false;
@@ -320,7 +380,7 @@ class AgentController {
       view.finishStream();
       if (outcome.status == 'paused') return;
       if (outcome.status == 'cancelled') {
-        line('Turn cancelled.');
+        view.cancelled(completedSteps(s.transcript.events, outcome.turnId));
       } else if (outcome.status != 'completed') {
         final reason =
             s.transcript.finishes[outcome.turnId]?['reason'] ??
@@ -336,11 +396,12 @@ class AgentController {
       final cost = prices == null
           ? ''
           : ', cost ${prices['currency']} ${((a * prices['inputPerMillion'] + b * prices['outputPerMillion']) / 1000000).toStringAsFixed(4)} (estimate)';
-      line(
-        a + b == 0
-            ? '  usage: not reported by provider'
-            : '  usage: $a in / $b out tokens (turn), ${x + y} total (session)$cost',
-      );
+      if (usageLines)
+        line(
+          a + b == 0
+              ? '  usage: not reported by provider'
+              : '  usage: $a in / $b out tokens (turn), ${x + y} total (session)$cost',
+        );
     } finally {
       active = null;
       view.turnEnded();
@@ -353,3 +414,17 @@ class AgentController {
 
   int? micros(num? n) => n == null ? null : (n * 1000000).round();
 }
+
+/// Tool calls in [turnId] that finished successfully, including commands
+/// left running in the background. Results carry no status when they
+/// succeed, so only explicit failures and nonzero exit codes count against
+/// them.
+int completedSteps(Iterable<Map<String, Object?>> events, String turnId) =>
+    events.where((e) {
+      if (e['runId'] != turnId || e['type'] != 'toolFinished') return false;
+      final result = e['result'];
+      if (result is! Map) return true;
+      final status = result['status'] ?? 'ok';
+      return (status == 'ok' || status == 'running') &&
+          (result['exitCode'] ?? 0) == 0;
+    }).length;
