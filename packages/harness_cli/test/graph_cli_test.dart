@@ -236,14 +236,18 @@ void main() {
             expect(status['tasks']['publish-a']['outputs'], isNull);
           }
           final resumed = await proc('-', 'resume');
-          expect(resumed.exitCode, 0, reason: '${resumed.stderr}');
+          expect(
+            resumed.exitCode,
+            0,
+            reason: '${resumed.stdout}\n${resumed.stderr}',
+          );
           final completed = output(resumed);
           expect(
             output(await proc('-', 'resume'))['digest'],
             completed['digest'],
           );
           expect(completed['budget'], {
-            'limit': 5,
+            'limit': 6,
             'charged': 5,
             'reserved': 0,
           });
@@ -337,6 +341,41 @@ void main() {
           );
         },
       );
+      test(
+        'an interrupted sibling retries once using the remaining unit',
+        () async {
+          final crash = await proc('whileSiblingRuns', 'run', [
+            '--manifest',
+            manifest.path,
+          ]);
+          expect(
+            crash.exitCode,
+            isNegative,
+            reason: '${crash.stdout}\n${crash.stderr}',
+          );
+          final before = output(await proc('-', 'status'));
+          expect(before['tasks']['publish-b']['status'], 'interrupted');
+          expect(before['budget'], {'limit': 6, 'charged': 3, 'reserved': 2});
+          final recovered = await proc('-', 'resume');
+          expect(
+            recovered.exitCode,
+            0,
+            reason: '${recovered.stdout}\n${recovered.stderr}',
+          );
+          final after = output(recovered);
+          expect(after['budget'], {'limit': 6, 'charged': 6, 'reserved': 0});
+          expect(after['tasks']['publish-b']['attempt'], 2);
+          expect(after['tasks']['publish-a']['attempt'], 1);
+          expect(after['tasks']['publish-a']['dispatches'], 1);
+          expect(effects(), 1);
+          expect(output(await proc('-', 'resume'))['digest'], after['digest']);
+          expect(
+            graphJournal().where((row) => row['type'] == 'publish'),
+            hasLength(1),
+          );
+        },
+      );
+
       test(
         'a bound no-effect attestation permits one fresh dispatch',
         () async {

@@ -528,6 +528,7 @@ class _Execution {
               requestId: '${state.run}/${task.id}/$runId',
               maxTurns: 1,
               model: (_, _) async {
+                await point('beforeWorker', task.id);
                 try {
                   final outputs = _validateOutputs(
                     task,

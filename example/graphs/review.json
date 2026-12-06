@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "budget": 5,
+  "budget": 6,
   "parallel": 2,
   "snapshot": {"proposal": "proposal.txt"},
   "tasks": [

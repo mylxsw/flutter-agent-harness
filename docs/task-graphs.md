@@ -30,7 +30,8 @@ The complete records in `graphs/review-1/events.jsonl` show admissions, task
 commits and aggregate publication. Each worker has its own journal under
 `graphs/review-1/workers/`. The recorder stores the external effect under
 `graph-effects/`. The example produces five task commits, one effect record
-and one publication record.
+and one publication record. Five units cover those tasks, with one spare unit
+for an interrupted worker attempt.
 
 ## Plan and authority
 
@@ -120,6 +121,6 @@ dart test test/graph_cli_test.dart
 
 The CLI tests kill the coordinator at nine boundaries and replay each run
 twice. A separate process records the effect. They also cover unqueryable
-effects, operator resolution, and concurrent coordinators. The portable CLI
+effects, operator resolution, interrupted siblings, and concurrent coordinators. The portable CLI
 test runs the pause and recovery example through the compiled binary. The
 SIGKILL matrix runs on POSIX hosts.
