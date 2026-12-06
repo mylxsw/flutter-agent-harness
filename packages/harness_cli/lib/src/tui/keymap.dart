@@ -4,18 +4,18 @@ extension _Keyboard on _HarnessState {
   bool key(KeyboardEvent e) {
     final k = e.logicalKey, picker = ui.picker;
     if (e.matches(LogicalKey.keyC, ctrl: true)) {
-      if (ui.agent.active != null) {
-        if (ui.agent.active!.cancelled) {
-          component.exitApp(130);
-          return true;
-        }
+      final active = ui.agent.active;
+      if (active != null && active.cancelled) {
+        component.exitApp(130);
+        return true;
+      }
+      if (active != null || demo.running || shell != null) {
         if (queued.isNotEmpty) {
           composer.text = queued;
           queued = '';
         }
-        ui.agent.active!.cancel();
-        ui.resolve(null);
-        hint = 'Cancelling…';
+        interrupt();
+        hint = ui.l('Interrupting…', '正在中断…');
       } else if (picker != null) {
         ui.resolve(null);
       } else if (composer.text.isNotEmpty) {
@@ -27,12 +27,23 @@ extension _Keyboard on _HarnessState {
         component.exitApp(0);
       } else {
         idleInterrupt = DateTime.now();
-        hint = 'Press Ctrl+C again to exit';
+        hint = ui.l('Press Ctrl+C again to exit', '再按一次 Ctrl+C 退出（会话已自动保存）');
       }
       refresh();
       return true;
     }
     idleInterrupt = null;
+    if (hint.isNotEmpty && !busy) hint = '';
+    if (e.matches(LogicalKey.keyO, ctrl: true)) {
+      if (picker?.kind == PickerKind.approval) {
+        picker!.showDetail = !picker.showDetail;
+        picker.detailOffset = 0;
+      } else {
+        expanded = !expanded;
+      }
+      refresh();
+      return true;
+    }
     if (picker == null &&
         e.matches(LogicalKey.keyU, ctrl: true) &&
         composer.text.isEmpty) {
@@ -41,97 +52,18 @@ extension _Keyboard on _HarnessState {
       refresh();
       return true;
     }
-    if (picker != null) {
-      if (k == LogicalKey.escape) {
-        ui.resolve(null);
-        answer.clear();
-        return true;
+    if (picker != null) return pickerKey(e, picker);
+    if (k == LogicalKey.tab && e.isShiftPressed) {
+      unawaited(cycleTier());
+      return true;
+    }
+    if (k == LogicalKey.escape) {
+      if (queued.isNotEmpty) {
+        queued = '';
+      } else if (!interrupt()) {
+        if (matches.isNotEmpty || mention != null) composer.clear();
       }
-      if (picker.textInput) {
-        if (k == LogicalKey.enter) {
-          ui.resolve(answer.text);
-          answer.clear();
-          return true;
-        }
-        return false;
-      }
-      if (e.isControlPressed || e.isAltPressed || e.isMetaPressed) return true;
-      final char =
-          e.character ?? k.debugName.replaceFirst('key', '').toLowerCase();
-      if (picker.kind == PickerKind.approval && char == 'd') {
-        picker.showDetail = !picker.showDetail;
-        picker.detailOffset = 0;
-        refresh();
-        return true;
-      }
-      if (picker.showDetail || picker.kind == PickerKind.help) {
-        final step = k == LogicalKey.arrowUp
-            ? -1
-            : k == LogicalKey.arrowDown
-            ? 1
-            : k == LogicalKey.pageUp
-            ? -5
-            : k == LogicalKey.pageDown
-            ? 5
-            : 0;
-        if (step != 0) {
-          picker.detailOffset = (picker.detailOffset + step).clamp(
-            0,
-            picker.detail.split('\n').length - 1,
-          );
-          refresh();
-          return true;
-        }
-      }
-      if (picker.showDetail || DateTime.now().isBefore(picker.armed))
-        return true;
-      final step = k == LogicalKey.arrowUp
-          ? -1
-          : k == LogicalKey.arrowDown
-          ? 1
-          : k == LogicalKey.pageUp
-          ? -5
-          : k == LogicalKey.pageDown
-          ? 5
-          : 0;
-      if (step != 0 || k == LogicalKey.home || k == LogicalKey.end) {
-        final last = picker.options.length - 1;
-        if (last >= 0)
-          picker.selected = k == LogicalKey.home
-              ? 0
-              : k == LogicalKey.end
-              ? last
-              : (picker.selected + step).clamp(0, last);
-        refresh();
-        return true;
-      }
-      if (picker.filterable && k != LogicalKey.enter) {
-        if (k == LogicalKey.backspace && picker.filter.isNotEmpty) {
-          picker.filter = picker.filter.substring(0, picker.filter.length - 1);
-        } else if (e.character != null) {
-          picker.filter = ui.clean(picker.filter + e.character!);
-        }
-        picker.selected = 0;
-        refresh();
-        return true;
-      }
-      Option? chosen;
-      if (picker.kind == PickerKind.rules &&
-              (char == 'r' || k == LogicalKey.delete) ||
-          k == LogicalKey.enter && picker.kind != PickerKind.confirm) {
-        chosen = picker.options.elementAtOrNull(picker.selected);
-      } else {
-        chosen = picker.options.where((o) => o.key == char).firstOrNull;
-        final digit = int.tryParse(char);
-        if (digit != null &&
-            digit > 0 &&
-            picker.options.length <= 9 &&
-            (picker.kind == PickerKind.question ||
-                picker.kind == PickerKind.list)) {
-          chosen = picker.options.elementAtOrNull(digit - 1);
-        }
-      }
-      if (chosen?.enabled == true) ui.resolve(chosen!.value);
+      refresh();
       return true;
     }
     if (e.matches(LogicalKey.keyD, ctrl: true) &&
@@ -140,9 +72,14 @@ extension _Keyboard on _HarnessState {
       component.exitApp(0);
       return true;
     }
-    if (e.matches(LogicalKey.keyO, ctrl: true)) {
-      expanded = !expanded;
-      refresh();
+    if (e.matches(LogicalKey.keyR, ctrl: true)) {
+      unawaited(searchHistory());
+      return true;
+    }
+    if (composer.text.isEmpty &&
+        !busy &&
+        (e.character == '?' || e.character == '？')) {
+      unawaited(submit('?'));
       return true;
     }
     if (k == LogicalKey.pageUp || k == LogicalKey.pageDown) {
@@ -160,23 +97,42 @@ extension _Keyboard on _HarnessState {
       return true;
     }
     final options = matches;
-    if (options.isNotEmpty) {
+    final paths = options.isEmpty ? fileMatches : const <String>[];
+    if (options.isNotEmpty || paths.isNotEmpty) {
+      final items = options.isNotEmpty ? options : paths;
+      final current = items[paletteIndex % items.length];
       if (k == LogicalKey.tab) {
-        composer.text = '${options[paletteIndex % options.length]} ';
+        if (options.isNotEmpty) {
+          composer.text = '$current ';
+        } else {
+          complete(current);
+        }
         refresh();
         return true;
       }
       if (k == LogicalKey.arrowDown || k == LogicalKey.arrowUp) {
         paletteIndex =
             (paletteIndex + (k == LogicalKey.arrowDown ? 1 : -1)) %
-            options.length;
+            items.length;
         refresh();
         return true;
       }
-      if (k == LogicalKey.enter && !slashUsage.containsKey(composer.text)) {
-        unawaited(submit(options[paletteIndex % options.length]));
-        return true;
+      if (k == LogicalKey.enter && !e.modifiers.hasAnyModifier) {
+        if (options.isNotEmpty && !slashUsage.containsKey(composer.text)) {
+          unawaited(submit(current));
+          return true;
+        }
+        if (paths.isNotEmpty && mention != current) {
+          complete(current);
+          return true;
+        }
       }
+    }
+    if (k == LogicalKey.arrowUp && queued.isNotEmpty && composer.text.isEmpty) {
+      composer.text = queued;
+      queued = '';
+      refresh();
+      return true;
     }
     if ((k == LogicalKey.arrowUp || k == LogicalKey.arrowDown) &&
         !composer.text.contains('\n') &&
@@ -201,5 +157,141 @@ extension _Keyboard on _HarnessState {
       return true;
     }
     return false;
+  }
+
+  bool pickerKey(KeyboardEvent e, Picker picker) {
+    final k = e.logicalKey;
+    if (k == LogicalKey.escape) {
+      ui.resolve(null);
+      answer.clear();
+      return true;
+    }
+    if (picker.textInput) {
+      if (k == LogicalKey.enter) {
+        ui.resolve(answer.text);
+        answer.clear();
+        return true;
+      }
+      return false;
+    }
+    if (e.isControlPressed || e.isAltPressed || e.isMetaPressed) return true;
+    final char =
+        e.character ?? k.debugName.replaceFirst('key', '').toLowerCase();
+    if (picker.kind == PickerKind.approval && char == 'd') {
+      picker.showDetail = !picker.showDetail;
+      picker.detailOffset = 0;
+      refresh();
+      return true;
+    }
+    final step = k == LogicalKey.arrowUp
+        ? -1
+        : k == LogicalKey.arrowDown
+        ? 1
+        : k == LogicalKey.pageUp
+        ? -5
+        : k == LogicalKey.pageDown
+        ? 5
+        : 0;
+    if (picker.showDetail || picker.kind == PickerKind.help) {
+      if (step != 0) {
+        final total = picker.kind == PickerKind.approval
+            ? numberedDiff(picker.detail).length
+            : picker.detail.split('\n').length;
+        picker.detailOffset = (picker.detailOffset + step).clamp(
+          0,
+          (total - 1).clamp(0, total),
+        );
+        refresh();
+        return true;
+      }
+    }
+    // Approvals ignore keys for a moment so type-ahead cannot answer them.
+    if (picker.showDetail || DateTime.now().isBefore(picker.armed)) return true;
+    if (step != 0 || k == LogicalKey.home || k == LogicalKey.end) {
+      final last = picker.options.length - 1;
+      if (last >= 0)
+        picker.selected = k == LogicalKey.home
+            ? 0
+            : k == LogicalKey.end
+            ? last
+            : (picker.selected + step).clamp(0, last);
+      refresh();
+      return true;
+    }
+    if (k == LogicalKey.tab &&
+        picker.options.elementAtOrNull(picker.selected)?.data is String) {
+      final name = picker.options[picker.selected].data as String;
+      ui.resolve('default $name');
+      return true;
+    }
+    if (picker.filterable && k != LogicalKey.enter) {
+      if (k == LogicalKey.backspace && picker.filter.isNotEmpty) {
+        picker.filter = picker.filter.substring(0, picker.filter.length - 1);
+      } else if (e.character != null) {
+        picker.filter = ui.clean(picker.filter + e.character!);
+      }
+      picker.selected = 0;
+      refresh();
+      return true;
+    }
+    Option? chosen;
+    if (picker.kind == PickerKind.rules &&
+            (char == 'r' || k == LogicalKey.delete) ||
+        k == LogicalKey.enter && picker.kind != PickerKind.confirm) {
+      chosen = picker.options.elementAtOrNull(picker.selected);
+    } else {
+      chosen = picker.options.where((o) => o.key == char).firstOrNull;
+      final digit = int.tryParse(char);
+      if (chosen == null &&
+          digit != null &&
+          digit > 0 &&
+          picker.options.length <= 9 &&
+          (picker.kind == PickerKind.question ||
+              picker.kind == PickerKind.list)) {
+        chosen = picker.options.elementAtOrNull(digit - 1);
+      }
+    }
+    if (chosen?.enabled == true) ui.resolve(chosen!.value);
+    return true;
+  }
+
+  /// Shift+Tab: safe → semi → yolo → safe. YOLO still asks once.
+  Future<void> cycleTier() async {
+    final agent = ui.agent;
+    final next = switch (agent.tier) {
+      'safe' => 'semi_auto',
+      'semi_auto' => 'yolo',
+      _ => 'safe',
+    };
+    if (next == 'yolo' && !await ui.confirm(true)) {
+      refresh();
+      return;
+    }
+    agent.tier = next;
+    refresh();
+  }
+
+  Future<void> searchHistory() async {
+    final seen = <String>{};
+    final entries = <Option>[];
+    for (final h in history.reversed) {
+      if (!seen.add(h)) continue;
+      entries.add(Option(h.replaceAll('\n', ' '), h));
+      if (entries.length == 200) break;
+    }
+    final picked = await ui.choose(
+      Picker(
+        ui.l('Search history', '搜索历史输入'),
+        entries,
+        filterable: true,
+        detail: entries.isEmpty ? ui.l('No history yet.', '还没有历史输入。') : '',
+        hint: ui.l(
+          'type to filter · Enter use · Esc close',
+          '输入筛选 · Enter 使用 · Esc 关闭',
+        ),
+      ),
+    );
+    if (picked != null) composer.text = picked;
+    refresh();
   }
 }

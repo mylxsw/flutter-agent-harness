@@ -132,14 +132,14 @@ def main(executable):
                 "--config", directory + "/config.json"]
         for args, interactive in [
             (["init"], False),
-            (["--model", "scripted", "--plain"], False),
-            (["--model", "scripted"], True),
+            (["--model", "scripted:test", "--plain"], False),
+            (["--model", "scripted:test"], True),
         ]:
             print(f"PTY smoke: {args}", flush=True)
             terminal = Terminal(base + args + (["--store", directory + "/interactive", "--tier", "yolo"] if interactive else []))
             try:
                 if args == ["init"]:
-                    for prompt, reply in [(b"Choose provider", b"1"), (b"Model", b"test-model"),
+                    for prompt, reply in [(b"Language", b""), (b"Choose provider", b"1"), (b"Model", b"test-model"),
                                           (b"API key environment variable", b"HARNESS_SMOKE_KEY"),
                                           (b"Base URL", b""), (b"Stream responses", b""),
                                           (b"Default permission tier", b""), (b"Profile name", b"test"),

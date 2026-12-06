@@ -1,18 +1,38 @@
+import 'l10n.dart';
+
 const slashUsage = {
-  '/help': '/help',
   '/model': '/model [PROFILE|PROVIDER/MODEL]',
-  '/provider': '/provider [NAME]',
   '/tier': '/tier [safe|semi_auto|yolo]',
-  '/rules': '/rules [list | revoke ID]',
-  '/sessions': '/sessions',
   '/new': '/new',
-  '/resume': '/resume ID',
-  '/status': '/status',
-  '/config': '/config',
+  '/resume': '/resume [ID]',
   '/compact': '/compact [now]',
+  '/rules': '/rules [list | revoke ID]',
+  '/status': '/status',
+  '/help': '/help',
+  '/config': '/config',
+  '/provider': '/provider [NAME]',
+  '/sessions': '/sessions',
   '/resolve': '/resolve CALL [--terminate]',
   '/exit': '/exit',
   '/quit': '/quit',
+};
+
+/// One-line descriptions for the command palette.
+String slashHelp(String command, Lang l) => switch (command) {
+  '/model' => l('Switch model', '切换模型'),
+  '/tier' => l('Permission tier', '权限档'),
+  '/new' => l('New session', '新会话'),
+  '/resume' => l('Open a past session', '打开历史会话'),
+  '/compact' => l('Compact context', '压缩上下文'),
+  '/rules' => l('Saved permissions', '已保存的授权'),
+  '/status' => l('Usage and session info', '用量与会话信息'),
+  '/help' => l('Commands and keys', '命令与快捷键'),
+  '/config' => l('Effective configuration', '当前配置'),
+  '/provider' => l('Switch provider', '切换服务商'),
+  '/sessions' => l('Sessions in this directory', '本目录的会话'),
+  '/resolve' => l('Reconcile an interrupted effect', '处理中断的操作'),
+  '/exit' || '/quit' => l('Leave harness', '退出'),
+  _ => '',
 };
 
 List<String> parseSlash(String input) {
@@ -42,7 +62,7 @@ List<String> parseSlash(String input) {
   final valid = switch (cmd) {
     '/model' || '/provider' || '/tier' => words.length <= 2,
     '/compact' => words.length == 1 || words.length == 2 && words[1] == 'now',
-    '/resume' => words.length == 2,
+    '/resume' => words.length <= 2,
     '/resolve' =>
       words.length == 2 || words.length == 3 && words[2] == '--terminate',
     '/rules' =>

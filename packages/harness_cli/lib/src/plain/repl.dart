@@ -28,6 +28,8 @@ class Repl extends AgentController implements AgentView {
   @override
   void notice(String message) => screen.write(message);
   @override
+  void cancelled(int completedSteps) => line('Turn cancelled.');
+  @override
   void delta(String text) {
     if (!partial) write('\n');
     write(redactor.add(text));

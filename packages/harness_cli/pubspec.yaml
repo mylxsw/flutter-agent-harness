@@ -1,6 +1,6 @@
 name: harness_cli
 description: Interactive terminal coding agent for flutter_agent_harness.
-version: 0.2.0
+version: 0.3.0
 publish_to: none
 environment:
   sdk: ^3.8.0

@@ -5,6 +5,7 @@ abstract interface class AgentView {
   void notice(String message);
   void finishStream();
   void turnEnded();
+  void cancelled(int completedSteps);
   void delta(String text);
   void event(Json event);
   Future<String> approve(Json event);

@@ -158,3 +158,33 @@ class ScriptedClient implements ModelClient, StreamingMode {
     );
   }
 }
+
+/// The offline demo model. It says plainly that it is a demo instead of
+/// echoing the message. The terminal UI plays richer demo flows itself.
+class DemoClient implements ModelClient, StreamingMode {
+  final bool zh;
+  DemoClient(this.zh);
+  @override
+  String get adapter => 'scripted';
+  @override
+  bool get streaming => true;
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    final answer = zh
+        ? '这是演示模式，回复是预设的，不会调用任何模型，也不会改动你的文件。\n\n'
+              '真实模型会读取项目文件、运行命令、在改动前请你确认，然后用几句话说明结果。\n'
+              '连接真实模型：退出后运行 `harness init`（约 30 秒）。'
+        : 'This is demo mode. Replies are pre-written; no model is called and '
+              'no files are changed.\n\nA real model reads your project, runs '
+              'commands, asks before changing files, and then explains the '
+              'result.\nConnect a real model: exit and run `harness init` '
+              '(about 30 seconds).';
+    yield TextDelta(answer);
+    yield UsageReported({'inputTokens': 0, 'outputTokens': 0});
+    yield AttemptCompleted('endTurn', 'answer');
+  }
+}

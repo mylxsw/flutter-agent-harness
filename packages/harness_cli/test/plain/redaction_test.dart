@@ -18,7 +18,7 @@ void main() {
         }, work),
       ).run([
         '--model',
-        'scripted',
+        'scripted:test',
         '--config',
         '${root.path}/config',
         '--store',
@@ -94,7 +94,7 @@ Future<void> main() async {
           '--tier',
           'yolo',
           '--model',
-          'scripted',
+          'scripted:test',
           '--config',
           '${root.path}/config',
           '--store',

@@ -1,0 +1,679 @@
+part of 'app.dart';
+
+extension _Panels on _HarnessState {
+  /// Text spaced so [right] ends at the last column.
+  List<TextSpan> spread(List<TextSpan> left, List<TextSpan> right, int width) {
+    int w(List<TextSpan> s) => s.fold(0, (a, b) => a + cells(b.text ?? ''));
+    final gap = width - w(left) - w(right);
+    if (gap < 2) {
+      // Keep the right-hand action; shorten the description instead.
+      if (left.length > 1 && w(right) + w(left.take(1).toList()) + 2 <= width)
+        return spread(left.take(1).toList(), right, width);
+      return left;
+    }
+    return [...left, span(' ' * gap), ...right];
+  }
+
+  Component demoBanner(int width) {
+    final l = ui.l;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 1),
+      child: RichText(
+        maxLines: 1,
+        text: TextSpan(
+          children: spread(
+            [
+              TextSpan(
+                text: l(' DEMO ', ' 演示模式 '),
+                style: TextStyle(
+                  color: monochrome
+                      ? null
+                      : const Color.fromRGB(0x16, 0x19, 0x1F),
+                  backgroundColor: palette.amber,
+                  fontWeight: FontWeight.bold,
+                  reverse: monochrome,
+                ),
+              ),
+              span(
+                l(
+                  ' Pre-written replies · no model calls · no file changes',
+                  ' 回复是预设剧本，不调用任何模型，也不会改动你的文件',
+                ),
+                color: palette.dim,
+              ),
+            ],
+            [
+              span(
+                l(
+                  'Connect a real model → harness init',
+                  '连接真实模型 → harness init',
+                ),
+                color: palette.amber,
+              ),
+            ],
+            width - 2,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Component composerField() {
+    final picker = ui.picker;
+    final textInput = picker?.textInput == true;
+    final controller = textInput ? answer : composer;
+    final l = ui.l;
+    final placeholder = textInput
+        ? l('Type your answer…', '输入你的回答…')
+        : busy
+        ? l('Keep typing; it is sent when this turn ends…', '继续输入，本轮结束后发送…')
+        : pauseReason != null
+        ? l(
+            'Turn paused · Enter on empty input to continue',
+            '本轮已暂停 · 空输入时按 Enter 继续',
+          )
+        : ui.agent.demo
+        ? l('Type 1–4 to pick a demo, or anything else', '输入 1–4 选择演示，或者随便说点什么')
+        : l('Describe a task or ask a question…', '描述要做的事，或者直接提问…');
+    final extras = textInput || busy || pauseReason != null
+        ? ''
+        : l(
+            '   @ file · / commands · ! shell',
+            '   @ 引用文件 · / 命令 · ! 运行 shell',
+          );
+    final input = TextField(
+      key: ValueKey(textInput),
+      controller: controller,
+      focused: true,
+      maxLines: 8,
+      minLines: 1,
+      showCursor: !monochrome,
+      onKeyEvent: key,
+      onSubmitted: submit,
+      onChanged: (s) {
+        final edit = ui.picker?.textInput == true ? answer : composer;
+        final safe = ui.clean(s);
+        if (s != safe) edit.text = safe;
+        paletteIndex = 0;
+        refresh();
+      },
+      onPaste: (s) {
+        final picker = ui.picker;
+        final edit = picker?.textInput == true ? answer : composer;
+        if (picker != null && !picker.textInput) {
+          if (picker.filterable) {
+            picker.filter = ui.clean(picker.filter + s);
+            picker.selected = 0;
+            refresh();
+          }
+          return true;
+        }
+        final start = edit.selection.start.clamp(0, edit.text.length);
+        final end = edit.selection.end.clamp(start, edit.text.length);
+        edit.text = ui.clean(edit.text.replaceRange(start, end, s));
+        refresh();
+        return true;
+      },
+    );
+    // Nocterm 0.9 caches placeholder text during layout. Paint the hint
+    // independently so changing turn state preserves the active editor.
+    return Stack(
+      key: const ValueKey('composer'),
+      children: [
+        RichText(
+          maxLines: 1,
+          text: TextSpan(
+            children: controller.text.isEmpty
+                ? [
+                    // The cursor occupies the first cell.
+                    span(' $placeholder', color: palette.dim),
+                    span(extras, color: palette.faint),
+                  ]
+                : [],
+          ),
+        ),
+        input,
+      ],
+    );
+  }
+
+  Component inputBox() => Container(
+    margin: const EdgeInsets.symmetric(horizontal: 1),
+    decoration: BoxDecoration(
+      border: BoxBorder.all(
+        color: palette.border,
+        style: BoxBorderStyle.rounded,
+      ),
+    ),
+    padding: const EdgeInsets.symmetric(horizontal: 1),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('› ', style: palette.style(color: palette.blue, bold: true)),
+        Expanded(child: composerField()),
+      ],
+    ),
+  );
+
+  Component queuedLine(int width) {
+    final l = ui.l;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2),
+      child: RichText(
+        maxLines: 1,
+        text: TextSpan(
+          children: [
+            span('↳ ${l('Queued: ', '已排队：')}', color: palette.dim),
+            span(
+              '“${fitCells(queued.replaceAll('\n', ' '), (width - 50).clamp(10, 80))}”',
+              color: palette.bright,
+            ),
+            span(
+              l(
+                ' sent when this turn ends · ↑ edit · Esc withdraw',
+                ' 本轮结束后发送 · ↑ 编辑 · Esc 撤回',
+              ),
+              color: palette.dim,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// What is happening right now, directly above the input.
+  Component? progressLine(int width) {
+    final l = ui.l;
+    final picker = ui.picker;
+    if (picker != null && !picker.textInput) return null;
+    String? activity;
+    final agent = ui.agent;
+    if (agent.active != null) {
+      final running = ui.tools.values
+          .where((b) => b.state == ToolState.running)
+          .lastOrNull;
+      activity = picker?.textInput == true
+          ? l('Waiting for your answer', '等你回答')
+          : running != null
+          ? l('Running ${running.name}', '运行 ${running.name}')
+          : ui.partial != null
+          ? l('Replying', '正在回复')
+          : l('Thinking', '正在思考');
+    } else if (demo.running) {
+      activity = demo.activity.isEmpty ? l('Replying', '正在回复') : demo.activity;
+    } else if (shell != null) {
+      activity = l('Running shell command', '运行 shell 命令');
+    } else if (busy) {
+      activity = l('Working', '处理中');
+    }
+    if (hint.isNotEmpty) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 1),
+        child: Text(hint, style: TextStyle(color: palette.amber)),
+      );
+    }
+    if (activity == null) {
+      if (pauseReason == null) return null;
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 1),
+        child: Text(
+          l(
+            'Paused: ${pauseLabel(pauseReason!, l)} · Enter on empty input to continue',
+            '已暂停：${pauseLabel(pauseReason!, l)} · 空输入时按 Enter 继续',
+          ),
+          style: TextStyle(color: palette.amber),
+        ),
+      );
+    }
+    var down = (ui.partial?.text.length ?? 0) ~/ 4;
+    final run = agent.rows
+        .where((r) => r['type'] == 'runStarted')
+        .lastOrNull?['runId'];
+    if (agent.active != null && run is String) down += agent.usage(run).$2;
+    final cancelling = agent.active?.cancelled == true;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 1),
+      child: RichText(
+        maxLines: 1,
+        text: TextSpan(
+          children: [
+            span('$spinner ', color: palette.amber),
+            span(activity, color: palette.bright),
+            span(
+              ' · ${seconds(elapsed.elapsed).replaceAll(RegExp(r'\.\ds$'), 's')}',
+              color: palette.dim,
+            ),
+            if (down > 0)
+              span(' · ↓ ${compactCount(down)} tok', color: palette.dim),
+            span(
+              cancelling
+                  ? l(' · interrupting…', ' · 正在中断…')
+                  : l(' · Esc to interrupt', ' · Esc 中断'),
+              color: palette.dim,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Component statusBar(int width) {
+    final l = ui.l;
+    final agent = ui.agent;
+    final tier = agent.tier;
+    final picker = ui.picker;
+    final left = <TextSpan>[
+      span('● ', color: palette.tier(tier)),
+      span(tierName(tier), color: palette.tier(tier), bold: tier == 'yolo'),
+      if (tier != 'safe' && width >= 70)
+        span(
+          tier == 'yolo'
+              ? l('  no approvals', '  全部自动执行')
+              : l('  writes without asking', '  写文件不再询问'),
+          color: palette.dim,
+        ),
+      span(' ⇧Tab', color: palette.faint),
+    ];
+    final window = (agent.profile['contextWindow'] as int?) ?? 128000;
+    final percent = (contextTokens * 100 / window).round().clamp(0, 999);
+    final right = <TextSpan>[];
+    if (picker?.kind == PickerKind.approval) {
+      right.add(
+        span(l('waiting for your decision', '等待你的决定'), color: palette.amber),
+      );
+    } else if (agent.demo) {
+      right.add(
+        span(
+          l('scripted · demo · free', 'scripted · 演示 · 不计费'),
+          color: palette.dim,
+        ),
+      );
+    } else if (percent >= 80) {
+      final filled = (percent / 10).floor().clamp(0, 10);
+      right
+        ..add(span('ctx $percent% ', color: palette.amber))
+        ..add(
+          span(
+            monochrome
+                ? '[${'#' * filled}${'.' * (10 - filled)}]'
+                : '${'█' * filled}${'░' * (10 - filled)}',
+            color: palette.amber,
+          ),
+        )
+        ..add(
+          span(
+            l(' · near the limit; will compact', ' · 接近上限，将自动压缩'),
+            color: palette.amber,
+          ),
+        );
+    } else {
+      final prices = agent.profile['prices'];
+      final (a, b) = agent.usage();
+      final cost = prices is Map
+          ? ' · ${prices['currency'] == 'USD' ? '\$' : '${prices['currency']} '}${((a * prices['inputPerMillion'] + b * prices['outputPerMillion']) / 1000000).toStringAsFixed(2)}'
+          : '';
+      right.add(
+        span(
+          'ctx $percent% · ${compactCount(tokens)} tok$cost · ${tokens == 0 ? l('? for keys', '? 快捷键') : '${agent.profile['model']}'}',
+          color: palette.dim,
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 1),
+      child: RichText(
+        maxLines: 1,
+        text: TextSpan(children: spread(left, right, width - 2)),
+      ),
+    );
+  }
+
+  List<Component> completions(int width) {
+    final l = ui.l;
+    final commands = matches;
+    final paths = commands.isEmpty ? fileMatches : const <String>[];
+    final items = commands.isNotEmpty ? commands : paths;
+    if (items.isEmpty) return [];
+    final selected = paletteIndex % items.length;
+    final start = (selected - 6).clamp(0, items.length);
+    final shown = items.skip(start).take(7).toList();
+    final typed = commands.isNotEmpty ? composer.text : (mention ?? '');
+    final rows = <Component>[];
+    for (final (i, item) in shown.indexed) {
+      final active = start + i == selected;
+      final label = commands.isNotEmpty ? item : '@$item';
+      final at = label.toLowerCase().indexOf(typed.toLowerCase());
+      final hit = typed.isEmpty || at < 0
+          ? <TextSpan>[span(label, bold: active, color: palette.bright)]
+          : [
+              span(label.substring(0, at), color: palette.bright, bold: active),
+              span(
+                label.substring(at, at + typed.length),
+                color: palette.amber,
+                bold: true,
+              ),
+              span(
+                label.substring(at + typed.length),
+                color: palette.bright,
+                bold: active,
+              ),
+            ];
+      rows.add(
+        RichText(
+          maxLines: 1,
+          text: TextSpan(
+            children: [
+              span(active ? '❯ ' : '  ', color: palette.amber),
+              ...hit,
+              if (commands.isNotEmpty) ...[
+                span(' ' * (10 - cells(label)).clamp(1, 10)),
+                span(slashHelp(item, l), color: palette.dim),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+    final rest = items.length - shown.length;
+    rows.add(
+      Text(
+        rest > 0
+            ? l('  … $rest more · Tab completes', '  … 还有 $rest 个 · Tab 补全')
+            : l('  Tab completes · Enter chooses', '  Tab 补全 · Enter 选择'),
+        style: TextStyle(color: palette.faint),
+      ),
+    );
+    return [
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 1),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: rows,
+        ),
+      ),
+    ];
+  }
+
+  Component pickerPanel(Picker picker, int width) {
+    if (picker.kind == PickerKind.approval) return approvalPanel(picker, width);
+    final l = ui.l;
+    final rows = <Component>[
+      line([
+        span('◆ ', color: palette.amber),
+        span(ui.clean(picker.title), color: palette.bright, bold: true),
+        if (picker.subtitle.isNotEmpty)
+          span('  ${ui.clean(picker.subtitle)}', color: palette.dim),
+      ]),
+    ];
+    if (picker.kind == PickerKind.help) {
+      final lines = picker.detail.split('\n');
+      for (final d in lines.skip(picker.detailOffset).take(18)) {
+        rows.add(Text('  $d', style: TextStyle(color: palette.body)));
+      }
+      rows.add(
+        Text('  ${picker.hint}', style: TextStyle(color: palette.faint)),
+      );
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: rows,
+      );
+    }
+    if (picker.filterable) {
+      rows.add(
+        line([
+          span(l('  filter ', '  筛选 '), color: palette.dim),
+          span(ui.clean(picker.filter), color: palette.bright),
+          span('▏', color: palette.amber),
+        ]),
+      );
+    }
+    final options = picker.options;
+    final numbered =
+        picker.kind == PickerKind.question || picker.kind == PickerKind.confirm;
+    // Column widths over every row, so filtering keeps the table steady.
+    final widths = <int>[];
+    for (final row in [picker.header, ...picker.entries.map((o) => o.cells)]) {
+      for (final (i, c) in row.indexed) {
+        final w = cells(ui.clean(c));
+        if (widths.length <= i) {
+          widths.add(w);
+        } else if (w > widths[i]) {
+          widths[i] = w;
+        }
+      }
+    }
+    String table(List<String> row) => [
+      for (final (i, c) in row.indexed)
+        i == row.length - 1 ? ui.clean(c) : padCells(ui.clean(c), widths[i]),
+    ].join('   ');
+    if (picker.header.isNotEmpty) {
+      rows.add(
+        Text(
+          '    ${table(picker.header)}',
+          style: TextStyle(color: palette.faint),
+          maxLines: 1,
+        ),
+      );
+    }
+    final start = (picker.selected - 7).clamp(0, options.length);
+    for (final (i, o) in options.indexed.skip(start).take(8)) {
+      final active = i == picker.selected;
+      if (o.divider) {
+        rows.add(
+          Text(
+            '    ${'─' * (width - 6).clamp(4, 72)}',
+            style: TextStyle(color: palette.faint),
+          ),
+        );
+      }
+      final label = o.cells.isEmpty ? ui.clean(o.label) : table(o.cells);
+      rows.add(
+        RichText(
+          maxLines: 1,
+          text: TextSpan(
+            children: [
+              span(active ? '❯ ' : '  ', color: palette.amber, bold: true),
+              if (numbered && o.key != null)
+                span('${o.key}  ', color: palette.dim),
+              if (!numbered) span('  '),
+              span(
+                fitCells(label, width - 6),
+                color: !o.enabled
+                    ? palette.faint
+                    : active
+                    ? palette.bright
+                    : palette.body,
+                bold: active,
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (options.length > start + 8) {
+      rows.add(
+        Text(
+          l(
+            '    … ${options.length - start - 8} more',
+            '    … 还有 ${options.length - start - 8} 个',
+          ),
+          style: TextStyle(color: palette.faint),
+        ),
+      );
+    }
+    if (picker.detail.isNotEmpty) {
+      rows.add(
+        Text(
+          '    ${ui.clean(picker.detail)}',
+          style: TextStyle(color: palette.dim),
+        ),
+      );
+    }
+    final selected = options.elementAtOrNull(picker.selected);
+    if (picker.preview != null && selected != null) {
+      final steps = picker.preview!(selected);
+      if (steps.isNotEmpty) {
+        rows
+          ..add(Text(''))
+          ..add(
+            Text(
+              l(
+                '  Preview · last ${steps.length} steps',
+                '  预览 · 最后 ${steps.length} 步',
+              ),
+              style: TextStyle(color: palette.dim),
+            ),
+          );
+        final textW = steps
+            .map((s) => cells(s.$2))
+            .fold(0, (a, b) => a > b ? a : b)
+            .clamp(0, (width - 30).clamp(10, 60));
+        for (final (mark, text, summary) in steps) {
+          rows.add(
+            RichText(
+              maxLines: 1,
+              text: TextSpan(
+                children: [
+                  span(
+                    '  $mark ',
+                    color: switch (mark) {
+                      '›' => palette.blue,
+                      '●' => palette.amber,
+                      '✓' => palette.green,
+                      _ => palette.red,
+                    },
+                  ),
+                  span(
+                    summary.isEmpty
+                        ? fitCells(text, width - 6)
+                        : padCells(fitCells(text, textW), textW),
+                  ),
+                  if (summary.isNotEmpty)
+                    span('  $summary', color: palette.dim),
+                ],
+              ),
+            ),
+          );
+        }
+      }
+    }
+    final hint = picker.hint.isNotEmpty
+        ? picker.hint
+        : switch (picker.kind) {
+            PickerKind.question => l(
+              '↑↓ select · 1–${options.length} choose · Esc later',
+              '↑↓ 选择 · 1–${options.length} 直接确认 · Esc 稍后回答',
+            ),
+            PickerKind.rules => l(
+              '↑↓ select · r revoke · Esc close',
+              '↑↓ 选择 · r 撤销 · Esc 关闭',
+            ),
+            _ => l(
+              '↑↓ select · Enter confirm · Esc close',
+              '↑↓ 选择 · Enter 确认 · Esc 关闭',
+            ),
+          };
+    rows.add(Text('  $hint', style: TextStyle(color: palette.faint)));
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: rows);
+  }
+
+  Component approvalPanel(Picker picker, int width) {
+    final l = ui.l;
+    final e = picker.request ?? {};
+    final name = ui.clean('${e['name'] ?? ''}');
+    final resource = ui.clean(resourceLabel(e['resource'] ?? {}));
+    final diff = picker.detail;
+    final rows = <Component>[
+      line([
+        span('◆ ', color: palette.amber, bold: true),
+        span(name, color: palette.bright, bold: true),
+        span('  '),
+        span(fitTail(resource, width - cells(name) - 6)),
+      ]),
+    ];
+    if (diff.isNotEmpty) {
+      final (a, r, hunks) = diffStats(diff);
+      rows.add(
+        line([
+          span('  '),
+          span('+$a', color: palette.green),
+          span(' '),
+          span('−$r', color: palette.red),
+          span(
+            l('  $hunks hunk${hunks == 1 ? '' : 's'}', '  $hunks 处'),
+            color: palette.dim,
+          ),
+        ]),
+      );
+      rows.addAll(
+        diffLines(
+          diff,
+          picker.showDetail ? 20 : 12,
+          width,
+          indent: 4,
+          offset: picker.showDetail ? picker.detailOffset : 0,
+        ),
+      );
+    } else if (e['name'] == 'run_command') {
+      rows.add(
+        line([
+          span('    \$ ', color: palette.dim),
+          span(resource, color: palette.bright, bold: true),
+        ]),
+      );
+    }
+    final question = switch (e['name']) {
+      'edit_file' ||
+      'write_file' => l('Allow changing $resource?', '允许修改 $resource？'),
+      'run_command' => l('Allow running this command?', '允许运行这个命令？'),
+      _ => l('Allow $name on $resource?', '允许 $name 访问 $resource？'),
+    };
+    rows
+      ..add(Text(''))
+      ..add(
+        Text(
+          '  ${fitCells(question, width - 4)}',
+          style: palette.style(bold: true),
+        ),
+      );
+    final armed = !DateTime.now().isBefore(picker.armed);
+    for (final (i, o) in picker.options.indexed) {
+      final active = i == picker.selected;
+      rows.add(
+        RichText(
+          maxLines: 1,
+          text: TextSpan(
+            children: [
+              span(active ? '  ❯ ' : '    ', color: palette.amber, bold: true),
+              span('${o.key}  ', color: palette.dim),
+              span(
+                fitCells(ui.clean(o.label), width - 10),
+                color: !armed
+                    ? palette.dim
+                    : active
+                    ? palette.bright
+                    : palette.body,
+                bold: active,
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    rows.add(
+      Text(
+        picker.showDetail
+            ? l(
+                '  ↑↓ scroll diff · Ctrl+O back · Esc deny',
+                '  ↑↓ 滚动 diff · Ctrl+O 返回 · Esc 拒绝',
+              )
+            : l(
+                '  ↑↓ select · 1–${picker.options.length} choose · Ctrl+O full diff · Esc deny',
+                '  ↑↓ 选择 · 1–${picker.options.length} 直接确认 · Ctrl+O 完整 diff · Esc 拒绝',
+              ),
+        style: TextStyle(color: palette.faint),
+      ),
+    );
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: rows);
+  }
+}

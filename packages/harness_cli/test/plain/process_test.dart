@@ -68,7 +68,7 @@ void main() {
     return output;
   }
 
-  List<String> repl() => ['--workspace', work.path, '--model', 'scripted'];
+  List<String> repl() => ['--workspace', work.path, '--model', 'scripted:test'];
   test(
     'streams multiple turns, recalls history across restart and reports usage',
     () async {
@@ -97,6 +97,7 @@ void main() {
     final output = await run(
       ['init'],
       [
+        ('Language', ''),
         ('Choose provider', '1'),
         ('Model', 'test-model'),
         ('API key environment variable', 'CLI_TEST_KEY'),
@@ -132,7 +133,7 @@ void main() {
   );
   test('switches model and tier for subsequent turns', () async {
     final output = await run(repl(), [
-      ('you> ', '/model scripted'),
+      ('you> ', '/model scripted:test'),
       ('you> ', '/tier semi_auto'),
       ('you> ', 'write note.txt ready'),
       ('you> ', '/exit'),

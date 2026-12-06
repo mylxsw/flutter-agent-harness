@@ -1,12 +1,27 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter_agent_harness/inputs.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'interactions.dart';
+import 'l10n.dart';
 import 'render.dart';
 import 'controller.dart';
 import 'redaction.dart';
+import 'sessions.dart';
+import 'tool_summary.dart';
 
-enum BlockKind { user, assistant, tool, diff, info, notice }
+enum BlockKind {
+  user,
+  assistant,
+  tool,
+  diff,
+  info,
+  notice,
+  welcome,
+  interrupt,
+  failure,
+  compaction,
+}
 
 class Block {
   final BlockKind kind;
@@ -21,25 +36,69 @@ class StreamingBlock extends Block {
   String get text => buffer.toString();
 }
 
+class UserBlock extends Block {
+  /// Number of `!` command outputs sent along with the message.
+  final int attachments;
+  UserBlock(String text, this.attachments) : super(BlockKind.user, text);
+}
+
+enum ToolState { running, ok, failed }
+
+/// One tool call, rendered as a single aligned row.
 class ToolBlock extends Block {
-  final String summary;
-  String mark = '…', change = '', result = '', process = '';
-  final tail = <String>[];
-  ToolBlock(this.summary) : super(BlockKind.tool, summary);
+  final String name, arg;
+  ToolState state = ToolState.running;
+  String summary = '', change = '';
+  String? diff, note;
+  final output = <String>[];
+  String lastLine = '';
+  final DateTime started;
+  ToolBlock(this.name, this.arg, {DateTime? started})
+    : started = started ?? DateTime.now(),
+      super(BlockKind.tool, '');
+  String get mark => switch (state) {
+    ToolState.running => '…',
+    ToolState.ok => '✓',
+    ToolState.failed => '✗',
+  };
   @override
   String get text => [
-    '$mark $summary${change.isEmpty ? '' : ' · $change'}',
-    if (process.isNotEmpty) process,
-    if (result.isNotEmpty) result,
-    ...tail,
+    '$mark $name  $arg${summary.isEmpty ? (change.isEmpty ? '' : '  $change') : '  $summary'}',
+    if (note != null) note!,
+    ...output.take(3),
   ].join('\n');
+}
+
+/// A model request failure: the only boxed error in the conversation.
+class FailureBlock extends Block {
+  String title, detail;
+  bool resolved = false;
+  FailureBlock(this.title, this.detail) : super(BlockKind.failure, '');
+  @override
+  String get text => '$title\n$detail';
 }
 
 class Option {
   final String label, value;
   final String? key;
   final bool enabled;
-  Option(this.label, this.value, {this.key, this.enabled = true});
+
+  /// Table cells; padded to shared column widths when present.
+  final List<String> cells;
+
+  /// Draws a rule above this row, separating it from the rows before.
+  final bool divider;
+  final Object? data;
+  Option(
+    this.label,
+    this.value, {
+    this.key,
+    this.enabled = true,
+    this.cells = const [],
+    this.divider = false,
+    this.data,
+  });
+  String get search => [label, ...cells].join(' ');
 }
 
 enum PickerKind { list, approval, question, rules, help, confirm }
@@ -54,11 +113,27 @@ class Picker {
   String filter = '';
   int detailOffset = 0;
   bool showDetail = false;
-  List<Option> get options => filter.isEmpty
-      ? entries
-      : entries
-            .where((e) => e.label.toLowerCase().contains(filter.toLowerCase()))
-            .toList();
+
+  /// Shown beside the title, dimmed.
+  String subtitle;
+
+  /// Key help under the options.
+  String hint;
+
+  /// Column headings for [Option.cells].
+  List<String> header;
+
+  /// Lines previewing the highlighted option.
+  List<(String, String, String)> Function(Option)? preview;
+
+  /// The approval request this picker answers.
+  Json? request;
+  List<Option> get options {
+    if (filter.isEmpty) return entries;
+    final q = filter.toLowerCase();
+    return entries.where((e) => e.search.toLowerCase().contains(q)).toList();
+  }
+
   final bool textInput;
   final DateTime armed;
   final Completer<String?> answer = Completer();
@@ -70,6 +145,11 @@ class Picker {
     this.kind = PickerKind.list,
     this.detail = '',
     this.textInput = false,
+    this.subtitle = '',
+    this.hint = '',
+    this.header = const [],
+    this.preview,
+    this.request,
     Duration delay = Duration.zero,
   }) : armed = DateTime.now().add(delay);
 }
@@ -95,13 +175,18 @@ String resourceLabel(Map resource) {
 class ConversationScreen implements AgentView {
   final AgentController agent;
   final blocks = <Block>[];
+
+  /// Blocks that stay at the top across `/new` and session switches.
+  final intro = <Block>[];
   final tools = <String, ToolBlock>{};
   void Function()? changed;
   final overlays = <Picker>[];
   Picker? get picker => overlays.lastOrNull;
   StreamingBlock? partial;
+  FailureBlock? failure;
   int lineCount = 0;
   Timer? _frame;
+  Lang get l => agent.l;
   void detach() {
     changed = null;
     _frame?.cancel();
@@ -111,7 +196,9 @@ class ConversationScreen implements AgentView {
   }
 
   late final redactor = StreamRedactor(agent.config.secrets);
-  ConversationScreen(this.agent);
+  ConversationScreen(this.agent) {
+    agent.usageLines = false;
+  }
   String clean(String value) => agent.config.redact(
     agent.config
         .redact(value)
@@ -123,13 +210,17 @@ class ConversationScreen implements AgentView {
           ),
           '',
         )
-        .replaceAll(RegExp(r'[\uD800-\uDFFF]', unicode: true), '\ufffd'),
+        .replaceAll(RegExp(r'[\uD800-\uDFFF]', unicode: true), '�'),
   );
+  void push(Block block) {
+    blocks.add(block);
+    lineCount += 1 + '\n'.allMatches(block.text).length;
+    changed?.call();
+  }
+
   void add(BlockKind kind, String value) {
     if (value.trim().isEmpty) return;
-    blocks.add(Block(kind, clean(value)));
-    lineCount += 1 + '\n'.allMatches(value).length;
-    changed?.call();
+    push(Block(kind, clean(value)));
   }
 
   @override
@@ -145,19 +236,55 @@ class ConversationScreen implements AgentView {
     for (final p in overlays.where((p) => p.runtimePrompt)) {
       if (!p.answer.isCompleted) p.answer.complete(null);
     }
+    settleRunning();
     changed?.call();
   }
 
+  /// Calls still marked running when a turn ends were never executed.
+  void settleRunning() {
+    for (final b in tools.values) {
+      if (b.state != ToolState.running) continue;
+      b.state = ToolState.failed;
+      b.summary = l('cancelled', '已取消');
+    }
+  }
+
+  @override
+  void cancelled(int completedSteps) {
+    settleRunning();
+    add(
+      BlockKind.interrupt,
+      l(
+        'Interrupted. $completedSteps completed ${completedSteps == 1 ? 'step is' : 'steps are'} kept; steps not yet run were cancelled.',
+        '已中断。已完成的 $completedSteps 步保留，未执行的步骤已取消。',
+      ),
+    );
+  }
+
   void replay() {
-    blocks.clear();
+    blocks
+      ..clear()
+      ..addAll(intro);
     lineCount = 0;
     tools.clear();
     partial = null;
+    failure = null;
     redactor.flush();
     for (final row in agent.rows) {
       event(row);
     }
+    settleOpenCalls();
     changed?.call();
+  }
+
+  /// After a replay, calls without a result belong to an interrupted turn.
+  void settleOpenCalls() {
+    if (agent.active != null) return;
+    for (final b in tools.values) {
+      if (b.state != ToolState.running) continue;
+      b.state = ToolState.failed;
+      b.summary = l('interrupted', '已中断');
+    }
   }
 
   @override
@@ -196,12 +323,41 @@ class ConversationScreen implements AgentView {
       });
   }
 
+  String errorTitle(Json error) {
+    final status = error['httpStatus'];
+    final kind = (error['kind'] ?? 'error').toString();
+    final label = switch (kind) {
+      'rateLimited' => l('too many requests', '请求过多'),
+      'overloaded' || 'unavailable' => l('provider unavailable', '服务暂时不可用'),
+      'authentication' || 'unauthorized' => l('authentication failed', '鉴权失败'),
+      'timeout' => l('request timed out', '请求超时'),
+      'network' => l('network error', '网络错误'),
+      'contextOverflow' => l('context too long', '上下文超出上限'),
+      'emptyResponse' => l('empty response', '模型返回为空'),
+      'protocol' => l('unexpected response', '响应格式异常'),
+      _ => kind,
+    };
+    return [if (status != null) '$status', label].join(' ');
+  }
+
   @override
   void event(Json row) {
     final id = row['toolCallId']?.toString() ?? '';
     switch (row['type']) {
       case 'runStarted':
-        add(BlockKind.user, row['message'] ?? '');
+        final raw = (row['message'] ?? '').toString();
+        final text = visibleMessage(raw);
+        final shared = shellContext.firstMatch(raw);
+        if (text.trim().isNotEmpty || shared != null)
+          push(
+            UserBlock(
+              clean(text),
+              shared == null
+                  ? 0
+                  : '<terminal-output '.allMatches(shared[0]!).length,
+            ),
+          );
+        failure = null;
       case 'modelResponded':
         if (row['purpose'] == 'compaction') break;
         final answer = row['kind'] == 'call' ? row['content'] : row['text'];
@@ -210,62 +366,118 @@ class ConversationScreen implements AgentView {
           add(BlockKind.assistant, answer);
         }
         partial = null;
+        if (failure != null && !failure!.resolved) {
+          failure!
+            ..resolved = true
+            ..detail = l('Recovered on retry.', '重试后已恢复。');
+          failure = null;
+        }
       case 'modelAttemptFailed' || 'modelAttemptAborted':
         if (partial != null) {
           redactor.flush();
-          notice('Partial response discarded; retrying.');
+          if (row['type'] == 'modelAttemptFailed')
+            notice(l('Partial response discarded.', '已丢弃不完整的回复。'));
           partial = null;
+        }
+        if (row['type'] == 'modelAttemptFailed') {
+          final error = (row['error'] as Json?) ?? {};
+          final disposition = row['disposition'];
+          final attempt = row['attempt'] ?? 1;
+          final wait = error['retryAfterMs'];
+          final provider = agent.profile['provider'];
+          final title =
+              '${l('Model request failed', '模型请求失败')}  ${errorTitle(error)} ($provider)';
+          final detail = switch (disposition) {
+            'retry' => [
+              wait is int
+                  ? l(
+                      'Retrying in ${(wait / 1000).ceil()} s (attempt ${attempt + 1})',
+                      '${(wait / 1000).ceil()} 秒后自动重试（第 ${attempt + 1} 次）',
+                    )
+                  : l(
+                      'Retrying automatically (attempt ${attempt + 1})',
+                      '正在自动重试（第 ${attempt + 1} 次）',
+                    ),
+              l('/model to switch', '/model 换模型'),
+              l('Esc gives up', 'Esc 放弃'),
+            ].join(' · '),
+            'pause' => l(
+              'Turn paused · Enter retries · /model switches model',
+              '本轮已暂停 · Enter 重试 · /model 换模型',
+            ),
+            _ => l(
+              'This turn stopped · send the message again or /model to switch',
+              '本轮已结束 · 可以重新发送，或 /model 换模型',
+            ),
+          };
+          if (failure != null && !failure!.resolved) {
+            failure!
+              ..title = title
+              ..detail = detail;
+          } else {
+            failure = FailureBlock(title, detail);
+            push(failure!);
+          }
         }
       case 'toolProposed':
         final b = ToolBlock(
-          clean("${row['name']}  ${target(row['arguments'] ?? {})}"),
+          clean(row['name'].toString()),
+          clean(target(row['arguments'] ?? {})),
         );
-        blocks.add(b);
+        push(b);
         tools[id] = b;
       case 'toolFinished' || 'toolReconciled':
         final b = tools[id], result = row['result'] as Json? ?? {};
         if (b != null) {
-          final status = result['status'] ?? 'ok', code = result['exitCode'];
-          b.mark = status == 'denied'
-              ? '⊘'
-              : status == 'cancelled'
-              ? '■'
-              : status == 'ok' && (code == null || code == 0)
-              ? '✓'
-              : '✗';
-          b.result = clean(
-            code == null
-                ? toolResult(result)
-                : "exit $code · ${(result['durationMs'] ?? 0) / 1000}s",
-          );
-          if (b.tail.length > 1) b.tail.removeRange(0, b.tail.length - 1);
+          final args = (row['arguments'] as Json?) ?? {};
+          final outcome = describeTool(b.name, args, result, l, diff: b.diff);
+          b.state = outcome.ok ? ToolState.ok : ToolState.failed;
+          b.summary = clean(outcome.summary);
+          b.output
+            ..clear()
+            ..addAll(outcome.output.map(clean));
+          final status = result['status'];
+          b.note =
+              !outcome.ok &&
+                  status != 'denied' &&
+                  status != 'cancelled' &&
+                  result['exitCode'] == null
+              ? l(
+                  'The model sees this result and will handle it.',
+                  '结果已交给模型，它会自己处理，不需要你操作',
+                )
+              : null;
+          b.lastLine = '';
         }
       case 'jobSpawned' || 'jobProgress':
         final b = tools[id];
         if (b != null) {
-          if (row['pid'] != null) b.process = "pid ${row['pid']}";
-          if (row['elapsedMs'] != null)
-            b.process =
-                "${b.process.split(' · ').first} · ${row['elapsedMs']} ms";
           final last = clean(row['lastLine'] ?? '');
-          if (last.isNotEmpty && b.tail.lastOrNull != last) {
-            b.tail.add(last);
-            if (b.tail.length > 5) b.tail.removeAt(0);
-          }
+          if (last.isNotEmpty) b.lastLine = last;
         }
       case 'approvalRequested' || 'effectPreviewed':
         final diff = row['diff'];
         if (diff is String) {
-          final lines = diff.split('\n');
-          final additions = lines
-              .where((l) => l.startsWith('+') && !l.startsWith('+++'))
-              .length;
-          final removals = lines
-              .where((l) => l.startsWith('-') && !l.startsWith('---'))
-              .length;
-          tools[id]?.change = '+$additions −$removals';
-          add(BlockKind.diff, diff);
+          final b = tools[id];
+          if (b != null) {
+            b.diff = clean(diff);
+            final (a, r, _) = diffStats(diff);
+            b.change = '+$a −$r';
+          } else {
+            add(BlockKind.diff, diff);
+          }
         }
+      case 'compactionCommitted':
+        final after = row['estimateAfter'];
+        add(
+          BlockKind.compaction,
+          [
+            l('Context compacted', '上下文已压缩'),
+            if (after is int)
+              l('now ~${after ~/ 1000}k tok', '现在约 ${after ~/ 1000}k tok'),
+            l('goal, changed files and open items kept', '保留目标、改动文件、待办'),
+          ].join(' · '),
+        );
     }
     changed?.call();
   }
@@ -289,27 +501,85 @@ class ConversationScreen implements AgentView {
   @override
   Future<String> approve(Json e) async {
     final offers = e['offers'] as List;
-    return await choose(
-          Picker(
-            'Approval required',
-            [
-              Option('Yes, once', 'once', key: 'y'),
-              if (offers.contains('session'))
-                Option('Yes, for this session', 'session', key: 's'),
-              if (offers.contains('workspace'))
-                Option('Always in this workspace', 'workspace', key: 'a'),
-              Option('No, deny', 'deny', key: 'n'),
-            ],
-            detail: clean(
-              "${e['role']} · ${e['name']} · ${resourceLabel(e['resource'])}\n${e['diff'] ?? ''}",
-            ),
-            kind: PickerKind.approval,
-            delay: Duration(
-              milliseconds: agent.config.data['ui']?['approvalArmMs'] ?? 400,
-            ),
+    final resource = clean(resourceLabel(e['resource'] ?? {}));
+    final command = e['name'] == 'run_command';
+    var n = 0;
+    String digit() => '${++n}';
+    final options = [
+      Option(l('Allow once', '允许这一次'), 'once', key: digit()),
+      if (offers.contains('session'))
+        Option(
+          command
+              ? l('Allow for this session: $resource', '本会话内总是允许 $resource')
+              : l(
+                  'Allow, and don\'t ask again this session for $resource',
+                  '允许，并且本会话内不再询问 $resource',
+                ),
+          'session',
+          key: digit(),
+        ),
+      if (offers.contains('workspace'))
+        Option(
+          l(
+            'Always allow in this workspace: $resource',
+            '在这个工作区总是允许 $resource',
           ),
-        ) ??
-        'deny';
+          'workspace',
+          key: digit(),
+        ),
+      Option(
+        l('No, and tell it what to do instead…', '不允许，告诉它该怎么改…'),
+        'explain',
+        key: digit(),
+      ),
+    ];
+    final picker = Picker(
+      l('Approval required', '需要你的确认'),
+      options,
+      detail: clean(e['diff'] ?? ''),
+      kind: PickerKind.approval,
+      request: e,
+      delay: Duration(
+        milliseconds: agent.config.data['ui']?['approvalArmMs'] ?? 400,
+      ),
+    );
+    final answer = await choose(picker) ?? 'deny';
+    if (answer != 'explain') return answer;
+    if (agent.active != null) {
+      final reason = await choose(
+        Picker(
+          l(
+            'What should it do instead? (Enter sends, Esc skips)',
+            '它应该怎么做？（Enter 发送，Esc 跳过）',
+          ),
+          [],
+          textInput: true,
+        ),
+      );
+      final text = reason?.trim() ?? '';
+      final session = agent.session;
+      if (text.isNotEmpty && session != null) {
+        unawaited(
+          InputInbox(session.directory)
+              .send({
+                'kind': 'steer',
+                'requestId': newId(),
+                'text':
+                    'I denied the ${e['name']} call on $resource. Instead: ${clean(text)}',
+              })
+              .then<void>((_) {})
+              .catchError((Object _) {
+                notice(
+                  l(
+                    'Could not deliver the reason; send it as a new message.',
+                    '理由没能送达，请作为新消息发送。',
+                  ),
+                );
+              }),
+        );
+      }
+    }
+    return 'deny';
   }
 
   @override
@@ -320,8 +590,9 @@ class ConversationScreen implements AgentView {
         clean(e['question']),
         [
           for (final (i, c) in choices.indexed)
-            Option('${i + 1}. ${clean(c['label'])}', c['id']),
-          if (choices.isNotEmpty) Option('Decline to answer', '/decline'),
+            Option(clean(c['label']), c['id'], key: '${i + 1}'),
+          if (choices.isNotEmpty)
+            Option(l('Decline to answer', '不回答'), '/decline'),
         ],
         kind: PickerKind.question,
         textInput: choices.isEmpty,

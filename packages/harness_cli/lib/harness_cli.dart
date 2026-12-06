@@ -27,19 +27,24 @@ class Harness {
     try {
       final (:flags, :positional) = parseArgs(args);
       if (flags.containsKey('--version')) {
-        host.terminal.write('harness 0.2.0\n');
+        host.terminal.write('harness $harnessVersion\n');
         return 0;
       }
       if (flags.containsKey('--help') || flags.containsKey('-h')) {
         host.terminal.write(
-          'harness [--plain] [--workspace DIR] [--store DIR] [--config FILE] [--model SPEC | --profile NAME] [--tier TIER] [--resume | --session ID]\nharness init [--provider NAME --model MODEL --name PROFILE --api-key-env VAR --base-url URL --stream on|off --tier TIER --default --force --non-interactive]\nharness providers | config path | config show\n',
+          'harness [--plain] [--workspace DIR] [--store DIR] [--config FILE] [--model SPEC | --profile NAME] [--tier TIER] [-c | --resume | --session ID]\nharness init [--provider NAME --model MODEL --name PROFILE --api-key-env VAR --base-url URL --stream on|off --tier TIER --default --force --non-interactive]\nharness providers | config path | config show\n',
         );
         return 0;
       }
       if (flags.containsKey('--color') && flags.containsKey('--no-color') ||
           flags.containsKey('--default') && flags.containsKey('--no-default') ||
           flags.containsKey('--model') && flags.containsKey('--profile') ||
-          flags.containsKey('--resume') && flags.containsKey('--session'))
+          [
+                '--resume',
+                '--session',
+                '--continue',
+              ].where(flags.containsKey).length >
+              1)
         throw const FormatException('Conflicting options. See harness --help.');
       config = Settings(host, flags);
       switch (positional.join(' ')) {
@@ -79,13 +84,42 @@ class Harness {
             throw FormatException(
               'The session store $root is inside the workspace ${workspace.path}. Pass --store DIR.',
             );
-          if (useTui(
+          final tui = useTui(
             host.terminal.inputIsTerminal,
             host.terminal.outputIsTerminal,
             flags.containsKey('--plain'),
             config.data['ui']?['mode'] ?? 'auto',
             host.environment['TERM'],
-          )) {
+          );
+          if (tui && !hasModel(config)) {
+            // First run: offer setup instead of failing or silently
+            // falling back to the demo model.
+            final l = config.lang;
+            host.terminal.write(
+              l(
+                'No model is connected yet. harness init sets one up in about 30 seconds.\nYou can also try the offline demo first: harness --model scripted\n\nRun setup now? [Y/n] ',
+                '还没有连接模型。harness init 大约 30 秒就能配好。\n也可以先用离线演示看看：harness --model scripted\n\n现在开始配置？[Y/n] ',
+              ),
+            );
+            input = Input(host.terminal.lines);
+            final reply = (await input.next())?.trim().toLowerCase();
+            if (reply == null || !['', 'y', 'yes', '是', '好'].contains(reply)) {
+              await input.subscription.cancel();
+              input = null;
+              host.terminal.write(
+                l(
+                  'Run harness init when you are ready.\n',
+                  '准备好后运行 harness init。\n',
+                ),
+              );
+              return 0;
+            }
+            await initialize(config, input);
+            await input.subscription.cancel();
+            input = null;
+            host.terminal.write('\n');
+          }
+          if (tui) {
             final controller = AgentController(config, workspace);
             try {
               return await tuiRunner(controller);
@@ -116,6 +150,22 @@ class Harness {
     }
   }
 }
+
+/// Whether a model can be chosen without asking: a flag, a saved profile,
+/// or a provider credential in the environment.
+bool hasModel(Settings config) =>
+    config.flags.containsKey('--model') ||
+    config.flags.containsKey('--profile') ||
+    config.profiles.isNotEmpty ||
+    providers.keys.any(
+      (n) =>
+          (config.host.environment[defaults(
+                    n,
+                    config.host.environment,
+                  )['apiKeyEnv']] ??
+                  '')
+              .isNotEmpty,
+    );
 
 String canonical(Directory directory) {
   var ancestor = directory.absolute;

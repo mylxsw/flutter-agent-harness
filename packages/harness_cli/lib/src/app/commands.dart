@@ -17,7 +17,10 @@ extension AgentCommands on AgentController {
         session = null;
         line('New session on the next message.');
       case '/resume':
-        if (arg == null) throw const FormatException('Usage: /resume ID');
+        if (arg == null) {
+          await slash('/sessions');
+          return;
+        }
         open(arg);
         line('Resumed session ${p.basename(session!.directory.path)}.');
       case '/sessions':
