@@ -77,7 +77,7 @@ class Harness {
           final sig = host.terminal.interrupts.listen((_) => input!.close());
           try {
             // Raw from the first prompt to the last: see Input.session.
-            await input.session(() => initialize(config, input!));
+            await input.session(() => initialize(config!, input!));
           } finally {
             await sig.cancel();
           }
