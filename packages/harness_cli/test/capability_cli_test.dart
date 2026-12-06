@@ -291,6 +291,8 @@ void main() {
       expect(log('echo'), ['launch']);
       expect(log('duplicate'), ['launch']);
       expect(log('reserved'), ['launch']);
+      expect(log('malformed'), ['launch', 'initialize']);
+      expect(log('oversized'), ['launch', 'initialize']);
     },
   );
 

@@ -11,16 +11,6 @@ Future<void> main(List<String> args) async {
   ).writeAsStringSync('$event\n', mode: FileMode.append, flush: true);
   record('launch');
   if (secret != null) stderr.writeln(secret);
-  if (mode == 'malformed') {
-    stdout.writeln('not JSON');
-    await stdout.flush();
-    return;
-  }
-  if (mode == 'oversized') {
-    stdout.write('x' * (140 * 1024));
-    await stdout.flush();
-    return;
-  }
   final descriptor = <String, dynamic>{
     'name': mode == 'reserved' ? 'read_file' : 'echo',
     'description': 'Echo a message',
@@ -38,6 +28,19 @@ Future<void> main(List<String> args) async {
       in stdin.transform(utf8.decoder).transform(const LineSplitter())) {
     final request = jsonDecode(line) as Json;
     final method = request['method'];
+    if (method == 'initialize' &&
+        (mode == 'malformed' || mode == 'oversized')) {
+      // Read the request before sending bad bytes and keep stdin open. An
+      // early exit would race the client's initialize write instead.
+      record('initialize');
+      if (mode == 'malformed') {
+        stdout.writeln('not JSON');
+      } else {
+        stdout.write('x' * (140 * 1024));
+      }
+      await stdout.flush();
+      continue;
+    }
     if (method == 'notifications/initialized' || mode == 'timeout') continue;
     if (method == 'tools/call') {
       record('call');
