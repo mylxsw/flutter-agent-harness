@@ -559,13 +559,8 @@ extension ConversationActions on ConversationScreen {
                 '  Show all ${models.length + filtered} ($filtered filtered out: no tool calls or not chat)',
                 '  显示全部 ${models.length + filtered} 个（含 $filtered 个不支持工具调用或非对话的）',
               );
-        options.add(
-          Option(
-            label,
-            'all ${c.name}',
-            cells: [label, '', '', l('Enter', 'Enter')],
-          ),
-        );
+        // No table cells: the long label must not widen the model column.
+        options.add(Option(label, 'all ${c.name}'));
       }
     }
     options
