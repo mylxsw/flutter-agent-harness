@@ -81,16 +81,11 @@ extension _Panels on _HarnessState {
             '   @ file · / commands · ! shell',
             '   @ 引用文件 · / 命令 · ! 运行 shell',
           );
-    // A variable-name prompt shows names, and masks anything else (such as
-    // a key pasted by mistake) before it is submitted.
+    // A variable-name prompt is masked for as long as it is typed: a key
+    // pasted or typed there by mistake is never shown, not even in part.
+    // A valid name is still recognized and saved once submitted.
     final variable = textInput && picker!.variable;
-    final config = ui.agent.config, typed = controller.text;
-    final masked =
-        variable &&
-        typed.isNotEmpty &&
-        (!variableName(typed) ||
-            config.credential(typed) ||
-            config.credentialPrefix(typed));
+    final masked = variable && controller.text.isNotEmpty;
     final input = TextField(
       key: ValueKey(textInput),
       controller: controller,

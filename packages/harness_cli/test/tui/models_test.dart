@@ -15,6 +15,7 @@ import '../../tool/model_fixture.dart';
 import '../support/cli_terminal.dart';
 
 const shaped = 'SYNTHETIC_SHAPED_KEY_1234';
+const acme = 'ACMESYNTHETICAUTHVALUE42';
 
 void main() {
   final skip = providers.containsKey('openai')
@@ -56,6 +57,9 @@ void main() {
       'CORP_TOKEN': 'corp-key',
       // A synthetic credential shaped like a variable name.
       'SHAPED_TOKEN': shaped,
+      // A custom variable no connection uses yet, with no _TOKEN-like
+      // suffix, so nothing registers its value as a secret in advance.
+      'ACME_AUTH': acme,
     }, project);
     agent = AgentController(
       Settings(host, {
@@ -560,11 +564,11 @@ void main() {
       );
       expect(t.terminalState, isNot(containsText(pasted)));
       expect(screen.blocks.map((b) => b.text).join(), isNot(contains(pasted)));
-      // A variable name is shown as typed.
+      // A variable name is masked as well while typed, then accepted.
       await waitFor(t, () => screen.picker?.variable == true);
       await t.enterText('GW_TOKEN');
       await t.pump();
-      expect(t.terminalState, containsText('GW_TOKEN'));
+      expect(t.terminalState, containsText('•' * 8));
       await t.sendEnter();
       await waitFor(
         t,
@@ -626,6 +630,55 @@ void main() {
       await t.sendEscape();
       await waitFor(t, () => screen.picker == null);
       expect(config.readAsStringSync(), isNot(contains(shaped)));
+    }, size: const Size(110, 40)),
+    skip: skip,
+  );
+
+  test(
+    'an unregistered key shaped like a name is never painted, in any frame',
+    () => testNocterm('acme', (t) async {
+      expect(agent.config.secrets, isNot(contains(acme)));
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('/connect');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.textInput == true);
+      await t.enterText(fx.url('/old/v1'));
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title == 'Protocol');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title.contains('name') == true);
+      await t.enterText('acme');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title.contains('API key') == true);
+      for (var i = 0; i < acme.length; i++) {
+        await t.enterText(acme[i]);
+        await t.pump();
+        final frame = t.terminalState.getText();
+        // Every prefix long enough to be told from other text on screen.
+        for (var n = 3; n <= i + 1; n++) {
+          expect(frame, isNot(contains(acme.substring(0, n))), reason: '$n');
+        }
+        expect(frame, contains('•' * (i + 1)));
+      }
+      await t.sendEnter();
+      await waitFor(
+        t,
+        () => t.terminalState.getText().contains('looks like a key'),
+      );
+      expect(t.terminalState, isNot(containsText(acme.substring(0, 3))));
+      // The variable's own name is a valid answer and is saved.
+      await waitFor(t, () => screen.picker?.variable == true);
+      for (final ch in 'ACME_AUTH'.split('')) {
+        await t.enterText(ch);
+        await t.pump();
+        expect(t.terminalState, isNot(containsText('ACME_')));
+      }
+      await t.sendEnter();
+      await waitFor(
+        t,
+        () => saved()['connections']?['acme']?['apiKeyEnv'] == 'ACME_AUTH',
+      );
+      expect(config.readAsStringSync(), isNot(contains(acme)));
     }, size: const Size(110, 40)),
     skip: skip,
   );

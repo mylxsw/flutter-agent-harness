@@ -179,7 +179,7 @@ def environment(directory):
     env = {k: v for k, v in os.environ.items()
            if not k.endswith("_API_KEY") and not k.startswith("HARNESS_")}
     env.update(HARNESS_LANG="en", GW_TOKEN="gw-key", CORP_TOKEN="corp-key",
-               CORP_TOKEN2="corp-key", SHAPED_TOKEN=SHAPED)
+               CORP_TOKEN2="corp-key", SHAPED_TOKEN=SHAPED, ACME_AUTH=ACME)
     return env
 
 
@@ -204,6 +204,9 @@ CTRL_H = b"\x1b[104;5u"  # kitty keyboard; the legacy byte 0x08 is Backspace
 
 PASTED = "sk-paste-synthetic-4444555566667777"  # synthetic, never a real key
 SHAPED = "SYNTHETIC_SHAPED_KEY_1234"  # synthetic, registered as SHAPED_TOKEN
+# Synthetic, in a custom variable with no _TOKEN-like suffix that no
+# connection uses yet, so nothing registers it as a secret in advance.
+ACME = "ACMESYNTHETICAUTHVALUE42"
 
 
 def assert_hidden(terminal):
@@ -315,6 +318,58 @@ def init_in_line_mode(executable, directory, work, fixture, env):
     assert not config.exists() or PASTED not in config.read_text()
 
 
+def plain_connect(executable, directory, work, fixture, env):
+    """/connect in the plain REPL: a name and a key pasted together, then an
+    unregistered key shaped like a variable name, typed key by key; then
+    the variable's own name is saved. Nothing of either key is echoed and
+    the terminal is back to normal line editing afterwards."""
+    root = Path(directory, "plain-connect")
+    (root / "work").mkdir(parents=True)
+    config = root / "config.json"
+    terminal = LineTerminal([executable, "--plain", "--workspace", str(root / "work"),
+                             "--store", str(root / "store"), "--config", str(config),
+                             "--model", "scripted:test"], env)
+    try:
+        terminal.expect(b"you> ")
+        terminal.send(b"/connect\r")
+        terminal.expect(b"Base URL")
+        terminal.send(fixture.url("/old/v1").encode() + b"\r")
+        terminal.expect(b"Choose [1]")
+        terminal.send(b"\r")
+        terminal.expect(b"Connection name")
+        terminal.send(b"acme\r" + PASTED.encode() + b"\r")
+        terminal.expect(b"looks like a key")
+        terminal.expect(b"API key variable")
+        terminal.expect(b": ")
+        for ch in ACME:
+            terminal.send(ch.encode())
+            settle(terminal, 0.02)
+        settle(terminal, 0.2)
+        assert not terminal.echo_on(), "echo is on at the variable-name prompt"
+        terminal.send(b"\r")
+        terminal.expect(b"looks like a key")
+        terminal.expect(b"API key variable")
+        terminal.expect(b": ")
+        terminal.send(b"ACME_AUTH\r")
+        terminal.expect(b"Number, search or model ID")
+        terminal.send(b"1\r")
+        terminal.expect(b"Active model: acme/")
+        terminal.expect(b"you> ")
+        assert terminal.echo_on() and terminal.canonical(), "the terminal was not restored"
+        terminal.send(b"/exit\r")
+        terminal.expect(b"HARNESS_SMOKE_EXIT_0")
+        assert terminal.echo_on() and terminal.canonical()
+        for secret in (PASTED, ACME):
+            assert secret[:6].encode() not in terminal.everything, "a key was echoed"
+        os.write(terminal.release_fd, b"verified\n")
+        assert terminal.process.wait(timeout=15) == 0
+    finally:
+        terminal.close()
+    saved = json.loads(config.read_text())
+    assert saved["connections"]["acme"]["apiKeyEnv"] == "ACME_AUTH", saved
+    assert PASTED not in config.read_text() and ACME not in config.read_text()
+
+
 def step(name):
     print(f"PTY models: {name}", flush=True)
 
@@ -408,7 +463,7 @@ def main(executable):
                 settle(terminal, 0.3)
                 assert_hidden(terminal)
                 type_slowly(terminal, "GW_TOKEN")
-                terminal.see("GW_TOKEN")
+                terminal.see("••••••••")  # names are masked while typed too
                 terminal.send(b"\r")
                 terminal.see("2 models (2 without chat or tool support hidden)")
                 terminal.see("Choose a model · gw")
@@ -625,6 +680,9 @@ def main(executable):
 
             step("I harness init in line mode hides a key pasted as the variable name")
             init_in_line_mode(executable, directory, work, fixture, env)
+
+            step("P /connect in the plain REPL hides keys typed or pasted as the variable name")
+            plain_connect(executable, directory, work, fixture, env)
 
             step("D offline: the cached list stays usable; an old cache holding a key is cleaned first")
             fixture.stop()
