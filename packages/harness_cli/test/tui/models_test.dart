@@ -259,8 +259,13 @@ void main() {
         screen.picker!.options[screen.picker!.selected].data,
         'old/acme/next',
       );
-      expect(t.terminalState, containsText('2 older models'));
-      expect(t.terminalState, isNot(containsText('legacy-1')));
+      final rows = screen.picker!.options;
+      expect(rows[screen.picker!.selected + 1].value, 'expand old');
+      expect(
+        rows[screen.picker!.selected + 1].label,
+        contains('2 older models'),
+      );
+      expect(rows.map((o) => o.data), isNot(contains('old/acme/legacy-1')));
       await t.sendKey(LogicalKey.arrowDown);
       await t.sendEnter();
       await waitFor(

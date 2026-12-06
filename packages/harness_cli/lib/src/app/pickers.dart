@@ -516,9 +516,9 @@ extension ConversationActions on ConversationScreen {
             m.spec,
             m.info,
             [
+              checkNote(m.spec),
               if (m.source == 'manual') l('added by hand', '手动'),
               reason(m.info),
-              checkNote(m.spec),
               if (c.kind == 'local' && !c.ready(agent.env))
                 l('unavailable', '暂不可用'),
             ].where((s) => s.isNotEmpty).join(' · '),
