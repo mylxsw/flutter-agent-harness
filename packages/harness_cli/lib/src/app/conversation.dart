@@ -452,6 +452,10 @@ class ConversationScreen implements AgentView {
           }
         }
       case 'toolProposed':
+        // A call resumed from a pause is proposed again under the same id;
+        // keep one row for it.
+        final earlier = tools[id];
+        if (earlier != null) blocks.remove(earlier);
         // One row per call: a multi-line argument (a heredoc, a script)
         // shows its first line; the approval panel shows all of it.
         final lines = clean(target(row['arguments'] ?? {})).trim().split('\n');
@@ -549,8 +553,9 @@ class ConversationScreen implements AgentView {
     final offers = e['offers'] as List;
     final resource = clean(resourceLabel(e['resource'] ?? {}));
     final command = e['name'] == 'run_command';
-    // Keys never change meaning between panels: 1 once, 2 session,
-    // 3 workspace, n deny. A number skipped here is simply not offered.
+    // As in the approved design, and the same in every panel: 1 once,
+    // 2 this session, 3 deny and explain. A workspace-wide rule is never
+    // one key away; a skipped number is simply not offered.
     final options = [
       Option(l('Allow once', '允许这一次'), 'once', key: '1'),
       if (offers.contains('session'))
@@ -564,19 +569,10 @@ class ConversationScreen implements AgentView {
           'session',
           key: '2',
         ),
-      if (offers.contains('workspace'))
-        Option(
-          l(
-            'Always allow in this workspace: $resource',
-            '在这个工作区总是允许 $resource',
-          ),
-          'workspace',
-          key: '3',
-        ),
       Option(
         l('No, and tell it what to do instead…', '不允许，告诉它该怎么改…'),
         'explain',
-        key: 'n',
+        key: '3',
       ),
     ];
     final picker = Picker(
@@ -590,7 +586,7 @@ class ConversationScreen implements AgentView {
       ),
     );
     final answer = await choose(picker) ?? 'deny';
-    if (answer != 'explain') return answer;
+    if (answer != 'explain') return offers.contains(answer) ? answer : 'deny';
     if (agent.active != null) {
       final reason = await choose(
         Picker(

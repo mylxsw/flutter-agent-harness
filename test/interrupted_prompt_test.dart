@@ -49,13 +49,25 @@ void main() {
           Platform.resolvedExecutable,
           command(['show']),
         );
-        expect(show.stdout, contains('Interrupted approval: a'));
-        final resume = await Process.run(
+        expect(show.stdout, contains('Awaiting approval: a'));
+        // A new message reports the pending approval instead of treating it
+        // as an ordinary interruption, and runs nothing.
+        final send = await Process.run(
           Platform.resolvedExecutable,
           command(['send', '--message', 'report']),
         );
-        expect(resume.exitCode, 0);
-        expect(resume.stdout, contains('interrupted'));
+        expect(send.exitCode, 7, reason: '${send.stdout}${send.stderr}');
+        expect(note.readAsStringSync(), 'draft');
+        // Resuming asks again; only an explicit decision settles it.
+        final resume = await Process.run(
+          Platform.resolvedExecutable,
+          command(['resume', '--decision', 'deny']),
+        );
+        expect(resume.exitCode, 2, reason: 'denied');
+        expect(
+          Session.history(dir).where((e) => e['type'] == 'approvalDecided'),
+          [containsPair('approved', false)],
+        );
       } else {
         expect(code, 3);
         expect(

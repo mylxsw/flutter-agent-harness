@@ -96,8 +96,12 @@ class _HarnessState extends State<HarnessApp> {
     history.addAll(archive.read().map(ui.clean));
     historyIndex = history.length;
     readStatus();
-    if (ui.agent.session?.transcript.pause != null)
-      scheduleMicrotask(() => submit(''));
+    // A session that crashed mid-turn is recovered now, so an approval
+    // that was open comes straight back instead of waiting for a message.
+    scheduleMicrotask(() async {
+      if (await recoverSession() || ui.agent.session?.transcript.pause != null)
+        await submit('');
+    });
     if (ui.agent.resumePicker) {
       ui.agent.resumePicker = false;
       scheduleMicrotask(() => run(() => ui.command('/resume')));
@@ -243,7 +247,26 @@ class _HarnessState extends State<HarnessApp> {
   Future<void> command(String message) async {
     final before = ui.agent.session?.directory.path;
     await ui.command(message);
-    if (ui.agent.session?.directory.path != before) shared.clear();
+    if (ui.agent.session?.directory.path != before) {
+      shared.clear();
+      await recoverSession();
+    }
+  }
+
+  /// Records recovery for a crashed turn of the open session and redraws
+  /// it. Returns whether anything was recovered.
+  Future<bool> recoverSession() async {
+    final session = ui.agent.session;
+    if (session == null || ui.agent.active != null) return false;
+    try {
+      if (!await session.recover()) return false;
+    } on Object catch (e) {
+      ui.notice('${ui.l('Error', '错误')}: $e');
+      return false;
+    }
+    ui.replay();
+    refresh();
+    return true;
   }
 
   /// `!command`: runs in the workspace through the user's shell. The output

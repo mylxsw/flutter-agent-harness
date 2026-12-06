@@ -108,7 +108,8 @@ List<String> workspaceFiles(Directory workspace, {int limit = 5000}) {
       if (e is Directory) {
         if (!skip.contains(name)) walk(e, depth + 1);
       } else if (e is File) {
-        out.add(p.relative(e.path, from: workspace.path));
+        // Mentions use / on every platform, as git ls-files does.
+        out.add(p.split(p.relative(e.path, from: workspace.path)).join('/'));
         if (out.length >= limit) return;
       }
     }

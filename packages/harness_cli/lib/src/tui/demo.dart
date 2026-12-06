@@ -250,8 +250,8 @@ class DemoPlayer {
             ..summary = l('denied', '已拒绝');
           await say(
             l(
-              'Understood, I won\'t change that file. With a real model, the reason you type after pressing n is sent back so it can adjust.',
-              '好的，我不改这个文件。真实模型下，按 n 后输入的理由会直接回传给模型，让它换个改法。',
+              'Understood, I won\'t change that file. With a real model, the reason you type after option 3 is sent back so it can adjust.',
+              '好的，我不改这个文件。真实模型下，选第 3 项后输入的理由会直接回传给模型，让它换个改法。',
             ),
           );
         } else {
@@ -260,8 +260,8 @@ class DemoPlayer {
             ..summary = '+6 −1';
           await say(
             l(
-              'Done. Approvals appear right in the conversation: read the diff, press one key. Option 2 turns this into a session rule and 3 (when offered) a workspace rule; review either with `/rules`.',
-              '改好了。审批就出现在对话里：先看 diff，再按一个键。选 2 会变成会话规则，3（如果提供）是工作区规则，都可以用 `/rules` 查看和撤销。',
+              'Done. Approvals appear right in the conversation: read the diff, press one key. Option 2 turns this into a session rule you can review and revoke with `/rules`.',
+              '改好了。审批就出现在对话里：先看 diff，再按一个键。选第 2 项会变成会话规则，用 `/rules` 查看和撤销。',
             ),
           );
         }

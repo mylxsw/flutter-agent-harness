@@ -82,6 +82,14 @@ extension _Prompts on Repl {
           (r) => r['runId'] == pauseId && r['type'] == 'constraintsDeclared',
         )
         .lastOrNull;
+    if (reason == 'awaitingApproval') {
+      // Asked again from scratch: nothing runs until you answer.
+      line(
+        '  ! this session stopped while waiting for your approval; asking again',
+      );
+      await turn('', resume: true);
+      return;
+    }
     if (reason == 'awaitingAnswer') {
       final q = questions(
         rows,

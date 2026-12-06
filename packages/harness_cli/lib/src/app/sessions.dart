@@ -92,7 +92,16 @@ class SessionSummary {
       }
     }
     final pause = t.pause;
-    final open = t.unfinished.isNotEmpty && pause == null;
+    // A crash while an approval was open is reported as waiting for it,
+    // before and after the recovery is recorded.
+    final lastRun = t.interrupted.lastOrNull?['runId'] as String?;
+    final awaiting = lastRun == null
+        ? const <Map<String, Object?>>[]
+        : t.awaitingApproval(lastRun);
+    final checkpoint = pause?['checkpoint']?['next']?['calls'] as List?;
+    final pausedReason =
+        pause?['reason'] ?? (awaiting.isNotEmpty ? 'awaitingApproval' : null);
+    final open = t.interrupted.isNotEmpty && pausedReason == null;
     final pending = t.calls.values
         .where(
           (c) =>
@@ -108,9 +117,15 @@ class SessionSummary {
       changed.length,
       File(p.join(dir.path, 'events.jsonl')).lastModifiedSync(),
       model,
-      pause?['reason'],
+      pausedReason,
       open,
-      open ? (pending?['name'] as Object?)?.toString() : null,
+      open
+          ? (pending?['name'] as Object?)?.toString()
+          : pausedReason == 'awaitingApproval'
+          ? ((awaiting.firstOrNull ?? checkpoint?.firstOrNull)?['name']
+                    as Object?)
+                ?.toString()
+          : null,
       steps.length > 5 ? steps.sublist(steps.length - 5) : steps,
     );
   }

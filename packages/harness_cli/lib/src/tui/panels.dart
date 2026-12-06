@@ -653,7 +653,7 @@ extension _Panels on _HarnessState {
       for (final o in picker.options)
         if (int.tryParse(o.key ?? '') != null) o.key!,
     ];
-    final grants =
+    final keys =
         digits.length > 1 &&
             int.parse(digits.last) - int.parse(digits.first) ==
                 digits.length - 1
@@ -690,8 +690,8 @@ extension _Panels on _HarnessState {
                 '  ↑↓ 滚动 diff · Ctrl+O 返回 · Esc 拒绝',
               )
             : l(
-                '  ↑↓ select · $grants allow · n deny and explain${diff.isEmpty ? '' : ' · Ctrl+O full diff'} · Esc deny',
-                '  ↑↓ 选择 · $grants 允许 · n 拒绝并说明${diff.isEmpty ? '' : ' · Ctrl+O 完整 diff'} · Esc 拒绝',
+                '  ↑↓ select · $keys choose${diff.isEmpty ? '' : ' · Ctrl+O full diff'} · e open in \$EDITOR · Esc deny',
+                '  ↑↓ 选择 · $keys 直接确认${diff.isEmpty ? '' : ' · Ctrl+O 完整 diff'} · e 用 \$EDITOR 打开 · Esc 拒绝',
               ),
         style: TextStyle(color: palette.faint),
       ),

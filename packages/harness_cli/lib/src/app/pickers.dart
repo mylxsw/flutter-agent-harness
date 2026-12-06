@@ -13,6 +13,7 @@ import 'workspace_info.dart';
 
 String pauseLabel(String reason, [Lang l = Lang.en]) => switch (reason) {
   'awaitingAnswer' => l('waiting for your answer', '等你回答'),
+  'awaitingApproval' => l('waiting for your approval', '停在审批'),
   'tokenBudget' => l('token budget reached', '已达到 token 预算'),
   'costBudget' => l('cost budget reached', '已达到费用预算'),
   'providerUnavailable' => l('provider unavailable', '模型服务不可用'),
@@ -200,7 +201,10 @@ extension ConversationActions on ConversationScreen {
             : l('Available when the turn ends', '本轮结束后才能切换');
         for (final s in summaries) {
           final current = agent.session?.directory.path == s.directory.path;
-          final meta = s.paused != null
+          final meta = s.paused == 'awaitingApproval'
+              ? '◆ ${pauseLabel(s.paused!, l)} ${s.interruptedTool ?? ''}'
+                    .trimRight()
+              : s.paused != null
               ? '◆ ${l('paused', '暂停')}: ${pauseLabel(s.paused!, l)}'
               : s.interrupted
               ? '◆ ${l('interrupted', '中断于')} ${s.interruptedTool ?? l('a turn', '一轮对话')}'
@@ -405,6 +409,18 @@ extension ConversationActions on ConversationScreen {
     final pause = session?.transcript.pause;
     if (session == null || pause == null) return;
     final reason = pause['reason'];
+    if (reason == 'awaitingApproval') {
+      // Back to the approval that was open when harness stopped. Resuming
+      // proposes the call again; nothing runs until you choose.
+      notice(
+        l(
+          'This session stopped while waiting for your approval. Review it again:',
+          '这个会话退出时还在等你审批，请重新确认：',
+        ),
+      );
+      await agent.turn('', resume: true);
+      return;
+    }
     if (reason == 'awaitingAnswer') {
       final q = questions(
         agent.rows,

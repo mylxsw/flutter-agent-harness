@@ -7,6 +7,8 @@ import 'package:harness_cli/src/app/controller.dart';
 import 'package:harness_cli/src/tui/app.dart';
 import 'package:harness_cli/src/app/text_width.dart';
 import 'package:harness_cli/src/app/welcome.dart';
+import 'package:harness_cli/src/app/sessions.dart';
+import 'package:harness_cli/src/app/l10n.dart';
 import 'package:nocterm/nocterm_test.dart';
 import 'package:nocterm/nocterm.dart' show Color, FontWeight, Size, TextStyle;
 import 'package:test/test.dart';
@@ -36,8 +38,10 @@ void main() {
     screen.replay();
   });
   tearDown(() => root.deleteSync(recursive: true));
+  // Generous: CI runners are slow and the demo streams its replies.
   Future<void> waitFor(NoctermTester t, bool Function() ready) async {
-    for (var i = 0; i < 200 && !ready(); i++) {
+    final watch = Stopwatch()..start();
+    while (!ready() && watch.elapsed < const Duration(seconds: 15)) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
       await t.pump();
     }
@@ -160,7 +164,8 @@ void main() {
       await t.sendEnter();
       await waitFor(t, () => screen.picker != null);
       expect(t.terminalState, containsText('1  Allow once'));
-      expect(t.terminalState, containsText('n  No, and tell it'));
+      expect(t.terminalState, containsText('3  No, and tell it'));
+      expect(t.terminalState, isNot(containsText('workspace')));
       await t.enterText('1');
       await waitFor(t, () => agent.active == null);
       expect(File('${project.path}/sample.txt').readAsStringSync(), 'hello');
@@ -168,25 +173,177 @@ void main() {
     }),
   );
   test(
-    'approval keys keep their meaning when a scope is not offered',
+    'approval keys follow the design and never offer a workspace rule',
     () => testNocterm('stable approval keys', (t) async {
       agent.config.data['ui'] = {'approvalArmMs': 0};
       await t.pumpComponent(HarnessApp(screen, (_) {}));
-      final answer = screen.approve({
-        'offers': ['once', 'session'],
+      // Even when the runtime offers a workspace rule, the panel does not.
+      var answer = screen.approve({
+        'offers': ['once', 'session', 'workspace'],
         'name': 'write_file',
         'resource': {'path': 'a.txt'},
       });
       await waitFor(t, () => screen.picker != null);
-      expect(screen.picker!.options.map((o) => o.key), ['1', '2', 'n']);
-      expect(t.terminalState, containsText('1–2 allow · n deny and explain'));
+      expect(screen.picker!.options.map((o) => o.key), ['1', '2', '3']);
+      expect(screen.picker!.options.map((o) => o.value), [
+        'once',
+        'session',
+        'explain',
+      ]);
+      expect(t.terminalState, containsText('1–3 choose'));
       await t.enterText('3');
+      expect(await answer, 'deny');
+      // Without a session offer, 3 still means deny and 2 does nothing.
+      answer = screen.approve({
+        'offers': ['once'],
+        'name': 'run_command',
+        'resource': {'executable': 'ls'},
+      });
+      await waitFor(t, () => screen.picker != null);
+      expect(screen.picker!.options.map((o) => o.key), ['1', '3']);
+      expect(t.terminalState, containsText('1/3 choose'));
+      await t.enterText('2');
       await t.pump();
       expect(screen.picker, isNotNull);
-      await t.enterText('n');
+      await t.enterText('3');
       expect(await answer, 'deny');
     }),
   );
+  test(
+    'pressing 3 denies: nothing is written and no permission is granted',
+    () => testNocterm('deny writes nothing', (t) async {
+      agent.config.data['ui'] = {'approvalArmMs': 0};
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('write sample.txt hello');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker != null);
+      await t.enterText('3');
+      await waitFor(t, () => screen.picker?.textInput == true);
+      await t.sendEscape();
+      await waitFor(t, () => agent.active == null);
+      expect(File('${project.path}/sample.txt').existsSync(), isFalse);
+      expect(agent.rules.list(), hasLength(0));
+      expect(
+        agent.rows.where((e) => e['type'] == 'grantRecorded'),
+        hasLength(0),
+      );
+      final decided = agent.rows.where((e) => e['type'] == 'approvalDecided');
+      expect(decided.single['approved'], isFalse);
+      expect(t.terminalState, containsText('✗ write_file'));
+      // The same request again still asks.
+      await t.enterText('write sample.txt hello');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker != null);
+      expect(screen.picker!.kind, PickerKind.approval);
+      await t.sendEscape();
+      await waitFor(t, () => agent.active == null);
+      expect(File('${project.path}/sample.txt').existsSync(), isFalse);
+    }),
+  );
+  group('exiting while an approval is pending', () {
+    // Copy the store while the approval panel is open, leaving out the
+    // writer lock: on disk this is exactly what a killed harness leaves.
+    Future<List<String>> crashAtApproval(int copies) async {
+      final stores = <String>[];
+      await testNocterm('pending approval', (t) async {
+        agent.config.data['ui'] = {'approvalArmMs': 0};
+        await t.pumpComponent(HarnessApp(screen, (_) {}));
+        await t.enterText('write sample.txt hello');
+        await t.sendEnter();
+        await waitFor(t, () => screen.picker?.kind == PickerKind.approval);
+        for (var i = 0; i < copies; i++) {
+          final to = '${root.path}/crashed$i';
+          for (final f in Directory(
+            '${root.path}/store',
+          ).listSync(recursive: true).whereType<File>()) {
+            if (f.path.endsWith('writer.lock')) continue;
+            final rel = f.path.substring('${root.path}/store'.length);
+            File('$to$rel')
+              ..createSync(recursive: true)
+              ..writeAsBytesSync(f.readAsBytesSync());
+          }
+          stores.add(to);
+        }
+        // Leave the original turn without a decision as well.
+        await t.sendEscape();
+        await waitFor(t, () => agent.active == null);
+      });
+      return stores;
+    }
+
+    AgentController reopen(String store) {
+      final host = HarnessHost(TestTerminal([]), Platform.operatingSystem, {
+        'TEST_API_KEY': 'sentinel-secret-123456',
+      }, project);
+      final controller = AgentController(
+        Settings(host, {
+          '--store': store,
+          '--config': '${root.path}/config.json',
+          '--model': 'scripted:test',
+          '--continue': 'true',
+        }),
+        project,
+      );
+      final view = ConversationScreen(controller);
+      controller.view = view;
+      controller.initialize(banner: false);
+      view.replay();
+      controller.config.data['ui'] = {'approvalArmMs': 0};
+      return controller;
+    }
+
+    Iterable<Map<String, Object?>> rowsOf(AgentController a, String type) =>
+        a.rows.where((e) => e['type'] == type);
+
+    test(
+      'resuming asks again; 3 writes nothing, only an explicit 1 runs it',
+      () async {
+        final stores = await crashAtApproval(2);
+        expect(File('${project.path}/sample.txt').existsSync(), isFalse);
+
+        // Same workspace, deny this time.
+        final denied = reopen(stores[0]);
+        final summary = SessionSummary.read(denied.session!.directory, Lang.en);
+        expect(summary.paused, 'awaitingApproval');
+        expect(summary.interrupted, isFalse);
+        expect(summary.interruptedTool, 'write_file');
+        await testNocterm('resume and deny', (t) async {
+          final view = denied.view as ConversationScreen;
+          await t.pumpComponent(HarnessApp(view, (_) {}));
+          await waitFor(t, () => view.picker?.kind == PickerKind.approval);
+          expect(t.terminalState, containsText('waiting for your approval'));
+          expect(t.terminalState, containsText('sample.txt'));
+          // Not run just because the session was resumed.
+          expect(File('${project.path}/sample.txt').existsSync(), isFalse);
+          expect(rowsOf(denied, 'toolStarted'), hasLength(0));
+          await t.enterText('3');
+          await waitFor(t, () => view.picker?.textInput == true);
+          await t.sendEscape();
+          await waitFor(t, () => denied.active == null);
+        });
+        expect(File('${project.path}/sample.txt').existsSync(), isFalse);
+        expect(rowsOf(denied, 'toolStarted'), hasLength(0));
+        expect(rowsOf(denied, 'grantRecorded'), hasLength(0));
+        expect(denied.rules.list(), hasLength(0));
+        expect(rowsOf(denied, 'approvalDecided').last['approved'], isFalse);
+
+        // Same crash, approve once this time.
+        final approved = reopen(stores[1]);
+        await testNocterm('resume and approve', (t) async {
+          final view = approved.view as ConversationScreen;
+          await t.pumpComponent(HarnessApp(view, (_) {}));
+          await waitFor(t, () => view.picker?.kind == PickerKind.approval);
+          expect(File('${project.path}/sample.txt').existsSync(), isFalse);
+          await t.enterText('1');
+          await waitFor(t, () => approved.active == null);
+        });
+        expect(File('${project.path}/sample.txt').readAsStringSync(), 'hello');
+        expect(rowsOf(approved, 'toolStarted'), hasLength(1));
+        expect(rowsOf(approved, 'grantRecorded'), hasLength(0));
+        expect(approved.rules.list(), hasLength(0));
+      },
+    );
+  });
   test(
     'denying with a reason steers the running turn',
     () => testNocterm('deny with reason', (t) async {
@@ -195,8 +352,8 @@ void main() {
       await t.enterText('write sample.txt hello');
       await t.sendEnter();
       await waitFor(t, () => screen.picker != null);
-      expect(t.terminalState, containsText('n  No, and tell it'));
-      await t.enterText('n');
+      expect(t.terminalState, containsText('3  No, and tell it'));
+      await t.enterText('3');
       await waitFor(t, () => screen.picker?.textInput == true);
       await t.enterText('write notes.md instead');
       await t.sendEnter();
@@ -346,15 +503,16 @@ void main() {
     () => testNocterm('rules', (t) async {
       agent.config.data['ui'] = {'approvalArmMs': 0};
       await t.pumpComponent(HarnessApp(screen, (_) {}));
-      await t.enterText('write sample.txt draft');
-      await t.sendEnter();
-      await waitFor(t, () => screen.picker != null);
-      expect(
-        t.terminalState,
-        containsText('3  Always allow in this workspace'),
-      );
-      await t.enterText('3');
-      await waitFor(t, () => agent.active == null);
+      // The approval panel never creates workspace rules; seed one as an
+      // earlier version or another client would have.
+      agent.rules.add({
+        'role': 'coding',
+        'effect': 'allow',
+        'tool': 'write_file',
+        'toolMajor': 1,
+        'scope': {'kind': 'path', 'path': 'sample.txt', 'match': 'exact'},
+        'source': 'approval',
+      }, 'seed');
       expect(agent.rules.list(), hasLength(1));
       await t.enterText('/rules');
       await t.sendEnter();

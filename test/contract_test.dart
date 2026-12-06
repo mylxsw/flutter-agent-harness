@@ -59,6 +59,14 @@ void main() {
           contains(point == 'toolStarted' ? 'notApplied' : 'applied'),
         );
       }
+      if (point == 'approvalRequested') {
+        // The unanswered approval survives as a pause: a new message reports
+        // it, and only an explicit decision on resume settles it.
+        expect((await cli(send(id, 'report'))).exitCode, 7);
+        expect(note.readAsStringSync(), 'Status: draft');
+        final deny = await cli(['resume', '--id', id, '--decision', 'deny']);
+        expect(deny.exitCode, 2, reason: deny.stderr.toString()); // denied
+      }
       final report = await cli(send(id, 'report'));
       expect(report.exitCode, 0, reason: report.stderr.toString());
       expect(

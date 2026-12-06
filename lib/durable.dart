@@ -420,6 +420,37 @@ class DurableSession {
     });
   }
 
+  /// Records recovery for turns a crash left open, as the next submit
+  /// would. A turn stopped at an unanswered approval becomes a pause with
+  /// reason `awaitingApproval`; resuming it proposes the call again and
+  /// asks for a fresh decision. Returns false when there was nothing to
+  /// recover, another process holds the session, or an effect is
+  /// unresolved.
+  Future<bool> recover() async {
+    if (transcript.interrupted.isEmpty || SessionWriter.active(directory))
+      return false;
+    final SessionWriter writer;
+    try {
+      writer = await SessionWriter.open(directory, redact: redactJournal);
+    } on SessionBusy {
+      return false;
+    }
+    try {
+      final state = transcript;
+      if (state.interrupted.isEmpty || state.unresolved.isNotEmpty)
+        return false;
+      for (final interrupted in state.interrupted) {
+        InputInbox(
+          directory,
+        ).discardForTurn(writer, interrupted['runId'], 'interrupted');
+      }
+      for (final event in state.recoveryRecords()) writer.record(event);
+      return true;
+    } finally {
+      writer.close();
+    }
+  }
+
   Future<String?> cancelPaused(String request) async {
     final writer = await SessionWriter.open(directory, redact: redactJournal);
     try {
@@ -629,6 +660,15 @@ class DurableSession {
       guard(state, workspace);
       if (state.workspace == null)
         writer.record({'type': 'sessionAttached', 'workspace': workspace.root});
+      // Close what a crash left open first: a turn stuck at an approval
+      // becomes a pause, which a new message must not run past.
+      if (state.interrupted.isNotEmpty) {
+        for (final interrupted in state.interrupted) {
+          inbox.discardForTurn(writer, interrupted['runId'], 'interrupted');
+        }
+        for (final event in state.recoveryRecords()) writer.record(event);
+        state = transcript;
+      }
       final pause = state.pause;
       List<Json> checkpointCalls = [];
       if (resume && pause == null) throw StateError('No paused turn');
@@ -676,11 +716,6 @@ class DurableSession {
             });
           }
         }
-      } else {
-        for (final interrupted in state.unfinished) {
-          inbox.discardForTurn(writer, interrupted['runId'], 'interrupted');
-        }
-        for (final event in state.recoveryRecords()) writer.record(event);
       }
       final previousRows = state.events.where((e) => e['runId'] == turn);
       final limits = previousRows

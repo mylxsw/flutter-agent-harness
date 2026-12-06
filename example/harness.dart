@@ -266,16 +266,20 @@ Future<void> main(List<String> args) async {
         final state = session.transcript;
         for (final event in state.events) print('History ${jsonEncode(event)}');
         if (!SessionWriter.active(dir)) {
-          for (final run in state.unfinished)
+          for (final run in state.unfinished) {
+            // An unanswered approval is a pause, not an interruption: the
+            // next send asks for it again and nothing runs until answered.
+            final awaiting = state.awaitingApproval(run['runId']);
             print(
               state.pause?['runId'] == run['runId']
                   ? 'Paused turn ${run['runId']}: ${state.pause!['reason']}'
+                  : awaiting.isNotEmpty
+                  ? 'Paused turn ${run['runId']}: awaitingApproval'
                   : 'Interrupted turn ${run['runId']}',
             );
-          for (final call in state.calls.values.where(
-            (e) => e['type'] == 'approvalRequested',
-          ))
-            print('Interrupted approval: ${call['arguments']['path']}');
+            for (final call in awaiting)
+              print('Awaiting approval: ${call['arguments']['path']}');
+          }
         }
         for (final call in state.unresolved) {
           if (call['name'] == 'run_command') {

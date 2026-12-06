@@ -14,7 +14,20 @@ abstract interface class Terminal {
 }
 
 class IoTerminal implements Terminal {
-  late final Stream<List<int>> bytes = stdin.asBroadcastStream();
+  StreamSubscription<List<int>>? _stdin;
+  late final StreamController<List<int>> _bytes =
+      StreamController<List<int>>.broadcast(
+        onListen: () => _stdin ??= stdin.listen(
+          _bytes.add,
+          onError: _bytes.addError,
+          onDone: _bytes.close,
+        ),
+      );
+  Stream<List<int>> get bytes => _bytes.stream;
+
+  /// Stops reading stdin so a child process (an editor) owns the keyboard.
+  void pauseInput() => _stdin?.pause();
+  void resumeInput() => _stdin?.resume();
   @override
   bool get outputIsTerminal => stdout.hasTerminal;
   @override
