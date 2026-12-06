@@ -39,7 +39,7 @@ class Harness {
           'harness init [--provider NAME --model MODEL --name ALIAS --api-key-env VAR --base-url URL --stream on|off --tier TIER --default --force --non-interactive]\n'
           'harness connect list [--json] | connect add NAME --base-url URL [--protocol P] [--key-env VAR] [--models A,B] [--no-discovery] | connect remove NAME\n'
           'harness models [CONNECTION] [WORDS] [--refresh] [--json]\n'
-          'harness graph run|status|resume|resolve --id ID --store DIR [--manifest FILE]\n'
+          'harness graph run|status|resume|resolve --id ID --store DIR [--manifest FILE] [--memory [--workspace DIR]]\n'
           'harness memory remember|recall|correct|forget|replay|derive|maintain --session ID [--workspace DIR] [--store DIR]\n'
           'harness config set default CONNECTION/MODEL|ALIAS | providers | config path | config show\n',
         );

@@ -257,6 +257,10 @@ class _Snapshot {
     final replace = name == 'memory_correct' || name == 'memory_forget';
     final key = replace ? id! : newId();
     final revision = replace ? (prior!['revision'] as int) + 1 : 1;
+    final original = name == 'memory_correct'
+        ? prior!['provenance'] as Json
+        : null;
+    final sourceArtifact = artifact?.$1.record ?? original?['artifact'];
     if (name == 'memory_forget') {
       _tombstone(prior!);
     } else {
@@ -271,7 +275,9 @@ class _Snapshot {
           'roleRevision': host.roleRevision,
           'operation': operation,
           'toolVersion': host.tools[name]!.meta!.version,
-          if (artifact != null) 'artifact': artifact.$1.record,
+          if (sourceArtifact != null) 'artifact': sourceArtifact,
+          if (original != null && sourceArtifact != null)
+            'source': original['source'] ?? original,
         },
         if (name == 'memory_derive')
           'derivedFrom': {'id': id, 'revision': prior!['revision']}

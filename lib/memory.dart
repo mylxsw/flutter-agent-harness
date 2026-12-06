@@ -111,6 +111,31 @@ class MemoryApproval {
     : metadata = Map.unmodifiable(metadata);
 }
 
+/// The operation surface exposed to a worker. The coordinator retains the
+/// policy, approver, workspace and maintenance capability.
+final class WorkerMemory {
+  final MemoryHost _host;
+  final MemoryPolicy _policy;
+  final Future<bool> Function(MemoryApproval)? _approve;
+
+  WorkerMemory(
+    MemoryHost host,
+    HarnessPolicy policy, {
+    Future<bool> Function(MemoryApproval)? approve,
+  }) : _host = host,
+       _policy = MemoryPolicy(host, policy),
+       _approve = approve;
+
+  Future<Json> invoke(String name, Json args, {String? operation}) =>
+      _host.invoke(
+        name,
+        args,
+        policy: _policy,
+        operation: operation ?? newId(),
+        approve: _approve,
+      );
+}
+
 class MemoryHost {
   final String _location;
   final String workspace, role, roleRevision;
@@ -265,11 +290,36 @@ class MemoryHost {
 
   /// The coordinator may issue this handle to a maintenance job. It contains
   /// no operation dispatcher and cannot return content or publish artifacts.
-  MemoryMaintenance maintenance() {
-    if (!_active() || !_writable) throw ToolFailure('memoryDenied');
-    return MemoryMaintenance._(
-      () => _transaction<void>(this, (state) => state.invalidateDerivatives()),
+  MemoryMaintenance maintenance({required PolicyGate policy}) {
+    const name = 'memory_maintain';
+    final tool = Tool(
+      (_) => throw ToolFailure('memoryHostRequired'),
+      meta: const ToolMeta(
+        name,
+        '1.0.0',
+        SideEffect.write,
+        resourceKind: 'memory',
+        visibility: ToolVisibility.host,
+      ),
     );
+    void authorize() {
+      if (!_writable || policy.role != role) throw ToolFailure('memoryDenied');
+      // The trusted scheduler requesting this handle supplies the authorization
+      // for compaction. A policy deny always overrides its mandate.
+      _decision(policy, name, tool, const {});
+    }
+
+    if (!_active()) throw ToolFailure('memoryDenied');
+    authorize();
+    return MemoryMaintenance._(() async {
+      authorize();
+      await policy.beforeExecution({'name': name, 'resource': resource});
+      await _transaction<void>(
+        this,
+        (state) => state.invalidateDerivatives(),
+        authorize: authorize,
+      );
+    });
   }
 }
 

@@ -131,6 +131,67 @@ void main() {
   );
 
   test(
+    'normal graph CLI confines memory to the worker and imports admitted artifacts',
+    () async {
+      final workspace = scratch.createTempSync('workspace-');
+      final options = ['--memory', '--workspace', workspace.path];
+      final process = await Process.start(
+        executable,
+        args('run', [
+          ...options,
+          '--manifest',
+          manifest.path,
+          '--pause-after-receipt',
+          'publish-a',
+        ]),
+      );
+      final stdout = process.stdout.transform(utf8.decoder).join();
+      final stderr = process.stderr.transform(utf8.decoder).join();
+      process.stdin.write('y\ny\ny\n');
+      await process.stdin.close();
+      expect(await process.exitCode, 1, reason: await stderr);
+      final first = jsonDecode(await stdout) as Json;
+      expect(first['tasks']['publish-a']['status'], 'interrupted');
+      expect(
+        RegExp(r'Approve graph memory').allMatches(await stderr),
+        hasLength(3),
+      );
+      final resumed = output(
+        await Process.run(executable, args('resume', options)),
+      );
+      expect(resumed['state'], 'completed');
+      for (final aggregate in resumed['aggregate'] as List) {
+        final result = jsonDecode(aggregate['value'] as String) as Json;
+        expect(result['memory'], {'readOnly': true});
+        final summary = jsonDecode(result['summary'] as String) as Json;
+        expect(summary['memory'], {
+          'siblingScope': true,
+          'unboundArtifactDenied': true,
+          'admittedArtifact': true,
+        });
+        for (final binding in ['left', 'right']) {
+          expect(jsonDecode(summary[binding] as String)['memory'], {
+            'taskScope': true,
+          });
+        }
+        expect(jsonEncode(result), isNot(contains('offline review memo')));
+      }
+      final graphFiles = store
+          .listSync(recursive: true)
+          .whereType<File>()
+          .where((file) => file.path.endsWith('events.jsonl'));
+      expect(
+        graphFiles.every(
+          (file) => !file.readAsStringSync().contains('offline review memo'),
+        ),
+        isTrue,
+      );
+    },
+    skip: !(Platform.isMacOS || Platform.isLinux),
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+
+  test(
     'CLI operator resolution validates arguments and binds the receipt',
     () async {
       final terminal = TestTerminal([]);

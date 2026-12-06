@@ -51,7 +51,8 @@
     final original = args[i], key = original.split('=').first;
     if (original == '-c') {
       flags['--continue'] = 'true';
-    } else if (switches.contains(original)) {
+    } else if (switches.contains(original) ||
+        original == '--memory' && positional.firstOrNull == 'graph') {
       flags[original] = 'true';
     } else if (values.contains(key) ||
         positional.firstOrNull == 'graph' && graphValues.contains(key) ||

@@ -20,7 +20,8 @@ reads a case-insensitive substring and returns up to 20 current matches.
 Text and queries are limited to 16 KiB of UTF-8. A partition can hold up to
 4 MiB, including retained receipts and reserved space for forgetting.
 Mutations require a fresh approval even in permissive tiers. The CLI masks
-interactive text input, prints approvals to stderr and returns JSON on stdout.
+interactive text input, discards interactive type-ahead before approval, prints
+approvals to stderr and returns JSON on stdout.
 An intentional recall or replay exposes the live text to the operator. Keep
 credentials out of memory and keep recall output out of logs and shared evidence.
 The CLI rejects input containing a configured secret recognized by its local
@@ -42,7 +43,8 @@ revisions and provenance, content-free tombstones and mutation receipts.
 Provenance identifies the source session and opening event or the admitted
 graph worker and attempt, plus the role, role revision, operation ID and
 tool version. Imported records also carry the verified graph artifact identity
-and digest. A derivation created with `memory derive --id RECORD --revision N`
+and digest. Correction keeps the original artifact provenance and records the
+latest editor and operation. A derivation created with `memory derive --id RECORD --revision N`
 has a parent record and revision. Correction replaces the text, and correction
 or forgetting of a source invalidates its derivatives in the same transaction.
 
@@ -71,7 +73,9 @@ coordinator binds each worker's memory to the canonical workspace, graph
 generation and logical task. Resuming an attempt keeps the same task partition.
 Standalone session forks receive a fresh partition.
 
-The coordinator supplies the worker's admitted aliases after validating the
+The coordinator owns the policy and approval channel. A worker receives only
+the scoped operation interface. The coordinator supplies the worker's admitted
+aliases after validating the
 graph port, reader role, publication and blob digest. The worker can explicitly
 import an admitted alias after approval. Import copies it into the recipient's
 partition with artifact provenance. Record IDs, aliases and replay references
@@ -82,5 +86,26 @@ A host can give a maintenance job a partition handle with a single compact
 operation. It opens only that partition, removes abandoned staging and checks
 revision links under the same lock used by foreground transactions. The handle
 supplies no content, cannot change live facts or publish artifacts, and requires
-write authority at issuance. A job reopening after a restart must be issued a
+write authority at issuance. The host checks `memory_maintain` against current
+workspace policy before opening the snapshot under the partition lock. A job
+reopening after a restart must be issued a
 handle from current host state.
+
+### Graph CLI
+
+On macOS or Linux, run the sample graph with its offline memory operations
+enabled. Keep the store outside the workspace and pass the same options on
+resume.
+
+```sh
+harness graph run --memory --workspace . --store STORE --id memory-review \
+  --manifest example/graphs/review.json --pause-after-receipt publish-a
+harness graph resume --memory --workspace . --store STORE --id memory-review
+```
+
+Approve each reviewer's private write and the synthesizer's import from its
+admitted `left` port. Each reviewer recalls its own entry. The synthesizer
+checks that it cannot recall either reviewer's private entry and rejects an
+unbound alias. The consumer roles verify that their scoped handles deny
+writes. The aggregate contains these check results and the published
+artifacts. The private entries stay in their task partitions.

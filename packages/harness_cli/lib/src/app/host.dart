@@ -260,6 +260,25 @@ class Input {
     });
   }
 
+  bool discardPending() {
+    final discarded = queue.isNotEmpty || _pending.isNotEmpty;
+    queue.clear();
+    _pending = '';
+    return discarded;
+  }
+
+  /// Interactive approvals start with a fresh input window. Piped commands
+  /// can still explicitly supply one answer per prompt.
+  Future<bool> approveOnce(Terminal terminal, String prompt) async {
+    if (terminal.inputIsTerminal) {
+      interrupt();
+      discardPending();
+    }
+    terminal.writeError(prompt);
+    final answer = (await read())?.trim().toLowerCase();
+    return answer == 'y' || answer == 'yes';
+  }
+
   void interrupt() {
     final next = waiting;
     waiting = null;

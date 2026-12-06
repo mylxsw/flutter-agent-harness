@@ -8,6 +8,7 @@ import 'package:flutter_agent_harness/memory.dart';
 import 'package:flutter_agent_harness/policy_host.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/src/graph_files.dart';
 import 'package:flutter_agent_harness/workspace.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
@@ -57,6 +58,9 @@ void main() {
     approve: approve ?? (_) async => true,
   );
 
+  MemoryMaintenance maintenance(MemoryHost host, [HarnessPolicy? policy]) =>
+      host.maintenance(policy: MemoryPolicy(host, policy ?? base(host.role)));
+
   group('host memory', () {
     test(
       'binds approval, checks the role, and hides tools from models',
@@ -100,7 +104,7 @@ void main() {
           ),
           failure('memoryDenied'),
         );
-        expect(reader.maintenance, failure('memoryDenied'));
+        expect(() => maintenance(reader), failure('memoryDenied'));
         await expectLater(
           call(host, 'recall', {'query': 'private', 'workspace': '/elsewhere'}),
           failure('invalidMemoryArguments'),
@@ -200,12 +204,12 @@ void main() {
           }, operation: operation),
           failure('memoryOperationConflict'),
         );
-        final maintenance = opened.maintenance();
+        final background = maintenance(opened);
         await Future.wait([
-          maintenance.compact(),
+          background.compact(),
           call(opened, 'forget', {'id': id, 'revision': 2}),
         ]);
-        await opened.maintenance().compact();
+        await maintenance(opened).compact();
         final disk = store.directory
             .listSync(recursive: true)
             .whereType<File>()
@@ -239,7 +243,7 @@ void main() {
             .single;
         final pending = File(p.join(partition.path, 'pending.json'))
           ..writeAsStringSync('uncommitted content');
-        await host.maintenance().compact();
+        await maintenance(host).compact();
         expect(pending.existsSync(), isFalse);
         expect(
           (await call(host, 'replay', {
@@ -270,6 +274,38 @@ void main() {
           ),
           failure('invalidMemoryLocation'),
         );
+      },
+    );
+
+    test(
+      'maintenance rechecks a live deny before touching the snapshot',
+      () async {
+        final host = store.session(sessions, work, session);
+        await call(host, 'remember', {'text': 'live content'});
+        final partition = store.directory
+            .listSync()
+            .whereType<Directory>()
+            .single;
+        final pending = File(p.join(partition.path, 'pending.json'))
+          ..writeAsStringSync('interrupted staging');
+        final gate = base('coding');
+        final job = maintenance(host, gate);
+        final lock = lockGraphDirectory(partition.path)!;
+        late Future<void> rejected;
+        try {
+          rejected = expectLater(job.compact(), failure('memoryDenied'));
+          // Let the job pass its entry check and wait for the held lock.
+          await Future<void>.delayed(Duration.zero);
+          gate.rules!.add({
+            'effect': 'deny',
+            'scope': {'kind': 'any'},
+          }, newId());
+          expect(() => maintenance(host, gate), failure('memoryDenied'));
+        } finally {
+          closeGraphLock(lock);
+        }
+        await rejected;
+        expect(pending.readAsStringSync(), 'interrupted staging');
       },
     );
 
@@ -319,24 +355,38 @@ void main() {
           );
         final leftRecord = Completer<Json>();
         final rightRecord = Completer<Json>();
-        late MemoryHost finishedReader;
+        late WorkerMemory finishedReader;
         final importOperation = newId();
-        MemoryMaintenance? background;
+        final editOperation = newId();
+        var denyImport = true;
+        late String importedId;
+        late Json source;
         final workers = <String, GraphWorker>{
           'producer': (worker) async {
             final host = worker.memory!;
             final ours = worker.task == 'left' ? leftRecord : rightRecord;
             final theirs = worker.task == 'left' ? rightRecord : leftRecord;
+            await expectLater(
+              host.invoke('memory_remember', {'text': 'deny this'}),
+              failure('memoryDenied'),
+            );
             ours.complete(
-              await call(host, 'remember', {'text': 'private ${worker.task}'}),
+              await host.invoke('memory_remember', {
+                'text': 'private ${worker.task}',
+              }),
             );
             final foreign = await theirs.future;
             await expectLater(
-              call(host, 'replay', {'id': foreign['id'], 'revision': 1}),
+              host.invoke('memory_replay', {
+                'id': foreign['id'],
+                'revision': 1,
+              }),
               failure('memoryNotFound'),
             );
             expect(
-              (await call(host, 'recall', {'query': 'private'}))['matches'],
+              (await host.invoke('memory_recall', {
+                'query': 'private',
+              }))['matches'],
               hasLength(1),
             );
             return {'out': 'published ${worker.task}'};
@@ -345,55 +395,113 @@ void main() {
             final host = finishedReader = worker.memory!;
             final foreign = await leftRecord.future;
             await expectLater(
-              call(host, 'replay', {'id': foreign['id'], 'revision': 1}),
+              host.invoke('memory_replay', {
+                'id': foreign['id'],
+                'revision': 1,
+              }),
               failure('memoryNotFound'),
             );
             await expectLater(
-              call(host, 'import', {'alias': 'right'}),
+              host.invoke('memory_import', {'alias': 'right'}),
               failure('memoryArtifactNotAdmitted'),
             );
-            final local = await call(host, 'import', {
-              'alias': 'in',
-            }, operation: importOperation);
             if (worker.attempt == 1) {
-              background = host.maintenance();
+              await expectLater(
+                host.invoke('memory_import', {'alias': 'in'}),
+                failure('memoryDenied'),
+              );
+              expect(
+                (await host.invoke('memory_recall', {
+                  'query': 'published',
+                }))['matches'],
+                isEmpty,
+              );
+              final local = await host.invoke('memory_import', {
+                'alias': 'in',
+              }, operation: importOperation);
+              importedId = local['id'] as String;
+              source =
+                  (await host.invoke('memory_replay', {
+                        'id': importedId,
+                        'revision': 1,
+                      }))['record']['provenance']
+                      as Json;
+              expect(source['artifact']['task'], 'left');
+              await host.invoke('memory_correct', {
+                'id': importedId,
+                'revision': 1,
+                'text': 'corrected private copy',
+              }, operation: editOperation);
+              final disk = store.directory
+                  .listSync(recursive: true)
+                  .whereType<File>()
+                  .map((file) => file.readAsStringSync())
+                  .join();
+              expect(disk, isNot(contains('published left')));
               throw const GraphPause();
             }
-            expect(local['duplicate'], isTrue);
-            await background!.compact();
-            final read = await call(host, 'replay', {
-              'id': local['id'],
-              'revision': 1,
+            final read = (await host.invoke('memory_replay', {
+              'id': importedId,
+              'revision': 2,
+            }))['record'];
+            expect(read['text'], 'corrected private copy');
+            expect(read['provenance']['artifact'], source['artifact']);
+            expect(read['provenance']['source'], source);
+            expect(read['provenance']['operation'], editOperation);
+            await host.invoke('memory_forget', {
+              'id': importedId,
+              'revision': 2,
             });
-            expect(read['record']['text'], 'published left');
-            expect(read['record']['provenance']['artifact']['task'], 'left');
-            expect(read['record']['provenance']['roleRevision'], 'reader-1');
+            await expectLater(
+              host.invoke('memory_replay', {'id': importedId, 'revision': 2}),
+              failure('memoryNotFound'),
+            );
             return {'out': 'accepted'};
           },
         };
+        GraphMemory graphMemory() => GraphMemory(
+          store,
+          work,
+          {'producer', 'reader'},
+          policyFor: (role, session) => base(role),
+          approve: (_, approval) async {
+            if (approval.arguments['text'] == 'deny this') return false;
+            if (approval.metadata['name'] == 'memory_import' && denyImport) {
+              denyImport = false;
+              return false;
+            }
+            return true;
+          },
+        );
         final graphRoot = Directory(p.join(root.path, 'graphs'));
         final graph = GraphStore(
           graphRoot,
           roles,
           workers,
-          memory: GraphMemory(store, work, {'producer', 'reader'}),
+          memory: graphMemory(),
         );
         expect((await graph.run('proof', manifest))['state'], 'incomplete');
         await expectLater(
-          call(finishedReader, 'recall', {'query': 'published'}),
+          finishedReader.invoke('memory_recall', {'query': 'published'}),
           failure('memoryDenied'),
         );
         final restored = GraphStore(
           graphRoot,
           roles,
           workers,
-          memory: GraphMemory(store, work, {'producer', 'reader'}),
+          memory: graphMemory(),
         );
         expect((await restored.resume('proof'))['state'], 'completed');
         await expectLater(
           GraphStore(graphRoot, roles, workers).resume('proof'),
           throwsFormatException,
         );
+        final snapshots = store.directory
+            .listSync(recursive: true)
+            .whereType<File>()
+            .map((file) => file.readAsStringSync())
+            .join();
+        expect(snapshots, isNot(contains('corrected private copy')));
         final body = graphRoot
             .listSync(recursive: true)
             .whereType<File>()

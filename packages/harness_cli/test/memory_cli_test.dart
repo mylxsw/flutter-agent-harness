@@ -4,6 +4,8 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter_agent_harness/rules.dart';
+import 'package:flutter_agent_harness/runtime.dart' show newId;
 import 'package:flutter_agent_harness/session.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
@@ -154,6 +156,34 @@ void main() {
       ok(await invoke('replay', options: ref(2)))['record']['text'],
       startsWith('corrected canary'),
     );
+
+    final policy = RuleStore(
+      Directory(p.join(store.directory.path, 'policy')),
+      workspace.resolveSymbolicLinksSync(),
+    );
+    final pending = File(
+      p.join(
+        Directory(p.join(store.directory.path, 'memory-v1'))
+            .listSync()
+            .whereType<Directory>()
+            .singleWhere(
+              (dir) => File(p.join(dir.path, 'snapshot.json')).existsSync(),
+            )
+            .path,
+        'pending.json',
+      ),
+    )..writeAsStringSync('interrupted staging');
+    final rule = policy.add({
+      'effect': 'deny',
+      'scope': {'kind': 'any'},
+    }, newId());
+    final deniedMaintenance = await invoke('maintain');
+    expect(deniedMaintenance.code, 1);
+    expect(deniedMaintenance.diagnostics, contains('memoryDenied'));
+    expect(pending.readAsStringSync(), 'interrupted staging');
+    policy.revoke(rule['ruleId'], newId());
+    ok(await invoke('maintain'));
+    expect(pending.existsSync(), isFalse);
 
     final jobs = await Future.wait([
       invoke('forget', input: 'y\n', options: ref(2)),

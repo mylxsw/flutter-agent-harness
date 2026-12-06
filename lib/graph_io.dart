@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 
 import 'graph.dart';
 import 'memory.dart';
+import 'policy_host.dart';
 import 'runtime.dart';
 import 'session.dart';
 import 'src/graph_files.dart';
@@ -21,7 +22,7 @@ class GraphWork {
   final int attempt;
   final Map<String, String> inputs, snapshot;
   final String? snapshotDigest, receipt;
-  final MemoryHost? memory;
+  final WorkerMemory? memory;
 
   GraphWork._(
     this.task,
@@ -41,11 +42,18 @@ class GraphMemory {
   final MemoryStore store;
   final String workspace, location;
   final Set<String> writableRoles;
+  final HarnessPolicy Function(String role, Directory session) policyFor;
+  final Future<bool> Function(String task, MemoryApproval approval)? approve;
 
-  GraphMemory(this.store, Directory workspace, Set<String> writableRoles)
-    : workspace = workspace.resolveSymbolicLinksSync(),
-      location = store.location,
-      writableRoles = Set.unmodifiable(writableRoles);
+  GraphMemory(
+    this.store,
+    Directory workspace,
+    Set<String> writableRoles, {
+    required this.policyFor,
+    this.approve,
+  }) : workspace = workspace.resolveSymbolicLinksSync(),
+       location = store.location,
+       writableRoles = Set.unmodifiable(writableRoles);
 
   Json get _binding {
     if (store.location != location ||
@@ -697,7 +705,15 @@ class _Execution {
           Map.unmodifiable(context['snapshot'] as Map<String, String>),
           snapshotDigest,
           receipt,
-          memory,
+          memory == null
+              ? null
+              : WorkerMemory(
+                  memory,
+                  config!.policyFor(task.roleName, dir),
+                  approve: config.approve == null
+                      ? null
+                      : (approval) => config.approve!(task.id, approval),
+                ),
         );
         final status =
             await Run(

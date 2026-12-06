@@ -74,7 +74,7 @@ Future<int> runMemoryCommand(Settings config, List<String> positional) async {
     );
     final policy = MemoryPolicy(memory, base);
     if (command == 'maintain') {
-      await memory.maintenance().compact();
+      await memory.maintenance(policy: policy).compact();
       host.terminal.write('{"status":"ok"}\n');
       return 0;
     }
@@ -94,10 +94,10 @@ Future<int> runMemoryCommand(Settings config, List<String> positional) async {
         args,
         policy: policy,
         operation: flags['--request'] ?? newId(),
-        approve: (_) async {
-          host.terminal.writeError('Approve memory $command once? [y/N]\n');
-          return (await reader.read())?.trim().toLowerCase() == 'y';
-        },
+        approve: (_) => reader.approveOnce(
+          host.terminal,
+          'Approve memory $command once? [y/N]\n',
+        ),
       );
       host.terminal.write('${jsonEncode(result)}\n');
       return 0;
