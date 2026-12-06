@@ -81,12 +81,18 @@ extension _Panels on _HarnessState {
             '   @ file · / commands · ! shell',
             '   @ 引用文件 · / 命令 · ! 运行 shell',
           );
+    // A variable-name prompt is masked for as long as it is typed: a key
+    // pasted or typed there by mistake is never shown, not even in part.
+    // A valid name is still recognized and saved once submitted.
+    final variable = textInput && picker!.variable;
+    final masked = variable && controller.text.isNotEmpty;
     final input = TextField(
       key: ValueKey(textInput),
       controller: controller,
       focused: true,
-      maxLines: 8,
+      maxLines: variable ? 1 : 8,
       minLines: 1,
+      obscureText: masked,
       showCursor: !monochrome,
       onKeyEvent: key,
       onSubmitted: submit,
@@ -104,6 +110,7 @@ extension _Panels on _HarnessState {
           if (picker.filterable) {
             picker.filter = ui.clean(picker.filter + s);
             picker.selected = 0;
+            picker.settle();
             refresh();
           }
           return true;
@@ -281,6 +288,10 @@ extension _Panels on _HarnessState {
       right.add(
         span(l('waiting for your decision', '等待你的决定'), color: palette.amber),
       );
+    } else if (ui.flash != null) {
+      right.add(span(ui.flash!, color: palette.amber));
+    } else if (agent.setupPending) {
+      right.add(span(l('no model configured', '未配置模型'), color: palette.amber));
     } else if (agent.demo) {
       right.add(
         span(
@@ -472,7 +483,39 @@ extension _Panels on _HarnessState {
           ),
         );
       }
-      final label = o.cells.isEmpty ? ui.clean(o.label) : table(o.cells);
+      if (o.heading) {
+        rows.add(
+          Text(
+            '  ${fitCells(ui.clean(o.label), width - 4)}',
+            style: TextStyle(color: palette.dim),
+            maxLines: 1,
+          ),
+        );
+        continue;
+      }
+      if (o.group) {
+        // A group title the highlight can rest on, to open its settings.
+        rows.add(
+          RichText(
+            maxLines: 1,
+            text: TextSpan(
+              children: [
+                span(active ? '❯ ' : '  ', color: palette.amber, bold: true),
+                span(
+                  fitCells(ui.clean(o.label), width - 4),
+                  color: active ? palette.bright : palette.dim,
+                  bold: active,
+                ),
+              ],
+            ),
+          ),
+        );
+        continue;
+      }
+      var label = o.cells.isEmpty ? ui.clean(o.label) : table(o.cells);
+      if (picker.multi && !o.command)
+        label = '${picker.checked.contains(o.value) ? '☑' : '☐'} $label';
+      if (picker.multi && o.command) label = '  $label';
       rows.add(
         RichText(
           maxLines: 1,
@@ -579,7 +622,13 @@ extension _Panels on _HarnessState {
               '↑↓ 选择 · Enter 确认 · Esc 关闭',
             ),
           };
-    rows.add(Text('  $hint', style: TextStyle(color: palette.faint)));
+    final count = picker.multi
+        ? l(
+            ' · ${picker.checked.length} checked',
+            ' · 已选 ${picker.checked.length} 个',
+          )
+        : '';
+    rows.add(Text('  $hint$count', style: TextStyle(color: palette.faint)));
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,

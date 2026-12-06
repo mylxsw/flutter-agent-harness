@@ -117,6 +117,15 @@ void main() {
         },
       });
       config.writeAsStringSync(original);
+      // The first start upgrades the file once; switching models after
+      // that never edits it.
+      await drive([], [('you> ', '/exit')]);
+      final upgraded = config.readAsStringSync();
+      expect(jsonDecode(upgraded)['schemaVersion'], 2);
+      expect(
+        File('${config.parent.path}/config.v1.json').readAsStringSync(),
+        original,
+      );
       await drive([], [
         ('you> ', 'hello'),
         ('you> ', '/model second'),
@@ -130,7 +139,7 @@ void main() {
             .map((e) => e['model']['profile']),
         ['first', 'second'],
       );
-      expect(config.readAsStringSync(), original);
+      expect(config.readAsStringSync(), upgraded);
     },
   );
   test(
@@ -170,7 +179,7 @@ void main() {
       expect(config.readAsStringSync(), first);
       await drive([...args, '--name', 'other', '--no-default'], []);
       final display = (await drive(['config', 'show'], [])).writes.join();
-      expect(jsonDecode(display)['defaultProfile'], 'demo');
+      expect(jsonDecode(display)['defaultModel'], 'demo');
       expect(display, isNot(contains('secret-test-value')));
     },
   );

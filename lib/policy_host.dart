@@ -203,6 +203,7 @@ class HarnessPolicy implements PolicyGate {
           'profile',
           'model',
           'provider',
+          'connection',
           'stream',
           'adapter',
           'endpointKind',

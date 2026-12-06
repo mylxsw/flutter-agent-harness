@@ -1,7 +1,8 @@
 import 'l10n.dart';
 
 const slashUsage = {
-  '/model': '/model [PROFILE|PROVIDER/MODEL]',
+  '/model': '/model [MODEL|ALIAS]',
+  '/connect': '/connect',
   '/tier': '/tier [safe|semi_auto|yolo]',
   '/new': '/new',
   '/resume': '/resume [ID]',
@@ -20,6 +21,7 @@ const slashUsage = {
 /// One-line descriptions for the command palette.
 String slashHelp(String command, Lang l) => switch (command) {
   '/model' => l('Switch model', '切换模型'),
+  '/connect' => l('Add a gateway or local model', '添加网关或本地模型'),
   '/tier' => l('Permission tier', '权限档'),
   '/new' => l('New session', '新会话'),
   '/resume' => l('Open a past session', '打开历史会话'),
@@ -28,7 +30,7 @@ String slashHelp(String command, Lang l) => switch (command) {
   '/status' => l('Usage and session info', '用量与会话信息'),
   '/help' => l('Commands and keys', '命令与快捷键'),
   '/config' => l('Effective configuration', '当前配置'),
-  '/provider' => l('Switch provider', '切换服务商'),
+  '/provider' => l('Open /model at a connection', '打开 /model 并定位到连接'),
   '/sessions' => l('Sessions in this directory', '本目录的会话'),
   '/resolve' => l('Reconcile an interrupted effect', '处理中断的操作'),
   '/exit' || '/quit' => l('Leave harness', '退出'),

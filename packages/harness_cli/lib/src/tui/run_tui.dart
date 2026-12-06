@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:path/path.dart' as path;
 import 'package:nocterm/nocterm.dart';
@@ -95,22 +96,24 @@ Future<int> runTui(AgentController agent) async {
   try {
     echo = stdin.echoMode;
     lines = stdin.lineMode;
-    final terminal = TerminalBinding(_HarnessTerminal(backend));
-    binding = terminal;
-    terminal.initialize();
-    // Save the window title, then name it after the workspace.
-    backend.writeRaw('\x1b[22;0t\x1b]0;${ui.clean(title)} — harness\x07');
-    terminal.addPostFrameCallback((_) {
-      firstFrame = true;
+    await quietly(() async {
+      final terminal = TerminalBinding(_HarnessTerminal(backend));
+      binding = terminal;
+      terminal.initialize();
+      // Save the window title, then name it after the workspace.
+      backend.writeRaw('\x1b[22;0t\x1b]0;${ui.clean(title)} — harness\x07');
+      terminal.addPostFrameCallback((_) {
+        firstFrame = true;
+      });
+      terminal.attachRootComponent(
+        HarnessApp(ui, (result) {
+          code = result;
+          terminal.shutdown();
+          backend.restored = true;
+        }, animate: true),
+      );
+      await terminal.runEventLoop();
     });
-    terminal.attachRootComponent(
-      HarnessApp(ui, (result) {
-        code = result;
-        terminal.shutdown();
-        backend.restored = true;
-      }, animate: true),
-    );
-    await terminal.runEventLoop();
   } catch (_) {
     if (!firstFrame) throw TuiUnavailable();
     rethrow;
@@ -127,7 +130,12 @@ Future<int> runTui(AgentController agent) async {
   final session = agent.session;
   final (incoming, outgoing) = agent.usage();
   final l = agent.l;
-  final summary = session == null
+  final summary = agent.setupCancelled
+      ? l(
+          'Nothing changed. Run harness again, or harness init, when you are ready.',
+          '没有做任何修改。准备好后重新运行 harness 或 harness init。',
+        )
+      : session == null
       ? l('Bye.', '再见。')
       : l(
           'Session ${path.basename(session.directory.path).substring(0, 8)} saved (${session.transcript.starts.length} turns, ${incoming + outgoing} tokens). Resume with: harness -c, or pick one with harness --resume',
@@ -136,3 +144,11 @@ Future<int> runTui(AgentController agent) async {
   agent.config.host.terminal.write('${ui.clean(summary)}\n');
   return code;
 }
+
+/// Runs [body] with `print` discarded. Nocterm's input parser prints
+/// debug lines, including the text of a bracketed paste, which may be a
+/// key; nothing should write around the full-screen UI anyway.
+Future<T> quietly<T>(Future<T> Function() body) => runZoned(
+  body,
+  zoneSpecification: ZoneSpecification(print: (_, _, _, _) {}),
+);

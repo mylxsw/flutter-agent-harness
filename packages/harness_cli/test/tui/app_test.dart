@@ -855,7 +855,7 @@ void main() {
       await t.enterText('/model');
       await t.sendEnter();
       await waitFor(t, () => view.picker != null);
-      expect(t.terminalState, containsText('内置演示模型'));
+      expect(t.terminalState, containsText('演示 · 不调用 API'));
       await t.sendEscape();
     }, size: const Size(100, 40)),
   );

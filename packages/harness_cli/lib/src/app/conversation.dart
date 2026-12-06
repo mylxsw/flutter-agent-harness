@@ -90,6 +90,20 @@ class Option {
   /// Draws a rule above this row, separating it from the rows before.
   final bool divider;
   final Object? data;
+
+  /// A group title: never selected, and hidden while filtering.
+  final bool heading;
+
+  /// Shown only while filtering, for long lists folded under a heading.
+  final bool searchOnly;
+
+  /// A group title that can be highlighted: Enter or → opens its settings.
+  /// Hidden while filtering, like [heading].
+  final bool group;
+
+  /// A row that acts on the list itself, such as "show all": listed even
+  /// while filtering, and never checked.
+  final bool command;
   Option(
     this.label,
     this.value, {
@@ -98,6 +112,10 @@ class Option {
     this.cells = const [],
     this.divider = false,
     this.data,
+    this.heading = false,
+    this.searchOnly = false,
+    this.group = false,
+    this.command = false,
   });
   String get search => [label, ...cells].join(' ');
 }
@@ -130,12 +148,77 @@ class Picker {
   /// The approval request this picker answers.
   Json? request;
   List<Option> get options {
-    if (filter.isEmpty) return entries;
+    if (filter.isEmpty) return entries.where((e) => !e.searchOnly).toList();
     final q = filter.toLowerCase();
-    return entries.where((e) => e.search.toLowerCase().contains(q)).toList();
+    final found = entries
+        .where(
+          (e) =>
+              !e.heading &&
+              !e.group &&
+              !e.command &&
+              (fuzzy
+                  ? matchesWords(e.search, q)
+                  : e.search.toLowerCase().contains(q)),
+        )
+        .toList();
+    if (fuzzy) {
+      // Rows containing each word outright come before looser matches.
+      final words = q.split(RegExp(r'\s+')).where((w) => w.isNotEmpty);
+      bool close(Option o) =>
+          words.every((w) => o.label.toLowerCase().contains(w));
+      final ranked = [...found.where(close), ...found.where((o) => !close(o))];
+      found
+        ..clear()
+        ..addAll(ranked);
+    }
+    for (final extra in [
+      ...custom?.call(filter) ?? const <Option>[],
+      ...entries.where((e) => e.command),
+    ]) {
+      if (!found.any((o) => o.value == extra.value)) found.add(extra);
+    }
+    return found;
+  }
+
+  /// Match every word of the filter, letters in order but possibly apart.
+  final bool fuzzy;
+
+  /// Last rows offered while filtering, such as "use this as a custom ID".
+  final List<Option> Function(String filter)? custom;
+
+  /// Rows are checked with Space and Enter answers every checked value,
+  /// one per line.
+  final bool multi;
+  final checked = <String>{};
+
+  /// Extra keys answered with `ACTION DATA`, where DATA is the highlighted
+  /// row's [Option.data]: `ctrl+f`, `ctrl+r`, `ctrl+t`, `ctrl+enter` or
+  /// `right`. In a text prompt the typed text is the DATA. `ctrl+h` answers
+  /// its value alone, whatever is highlighted.
+  final Map<String, String> actions;
+
+  /// Moves the highlight off a heading, in the direction of [step].
+  void settle([int step = 1]) {
+    final list = options;
+    if (list.isEmpty) return;
+    var i = selected.clamp(0, list.length - 1);
+    while (list[i].heading) {
+      final next = i + (step < 0 ? -1 : 1);
+      if (next < 0 || next >= list.length) {
+        step = -step;
+        if (list.every((o) => o.heading)) return;
+        continue;
+      }
+      i = next;
+    }
+    selected = i;
   }
 
   final bool textInput;
+
+  /// A text prompt for an environment variable's name. Anything that does
+  /// not look like one, such as a pasted key, is masked while typed.
+  final bool variable;
   final DateTime armed;
   final Completer<String?> answer = Completer();
   int selected = 0;
@@ -146,13 +229,27 @@ class Picker {
     this.kind = PickerKind.list,
     this.detail = '',
     this.textInput = false,
+    this.variable = false,
     this.subtitle = '',
     this.hint = '',
     this.header = const [],
     this.preview,
     this.request,
+    this.fuzzy = false,
+    this.custom,
+    this.multi = false,
+    this.actions = const {},
+    String? initial,
+    String? initialFilter,
     Duration delay = Duration.zero,
-  }) : armed = DateTime.now().add(delay);
+  }) : armed = DateTime.now().add(delay) {
+    if (initialFilter != null) filter = initialFilter;
+    final i = options.indexWhere(
+      (o) => o.value == initial || o.data == initial,
+    );
+    selected = i < 0 ? 0 : i;
+    settle();
+  }
 }
 
 String resourceLabel(Map resource) {
@@ -547,9 +644,30 @@ class ConversationScreen implements AgentView {
     try {
       return await value.answer.future;
     } finally {
+      lastFilter = value.filter;
       overlays.remove(value);
       changed?.call();
     }
+  }
+
+  /// The filter typed into the last picker that closed.
+  String lastFilter = '';
+
+  /// A short status shown in place of the usual one, such as the favorite
+  /// Ctrl+P just switched to.
+  String? flash;
+  Timer? _flashTimer;
+  void flashStatus(
+    String text, [
+    Duration duration = const Duration(seconds: 3),
+  ]) {
+    flash = text;
+    _flashTimer?.cancel();
+    _flashTimer = Timer(duration, () {
+      flash = null;
+      changed?.call();
+    });
+    changed?.call();
   }
 
   void resolve(String? value) {
@@ -664,4 +782,19 @@ class ConversationScreen implements AgentView {
     if (value == '/decline') return {'decline': true};
     return choices.isEmpty ? {'text': clean(value)} : {'choice': value};
   }
+}
+
+/// Whether every word of [query] appears in [text], letters in order.
+bool matchesWords(String text, String query) {
+  final t = text.toLowerCase();
+  for (final word in query.toLowerCase().split(RegExp(r'\s+'))) {
+    if (word.isEmpty) continue;
+    var i = 0;
+    for (final ch in word.split('')) {
+      i = t.indexOf(ch, i);
+      if (i < 0) return false;
+      i++;
+    }
+  }
+  return true;
 }

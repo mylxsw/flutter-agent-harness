@@ -10,6 +10,7 @@ import 'package:flutter_agent_harness/session.dart';
 import '../app/host.dart';
 
 import '../app/controller.dart';
+import '../app/init.dart' show LineSetupUi;
 part 'prompts.dart';
 
 class Repl extends AgentController implements AgentView {
@@ -22,6 +23,7 @@ class Repl extends AgentController implements AgentView {
   late final redactor = StreamRedactor(config.secrets);
   Repl(super.config, this.input, super.workspace) {
     view = this;
+    setupUi = () => LineSetupUi(config, input);
   }
   @override
   void info(String title, Json fields) => line(jsonEncode(fields));

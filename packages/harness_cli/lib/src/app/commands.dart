@@ -1,6 +1,40 @@
 part of 'controller.dart';
 
 extension AgentCommands on AgentController {
+  /// Why a connection's list may be out of date, for listings.
+  String connectionNote(Connection c) {
+    final e = catalog.cache.entry(c);
+    if (!c.discovery) return '  (added by hand)';
+    if (!c.ready(env)) return '  (${c.apiKeyEnv} not set)';
+    return switch (e?['status']) {
+      null => '',
+      'ok' || 'empty' => '',
+      'auth' => '  (key rejected)',
+      'unsupported' || 'forbidden' => '  (no model list)',
+      _ when e?['fetchedAt'] != null =>
+        '  (offline, cached ${e!['fetchedAt']})',
+      _ => '  (unreachable)',
+    };
+  }
+
+  /// The model `/provider NAME` switches to: a favorite or the default on
+  /// that connection, else the built-in default, else its newest listed
+  /// model.
+  String modelFor(String name) {
+    final c = catalog.connection(name);
+    if (c == null) throw FormatException('Unknown connection $name.');
+    for (final s in [?config.defaultModel, ...config.favorites]) {
+      final resolved = config.aliases[s] is Map
+          ? config.aliases[s]['model']
+          : s;
+      if (resolved.startsWith('$name/')) return s;
+    }
+    if (c.builtin) return '$name/${providers[c.protocol]!.$3}';
+    final first = catalog.models(c).firstOrNull;
+    if (first != null) return first.spec;
+    throw FormatException('No models known for $name. Use /model to add one.');
+  }
+
   RuleStore get rules => RuleStore(
     Directory(p.join(store.directory.path, 'policy')),
     workspace.path,
@@ -43,31 +77,65 @@ extension AgentCommands on AgentController {
             "${session?.directory.path == d.path ? '*' : ' '} ${id.substring(0, 8)} $id $activity ${t.starts.length} turns $status ${text.substring(0, text.length.clamp(0, 60))}",
           );
         }
-      case '/model' || '/provider':
+      case '/model':
         if (arg == null) {
-          for (final name
-              in cmd == '/model' ? config.profiles.keys : providers.keys) {
-            final d = cmd == '/model'
-                ? config.displayProfile(config.profiles[name])
-                : config.displayProfile({'provider': name});
+          await catalog.fetchMissing(using: using);
+          if (config.favorites.isNotEmpty) {
+            line('Favorites:');
+            for (final f in config.favorites) {
+              line(
+                "${(profile['profile'] ?? modelName) == f ? '*' : ' '} $f${f == config.defaultModel ? '  (default)' : ''}",
+              );
+            }
+          }
+          for (final c in catalog.visible(using: using)) {
+            final models = catalog.models(c);
             line(
-              "${(cmd == '/model' ? profile['profile'] : profile['provider']) == name ? '*' : ' '} $name  ${d['provider']}/${d['model']}  ${d['apiKeyEnv']} ${d['apiKeySet'] ? 'set' : 'not set'}",
+              '${c.name}  ${protocolNames[c.protocol]}  ${safeUrl(c.baseUrl)}  ${models.length} models${connectionNote(c)}',
+            );
+            for (final m in models.take(30)) {
+              line(
+                "${m.spec == modelName ? '*' : ' '}   ${m.spec}  ${windowLabel(m.info.contextWindow)}  ${priceLabel(m.info)}${m.source == 'manual' ? '  manual' : ''}",
+              );
+            }
+            if (models.length > 30)
+              line('    … ${models.length - 30} more; /model WORDS narrows');
+          }
+          line('Active model: $modelName');
+          return;
+        }
+        if (!arg.contains('/')) await catalog.fetchMissing(using: using);
+        select(arg);
+        line(
+          'Active model: ${profile['profile'] ?? modelName} ($modelName). Applies from the next message.',
+        );
+      case '/provider':
+        if (arg == null) {
+          for (final c in catalog.connections) {
+            line(
+              "${using == c.name ? '*' : ' '} ${c.name}  ${protocolNames[c.protocol]}  ${c.apiKeyEnv ?? 'no key'} ${c.ready(env) ? 'set' : 'not set'}",
             );
           }
           line('Active model: $modelName');
           return;
         }
-        if (cmd == '/model') {
-          select(arg);
-        } else {
-          final named = config.profiles.entries
-              .where((e) => e.value['provider'] == arg)
-              .firstOrNull;
-          select(named?.key ?? "$arg/${defaults(arg, env)['model']}");
-        }
+        select(modelFor(arg));
         line(
           'Active model: ${profile['profile'] ?? modelName} ($modelName). Applies from the next message.',
         );
+      case '/connect':
+        final ui = setupUi?.call();
+        if (ui == null)
+          throw const FormatException('/connect needs a terminal.');
+        final setup = Setup(config, catalog, ui);
+        final spec = await ui.session(() async {
+          final added = await setup.addConnection();
+          return added == null ? null : await setup.chooseModel(added.name);
+        });
+        if (spec == null) return;
+        setup.remember(spec);
+        select(spec);
+        line('Active model: $modelName. Applies from the next message.');
       case '/tier':
         if (arg != null) tier = parseTier(arg);
         line(
@@ -88,7 +156,7 @@ extension AgentCommands on AgentController {
             ? 'n/a (no prices in profile)'
             : '${prices['currency']} ${((a * prices['inputPerMillion'] + b * prices['outputPerMillion']) / 1000000).toStringAsFixed(4)} (estimate)';
         line(
-          "workspace: ${workspace.path}\nstore: ${store.directory.path}\nsession: ${session == null ? 'none yet' : p.basename(session!.directory.path)}\nprofile: ${profile['profile'] ?? 'ad hoc'}\nmodel: $modelName\nendpoint: $endpoint ${description['endpointKind'] ?? ''}\ncompaction: $compaction\ncost: $cost\nstreaming: ${profile['stream']}\ntier: $tier\nrules: ${rules.file.path} (${rules.list().length})\ngrants: ${sessionGrants(rows).length}\ntokens: ${a + b}\n$isolationWarning",
+          "workspace: ${workspace.path}\nstore: ${store.directory.path}\nsession: ${session == null ? 'none yet' : p.basename(session!.directory.path)}\nprofile: ${profile['profile'] ?? 'ad hoc'}\nmodel: $modelName\nconnection: ${using ?? 'none'} (${protocolNames[profile['provider']] ?? profile['provider']})\nendpoint: $endpoint ${description['endpointKind'] ?? ''}\ncompaction: $compaction\ncost: $cost\nstreaming: ${profile['stream']}\ntier: $tier\nrules: ${rules.file.path} (${rules.list().length})\ngrants: ${sessionGrants(rows).length}\ntokens: ${a + b}\n$isolationWarning",
         );
       case '/rules':
         final grants = sessionGrants(rows), saved = rules.list();

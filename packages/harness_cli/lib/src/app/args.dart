@@ -15,6 +15,9 @@
     '--no-default',
     '--force',
     '--non-interactive',
+    '--json',
+    '--refresh',
+    '--no-discovery',
   };
   const values = {
     '--config',
@@ -29,6 +32,9 @@
     '--stream',
     '--base-url',
     '--name',
+    '--protocol',
+    '--key-env',
+    '--models',
   };
   for (var i = 0; i < args.length; i++) {
     final original = args[i], key = original.split('=').first;
