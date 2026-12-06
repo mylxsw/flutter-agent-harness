@@ -1051,9 +1051,15 @@ class DurableSession {
       final workspace = files(state);
       final command = call['name'] == 'run_command';
       final spawn = state.spawnFor(callId);
+      final external = call['capability'] != null;
       final evidence = command
           ? commandObservation(spawn)
+          : external
+          ? {'outcome': 'unknown'}
           : observation(call, workspace);
+      if (external && terminate) {
+        throw StateError('External process identity cannot be verified');
+      }
       if (command && terminate) {
         if (Platform.isWindows)
           throw StateError('Process identity cannot be verified on Windows');

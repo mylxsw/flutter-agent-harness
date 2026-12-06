@@ -265,6 +265,9 @@ class Picker {
 
 String resourceLabel(Map resource) {
   if (resource['path'] is String) return resource['path'];
+  if (resource['kind'] == 'capability' && resource['id'] is String) {
+    return resource['id'];
+  }
   final args = [
     resource['resolved'] ?? resource['executable'],
     ...(resource['argsPrefix'] ?? []),

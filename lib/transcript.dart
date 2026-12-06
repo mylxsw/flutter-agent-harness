@@ -135,6 +135,7 @@ class Transcript {
             'name',
             'arguments',
             'providerId',
+            'parentToolCallId',
             'argumentsError',
           ])
             if (e.containsKey(k)) k: e[k],

@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:flutter_agent_harness/command.dart';
 import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/model.dart';
+import 'package:flutter_agent_harness/local_capabilities.dart';
 import 'package:flutter_agent_harness/policy.dart';
 import 'package:flutter_agent_harness/policy_host.dart';
 import 'package:flutter_agent_harness/rules.dart';
@@ -62,6 +63,7 @@ class AgentController {
 
   final Directory workspace;
   late final store = SessionStore(config.store);
+  late final LocalCapabilities capabilities = _localCapabilities();
   DurableSession? session;
   late Json profile;
   late String tier;
@@ -99,6 +101,7 @@ class AgentController {
   late AgentView view;
   AgentController(this.config, Directory workspace)
     : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
+    config.secrets.addAll(capabilities.secrets);
     // Session identity requires the canonical path to be recorded verbatim.
     if (config.redact(this.workspace.path) != this.workspace.path) {
       throw const FormatException(
@@ -106,6 +109,35 @@ class AgentController {
       );
     }
   }
+  LocalCapabilities _localCapabilities() {
+    final workspaces = config.data['capabilities'];
+    if (workspaces is! Json || !workspaces.containsKey(workspace.path))
+      return LocalCapabilities(
+        const {},
+        environment: env,
+        redact: config.redact,
+      );
+    // A workspace file is model-writable and cannot authorize a process on
+    // the next CLI start. Check both the configured and resolved locations.
+    final configured = p.normalize(p.absolute(config.file.path));
+    final resolved = config.file.resolveSymbolicLinksSync();
+    if ([configured, resolved].any(
+      (path) =>
+          p.equals(workspace.path, path) || p.isWithin(workspace.path, path),
+    )) {
+      throw const FormatException(
+        'Capability configuration must be outside the workspace.',
+      );
+    }
+    final sources = workspaces[workspace.path];
+    if (sources is! Json) {
+      throw const FormatException(
+        'Expected an object for workspace capabilities.',
+      );
+    }
+    return LocalCapabilities(sources, environment: env, redact: config.redact);
+  }
+
   Map<String, String> get env => config.host.environment;
   List<Json> get rows => session?.transcript.events ?? [];
   void write(String text) => view.notice(text);
@@ -321,6 +353,7 @@ class AgentController {
   };
   PolicyOptions get policy => PolicyOptions(
     tier: tier,
+    capabilities: capabilities.tools,
     decideWithReason: view.approve,
     filterOutput: config.secrets.isEmpty
         ? null

@@ -1,0 +1,72 @@
+# Local capabilities in Harness
+
+Ask the agent to list its capabilities. The catalog includes built-in tools,
+headers from configured Skills, and configured MCP source IDs. Catalog discovery
+does not start any server or return Skill instructions.
+
+Configure sources in your private Harness settings file outside the workspace.
+The key under `capabilities` is the workspace's canonical absolute path. A Skill
+entry selects a workspace-relative directory containing `SKILL.md`. An MCP
+entry selects an executable on the host's PATH or a workspace-relative
+executable. Choose source names from lowercase letters, digits, hyphens and
+underscores, starting with a letter or digit.
+
+```json
+{
+  "schemaVersion": 2,
+  "capabilities": {
+    "/absolute/path/to/workspace": {
+      "skills": { "review": ".agents/skills/review" },
+      "mcp": {
+        "notes": {
+          "executable": "notes-server",
+          "args": ["--stdio"],
+          "cwd": ".",
+          "passEnv": ["NOTES_API_TOKEN"]
+        }
+      }
+    }
+  }
+}
+```
+
+Put credential values in the local environment. `passEnv` names the variables a
+particular server receives. The CLI omits their values from discovery and
+redacts them from tool output. Keep secrets out of command arguments and Skill
+files. MCP stderr and raw RPC errors are omitted from results and journals.
+
+The Skill header starts and ends with `---` and contains a `name` matching its
+configured source and a single-line `description`. Activation loads the
+bounded local file as untrusted guidance. Any tool action suggested by the
+Skill runs through the normal dispatcher with its own policy decision.
+
+`mcp_discover` starts an approved stdio process and returns qualified IDs, input
+schemas and revision tokens. `mcp_invoke` uses one ID, its revision token and
+an argument object. The invocation approval covers starting a fresh process
+and making that call. Harness checks the live descriptor and launch identity
+before sending any tool request. Run discovery again when either changes.
+
+The safe tier asks for one-time approval for Skill activation, MCP discovery
+and every MCP invocation. MCP tool annotations cannot lower the effect level.
+MCP processes run with the host OS privileges and configured environment.
+Opaque MCP sources and Skill activation are available to the standalone coding
+role. Restricted graph roles use their own host-admitted capabilities.
+
+The supported transport is MCP [stdio](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
+using the 2025-06-18 protocol. Harness supports bounded tool listing,
+a subset of object JSON Schemas and text tool results. The client does not grant
+server-initiated requests for roots, sampling or other host capabilities.
+After an interrupted external call, use the CLI's `/resolve CALL` to record
+the unknown outcome. Verify the server-side effect independently before
+requesting another invocation.
+
+In the offline scripted model, enter these messages in the regular CLI
+with `--model scripted:test`. The example assumes a configured server with an
+`echo` tool and a configured Skill named `review`.
+
+```text
+capabilities
+skill review
+mcp list notes
+mcp call notes echo {"text":"hello"}
+```

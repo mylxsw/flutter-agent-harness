@@ -117,6 +117,83 @@ class ScriptedClient implements ModelClient, StreamingMode {
                 ? 'exit ${result['exitCode']}: ${result['stdout'].toString().trimRight().split('\n').last}'
                 : '${result['status']}';
           }
+        case 'capabilities' when schemas.containsKey('capability_discover'):
+          if (result == null) {
+            tool = 'capability_discover';
+          } else {
+            answer = jsonEncode(result);
+          }
+        case 'skill'
+            when words.length >= 2 && schemas.containsKey('skill_activate'):
+          if (result == null) {
+            tool = 'skill_activate';
+            args = {'id': 'skills:${words[1]}'};
+          } else if (results.length == 1 &&
+              result['status'] == 'ok' &&
+              words.length >= 5 &&
+              words[2] == 'write') {
+            tool = 'read_file';
+            args = {'path': words[3]};
+          } else if (results.length == 2 &&
+              result['version'] is String &&
+              words.length >= 5 &&
+              words[2] == 'write') {
+            tool = 'write_file';
+            args = {
+              'path': words[3],
+              'content': words.skip(4).join(' '),
+              'expectedVersion': result['version'],
+            };
+          } else {
+            answer = jsonEncode(result);
+          }
+        case 'mcp'
+            when words.length >= 3 && schemas.containsKey('mcp_discover'):
+          final source = 'mcp:${words[2]}';
+          if (words[1] == 'list' && result == null) {
+            tool = 'mcp_discover';
+            args = {'id': source};
+          } else if (words[1] == 'call' &&
+              words.length >= 5 &&
+              result == null) {
+            final id = '$source:${words[3]}';
+            final descriptor = history
+                .take(index)
+                .where(
+                  (row) =>
+                      row['role'] == 'tool' && row['name'] == 'mcp_discover',
+                )
+                .expand(
+                  (row) =>
+                      (row['result']?['tools'] as List?)?.cast<Json>() ??
+                      const <Json>[],
+                )
+                .where((row) => row['id'] == id)
+                .lastOrNull;
+            if (descriptor == null) {
+              answer = 'Run mcp list ${words[2]} first.';
+            } else {
+              try {
+                final arguments = jsonDecode(
+                  message.replaceFirst(
+                    RegExp(r'^\S+\s+\S+\s+\S+\s+\S+\s+'),
+                    '',
+                  ),
+                );
+                if (arguments is! Json) throw const FormatException();
+                tool = 'mcp_invoke';
+                args = {
+                  'id': id,
+                  'revision': descriptor['revision'],
+                  'arguments': arguments,
+                };
+              } on FormatException {
+                answer = 'Expected a JSON object.';
+              }
+            }
+          } else if (result != null) {
+            answer = jsonEncode(result);
+          }
         case 'ask' when words.length > 1:
           final parts = message.substring(4).split('|');
           final labels = parts.length > 1

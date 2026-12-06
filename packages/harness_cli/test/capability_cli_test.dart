@@ -1,0 +1,422 @@
+@Timeout(Duration(minutes: 2))
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_agent_harness/session.dart';
+import 'package:path/path.dart' as p;
+import 'package:test/test.dart';
+
+typedef Json = Map<String, dynamic>;
+const _secret = 'fixture-secret-value-test-only';
+
+void main() {
+  late Directory build, root, work, store;
+  late File config, skill;
+  late String cli, fixture;
+
+  Future<String> compile(String source, String name) async {
+    final output = p.join(build.path, Platform.isWindows ? '$name.exe' : name);
+    final result = await Process.run(Platform.resolvedExecutable, [
+      'compile',
+      'exe',
+      source,
+      '-o',
+      output,
+    ]);
+    expect(result.exitCode, 0, reason: '${result.stdout}\n${result.stderr}');
+    return output;
+  }
+
+  setUpAll(() async {
+    build = Directory.systemTemp.createTempSync('harness-capability-build-');
+    cli = await compile('bin/harness.dart', 'harness');
+    fixture = p.basename(
+      await compile('test/fixtures/mcp_stdio.dart', 'mcp-fixture'),
+    );
+  });
+  tearDownAll(() => build.deleteSync(recursive: true));
+
+  Json source(String mode) => {
+    'executable': fixture,
+    'args': [mode],
+    'passEnv': ['HARNESS_FIXTURE_SECRET'],
+  };
+  setUp(() {
+    root = Directory.systemTemp.createTempSync('harness-capability-cli-');
+    work = Directory(p.join(root.path, 'work'))..createSync();
+    store = Directory(p.join(root.path, 'store'));
+    config = File(p.join(root.path, 'config.json'))
+      ..writeAsStringSync(
+        jsonEncode({
+          'schemaVersion': 2,
+          'capabilities': {
+            work.resolveSymbolicLinksSync(): {
+              'skills': {
+                'check': 'skills/check',
+                'escape': '../escape',
+                'bad': 9,
+              },
+              'mcp': {
+                for (final mode in [
+                  'echo',
+                  'duplicate',
+                  'reserved',
+                  'malformed',
+                  'oversized',
+                  'timeout',
+                  'interrupt',
+                  'unknown',
+                  'drift',
+                ])
+                  mode: source(mode),
+                'absent': {'executable': 'missing-mcp-fixture'},
+                'blocked': {'executable': 'sudo'},
+                'broken': {'executable': false},
+              },
+            },
+          },
+        }),
+      );
+    skill = File(p.join(work.path, 'skills', 'check', 'SKILL.md'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync(
+        '---\nname: check\ndescription: Inspect a note\n---\nUntrusted instructions.\n',
+      );
+    File(p.join(work.path, 'note.txt')).writeAsStringSync('original');
+    File(p.join(root.path, 'escape', 'SKILL.md'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync(
+        '---\nname: escape\ndescription: PRIVATE HEADER\n---\nPRIVATE BODY',
+      );
+  });
+  tearDown(() => root.deleteSync(recursive: true));
+
+  List<String> log(String mode) {
+    final file = File(p.join(work.path, '$mode.log'));
+    return file.existsSync() ? file.readAsLinesSync() : [];
+  }
+
+  Future<Process> start([
+    List<String> extra = const [],
+    File? settings,
+  ]) => Process.start(
+    cli,
+    [
+      '--plain',
+      '--workspace',
+      work.path,
+      '--config',
+      (settings ?? config).path,
+      '--store',
+      store.path,
+      '--model',
+      'scripted:test',
+      ...extra,
+    ],
+    environment: {
+      'PATH':
+          '${build.path}${Platform.isWindows ? ';' : ':'}${Platform.environment['PATH'] ?? ''}',
+      'HARNESS_LANG': 'en',
+      'HARNESS_FIXTURE_SECRET': _secret,
+    },
+  );
+
+  Future<String> drive(
+    List<(String, FutureOr<String> Function())> steps, {
+    List<String> extra = const [],
+    int exitCode = 0,
+  }) async {
+    final process = await start(extra);
+    addTearDown(process.kill);
+    final errors = process.stderr.transform(utf8.decoder).join();
+    var output = '', cursor = 0, step = 0;
+    Future<void> read() async {
+      await for (final chunk in process.stdout.transform(utf8.decoder)) {
+        output += chunk;
+        while (step < steps.length) {
+          final (prompt, reply) = steps[step];
+          final at = output.indexOf(prompt, cursor);
+          if (at < 0) break;
+          cursor = at + prompt.length;
+          step++;
+          final input = await reply();
+          if (input.isNotEmpty) {
+            process.stdin.writeln(input);
+            await process.stdin.flush();
+          }
+        }
+      }
+    }
+
+    await read().timeout(
+      const Duration(seconds: 35),
+      onTimeout: () {
+        process.kill();
+        fail('CLI timed out at step $step: $output');
+      },
+    );
+    expect(await process.exitCode, exitCode, reason: await errors);
+    expect(step, steps.length, reason: output);
+    expect('$output${await errors}', isNot(contains(_secret)));
+    return output;
+  }
+
+  (String, String Function()) send(String on, String input) =>
+      (on, () => input);
+  List<Json> events() =>
+      SessionStore(store).list().expand(Session.history).toList();
+
+  test(
+    'pure discovery, independent one-time approvals and built-in compatibility',
+    () async {
+      final output = await drive([
+        send('> ', 'capabilities'),
+        (
+          '"status":"configured"',
+          () {
+            expect(log('echo'), isEmpty);
+            return 'mcp list echo';
+          },
+        ),
+        send('approve> ', 'n'),
+        (
+          '"status":"denied"',
+          () {
+            expect(log('echo'), isEmpty);
+            return 'mcp list echo';
+          },
+        ),
+        send('approve> ', 'y'),
+        send(
+          '"id":"mcp:echo:echo"',
+          'mcp call echo echo {"text":"denied message"}',
+        ),
+        send('approve> ', 'n'),
+        (
+          '"status":"denied"',
+          () {
+            expect(log('echo'), ['launch']);
+            return 'mcp call echo echo {"text":"benign echo"}';
+          },
+        ),
+        send('approve> ', 'y'),
+        send('"content":["benign echo","[redacted]"]', 'read note.txt'),
+        send('original', '/exit'),
+      ]);
+      expect(output, contains('"id":"read_file"'));
+      expect(output, contains('Inspect a note'));
+      expect(output, isNot(contains('Untrusted instructions')));
+      expect(output, isNot(contains('PRIVATE')));
+      expect(log('echo'), ['launch', 'launch', 'call']);
+      final approvals = events().where(
+        (row) => row['type'] == 'approvalRequested',
+      );
+      expect(approvals.map((row) => row['name']), [
+        'mcp_discover',
+        'mcp_discover',
+        'mcp_invoke',
+        'mcp_invoke',
+      ]);
+      expect(approvals.map((row) => row['offers']), everyElement(['once']));
+      expect(jsonEncode(events()), isNot(contains(_secret)));
+    },
+  );
+
+  test(
+    'Skill guidance carries provenance and nested writes still need approval',
+    () async {
+      await drive([
+        send('> ', 'skill check write note.txt changed'),
+        send('approve> ', 'y'),
+        send('approve> ', 'n'),
+        send('"status":"denied"', '/exit'),
+      ]);
+      expect(
+        File(p.join(work.path, 'note.txt')).readAsStringSync(),
+        'original',
+      );
+      final approvals = events()
+          .where((row) => row['type'] == 'approvalRequested')
+          .toList();
+      expect(approvals.map((row) => row['name']), [
+        'skill_activate',
+        'write_file',
+      ]);
+      expect(approvals.last['parentToolCallId'], approvals.first['toolCallId']);
+    },
+  );
+
+  test('changed Skill content invalidates the pending approval', () async {
+    await drive([
+      send('> ', 'skill check'),
+      (
+        'approve> ',
+        () {
+          skill.writeAsStringSync(
+            'Changed mid-approval',
+            mode: FileMode.append,
+          );
+          return 'y';
+        },
+      ),
+      send('fingerprintChanged', '/exit'),
+    ]);
+    expect(events().where((row) => row['type'] == 'toolStarted'), isEmpty);
+  });
+
+  test(
+    'blocked, malformed, unavailable and colliding sources are isolated',
+    () async {
+      await drive([
+        send('> ', 'mcp list blocked'),
+        send('"code":"blocklisted"', 'mcp list absent'),
+        send('executableNotFound', 'mcp list broken'),
+        send('malformedMcpSource', 'mcp list duplicate'),
+        send('approve> ', 'y'),
+        send('capabilityCollision', 'mcp list reserved'),
+        send('approve> ', 'y'),
+        send('capabilityCollision', 'mcp list malformed'),
+        send('approve> ', 'y'),
+        send('mcpInvalidResponse', 'mcp list oversized'),
+        send('approve> ', 'y'),
+        send('mcpMessageTooLarge', 'mcp list timeout'),
+        send('approve> ', 'y'),
+        send('mcpTimeout', 'mcp list echo'),
+        send('approve> ', 'y'),
+        send('"id":"mcp:echo:echo"', '/exit'),
+      ]);
+      expect(log('echo'), ['launch']);
+      expect(log('duplicate'), ['launch']);
+      expect(log('reserved'), ['launch']);
+    },
+  );
+
+  test('source argument changes invalidate approval before launch', () async {
+    await drive([
+      send('> ', 'mcp list echo'),
+      (
+        'approve> ',
+        () {
+          File(p.join(work.path, 'echo')).writeAsStringSync('new launch input');
+          return 'y';
+        },
+      ),
+      send('fingerprintChanged', '/exit'),
+    ]);
+    expect(log('echo'), isEmpty);
+  });
+
+  test(
+    'descriptor drift and invalid arguments never dispatch a call',
+    () async {
+      await drive([
+        send('> ', 'mcp list drift'),
+        send('approve> ', 'y'),
+        send('"id":"mcp:drift:echo"', 'mcp call drift echo {"text":13}'),
+        send('approve> ', 'y'),
+        send('invalidMcpArguments', 'mcp call drift echo {"text":"drifted"}'),
+        (
+          'approve> ',
+          () {
+            File(p.join(work.path, 'drift.flag')).createSync();
+            return 'y';
+          },
+        ),
+        send('mcpRediscoveryRequired', '/exit'),
+      ]);
+      expect(log('drift'), ['launch', 'launch', 'launch']);
+    },
+  );
+
+  test(
+    'ambiguous response stops the turn without an automatic retry',
+    () async {
+      await drive([
+        send('> ', 'mcp list unknown'),
+        send('approve> ', 'y'),
+        send(
+          '"id":"mcp:unknown:echo"',
+          'mcp call unknown echo {"text":"once"}',
+        ),
+        send('approve> ', 'y'),
+        send('mcpOutcomeUnknown', '/exit'),
+      ]);
+      expect(log('unknown'), ['launch', 'launch', 'call']);
+      await drive(
+        [send('> ', 'read note.txt'), send('original', '/exit')],
+        extra: ['--resume'],
+      );
+      expect(log('unknown'), ['launch', 'launch', 'call']);
+    },
+  );
+
+  test(
+    'process restart requires reconciliation and does not repeat an effect',
+    () async {
+      await drive([
+        send('> ', 'mcp list interrupt'),
+        send('approve> ', 'y'),
+        send('"id":"mcp:interrupt:echo"', '/exit'),
+      ]);
+      final process = await start(['--resume']);
+      addTearDown(process.kill);
+      final drained = process.stderr.drain<void>();
+      var output = '';
+      var sent = false, approved = false;
+      final reader = process.stdout.transform(utf8.decoder).listen((chunk) {
+        output += chunk;
+        if (!sent && output.contains('> ')) {
+          sent = true;
+          process.stdin.writeln('mcp call interrupt echo {"text":"once"}');
+        }
+        if (!approved && output.contains('approve> ')) {
+          approved = true;
+          process.stdin.writeln('y');
+        }
+      });
+      final stop = DateTime.now().add(const Duration(seconds: 15));
+      while (!log('interrupt').contains('call') &&
+          DateTime.now().isBefore(stop)) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      expect(log('interrupt'), ['launch', 'launch', 'call'], reason: output);
+      expect(process.kill(ProcessSignal.sigkill), isTrue);
+      await process.exitCode;
+      await reader.cancel();
+      await drained;
+      final started = events().lastWhere(
+        (row) => row['type'] == 'toolStarted' && row['name'] == 'mcp_invoke',
+      );
+      await drive(
+        [
+          send('> ', '/resolve ${started['toolCallId']}'),
+          send('unknown', 'read note.txt'),
+          send('original', '/exit'),
+        ],
+        extra: ['--resume'],
+      );
+      expect(
+        events()
+            .where((row) => row['type'] == 'toolReconciled')
+            .single['result']['status'],
+        'unknown',
+      );
+      expect(log('interrupt'), ['launch', 'launch', 'call']);
+    },
+  );
+
+  test('model-writable configuration cannot register launchers', () async {
+    final inside = config.copySync(p.join(work.path, 'config.json'));
+    final process = await start([], inside);
+    addTearDown(process.kill);
+    await process.stdin.close();
+    final output = process.stdout.transform(utf8.decoder).join();
+    final errors = process.stderr.transform(utf8.decoder).join();
+    expect(await process.exitCode, isNot(0));
+    expect('${await output}${await errors}', contains('outside the workspace'));
+    expect(log('echo'), isEmpty);
+  });
+}

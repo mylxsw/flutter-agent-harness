@@ -1,7 +1,7 @@
-import 'capability.dart';
 import 'dart:async';
 import 'dart:math';
 import 'dart:convert';
+import 'capability.dart';
 import 'model.dart';
 import 'budget.dart';
 import 'context.dart';
@@ -88,6 +88,12 @@ class ToolFailure implements Exception {
 }
 
 class Conflict implements Exception {}
+
+/// The tool may have performed an effect. Stop the turn without retrying.
+final class EffectOutcomeUnknown implements Exception {
+  final String reason;
+  const EffectOutcomeUnknown(this.reason);
+}
 
 enum SideEffect { read, write, exec }
 
@@ -396,6 +402,7 @@ class Run {
         });
         final tool = _tools[call['name']];
         Json result = {'status': 'unavailable'};
+        var unknownEffect = false;
         if (tool != null) {
           try {
             if (client != null) {
@@ -412,6 +419,9 @@ class Run {
             }
             final gate = policy;
             final name = call['name'] as String;
+            if (tool.resolveCapability != null && gate == null) {
+              throw ToolFailure('capabilityPolicyRequired');
+            }
             Json? decidePhase(String phase) {
               try {
                 return gate?.decision(name, tool, arguments);
@@ -550,6 +560,11 @@ class Run {
             } else if (!allowed) {
               result = {'status': 'denied', ...denial};
             } else {
+              if (tool.resolveCapability != null &&
+                  (resource?['kind'] != 'capability' ||
+                      proposal?['workspace'] is! String)) {
+                throw ToolFailure('capabilityBindingRequired');
+              }
               tool.validate?.call(arguments);
               Json? answer;
               if (name == 'ask_user' && client != null) {
@@ -593,9 +608,12 @@ class Run {
                 result = {'status': 'cancelled'};
               } else {
                 final effectiveTimeout =
-                    name == 'run_command' && deadline != null
+                    (name == 'run_command' || tool.resolveCapability != null) &&
+                        deadline != null
                     ? min(
-                        arguments['timeoutMs'] as int? ?? 600000,
+                        name == 'run_command'
+                            ? arguments['timeoutMs'] as int? ?? 600000
+                            : 600000,
                         deadline!.difference(now()).inMilliseconds,
                       )
                     : null;
@@ -614,6 +632,7 @@ class Run {
                     'proposedVersion': tool.proposedVersion!(arguments),
                   if (policy != null && name == 'run_command')
                     'isolation': 'none',
+                  if (resource?['kind'] == 'capability') 'capability': resource,
                 });
                 result =
                     answer ??
@@ -629,11 +648,21 @@ class Run {
                               }),
                               resource,
                               effectiveTimeout,
+                              (
+                                sessionId: log.sessionId,
+                                runId: runId!,
+                                toolCallId: call['toolCallId'] as String,
+                                workspace: proposal?['workspace'] as String?,
+                                role: gate?.role,
+                              ),
                             ),
                           ));
                 if (tool.diff != null) afterEffect?.call(call);
               }
             }
+          } on EffectOutcomeUnknown catch (e) {
+            unknownEffect = true;
+            result = {'status': 'unknown', 'reason': e.reason};
           } on PolicyDenied catch (e) {
             result = {'status': 'denied', ...e.details};
           } on ToolFailure catch (e) {
@@ -645,6 +674,9 @@ class Run {
           }
         }
         emit('toolFinished', {...call, 'result': result});
+        if (unknownEffect) {
+          return finish('failed', {'reason': result['reason']});
+        }
         if (cancellation.cancelled) return finish('cancelled');
         history.add({'role': 'tool', ...call, 'result': result});
         if (stallRepeat != null) {
@@ -1003,6 +1035,13 @@ class Run {
         return finish('completed', {'answer': reply.text});
       if (reply.kind == 'incomplete')
         return finish('incomplete', {'reason': reply.text});
+      final previous = history.lastOrNull;
+      final guidance =
+          previous?['role'] == 'tool' &&
+              previous?['name'] == 'skill_activate' &&
+              previous?['result']?['trust'] == 'untrusted'
+          ? (previous?['toolCallId'])
+          : (previous?['parentToolCallId']);
       final calls = <Json>[
         for (final request in reply.calls)
           {
@@ -1010,6 +1049,7 @@ class Run {
             'name': request.name,
             'arguments': _freeze(request.arguments),
             'providerId': request.providerId,
+            if (guidance != null) 'parentToolCallId': guidance,
             if (request.argumentsError != null)
               'argumentsError': request.argumentsError,
           },

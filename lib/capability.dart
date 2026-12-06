@@ -4,6 +4,9 @@ final class CapabilityResource {
   final String id, revision;
   final Set<String> roles;
 
+  /// A canonical workspace-relative path read by this operation.
+  final String? readPath;
+
   /// For a capability that starts a process, this is the command target
   /// returned by the host command resolver. It is used for policy matching
   /// and deliberately omitted from the public authorization resource.
@@ -13,6 +16,7 @@ final class CapabilityResource {
     this.id,
     this.revision, {
     Set<String> roles = const {'coding'},
+    this.readPath,
     Map<String, dynamic>? command,
   }) : roles = Set.unmodifiable(roles),
        command = command == null ? null : Map.unmodifiable(command);
