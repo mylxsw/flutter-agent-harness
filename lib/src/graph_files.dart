@@ -73,6 +73,33 @@ int? lockGraphDirectory(String path) {
 
 void closeGraphLock(int fd) => _close(fd);
 
+final _fsync = _libc.lookupFunction<Int32 Function(Int32), int Function(int)>(
+  'fsync',
+);
+
+void syncLockedDirectory(int fd) {
+  if (_fsync(fd) != 0) {
+    throw const FileSystemException('Cannot sync locked directory');
+  }
+}
+
+void syncStorageDirectory(String path) {
+  final flags = Platform.isMacOS
+      ? _darwinDirectory | _darwinCloseOnExec | _darwinNoFollowAny
+      : _linuxDirectoryFlags.directory |
+            _linuxCloseOnExec |
+            _linuxDirectoryFlags.noFollow;
+  final fd = _path(path, (name) => _open(name, flags));
+  if (fd < 0) {
+    throw const FileSystemException('Cannot open storage directory');
+  }
+  try {
+    syncLockedDirectory(fd);
+  } finally {
+    _close(fd);
+  }
+}
+
 bool get supportsSnapshotCapture =>
     Platform.isMacOS ||
     Platform.isLinux &&
