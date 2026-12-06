@@ -114,6 +114,9 @@ ToolOutcome describeTool(
   }
 
   if (status == 'denied') return ToolOutcome(false, l('denied', '已拒绝'));
+  if (status == 'running') {
+    return ToolOutcome(true, l('running in the background', '后台运行中'));
+  }
   if (status == 'cancelled') {
     return ToolOutcome(
       false,

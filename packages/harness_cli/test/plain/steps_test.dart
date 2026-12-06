@@ -11,12 +11,13 @@ void main() {
     final events = [
       finished('t', {'path': 'README.md', 'content': ''}),
       finished('t', {'exitCode': 0, 'stdout': 'ok'}),
+      finished('t', {'status': 'running', 'jobId': 'j'}),
       finished('t', {'exitCode': 1}),
       finished('t', {'status': 'denied'}),
       finished('t', {'status': 'cancelled', 'exitCode': 130}),
       finished('other', {'path': 'a'}),
       {'runId': 't', 'type': 'toolStarted'},
     ];
-    expect(completedSteps(events, 't'), 2);
+    expect(completedSteps(events, 't'), 3);
   });
 }

@@ -170,8 +170,8 @@ extension _Panels on _HarnessState {
             ),
             span(
               l(
-                ' sent when this turn ends · ↑ edit · Esc withdraw',
-                ' 本轮结束后发送 · ↑ 编辑 · Esc 撤回',
+                ' sent when this turn ends · ↑ edit · Ctrl+U withdraw',
+                ' 本轮结束后发送 · ↑ 编辑 · Ctrl+U 撤回',
               ),
               color: palette.dim,
             ),
@@ -342,8 +342,12 @@ extension _Panels on _HarnessState {
     for (final (i, item) in shown.indexed) {
       final active = start + i == selected;
       final label = commands.isNotEmpty ? item : '@$item';
-      final at = label.toLowerCase().indexOf(typed.toLowerCase());
-      final hit = typed.isEmpty || at < 0
+      final lower = label.toLowerCase();
+      // Lower-casing can change length (İ); only highlight when it did not.
+      final at = lower.length == label.length
+          ? lower.indexOf(typed.toLowerCase())
+          : -1;
+      final hit = typed.isEmpty || at < 0 || at + typed.length > label.length
           ? <TextSpan>[span(label, bold: active, color: palette.bright)]
           : [
               span(label.substring(0, at), color: palette.bright, bold: active),
@@ -645,6 +649,16 @@ extension _Panels on _HarnessState {
         ),
       );
     final armed = !DateTime.now().isBefore(picker.armed);
+    final digits = [
+      for (final o in picker.options)
+        if (int.tryParse(o.key ?? '') != null) o.key!,
+    ];
+    final grants =
+        digits.length > 1 &&
+            int.parse(digits.last) - int.parse(digits.first) ==
+                digits.length - 1
+        ? '${digits.first}–${digits.last}'
+        : digits.join('/');
     for (final (i, o) in picker.options.indexed) {
       final active = i == picker.selected;
       rows.add(
@@ -675,14 +689,9 @@ extension _Panels on _HarnessState {
                 '  ↑↓ scroll diff · Ctrl+O back · Esc deny',
                 '  ↑↓ 滚动 diff · Ctrl+O 返回 · Esc 拒绝',
               )
-            : diff.isEmpty
-            ? l(
-                '  ↑↓ select · 1–${picker.options.length} choose · Esc deny',
-                '  ↑↓ 选择 · 1–${picker.options.length} 直接确认 · Esc 拒绝',
-              )
             : l(
-                '  ↑↓ select · 1–${picker.options.length} choose · Ctrl+O full diff · Esc deny',
-                '  ↑↓ 选择 · 1–${picker.options.length} 直接确认 · Ctrl+O 完整 diff · Esc 拒绝',
+                '  ↑↓ select · $grants allow · n deny and explain${diff.isEmpty ? '' : ' · Ctrl+O full diff'} · Esc deny',
+                '  ↑↓ 选择 · $grants 允许 · n 拒绝并说明${diff.isEmpty ? '' : ' · Ctrl+O 完整 diff'} · Esc 拒绝',
               ),
         style: TextStyle(color: palette.faint),
       ),

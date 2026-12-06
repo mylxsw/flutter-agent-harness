@@ -160,11 +160,31 @@ void main() {
       await t.sendEnter();
       await waitFor(t, () => screen.picker != null);
       expect(t.terminalState, containsText('1  Allow once'));
-      expect(t.terminalState, containsText('4  No, and tell it'));
+      expect(t.terminalState, containsText('n  No, and tell it'));
       await t.enterText('1');
       await waitFor(t, () => agent.active == null);
       expect(File('${project.path}/sample.txt').readAsStringSync(), 'hello');
       expect(t.terminalState, containsText('✓ write_file'));
+    }),
+  );
+  test(
+    'approval keys keep their meaning when a scope is not offered',
+    () => testNocterm('stable approval keys', (t) async {
+      agent.config.data['ui'] = {'approvalArmMs': 0};
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      final answer = screen.approve({
+        'offers': ['once', 'session'],
+        'name': 'write_file',
+        'resource': {'path': 'a.txt'},
+      });
+      await waitFor(t, () => screen.picker != null);
+      expect(screen.picker!.options.map((o) => o.key), ['1', '2', 'n']);
+      expect(t.terminalState, containsText('1–2 allow · n deny and explain'));
+      await t.enterText('3');
+      await t.pump();
+      expect(screen.picker, isNotNull);
+      await t.enterText('n');
+      expect(await answer, 'deny');
     }),
   );
   test(
@@ -175,7 +195,8 @@ void main() {
       await t.enterText('write sample.txt hello');
       await t.sendEnter();
       await waitFor(t, () => screen.picker != null);
-      await t.enterText('4');
+      expect(t.terminalState, containsText('n  No, and tell it'));
+      await t.enterText('n');
       await waitFor(t, () => screen.picker?.textInput == true);
       await t.enterText('write notes.md instead');
       await t.sendEnter();
@@ -720,6 +741,28 @@ void main() {
     }, size: const Size(100, 30)),
   );
   test(
+    'shell commands survive stdin reads, bad bytes and interrupted pipelines',
+    () => testNocterm('shell edge cases', (t) async {
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('!cat');
+      await t.sendEnter();
+      await waitFor(t, () => t.terminalState.getText().contains('✓ !  cat'));
+      await t.enterText(r"!printf '\377bytes-ok\n'");
+      await t.sendEnter();
+      await waitFor(t, () => t.terminalState.getText().contains('✓ !  printf'));
+      await t.enterText('!sleep 31.5 | cat');
+      await t.sendEnter();
+      await waitFor(t, () => t.terminalState.getText().contains('sleep 31.5'));
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      await t.sendEscape();
+      await waitFor(t, () => t.terminalState.getText().contains('✗ !'));
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      final left = Process.runSync('pgrep', ['-f', 'sleep 31.5']);
+      expect(left.stdout.toString().trim(), '');
+    }, size: const Size(100, 30)),
+    skip: Platform.isWindows ? 'POSIX shell' : false,
+  );
+  test(
     '@ completes workspace file paths',
     () => testNocterm('mentions', (t) async {
       Directory('${project.path}/lib').createSync();
@@ -731,6 +774,24 @@ void main() {
       await t.sendKey(LogicalKey.tab);
       await t.pump();
       expect(t.terminalState, containsText('test @lib/order_service.dart'));
+    }),
+  );
+  test(
+    'Esc interrupts even with a queued message and gives the text back',
+    () => testNocterm('escape queued', (t) async {
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('stream 1000 slow');
+      await t.sendEnter();
+      await waitFor(t, () => screen.partial != null);
+      await t.enterText('follow up');
+      await t.sendEnter();
+      await waitFor(t, () => t.terminalState.getText().contains('follow up'));
+      expect(t.terminalState, containsText('Ctrl+U withdraw'));
+      await t.sendEscape();
+      await waitFor(t, () => agent.active == null);
+      expect(agent.rows.any((e) => e['type'] == 'cancelRequested'), isTrue);
+      expect(t.terminalState, containsText('› follow up'));
+      expect(agent.rows.where((e) => e['type'] == 'runStarted'), hasLength(1));
     }),
   );
   test(

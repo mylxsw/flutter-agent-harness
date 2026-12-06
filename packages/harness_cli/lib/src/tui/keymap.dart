@@ -58,10 +58,15 @@ extension _Keyboard on _HarnessState {
       return true;
     }
     if (k == LogicalKey.escape) {
-      if (queued.isNotEmpty) {
-        queued = '';
-      } else if (!interrupt()) {
-        if (matches.isNotEmpty || mention != null) composer.clear();
+      // Esc always stops the turn. A queued message goes back into the
+      // composer rather than being lost, as with Ctrl+C.
+      if (interrupt()) {
+        if (queued.isNotEmpty && composer.text.isEmpty) {
+          composer.text = queued;
+          queued = '';
+        }
+      } else if (matches.isNotEmpty || mention != null) {
+        composer.clear();
       }
       refresh();
       return true;

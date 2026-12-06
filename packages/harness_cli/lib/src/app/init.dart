@@ -4,8 +4,14 @@ import 'host.dart';
 import 'l10n.dart';
 import 'providers.dart';
 
-Future<void> initialize(Settings config, Input input) async {
-  final flags = config.flags,
+/// [setupFlags] replaces the command's flags; the first-run prompt passes
+/// none so options meant for the session (`--tier yolo`) are not saved.
+Future<void> initialize(
+  Settings config,
+  Input input, {
+  Map<String, String>? setupFlags,
+}) async {
+  final flags = setupFlags ?? config.flags,
       t = config.host.terminal,
       env = config.host.environment;
   final quiet =

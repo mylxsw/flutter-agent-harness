@@ -114,7 +114,7 @@ class Harness {
               );
               return 0;
             }
-            await initialize(config, input);
+            await initialize(config, input, setupFlags: const {});
             await input.subscription.cancel();
             input = null;
             host.terminal.write('\n');

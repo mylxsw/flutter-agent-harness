@@ -111,7 +111,21 @@ class _HarnessState extends State<HarnessApp> {
   @override
   void dispose() {
     animation?.cancel();
-    shell?.kill();
+    final process = shell;
+    if (process != null) {
+      try {
+        // Synchronous up to the signals: the app is about to exit.
+        if (Platform.isWindows) {
+          process.kill();
+        } else {
+          for (final pid in processTree(process.pid)) {
+            Process.killPid(pid, ProcessSignal.sigkill);
+          }
+        }
+      } catch (_) {
+        process.kill();
+      }
+    }
     ui.detach();
     scroll.removeListener(trackScroll);
     composer.dispose();
@@ -142,6 +156,9 @@ class _HarnessState extends State<HarnessApp> {
       elapsed.stop();
       readStatus();
       busy = false;
+      // The turn may have created or removed files; list them again on the
+      // next @.
+      files = null;
       hint = '';
       refresh();
     }
@@ -154,9 +171,18 @@ class _HarnessState extends State<HarnessApp> {
     if (busy && isCommand) {
       composer.clear();
       try {
-        await ui.command(message);
+        await command(message);
       } catch (e) {
         ui.notice('${ui.l('Error', '错误')}: $e');
+      }
+      if (ui.agent.exiting) {
+        // /exit while something runs: stop it, then leave once it settles.
+        interrupt();
+        while (busy) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        component.exitApp(0);
+        return;
       }
       refresh();
       return;
@@ -182,7 +208,7 @@ class _HarnessState extends State<HarnessApp> {
     }
     await run(() async {
       if (isCommand) {
-        await ui.command(message);
+        await command(message);
         if (ui.agent.exiting) {
           component.exitApp(0);
           return;
@@ -212,6 +238,14 @@ class _HarnessState extends State<HarnessApp> {
     }
   }
 
+  /// Runs a slash command. Shell output waiting to go with the next message
+  /// belongs to the session it was run in, so a switch drops it.
+  Future<void> command(String message) async {
+    final before = ui.agent.session?.directory.path;
+    await ui.command(message);
+    if (ui.agent.session?.directory.path != before) shared.clear();
+  }
+
   /// `!command`: runs in the workspace through the user's shell. The output
   /// is shown here and sent along with the next message.
   Future<void> runShell(String command) async {
@@ -219,6 +253,8 @@ class _HarnessState extends State<HarnessApp> {
     final b = ToolBlock('!', ui.clean(command));
     ui.push(b);
     final watch = Stopwatch()..start();
+    final out = <String>[];
+    final subscriptions = <StreamSubscription<String>>[];
     try {
       final process = await Process.start(
         Platform.isWindows ? 'cmd' : '/bin/sh',
@@ -226,27 +262,43 @@ class _HarnessState extends State<HarnessApp> {
         workingDirectory: ui.agent.workspace.path,
       );
       shell = process;
-      final out = <String>[];
+      // Nothing is typed into the command; `!cat` must not wait for input.
+      unawaited(process.stdin.close().catchError((Object _) {}));
       void collect(String line) {
-        out.add(ui.clean(line));
+        final text = ui.clean(line);
+        out.add(
+          text.length > maxShellLine
+              ? '${text.substring(0, maxShellLine)}…'
+              : text,
+        );
         if (out.length > 2000) out.removeAt(0);
         b.lastLine = out.last;
       }
 
-      final streams = [
-        process.stdout
-            .transform(utf8.decoder)
-            .transform(const LineSplitter())
-            .listen(collect)
-            .asFuture<void>(),
-        process.stderr
-            .transform(utf8.decoder)
-            .transform(const LineSplitter())
-            .listen(collect)
-            .asFuture<void>(),
-      ];
+      final done = <Future<void>>[];
+      for (final pipe in [process.stdout, process.stderr]) {
+        final finished = Completer<void>();
+        subscriptions.add(
+          pipe
+              .transform(const Utf8Decoder(allowMalformed: true))
+              .transform(const LineSplitter())
+              .listen(
+                collect,
+                onDone: finished.complete,
+                onError: (Object _) {
+                  if (!finished.isCompleted) finished.complete();
+                },
+                cancelOnError: true,
+              ),
+        );
+        done.add(finished.future);
+      }
       final code = await process.exitCode;
-      await Future.wait(streams);
+      // A background child can hold the pipes open after the shell exits;
+      // show what arrived instead of waiting for it.
+      await Future.wait(
+        done,
+      ).timeout(const Duration(milliseconds: 500), onTimeout: () => const []);
       final killed = b.state == ToolState.failed;
       b
         ..state = code == 0 && !killed ? ToolState.ok : ToolState.failed
@@ -265,12 +317,60 @@ class _HarnessState extends State<HarnessApp> {
       shared.add(
         '<terminal-output command="${command.replaceAll('"', "'")}" exit="$code">\n${ui.agent.config.redact(tail.join('\n'))}\n</terminal-output>\n',
       );
-    } on ProcessException catch (e) {
+    } catch (e) {
       b
         ..state = ToolState.failed
-        ..summary = ui.clean(e.message);
+        ..summary = ui.clean(e is ProcessException ? e.message : '$e')
+        ..lastLine = '';
+      b.output.addAll(out);
     } finally {
+      for (final s in subscriptions) {
+        unawaited(s.cancel());
+      }
       shell = null;
+    }
+  }
+
+  /// Longest line kept from `!` output; minified files stay readable.
+  static const maxShellLine = 2000;
+
+  /// [root] and every process below it, children last-started first.
+  static List<int> processTree(int root) {
+    final rows = Process.runSync('/bin/ps', ['-A', '-o', 'pid=,ppid=']);
+    final children = <int, List<int>>{};
+    for (final line in const LineSplitter().convert(rows.stdout.toString())) {
+      final parts = line.trim().split(RegExp(r'\s+'));
+      if (parts.length != 2) continue;
+      final child = int.tryParse(parts[0]), parent = int.tryParse(parts[1]);
+      if (child != null && parent != null) (children[parent] ??= []).add(child);
+    }
+    final tree = <int>[];
+    void walk(int pid) {
+      if (tree.contains(pid)) return;
+      tree.add(pid);
+      for (final c in children[pid] ?? const <int>[]) {
+        walk(c);
+      }
+    }
+
+    walk(root);
+    return tree.reversed.toList();
+  }
+
+  /// Stops a `!` command and everything it started. Killing only the shell
+  /// would leave pipelines and background children running.
+  static Future<void> killTree(int root) async {
+    if (Platform.isWindows) {
+      await Process.run('taskkill', ['/PID', '$root', '/T', '/F']);
+      return;
+    }
+    final tree = processTree(root);
+    for (final signal in [ProcessSignal.sigterm, ProcessSignal.sigkill]) {
+      for (final pid in tree) {
+        Process.killPid(pid, signal);
+      }
+      if (signal == ProcessSignal.sigterm)
+        await Future<void>.delayed(const Duration(milliseconds: 300));
     }
   }
 
@@ -298,7 +398,7 @@ class _HarnessState extends State<HarnessApp> {
           break;
         }
       }
-      process.kill();
+      unawaited(killTree(process.pid).catchError((Object _) => process.kill()));
       return true;
     }
     return false;

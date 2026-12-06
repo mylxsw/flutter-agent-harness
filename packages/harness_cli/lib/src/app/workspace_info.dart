@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'l10n.dart';
@@ -63,15 +64,18 @@ class GitStatus {
 /// Workspace files for `@` completion, relative to the workspace.
 List<String> workspaceFiles(Directory workspace, {int limit = 5000}) {
   try {
+    // -z keeps non-ASCII names as they are instead of C-quoting them.
     final result = Process.runSync(
       'git',
-      ['ls-files', '--cached', '--others', '--exclude-standard'],
+      ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
       workingDirectory: workspace.path,
       environment: {'GIT_OPTIONAL_LOCKS': '0'},
+      stdoutEncoding: null,
     );
     if (result.exitCode == 0) {
-      return (result.stdout as String)
-          .split('\n')
+      return utf8
+          .decode(result.stdout as List<int>, allowMalformed: true)
+          .split('\x00')
           .where((l) => l.isNotEmpty)
           .take(limit)
           .toList();

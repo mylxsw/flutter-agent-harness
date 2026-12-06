@@ -56,7 +56,7 @@ def verify_cleanup(job, sleep_pid):
 
 
 class Terminal:
-    def __init__(self, args):
+    def __init__(self, args, env=None):
         self.master, self.slave = pty.openpty()
         self.resize(80)
         self.before = termios.tcgetattr(self.slave)
@@ -75,7 +75,7 @@ class Terminal:
                 ["/bin/sh", "-c", command, "pty-smoke", f"/dev/fd/{read_fd}", *args],
                 stdin=self.slave, stdout=self.slave, stderr=self.slave,
                 preexec_fn=controlling_terminal, pass_fds=(read_fd,),
-                env=dict(os.environ, TERM="xterm-256color"),
+                env=dict(env or os.environ, TERM="xterm-256color"),
             )
         finally:
             os.close(read_fd)
@@ -124,12 +124,47 @@ class Terminal:
         self.process.wait(timeout=5)
 
 
+def first_run(executable, directory):
+    """With no model configured, harness offers setup. Session flags such as
+    --tier yolo must not end up in the saved profile."""
+    print("PTY smoke: first run", flush=True)
+    work = Path(directory, "first-work")
+    work.mkdir()
+    config = Path(directory, "first.json")
+    env = {k: v for k, v in os.environ.items()
+           if not k.endswith("_API_KEY") and k != "HARNESS_CONFIG"}
+    env["HARNESS_LANG"] = "en"
+    terminal = Terminal([executable, "--workspace", str(work), "--store", directory + "/first-store",
+                         "--config", str(config), "--tier", "yolo"], env)
+    try:
+        terminal.expect(b"Run setup now?")
+        terminal.send(b"y\r")
+        for prompt, reply in [(b"Language", b"en"), (b"Choose provider", b"1"), (b"Model", b"test-model"),
+                              (b"API key environment variable", b"HARNESS_SMOKE_KEY"),
+                              (b"Base URL", b""), (b"Stream responses", b""),
+                              (b"Default permission tier", b""), (b"Profile name", b"first"),
+                              (b"default profile", b"y")]:
+            terminal.expect(prompt)
+            terminal.send(reply + b"\r")
+        terminal.expect(b'Saved profile "first".')
+        terminal.expect(b"Describe a task")
+        terminal.send(b"/exit\r")
+        terminal.expect(b"HARNESS_SMOKE_EXIT_0")
+        os.write(terminal.release_fd, b"verified\n")
+        assert terminal.process.wait(timeout=15) == 0
+    finally:
+        terminal.close()
+    saved = json.loads(config.read_text())
+    assert saved["profiles"]["first"]["tier"] == "safe", saved
+
+
 def main(executable):
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory, "work")
         work.mkdir()
         base = [executable, "--workspace", str(work), "--store", directory + "/store",
                 "--config", directory + "/config.json"]
+        first_run(executable, directory)
         for args, interactive in [
             (["init"], False),
             (["--model", "scripted:test", "--plain"], False),

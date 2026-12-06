@@ -13,12 +13,13 @@ On start, a welcome card shows the workspace, git state, model, permission tier,
 Type a task in plain language and press Enter. Each tool call appears as one row. Only failures show a few lines of output, and Ctrl+O expands all output and diffs. File edits and commands that need permission appear inline with a numbered diff:
 
 - `1` allows once
-- `2` allows for the session (or `3` for the workspace, when offered)
-- the last option denies and lets you tell the model what to do instead
+- `2` allows for the session, when offered
+- `3` always allows in this workspace, when offered
+- `n` denies and lets you tell the model what to do instead
 
-Esc also denies. Approval keys are ignored for a moment after the panel appears, so type-ahead cannot answer it.
+These keys mean the same thing in every panel, and a number that is not offered does nothing. Esc also denies. Approval keys are ignored for a moment after the panel appears, so type-ahead cannot answer it.
 
-While a turn runs, keep typing. Your message is queued and sent when the turn ends. ↑ edits it, and Esc withdraws it. Press Esc again (or Ctrl+C) to interrupt the turn; completed steps are kept.
+While a turn runs, keep typing. Your message is queued and sent when the turn ends. ↑ edits it, and Ctrl+U withdraws it. Esc (or Ctrl+C) interrupts the turn, keeps completed steps, and puts a queued message back in the composer.
 
 | Key | Action |
 | --- | --- |

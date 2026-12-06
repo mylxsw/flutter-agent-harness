@@ -297,7 +297,8 @@ class ConversationScreen implements AgentView {
 
   /// After a replay, calls without a result belong to an interrupted turn.
   void settleOpenCalls() {
-    if (agent.active != null) return;
+    // A paused turn's calls are still waiting on you, not interrupted.
+    if (agent.active != null || agent.session?.transcript.pause != null) return;
     for (final b in tools.values) {
       if (b.state != ToolState.running) continue;
       b.state = ToolState.failed;
@@ -407,7 +408,10 @@ class ConversationScreen implements AgentView {
             notice(l('Partial response discarded.', '已丢弃不完整的回复。'));
           partial = null;
         }
-        if (row['type'] == 'modelAttemptFailed') {
+        // A failed summary attempt does not stop the turn; the runtime
+        // falls back to mechanical compaction and reports compactionFailed.
+        if (row['type'] == 'modelAttemptFailed' &&
+            row['purpose'] != 'compaction') {
           final error = (row['error'] as Json?) ?? {};
           final disposition = row['disposition'];
           final attempt = row['attempt'] ?? 1;
@@ -502,6 +506,13 @@ class ConversationScreen implements AgentView {
             add(BlockKind.diff, diff);
           }
         }
+      case 'compactionFailed' when row['reason'] != 'cancelled':
+        notice(
+          l(
+            'Could not summarize older messages; trimmed them instead.',
+            '没能总结较早的消息，已改为直接裁剪。',
+          ),
+        );
       case 'compactionCommitted':
         final after = row['estimateAfter'];
         add(
@@ -538,10 +549,10 @@ class ConversationScreen implements AgentView {
     final offers = e['offers'] as List;
     final resource = clean(resourceLabel(e['resource'] ?? {}));
     final command = e['name'] == 'run_command';
-    var n = 0;
-    String digit() => '${++n}';
+    // Keys never change meaning between panels: 1 once, 2 session,
+    // 3 workspace, n deny. A number skipped here is simply not offered.
     final options = [
-      Option(l('Allow once', '允许这一次'), 'once', key: digit()),
+      Option(l('Allow once', '允许这一次'), 'once', key: '1'),
       if (offers.contains('session'))
         Option(
           command
@@ -551,7 +562,7 @@ class ConversationScreen implements AgentView {
                   '允许，并且本会话内不再询问 $resource',
                 ),
           'session',
-          key: digit(),
+          key: '2',
         ),
       if (offers.contains('workspace'))
         Option(
@@ -560,12 +571,12 @@ class ConversationScreen implements AgentView {
             '在这个工作区总是允许 $resource',
           ),
           'workspace',
-          key: digit(),
+          key: '3',
         ),
       Option(
         l('No, and tell it what to do instead…', '不允许，告诉它该怎么改…'),
         'explain',
-        key: digit(),
+        key: 'n',
       ),
     ];
     final picker = Picker(
@@ -628,7 +639,12 @@ class ConversationScreen implements AgentView {
         clean(e['question']),
         [
           for (final (i, c) in choices.indexed)
-            Option(clean(c['label']), c['id'], key: '${i + 1}'),
+            Option(
+              clean(c['label']),
+              c['id'],
+              // With ten or more, "1" could be the start of "12".
+              key: choices.length <= 9 ? '${i + 1}' : null,
+            ),
           if (choices.isNotEmpty)
             Option(l('Decline to answer', '不回答'), '/decline'),
         ],

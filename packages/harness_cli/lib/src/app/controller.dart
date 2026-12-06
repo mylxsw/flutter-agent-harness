@@ -64,6 +64,9 @@ class AgentController {
   /// Set by `--resume` in the TUI, which opens the session list at startup.
   bool resumePicker = false;
 
+  /// Shown under the welcome card in the TUI, which replaces startup lines.
+  String? startupNote;
+
   /// The credential variable a model was inferred from, without a config file.
   String? inferredFrom;
   late final ProjectNotes? notes = ProjectNotes.find(workspace);
@@ -164,16 +167,16 @@ class AgentController {
     client = next;
   }
 
-  /// A short operating brief plus the project's AGENTS.md, unless the profile
-  /// supplies its own instructions file.
+  /// The profile's instructions file, or a short default brief, followed by
+  /// the project's AGENTS.md or CLAUDE.md when the workspace has one. The
+  /// brief adds no workflow of its own, so approvals come up as often as
+  /// they did without it.
   String instructions(String? configured) {
     final parts = <String>[
       configured ??
           'You are harness, a coding agent working in the user\'s terminal. '
-              'The workspace is ${workspace.path}. Inspect files with the '
-              'provided tools before changing them, keep edits focused, and run '
-              'commands to verify your work when that helps. Reply in the '
-              'language the user writes in. Be concise and use Markdown.',
+              'Reply in the language the user writes in. Be concise and use '
+              'Markdown.',
       if (notes != null)
         'Project instructions from ${notes!.name}:\n\n${notes!.text}',
     ];
@@ -245,6 +248,11 @@ class AgentController {
       open(flags['--session']!);
     } else if (flags.containsKey('--resume') && !banner) {
       resumePicker = sessions.isNotEmpty;
+      if (!resumePicker)
+        startupNote = l(
+          'No previous session for this workspace; starting a new one.',
+          '这个目录还没有历史会话，已开始新会话。',
+        );
     } else if (flags.containsKey('--resume') ||
         flags.containsKey('--continue')) {
       if (sessions.isEmpty) {
@@ -407,14 +415,16 @@ class AgentController {
   int? micros(num? n) => n == null ? null : (n * 1000000).round();
 }
 
-/// Tool calls in [turnId] that finished successfully. Results carry no
-/// status when they succeed, so only explicit failures and nonzero exit
-/// codes count against them.
+/// Tool calls in [turnId] that finished successfully, including commands
+/// left running in the background. Results carry no status when they
+/// succeed, so only explicit failures and nonzero exit codes count against
+/// them.
 int completedSteps(Iterable<Map<String, Object?>> events, String turnId) =>
     events.where((e) {
       if (e['runId'] != turnId || e['type'] != 'toolFinished') return false;
       final result = e['result'];
       if (result is! Map) return true;
-      return (result['status'] ?? 'ok') == 'ok' &&
+      final status = result['status'] ?? 'ok';
+      return (status == 'ok' || status == 'running') &&
           (result['exitCode'] ?? 0) == 0;
     }).length;
