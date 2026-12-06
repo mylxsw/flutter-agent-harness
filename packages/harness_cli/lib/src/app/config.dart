@@ -291,7 +291,10 @@ class Settings {
       throw FormatException(
         'connections.$name.apiKeyEnv is required for a remote endpoint.',
       );
-    if (variable != null && (variable is! String || !goodVariable(variable)))
+    if (variable != null &&
+        (variable is! String ||
+            !goodVariable(variable) ||
+            credential(variable)))
       throw const FormatException(variableHint);
     if (!['auto', 'off', null].contains(item['discovery']))
       throw FormatException('connections.$name.discovery must be auto or off.');
@@ -401,6 +404,16 @@ class Settings {
       }
     }
   }
+
+  /// Whether [s] is the value of a credential this run knows, such as a
+  /// key typed where its variable's name belongs.
+  bool credential(String s) =>
+      s.isNotEmpty &&
+      (secrets.contains(s) || host.environment.values.contains(s));
+
+  /// Whether [s] could be the start of a known credential being typed.
+  bool credentialPrefix(String s) =>
+      s.isNotEmpty && secrets.any((k) => k.startsWith(s));
 
   String redact(String s) {
     for (final key in secrets) {

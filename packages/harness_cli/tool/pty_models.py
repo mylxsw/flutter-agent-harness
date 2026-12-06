@@ -179,7 +179,7 @@ def environment(directory):
     env = {k: v for k, v in os.environ.items()
            if not k.endswith("_API_KEY") and not k.startswith("HARNESS_")}
     env.update(HARNESS_LANG="en", GW_TOKEN="gw-key", CORP_TOKEN="corp-key",
-               CORP_TOKEN2="corp-key")
+               CORP_TOKEN2="corp-key", SHAPED_TOKEN=SHAPED)
     return env
 
 
@@ -203,6 +203,7 @@ CTRL_H = b"\x1b[104;5u"  # kitty keyboard; the legacy byte 0x08 is Backspace
 
 
 PASTED = "sk-paste-synthetic-4444555566667777"  # synthetic, never a real key
+SHAPED = "SYNTHETIC_SHAPED_KEY_1234"  # synthetic, registered as SHAPED_TOKEN
 
 
 def assert_hidden(terminal):
@@ -230,6 +231,9 @@ class LineTerminal(Terminal):
     def echo_on(self):
         return bool(termios.tcgetattr(self.slave)[3] & termios.ECHO)
 
+    def canonical(self):
+        return bool(termios.tcgetattr(self.slave)[3] & termios.ICANON)
+
 
 def init_in_line_mode(executable, directory, work, fixture, env):
     """harness init, the line-mode entry: a key pasted at the variable-name
@@ -248,7 +252,11 @@ def init_in_line_mode(executable, directory, work, fixture, env):
         terminal.expect(b"Choose [1]")  # protocol, guessed
         terminal.send(b"\r")
         terminal.expect(b"Connection name")
-        terminal.send(b"gw\r")
+        # The name and, on the next line, the key arrive in one paste,
+        # before the variable-name prompt exists.
+        terminal.send(b"gw\r" + PASTED.encode() + b"\r")
+        terminal.expect(b"API key variable")
+        terminal.expect(b"looks like a key")
         terminal.expect(b"API key variable")
         terminal.expect(b": ")
         # Pasted as soon as the prompt is on screen.
@@ -256,19 +264,27 @@ def init_in_line_mode(executable, directory, work, fixture, env):
         terminal.expect(b"looks like a key")
         terminal.expect(b"API key variable")
         terminal.expect(b": ")
+        # A registered key that is shaped like a variable name.
+        terminal.send(SHAPED.encode() + b"\r")
+        terminal.expect(b"looks like a key")
+        terminal.expect(b"API key variable")
+        terminal.expect(b": ")
         terminal.send(b"GW_TOKEN\r")
-        terminal.expect(b"GW_TOKEN")  # a variable name is shown back
         terminal.expect(b"Number, search or model ID")
         terminal.send(b"1\r")
         terminal.expect(b"HARNESS_SMOKE_EXIT_0")
         assert terminal.echo_on(), "echo was not restored"
+        assert terminal.canonical(), "line editing was not restored"
         assert PASTED.encode() not in terminal.everything, "the pasted key was echoed"
+        assert SHAPED.encode() not in terminal.everything, "the registered key was echoed"
+        assert b"gw\r\n" in terminal.everything or b"gw\n" in terminal.everything, "the name was not shown"
         os.write(terminal.release_fd, b"verified\n")
         assert terminal.process.wait(timeout=15) == 0
     finally:
         terminal.close()
     saved = config.read_text()
     assert '"apiKeyEnv":"GW_TOKEN"' in saved.replace(" ", "") and PASTED not in saved
+    assert SHAPED not in saved
 
     # Ctrl+C at the hidden prompt cancels and gives the echo back.
     config.unlink()
@@ -290,6 +306,7 @@ def init_in_line_mode(executable, directory, work, fixture, env):
         terminal.send(b"\x03")
         terminal.expect(b"HARNESS_SMOKE_EXIT_")
         assert terminal.echo_on(), "echo was not restored after Ctrl+C"
+        assert terminal.canonical(), "line editing was not restored after Ctrl+C"
         assert PASTED[:12].encode() not in terminal.everything
         os.write(terminal.release_fd, b"verified\n")
         terminal.process.wait(timeout=15)

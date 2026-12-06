@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'providers.dart';
+import 'text_width.dart';
 
 abstract interface class Terminal {
   bool get inputIsTerminal;
@@ -34,6 +35,13 @@ class IoTerminal implements Terminal {
   bool get supportsAnsi => stdout.hasTerminal && stdout.supportsAnsiEscapes;
   @override
   bool get inputIsTerminal => stdin.hasTerminal;
+
+  /// Decoded input as it arrives, not split into lines.
+  Stream<String> get text => bytes.transform(
+    Platform.isWindows && stdin.hasTerminal
+        ? systemEncoding.decoder
+        : utf8.decoder,
+  );
   @override
   Stream<String> get lines => bytes
       .transform(
@@ -76,61 +84,6 @@ class IoTerminal implements Terminal {
   void writeError(String text) => stderr.write(text);
 }
 
-/// Runs [body] with the terminal's echo off, for a prompt where a key may
-/// be pasted by mistake. Echo is turned off before anything is written for
-/// the prompt, so text pasted as soon as it appears is not echoed, and it
-/// is restored however the read ends: an answer, end of input, Ctrl+C
-/// ([onInterrupt] then cancels the read) or SIGTERM. [body] learns whether
-/// input is hidden; piped input is left exactly as it is.
-Future<T> withoutEcho<T>(
-  Terminal terminal,
-  Future<T> Function(bool hidden) body, {
-  void Function()? onInterrupt,
-}) async {
-  if (terminal is! IoTerminal || !stdin.hasTerminal) return body(false);
-  bool was;
-  try {
-    was = stdin.echoMode;
-    stdin.echoMode = false;
-  } on Object {
-    return body(false);
-  }
-  void restore() {
-    try {
-      stdin.echoMode = was;
-    } on Object {
-      // The terminal went away; nothing left to restore.
-    }
-  }
-
-  final signals = <StreamSubscription<ProcessSignal>>[];
-  try {
-    signals.add(
-      ProcessSignal.sigint.watch().listen((_) {
-        restore();
-        onInterrupt?.call();
-      }),
-    );
-    if (!Platform.isWindows)
-      signals.add(
-        ProcessSignal.sigterm.watch().listen((_) {
-          restore();
-          exit(143);
-        }),
-      );
-  } on SignalException {
-    // Without signal handling the default action still ends the process.
-  }
-  try {
-    return await body(true);
-  } finally {
-    for (final s in signals) {
-      await s.cancel();
-    }
-    restore();
-  }
-}
-
 class HarnessHost {
   final Terminal terminal;
   final String os;
@@ -152,32 +105,171 @@ class HarnessHost {
   );
 }
 
+/// How [Input] puts a real terminal into raw mode and echoes for itself.
+abstract interface class TerminalModes {
+  /// Raw mode on (no echo, no line editing) or back to how it was. While
+  /// on, Ctrl+C calls [onInterrupt] instead of ending the process.
+  void raw(bool on, {void Function()? onInterrupt});
+  void write(String text);
+}
+
+class IoTerminalModes implements TerminalModes {
+  bool? _echo, _lines;
+  final _signals = <StreamSubscription<ProcessSignal>>[];
+  @override
+  void raw(bool on, {void Function()? onInterrupt}) {
+    if (on) {
+      _echo = stdin.echoMode;
+      _lines = stdin.lineMode;
+      stdin.echoMode = false;
+      stdin.lineMode = false;
+      try {
+        _signals.add(
+          ProcessSignal.sigint.watch().listen((_) => onInterrupt?.call()),
+        );
+        if (!Platform.isWindows)
+          _signals.add(
+            ProcessSignal.sigterm.watch().listen((_) {
+              _restore();
+              exit(143);
+            }),
+          );
+      } on SignalException {
+        // The default action still ends the process.
+      }
+    } else {
+      for (final s in _signals) {
+        unawaited(s.cancel());
+      }
+      _signals.clear();
+      _restore();
+    }
+  }
+
+  void _restore() {
+    try {
+      if (_lines != null) stdin.lineMode = _lines!;
+      if (_echo != null) stdin.echoMode = _echo!;
+    } on Object {
+      // The terminal went away; nothing left to restore.
+    }
+  }
+
+  @override
+  void write(String text) => stdout.write(text);
+}
+
 // Collect lines while a turn runs. An authorization prompt starts a fresh
 // input window and can never consume a previously queued response.
+//
+// On a real terminal, setup prompts read in raw mode inside a [session]:
+// the program echoes each key itself, so text that arrives early (a name
+// and a key pasted together) is shown only by the prompt that reads it,
+// and a [read] with `mask` shows dots. Piped input is read as lines.
 class Input {
   final List<String> queue = [];
   Completer<String?>? waiting;
   bool closed = false;
   late final StreamSubscription<String> subscription;
-  Input(Stream<String> lines) {
+  final TerminalModes? modes;
+  String _pending = '';
+  int _sessions = 0;
+  _LineEdit? _edit;
+
+  Input(Stream<String> lines) : modes = null {
     subscription = lines.listen(
-      (line) {
-        final next = waiting;
-        if (next == null) {
-          queue.add(line);
-        } else {
-          waiting = null;
-          next.complete(line);
-        }
+      _deliver,
+      onDone: close,
+      onError: (Object _) => close(),
+    );
+  }
+
+  /// Input from [chunks] of decoded text, with [modes] for raw reading.
+  Input.chunks(Stream<String> chunks, TerminalModes this.modes) {
+    subscription = chunks.listen(
+      (chunk) {
+        _pending += chunk;
+        _pump();
       },
       onDone: close,
       onError: (Object _) => close(),
     );
   }
+
+  /// Raw-capable input on a real terminal, lines otherwise.
+  factory Input.of(Terminal terminal) =>
+      terminal is IoTerminal && stdin.hasTerminal
+      ? Input.chunks(terminal.text, IoTerminalModes())
+      : Input(terminal.lines);
+
+  void _deliver(String line) {
+    final next = waiting;
+    if (next == null) {
+      queue.add(line);
+    } else {
+      waiting = null;
+      next.complete(line);
+    }
+  }
+
+  void _pump() {
+    if (_sessions > 0) {
+      // Held, unechoed, until a prompt reads it.
+      final edit = _edit;
+      if (edit == null) return;
+      _pending = edit.take(_pending, modes!.write);
+      if (edit.result.isCompleted) _edit = null;
+      return;
+    }
+    // The terminal's own line editing already echoed this.
+    while (true) {
+      final i = _pending.indexOf('\n');
+      if (i < 0) break;
+      var line = _pending.substring(0, i);
+      if (line.endsWith('\r')) line = line.substring(0, line.length - 1);
+      _pending = _pending.substring(i + 1);
+      _deliver(line);
+    }
+  }
+
+  /// Keeps a real terminal in raw mode around [body], so nothing typed
+  /// between prompts is echoed by the terminal. Restored however it ends.
+  Future<T> session<T>(Future<T> Function() body) async {
+    final m = modes;
+    if (m == null) return body();
+    if (_sessions++ == 0) m.raw(true, onInterrupt: interrupt);
+    try {
+      return await body();
+    } finally {
+      if (--_sessions == 0) {
+        m.raw(false);
+        _pump();
+      }
+    }
+  }
+
+  /// One line for a prompt. With [mask], each key shows as a dot.
+  Future<String?> read({bool mask = false}) {
+    if (modes == null) return next();
+    if (queue.isNotEmpty) return Future.value(queue.removeAt(0));
+    if (closed) return Future.value(null);
+    return session(() {
+      final edit = _edit = _LineEdit(mask);
+      _pump();
+      return edit.result.future;
+    });
+  }
+
   void interrupt() {
     final next = waiting;
     waiting = null;
     next?.complete(null);
+    final edit = _edit;
+    _edit = null;
+    if (edit != null && !edit.result.isCompleted) {
+      modes?.write('\n');
+      edit.result.complete(null);
+    }
   }
 
   void close() {
@@ -190,5 +282,67 @@ class Input {
     if (closed) return Future.value(null);
     waiting = Completer<String?>();
     return waiting!.future;
+  }
+}
+
+/// A line being typed in raw mode: printable keys, Backspace, Ctrl+U,
+/// Enter, and Ctrl+D or Ctrl+C on an empty line. Escape sequences (arrow
+/// keys, paste markers) are skipped.
+class _LineEdit {
+  final bool mask;
+  final chars = <String>[];
+  final result = Completer<String?>();
+  int _escape = 0;
+  _LineEdit(this.mask);
+
+  /// Consumes [text] up to the end of the line; returns the rest.
+  String take(String text, void Function(String) write) {
+    final runes = text.runes.toList();
+    var i = 0;
+    void erase(String ch) {
+      final w = mask ? 1 : cells(ch).clamp(1, 2);
+      write('${'\b' * w}${' ' * w}${'\b' * w}');
+    }
+
+    for (; i < runes.length && !result.isCompleted; i++) {
+      final r = runes[i];
+      if (_escape == 1) {
+        _escape = r == 0x5b ? 2 : (r == 0x4f ? 3 : 0);
+        continue;
+      }
+      if (_escape == 2) {
+        if (r >= 0x40 && r <= 0x7e) _escape = 0;
+        continue;
+      }
+      if (_escape == 3) {
+        _escape = 0;
+        continue;
+      }
+      switch (r) {
+        case 0x1b:
+          _escape = 1;
+        case 0x0d || 0x0a:
+          if (r == 0x0d && i + 1 < runes.length && runes[i + 1] == 0x0a) i++;
+          write('\n');
+          result.complete(chars.join());
+        case 0x7f || 0x08:
+          if (chars.isNotEmpty) erase(chars.removeLast());
+        case 0x15:
+          while (chars.isNotEmpty) {
+            erase(chars.removeLast());
+          }
+        case 0x03 || 0x04:
+          if (r == 0x03 || chars.isEmpty) {
+            write('\n');
+            result.complete(null);
+          }
+        default:
+          if (r < 0x20 || (r >= 0x80 && r < 0xa0)) continue;
+          final ch = String.fromCharCode(r);
+          chars.add(ch);
+          write(mask ? '•' : ch);
+      }
+    }
+    return String.fromCharCodes(runes.sublist(i));
   }
 }

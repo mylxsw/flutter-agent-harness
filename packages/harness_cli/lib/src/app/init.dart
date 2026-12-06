@@ -61,6 +61,10 @@ abstract class SetupUi {
     List<ModelEntry> hidden = const [],
   });
 
+  /// Runs a whole setup flow, so a real terminal stays in this program's
+  /// hands between its prompts.
+  Future<T> session<T>(Future<T> Function() body);
+
   /// Checks any number of [models]. Null or empty means skipped.
   Future<List<String>?> pickMany(
     String title,
@@ -86,37 +90,24 @@ class LineSetupUi implements SetupUi {
     String fallback = '',
     String? ctrlT,
     bool variable = false,
-  }) async {
-    if (variable) {
-      // Echo is off before the prompt is written: a key pasted here (even
-      // as soon as the prompt appears) is not shown. The answer is shown
-      // back only when it reads as a variable name.
-      return withoutEcho(t, (hidden) async {
+  }) =>
+      // On a real terminal the prompt is written in raw mode, and this
+      // program echoes what is typed: a variable-name prompt shows dots,
+      // so a key pasted there (or pasted ahead, with an earlier answer)
+      // is never shown.
+      input.session(() async {
         t.write(
           config.redact(
             fallback.isEmpty ? '$prompt: ' : '$prompt [$fallback]: ',
           ),
         );
-        final line = (await input.next())?.trim();
-        if (hidden) {
-          final shown = line == null || line.isEmpty
-              ? (line == null ? '' : fallback)
-              : variableName(line)
-              ? line
-              : '•' * 8;
-          t.write('$shown\n');
-        }
+        final line = await input.read(mask: variable);
         if (line == null) return null;
-        return line.isEmpty ? fallback : line;
-      }, onInterrupt: input.interrupt);
-    }
-    t.write(
-      config.redact(fallback.isEmpty ? '$prompt: ' : '$prompt [$fallback]: '),
-    );
-    final line = await input.next();
-    if (line == null) return null;
-    return line.trim().isEmpty ? fallback : line.trim();
-  }
+        return line.trim().isEmpty ? fallback : line.trim();
+      });
+
+  @override
+  Future<T> session<T>(Future<T> Function() body) => input.session(body);
 
   @override
   Future<String?> pick(
@@ -602,7 +593,7 @@ class Setup {
       );
       if (typed == null) return null;
       if (typed.isEmpty && local) return ':none';
-      if (goodVariable(typed) && !env.values.contains(typed)) {
+      if (goodVariable(typed) && !config.credential(typed)) {
         if ((env[typed] ?? '').isEmpty)
           ui.say(
             l(
@@ -931,7 +922,7 @@ class Setup {
     );
     if (typed == null) return null;
     if (typed != c.apiKeyEnv) {
-      if (!goodVariable(typed) || env.values.contains(typed)) {
+      if (!goodVariable(typed) || config.credential(typed)) {
         ui.say(variableHint);
         return null;
       }
@@ -1246,7 +1237,7 @@ Future<String?> initialize(
   final def = existing == null ? defaults(provider, env) : null;
   final variable = flags['--api-key-env'] ?? flags['--key-env'];
   if (variable != null &&
-      (!goodVariable(variable) || env.values.contains(variable)))
+      (!goodVariable(variable) || config.credential(variable)))
     throw const FormatException(variableHint);
   final base = flags['--base-url'] == null
       ? null

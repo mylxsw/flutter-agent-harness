@@ -264,20 +264,53 @@ void main() {
     },
   );
 
-  test(
-    'piped input keeps its echo setting at a variable-name prompt',
+  openaiTest(
+    'a registered key shaped like a variable name is refused as apiKeyEnv',
     () async {
-      // Not a terminal: nothing is hidden or changed, and the answer is read.
-      expect(
-        await withoutEcho(TestTerminal([]), (hidden) async => hidden),
-        false,
+      // Synthetic, and a valid variable name by its shape.
+      const shaped = 'SYNTHETIC_SHAPED_KEY_1234';
+      final t = await drive(
+        ['init'],
+        [
+          ('Choose [', ':custom'),
+          ('Base URL', fx.url('/nolist/v1')),
+          ('Choose [1]', ''),
+          ('Connection name [local]', 'corp'),
+          ('API key variable', shaped),
+          ('API key variable', 'CORP_TOKEN'),
+          ('Model IDs', 'corp-a'),
+          ('Choose [1]', ''),
+        ],
+        env: {'CORP_TOKEN': 'corp-key', 'SHAPED_TOKEN': shaped},
       );
-      if (!stdin.hasTerminal) {
-        expect(
-          await withoutEcho(IoTerminal(), (hidden) async => hidden),
-          false,
-        );
-      }
+      expect(t.writes.join(), contains('looks like a key'));
+      expect(t.writes.join(), isNot(contains(shaped)));
+      expect(config.readAsStringSync(), isNot(contains(shaped)));
+      // Every other way into apiKeyEnv refuses it too.
+      final s = settings({'SHAPED_TOKEN': shaped});
+      expect(
+        () => s.validateConnection({
+          'protocol': 'openai',
+          'baseUrl': 'https://gw.example/v1',
+          'apiKeyEnv': shaped,
+        }, 'gw'),
+        throwsFormatException,
+      );
+      await drive(
+        [
+          'connect',
+          'add',
+          'gw',
+          '--base-url',
+          'https://gw.example/v1',
+          '--key-env',
+          shaped,
+        ],
+        [],
+        env: {'SHAPED_TOKEN': shaped},
+        code: 1,
+      );
+      expect(config.readAsStringSync(), isNot(contains(shaped)));
     },
   );
 

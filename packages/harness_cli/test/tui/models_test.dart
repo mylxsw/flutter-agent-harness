@@ -14,6 +14,8 @@ import 'package:test/test.dart';
 import '../../tool/model_fixture.dart';
 import '../support/cli_terminal.dart';
 
+const shaped = 'SYNTHETIC_SHAPED_KEY_1234';
+
 void main() {
   final skip = providers.containsKey('openai')
       ? false
@@ -52,6 +54,8 @@ void main() {
     final host = HarnessHost(TestTerminal([]), Platform.operatingSystem, {
       'GW_TOKEN': 'gw-key',
       'CORP_TOKEN': 'corp-key',
+      // A synthetic credential shaped like a variable name.
+      'SHAPED_TOKEN': shaped,
     }, project);
     agent = AgentController(
       Settings(host, {
@@ -588,6 +592,41 @@ void main() {
       expect(printed, hasLength(0));
     },
     // The shared setUp builds an OpenAI-style configuration.
+    skip: skip,
+  );
+
+  test(
+    'a registered key shaped like a variable name is masked and refused',
+    () => testNocterm('shaped key', (t) async {
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('/connect');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.textInput == true);
+      await t.enterText(fx.url('/gw/v1'));
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title == 'Protocol');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title.contains('name') == true);
+      await t.enterText('gw2');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title.contains('API key') == true);
+      for (final ch in shaped.split('')) {
+        await t.enterText(ch);
+        // No prefix of it is ever painted.
+        expect(t.terminalState, isNot(containsText('SYNTH')));
+      }
+      expect(t.terminalState, isNot(containsText(shaped)));
+      await t.sendEnter();
+      await waitFor(
+        t,
+        () => t.terminalState.getText().contains('looks like a key'),
+      );
+      expect(t.terminalState, isNot(containsText(shaped)));
+      await waitFor(t, () => screen.picker?.variable == true);
+      await t.sendEscape();
+      await waitFor(t, () => screen.picker == null);
+      expect(config.readAsStringSync(), isNot(contains(shaped)));
+    }, size: const Size(110, 40)),
     skip: skip,
   );
 }

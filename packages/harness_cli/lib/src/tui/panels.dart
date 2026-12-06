@@ -84,10 +84,13 @@ extension _Panels on _HarnessState {
     // A variable-name prompt shows names, and masks anything else (such as
     // a key pasted by mistake) before it is submitted.
     final variable = textInput && picker!.variable;
+    final config = ui.agent.config, typed = controller.text;
     final masked =
         variable &&
-        controller.text.isNotEmpty &&
-        !variableName(controller.text);
+        typed.isNotEmpty &&
+        (!variableName(typed) ||
+            config.credential(typed) ||
+            config.credentialPrefix(typed));
     final input = TextField(
       key: ValueKey(textInput),
       controller: controller,

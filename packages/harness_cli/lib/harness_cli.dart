@@ -73,10 +73,11 @@ class Harness {
         case 'config show':
           host.terminal.write('${config.show()}\n');
         case 'init':
-          input = Input(host.terminal.lines);
+          input = Input.of(host.terminal);
           final sig = host.terminal.interrupts.listen((_) => input!.close());
           try {
-            await initialize(config, input);
+            // Raw from the first prompt to the last: see Input.session.
+            await input.session(() => initialize(config, input!));
           } finally {
             await sig.cancel();
           }
@@ -130,7 +131,7 @@ class Harness {
               );
             }
           }
-          input = Input(host.terminal.lines);
+          input = Input.of(host.terminal);
           return await Repl(config, input, workspace).run();
         default:
           throw const FormatException('Unknown command. See harness --help.');

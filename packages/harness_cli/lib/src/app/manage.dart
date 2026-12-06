@@ -46,7 +46,7 @@ Future<int> manage(Settings config, List<String> words) async {
         );
       final variable = flags['--key-env'] ?? flags['--api-key-env'];
       if (variable != null &&
-          (!goodVariable(variable) || env.values.contains(variable)))
+          (!goodVariable(variable) || config.credential(variable)))
         throw const FormatException(variableHint);
       if (variable == null && !loopback(base))
         throw const FormatException(

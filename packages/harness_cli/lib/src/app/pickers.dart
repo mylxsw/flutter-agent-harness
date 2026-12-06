@@ -1277,6 +1277,8 @@ class TuiSetupUi implements SetupUi {
   @override
   void say(String text) => screen.notice(text);
   @override
+  Future<T> session<T>(Future<T> Function() body) => body();
+  @override
   Future<String?> text(
     String prompt, {
     String fallback = '',

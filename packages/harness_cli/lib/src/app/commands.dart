@@ -128,9 +128,10 @@ extension AgentCommands on AgentController {
         if (ui == null)
           throw const FormatException('/connect needs a terminal.');
         final setup = Setup(config, catalog, ui);
-        final added = await setup.addConnection();
-        if (added == null) return;
-        final spec = await setup.chooseModel(added.name);
+        final spec = await ui.session(() async {
+          final added = await setup.addConnection();
+          return added == null ? null : await setup.chooseModel(added.name);
+        });
         if (spec == null) return;
         setup.remember(spec);
         select(spec);
