@@ -1,6 +1,7 @@
 """Exercise the compiled harness in a real POSIX terminal."""
 import fcntl
 import os
+import signal
 from pathlib import Path
 import pty
 import json
@@ -158,6 +159,63 @@ def first_run(executable, directory):
     assert saved["profiles"]["first"]["tier"] == "safe", saved
 
 
+def pending_approval(executable, directory):
+    """Killed while an approval is open: resuming in the same workspace asks
+    again, and the call runs only on an explicit choice."""
+    for plain in (False, True):
+        print(f"PTY smoke: pending approval ({'plain' if plain else 'tui'})", flush=True)
+        root = Path(directory, "pending-plain" if plain else "pending-tui")
+        work = root / "work"
+        work.mkdir(parents=True)
+        store = root / "store"
+        base = [executable, "--workspace", str(work), "--store", str(store),
+                "--config", str(root / "config.json"), "--model", "scripted:test"]
+        base += ["--plain"] if plain else []
+        target = work / "sample.txt"
+        terminal = Terminal(base)
+        try:
+            terminal.expect(b"you> " if plain else b"Describe a task")
+            terminal.send(b"write sample.txt hello\r")
+            first = terminal.await_event(store, "approvalRequested", lambda r: True)
+            if plain:
+                terminal.expect(b"approve> ")
+            time.sleep(0.5)
+            harness = subprocess.run(["pgrep", "-P", str(terminal.process.pid)],
+                                     capture_output=True, text=True).stdout.split()
+            assert harness, "harness process not found"
+            for pid in harness:
+                os.kill(int(pid), signal.SIGKILL)
+            terminal.expect(b"HARNESS_SMOKE_EXIT_")
+        finally:
+            terminal.close()
+        assert not target.exists(), "written before any decision"
+        terminal = Terminal(base + ["-c"])
+        try:
+            terminal.await_event(store, "approvalRequested", lambda r: r["sequence"] > first["sequence"])
+            if plain:
+                terminal.expect(b"waiting for your approval")
+                terminal.expect(b"approve> ")
+            journal = next(store.glob("*/events.jsonl")).read_text()
+            assert '"toolStarted"' not in journal, "ran on resume without a decision"
+            assert not target.exists(), "written on resume without a decision"
+            time.sleep(0.6)  # approval keys are armed after ui.approvalArmMs
+            if plain:
+                terminal.send(b"y\r")
+                terminal.await_event(store, "toolFinished", lambda r: r.get("name") == "write_file")
+                assert target.read_text() == "hello"
+            else:
+                terminal.send(b"3")
+                time.sleep(0.3)
+                terminal.send(b"\x1b")
+                terminal.await_event(store, "approvalDecided", lambda r: r.get("approved") is False)
+                terminal.await_event(store, "runFinished", lambda r: True)
+                assert not target.exists(), "written after deny"
+                journal = next(store.glob("*/events.jsonl")).read_text()
+                assert '"grantRecorded"' not in journal and '"toolStarted"' not in journal
+        finally:
+            terminal.close()
+
+
 def main(executable):
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory, "work")
@@ -165,6 +223,7 @@ def main(executable):
         base = [executable, "--workspace", str(work), "--store", directory + "/store",
                 "--config", directory + "/config.json"]
         first_run(executable, directory)
+        pending_approval(executable, directory)
         for args, interactive in [
             (["init"], False),
             (["--model", "scripted:test", "--plain"], False),

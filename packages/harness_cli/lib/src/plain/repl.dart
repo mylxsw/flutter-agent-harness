@@ -131,6 +131,15 @@ class Repl extends AgentController implements AgentView {
   Future<int> loop() async {
     while (!exiting) {
       try {
+        // A session that stopped mid-turn is recovered before the prompt,
+        // so an approval left open comes back as a pause right away.
+        if (session != null && session!.transcript.interrupted.isNotEmpty) {
+          try {
+            await session!.recover();
+          } on Object catch (e) {
+            line('Error: $e');
+          }
+        }
         if (!deferredPause && session?.transcript.pause != null) {
           atPause = true;
           try {
