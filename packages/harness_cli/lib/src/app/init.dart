@@ -13,11 +13,15 @@ import 'providers.dart';
 class Choice {
   final String label, value, detail;
   final bool heading;
+
+  /// A key that picks this row at once, such as `L` for the language.
+  final String? key;
   const Choice(
     this.label,
     this.value, {
     this.detail = '',
     this.heading = false,
+    this.key,
   });
 }
 
@@ -27,7 +31,10 @@ class Choice {
 abstract class SetupUi {
   Lang get l;
   void say(String text);
-  Future<String?> text(String prompt, {String fallback = ''});
+
+  /// A line of text. When [ctrlT] is given, Ctrl+T (or typing it) answers
+  /// with that value instead.
+  Future<String?> text(String prompt, {String fallback = '', String? ctrlT});
   Future<String?> pick(
     String title,
     List<Choice> choices, {
@@ -42,6 +49,13 @@ abstract class SetupUi {
     String? initial,
     required String Function(String id) custom,
   });
+
+  /// Checks any number of [models]. Null or empty means skipped.
+  Future<List<String>?> pickMany(
+    String title,
+    List<ModelEntry> models, {
+    String hint = '',
+  });
 }
 
 /// Numbered prompts on a plain terminal.
@@ -55,7 +69,11 @@ class LineSetupUi implements SetupUi {
   @override
   void say(String text) => t.write('${config.redact(text)}\n');
   @override
-  Future<String?> text(String prompt, {String fallback = ''}) async {
+  Future<String?> text(
+    String prompt, {
+    String fallback = '',
+    String? ctrlT,
+  }) async {
     t.write(
       config.redact(fallback.isEmpty ? '$prompt: ' : '$prompt [$fallback]: '),
     );
@@ -79,7 +97,7 @@ class LineSetupUi implements SetupUi {
       } else {
         numbered.add(c);
         say(
-          '   ${numbered.length}. ${c.label}${c.detail.isEmpty ? '' : '  ${c.detail}'}',
+          '   ${c.key?.toUpperCase() ?? numbered.length}. ${c.label}${c.detail.isEmpty ? '' : '  ${c.detail}'}',
         );
       }
     }
@@ -92,7 +110,12 @@ class LineSetupUi implements SetupUi {
       if (n != null && n >= 1 && n <= numbered.length)
         return numbered[n - 1].value;
       final named = numbered
-          .where((c) => c.value == answer || c.label == answer)
+          .where(
+            (c) =>
+                c.value == answer ||
+                c.label == answer ||
+                c.key != null && c.key!.toLowerCase() == answer.toLowerCase(),
+          )
           .firstOrNull;
       if (named != null) return named.value;
       say(l('Enter a number from the list.', '请输入列表里的编号。'));
@@ -169,6 +192,48 @@ class LineSetupUi implements SetupUi {
       shown = found;
     }
   }
+
+  @override
+  Future<List<String>?> pickMany(
+    String title,
+    List<ModelEntry> models, {
+    String hint = '',
+  }) async {
+    var shown = models;
+    say('$title${hint.isEmpty ? '' : '  ($hint)'}');
+    while (true) {
+      for (final (i, m) in shown.take(20).indexed) {
+        say(
+          '   ${'${i + 1}.'.padRight(4)}${m.info.id}  ${windowLabel(m.info.contextWindow)}  ${priceLabel(m.info)}',
+        );
+      }
+      if (shown.length > 20)
+        say(
+          l(
+            '   … ${shown.length - 20} more; type to narrow',
+            '   … 还有 ${shown.length - 20} 个，继续输入可缩小范围',
+          ),
+        );
+      final answer = await text(
+        l(
+          'Numbers to add to favorites (e.g. 1 3), a search, or Enter to skip',
+          '要加入常用的编号（例如 1 3）、搜索词，或直接回车跳过',
+        ),
+      );
+      if (answer == null || answer.isEmpty) return null;
+      final numbers = answer.split(RegExp(r'[\s,]+')).map(int.tryParse);
+      if (numbers.every(
+        (n) => n != null && n >= 1 && n <= shown.length && n <= 20,
+      ))
+        return [for (final n in numbers) shown[n! - 1].spec];
+      final found = models.where((m) => fuzzy(m.info.id, answer)).toList();
+      if (found.isEmpty) {
+        say(l('No model matches "$answer".', '没有匹配“$answer”的模型。'));
+      } else {
+        shown = found;
+      }
+    }
+  }
 }
 
 /// First-run setup, `harness init`, `/connect` and the fallbacks when a
@@ -177,84 +242,178 @@ class Setup {
   final Settings config;
   final Catalog catalog;
   final SetupUi ui;
-  Setup(this.config, this.catalog, this.ui);
+
+  /// Finds a local model server; replaced in tests.
+  final Future<(String, String)?> Function() localProbe;
+  Setup(this.config, this.catalog, this.ui, {this.localProbe = probeLocal});
   Lang get l => ui.l;
   Map<String, String> get env => config.host.environment;
 
-  /// The connections to start from: ready ones first, then built-in ones
-  /// still missing a key, then ways to add another. Returns a connection
-  /// name, `scripted` for the demo, or null.
+  /// Connections added in this flow but not saved yet: a connection whose
+  /// key is rejected is not kept.
+  final _pending = <String>{};
+
+  void _commit(String name) {
+    if (_pending.remove(name)) config.save();
+  }
+
+  void _drop(String name) {
+    if (_pending.remove(name)) config.connections.remove(name);
+  }
+
+  /// Whether no locale says which language to use, so the first screen
+  /// offers to switch.
+  bool get _languageUnknown {
+    final ui0 = config.data['ui'];
+    return (ui0 is! Map || ui0['language'] == null) &&
+        ![
+          'LC_ALL',
+          'LC_MESSAGES',
+          'LANG',
+          'LANGUAGE',
+          'HARNESS_LANG',
+        ].any((k) => (env[k] ?? '').isNotEmpty);
+  }
+
+  /// The connections to start from: ready ones first (built-in services,
+  /// and gateways known by their key variable), then built-in ones still
+  /// missing a key, then a local server and ways to add another. Returns a
+  /// connection name, `scripted` for the demo, or null.
   Future<String?> pickConnection({bool demo = false}) async {
-    final all = catalog.connections.where(
-      (c) => c.name != 'openai-responses' || !c.builtin,
-    );
-    final ready = all.where((c) => c.ready(env)).toList();
-    final missing = all.where((c) => !c.ready(env)).toList();
-    String describe(Connection c) =>
-        '${protocolNames[c.protocol]}${c.builtin ? '' : ' · ${safeUrl(c.baseUrl)}'} · ${c.keyless
-            ? l('no key needed', '无需密钥')
-            : c.ready(env)
-            ? '${c.apiKeyEnv} ✓'
-            : l('needs ${c.apiKeyEnv}', '需要 ${c.apiKeyEnv}')}';
-    final choices = [
-      if (ready.isNotEmpty) Choice(l('Key found', '检测到密钥'), '', heading: true),
-      for (final c in ready) Choice(c.name, c.name, detail: describe(c)),
-      if (missing.isNotEmpty)
-        Choice(l('No key found', '未检测到密钥'), '', heading: true),
-      for (final c in missing) Choice(c.name, c.name, detail: describe(c)),
-      Choice(l('Other', '其他'), '', heading: true),
-      if (catalog.connection('local') == null)
+    final local = catalog.connection('local') == null
+        ? await localProbe()
+        : null;
+    // Offered for as long as this screen is open, so it can switch back.
+    final offerLanguage = demo && _languageUnknown;
+    while (true) {
+      final all = catalog.connections.where(
+        (c) => c.name != 'openai-responses' || !c.builtin,
+      );
+      final ready = all.where((c) => c.ready(env)).toList();
+      final missing = all.where((c) => !c.ready(env)).toList();
+      final gateways = [
+        for (final MapEntry(key: variable, value: (name, base))
+            in knownGateways.entries)
+          if ((env[variable] ?? '').isNotEmpty &&
+              catalog.connection(name) == null &&
+              providers.containsKey('openai'))
+            (name, base, variable),
+      ];
+      String describe(Connection c) =>
+          '${protocolNames[c.protocol]}${c.builtin ? '' : ' · ${safeUrl(c.baseUrl)}'} · ${c.keyless
+              ? l('no key needed', '无需密钥')
+              : c.ready(env)
+              ? '${c.apiKeyEnv} ✓'
+              : l('needs ${c.apiKeyEnv}', '需要 ${c.apiKeyEnv}')}';
+      final choices = [
+        if (ready.isNotEmpty || gateways.isNotEmpty)
+          Choice(l('Key found', '检测到密钥'), '', heading: true),
+        for (final c in ready) Choice(c.name, c.name, detail: describe(c)),
+        for (final (name, base, variable) in gateways)
+          Choice(
+            name,
+            ':gateway $name',
+            detail:
+                '${safeUrl(base)} · ${protocolNames['openai']} · $variable ✓',
+          ),
+        if (missing.isNotEmpty)
+          Choice(l('No key found', '未检测到密钥'), '', heading: true),
+        for (final c in missing) Choice(c.name, c.name, detail: describe(c)),
+        Choice(l('Other', '其他'), '', heading: true),
+        if (catalog.connection('local') == null)
+          Choice(
+            l('Local model', '本地模型'),
+            ':local',
+            detail: local == null
+                ? l(
+                    'Ollama or LM Studio; nothing answered on :11434 or :1234',
+                    'Ollama / LM Studio · 未探测到 :11434 或 :1234',
+                  )
+                : l(
+                    '${local.$1} found at ${local.$2}',
+                    '已探测到 ${local.$1} · ${local.$2}',
+                  ),
+          ),
         Choice(
-          l('Local model', '本地模型'),
-          ':local',
+          l('+ Custom gateway…', '+ 自定义网关…'),
+          ':custom',
           detail: l(
-            'Ollama at http://localhost:11434/v1',
-            'Ollama · http://localhost:11434/v1',
+            'any OpenAI, Anthropic or Gemini compatible URL',
+            '任意 OpenAI / Anthropic / Gemini 兼容地址',
           ),
         ),
-      Choice(
-        l('+ Custom gateway…', '+ 自定义网关…'),
-        ':custom',
-        detail: l(
-          'any OpenAI, Anthropic or Gemini compatible URL',
-          '任意 OpenAI / Anthropic / Gemini 兼容地址',
+        if (demo)
+          Choice(
+            l('Try the demo first', '先看演示'),
+            'scripted',
+            detail: l('scripted · calls no API', 'scripted · 不调用 API'),
+          ),
+        if (offerLanguage)
+          Choice(
+            l('中文', 'English'),
+            ':language',
+            key: 'l',
+            detail: l('switch the language', '切换语言'),
+          ),
+      ];
+      final picked = await ui.pick(
+        l('Choose a connection', '选择连接'),
+        choices,
+        initial:
+            ready.firstOrNull?.name ??
+            (gateways.isEmpty ? null : ':gateway ${gateways.first.$1}') ??
+            (local == null ? null : ':local') ??
+            missing.firstOrNull?.name,
+        hint: l(
+          'models are fetched from it next · Esc leaves without saving',
+          '下一步会自动获取它的模型列表 · Esc 退出（不保存）',
         ),
-      ),
-      if (demo)
-        Choice(
-          l('Try the demo first', '先看演示'),
-          'scripted',
-          detail: l('scripted · calls no API', 'scripted · 不调用 API'),
-        ),
-    ];
-    final picked = await ui.pick(
-      l('Choose a connection', '选择连接'),
-      choices,
-      initial: ready.firstOrNull?.name ?? missing.firstOrNull?.name,
-      hint: l('models are fetched from it next', '下一步会自动获取它的模型列表'),
-    );
-    if (picked == ':custom') return (await addConnection())?.name;
-    if (picked == ':local') {
-      return (await addConnection(
-        base: 'http://localhost:11434/v1',
-        protocol: 'openai',
-        name: suggestName(
-          'http://localhost',
-          catalog.connections.map((c) => c.name),
-        ),
-        keyless: true,
-      ))?.name;
+      );
+      switch (picked) {
+        case ':language':
+          final zh = config.lang == Lang.en;
+          config.data['ui'] = {
+            ...?(config.data['ui'] as Map?),
+            'language': zh ? 'zh' : 'en',
+          };
+          continue;
+        case ':custom':
+          return (await addConnection())?.name;
+        case ':local':
+          return (await addConnection(
+            base: local?.$2 ?? 'http://localhost:11434/v1',
+            protocol: 'openai',
+            name: 'local',
+            keyless: true,
+          ))?.name;
+        case final String g when g.startsWith(':gateway '):
+          final (name, base, variable) = gateways.firstWhere(
+            (e) => e.$1 == g.substring(9),
+          );
+          config.connections[name] = <String, dynamic>{
+            'protocol': 'openai',
+            'baseUrl': base,
+            'apiKeyEnv': variable,
+          };
+          _pending.add(name);
+          return name;
+      }
+      return picked;
     }
-    return picked;
   }
 
   /// Adds a gateway or local endpoint. Only the base URL has to be typed;
   /// the protocol, name and key variable have defaults derived from it.
+  /// The connection is saved once its models are fetched, or once it is
+  /// clear the key is not the problem; [chooseModel] does that.
   Future<Connection?> addConnection({
     String? base,
     String? protocol,
     String? name,
     bool keyless = false,
+    String? variable,
+    String? suggestBase,
+    String? suggestProtocol,
   }) async {
     while (base == null) {
       final typed = await ui.text(
@@ -262,6 +421,7 @@ class Setup {
           'Base URL (for example https://openrouter.ai/api/v1)',
           'Base URL（例如 https://openrouter.ai/api/v1）',
         ),
+        fallback: suggestBase ?? '',
       );
       if (typed == null) return null;
       try {
@@ -270,6 +430,13 @@ class Setup {
         ui.say(e.message);
       }
     }
+    if (azure(base))
+      ui.say(
+        l(
+          'Azure OpenAI does not list deployments, so they are typed by hand. Azure also expects an api-key header that the OpenAI adapter does not send yet; chat may be refused.',
+          'Azure OpenAI 不会列出部署名，需要手动填写。另外 Azure 使用 api-key 请求头，当前的 OpenAI 适配器还不支持，对话可能被拒绝。',
+        ),
+      );
     protocol ??= await ui.pick(l('Protocol', '协议'), [
       for (final p in protocolNames.entries)
         Choice(
@@ -279,10 +446,10 @@ class Setup {
               ? l('guessed from the URL', '根据地址推断')
               : '',
         ),
-    ], initial: guessProtocol(base));
+    ], initial: suggestProtocol ?? guessProtocol(base));
     if (protocol == null) return null;
     final names = catalog.connections.map((c) => c.name).toSet();
-    while (name == null) {
+    while (name == null || config.connections.containsKey(name)) {
       final typed = await ui.text(
         l('Connection name', '连接名称'),
         fallback: suggestName(base, names),
@@ -298,56 +465,125 @@ class Setup {
         ui.say(e.message);
       }
     }
-    String? variable;
     if (!keyless) {
-      final local = loopback(base);
-      final found = [
-        for (final k in env.keys)
-          if (RegExp(r'_(API_KEY|KEY|TOKEN)$').hasMatch(k) &&
-              env[k]!.isNotEmpty)
-            k,
-      ]..sort();
-      if (found.isNotEmpty && !local)
-        ui.say(
-          l(
-            'Key variables set here: ${found.join(', ')}',
-            '当前环境里的密钥变量：${found.join('、')}',
-          ),
-        );
-      while (true) {
-        final typed = await ui.text(
-          local
-              ? l('API key variable (empty for none)', 'API key 环境变量名（本地服务可留空）')
-              : l(
-                  'API key environment variable (the name, not the key)',
-                  'API key 所在的环境变量名（不是 key 本身）',
-                ),
-          fallback: local ? '' : suggestKeyVariable(name),
-        );
-        if (typed == null) return null;
-        if (typed.isEmpty && local) break;
-        if (goodVariable(typed) && !env.values.contains(typed)) {
-          variable = typed;
-          break;
-        }
-        ui.say(variableHint);
-      }
-      if (variable != null && (env[variable] ?? '').isEmpty)
-        ui.say(
-          l(
-            '$variable is not set in this shell. The connection is saved; export it and restart harness to fetch models.',
-            '当前 shell 里没有设置 $variable。连接会先保存，export 之后重启 harness 即可获取模型。',
-          ),
-        );
+      variable = await askVariable(
+        name,
+        local: loopback(base),
+        fallback: variable,
+      );
+      if (variable == null) return null;
+      if (variable == ':none') variable = null;
     }
     config.connections[name] = <String, dynamic>{
       'protocol': protocol,
       'baseUrl': base,
       'apiKeyEnv': ?variable,
+      if (azure(base)) 'discovery': 'off',
     };
-    config.save();
-    ui.say(l('Saved connection $name.', '已保存连接 $name。'));
+    _pending.add(name);
     return catalog.connection(name);
+  }
+
+  /// The name of the variable holding [name]'s key, guessed from the name
+  /// and shown with the key variables set here. `:none` for a local server
+  /// without a key; null when cancelled.
+  Future<String?> askVariable(
+    String name, {
+    bool local = false,
+    String? fallback,
+  }) async {
+    final found = [
+      for (final k in env.keys)
+        if (RegExp(r'_(API_KEY|KEY|TOKEN)$').hasMatch(k) && env[k]!.isNotEmpty)
+          k,
+    ]..sort();
+    if (found.isNotEmpty && !local)
+      ui.say(
+        l(
+          'Key variables set here: ${found.join(', ')}',
+          '当前环境里的密钥变量：${found.join('、')}',
+        ),
+      );
+    while (true) {
+      final typed = await ui.text(
+        local
+            ? l('API key variable (empty for none)', 'API key 环境变量名（本地服务可留空）')
+            : l(
+                'API key environment variable (the name, not the key)',
+                'API key 所在的环境变量名（不是 key 本身）',
+              ),
+        fallback: fallback ?? (local ? '' : suggestKeyVariable(name)),
+      );
+      if (typed == null) return null;
+      if (typed.isEmpty && local) return ':none';
+      if (goodVariable(typed) && !env.values.contains(typed)) {
+        if ((env[typed] ?? '').isEmpty)
+          ui.say(
+            l(
+              '$typed is not set in this shell. The connection is saved; export it and restart harness to fetch models.',
+              '当前 shell 里没有设置 $typed。连接会先保存，export 之后重启 harness 即可获取模型。',
+            ),
+          );
+        return typed;
+      }
+      ui.say(variableHint);
+    }
+  }
+
+  /// Changes a configured connection's address, protocol or key variable.
+  Future<void> editConnection(String name) async {
+    while (true) {
+      final c = catalog.connection(name);
+      final stored = config.connections[name];
+      if (c == null || stored is! Map) return;
+      final field = await ui.pick(l('Connection $name', '连接 $name'), [
+        Choice('Base URL', 'baseUrl', detail: safeUrl(c.baseUrl)),
+        Choice(
+          l('Protocol', '协议'),
+          'protocol',
+          detail: '${protocolNames[c.protocol]}',
+        ),
+        Choice(
+          l('Key variable', '密钥变量'),
+          'apiKeyEnv',
+          detail: c.apiKeyEnv ?? l('none', '无'),
+        ),
+        Choice(l('Done', '完成'), 'done'),
+      ]);
+      if (field == null || field == 'done') return;
+      switch (field) {
+        case 'baseUrl':
+          final typed = await ui.text('Base URL', fallback: c.baseUrl);
+          if (typed == null) continue;
+          try {
+            stored['baseUrl'] = checkedEndpoint(typed);
+          } on FormatException catch (e) {
+            ui.say(e.message);
+            continue;
+          }
+        case 'protocol':
+          final p = await ui.pick(l('Protocol', '协议'), [
+            for (final p in protocolNames.entries) Choice(p.value, p.key),
+          ], initial: c.protocol);
+          if (p == null) continue;
+          stored['protocol'] = p;
+        case 'apiKeyEnv':
+          final v = await askVariable(
+            name,
+            local: loopback(c.baseUrl),
+            fallback: c.apiKeyEnv,
+          );
+          if (v == null) continue;
+          if (v == ':none') {
+            stored.remove('apiKeyEnv');
+          } else {
+            stored['apiKeyEnv'] = v;
+          }
+      }
+      config.validateConnection(stored, name);
+      config.save();
+      ui.say(l('Saved connection $name.', '已保存连接 $name。'));
+    }
   }
 
   String? recommended(Connection c, List<ModelEntry> models) {
@@ -362,22 +598,73 @@ class Setup {
     return models.firstOrNull?.spec;
   }
 
-  /// Fetches [name]'s models and lets the user choose one. When there is no
-  /// list, explains why and falls back to typing IDs.
-  Future<String?> chooseModel(String name) async {
+  /// Fetches [name]'s models and lets the user choose one.
+  Future<String?> chooseModel(String name) async =>
+      (await _choose(name, many: false))?.firstOrNull;
+
+  /// After adding a connection: fetches its models and lets the user check
+  /// the ones to keep in the favorites. Empty when skipped.
+  Future<List<String>?> chooseModels(String name) => _choose(name, many: true);
+
+  /// Fetches [name]'s models, then offers them. When there is no list,
+  /// explains why and falls back to typing IDs.
+  Future<List<String>?> _choose(String name, {required bool many}) async {
     var c = catalog.connection(name)!;
+    Future<List<String>?> offer(List<ModelEntry> list) async {
+      final title = l('Choose a model · ${c.name}', '选择模型 · ${c.name}');
+      if (many) {
+        return await ui.pickMany(
+              l('Add models from ${c.name} to favorites', '从 ${c.name} 加入常用'),
+              list,
+            ) ??
+            const [];
+      }
+      final spec = await ui.pickModel(
+        title,
+        list,
+        initial: recommended(c, list),
+        custom: (id) => '${c.name}/$id',
+      );
+      return spec == null ? null : [spec];
+    }
+
+    Future<List<String>?> typed() async {
+      final ids = await manual(c);
+      if (ids == null) return null;
+      if (ids == ':protocol') {
+        final p = await ui.pick(l('Protocol', '协议'), [
+          for (final p in protocolNames.entries)
+            if (p.key != c.protocol) Choice(p.value, p.key),
+        ]);
+        if (p == null) return null;
+        config.connections[c.name] = <String, dynamic>{
+          ...?config.connections[c.name] as Json?,
+          'protocol': p,
+        }..remove('discovery');
+        return _choose(c.name, many: many);
+      }
+      return [ids];
+    }
+
     while (true) {
-      if (!c.ready(env)) return missingKey(c);
-      ui.say(l('Fetching models from ${c.name}…', '正在从 ${c.name} 获取模型列表…'));
+      if (!c.ready(env)) {
+        _commit(c.name);
+        final spec = await missingKey(c);
+        return spec == null ? null : [spec];
+      }
+      ui.say(
+        c.discovery
+            ? l('Fetching models from ${c.name}…', '正在从 ${c.name} 获取模型列表…')
+            : l('${c.name} has no model list.', '${c.name} 不提供模型列表。'),
+      );
       final d = await catalog.refresh(c);
       c = catalog.connection(c.name)!;
-      final title = l('Choose a model · ${c.name}', '选择模型 · ${c.name}');
       List<ModelEntry> models() => catalog.models(c);
-      String custom(String id) => '${c.name}/$id';
       void trace() {
         for (final a in d.attempts) ui.say('  $a');
       }
 
+      if (d.status != 'auth') _commit(c.name);
       switch (d.status) {
         case 'ok':
           ui.say(
@@ -386,22 +673,11 @@ class Setup {
               '✓ ${c.name}：获取到 ${d.models.length} 个模型${d.hidden == 0 ? '' : '（已隐藏 ${d.hidden} 个不支持对话或工具调用的）'}',
             ),
           );
-          final list = models();
-          return ui.pickModel(
-            title,
-            list,
-            initial: recommended(c, list),
-            custom: custom,
-          );
+          return offer(models());
         case 'manual':
           final list = models();
-          if (list.isEmpty) return manual(c);
-          return ui.pickModel(
-            title,
-            list,
-            initial: recommended(c, list),
-            custom: custom,
-          );
+          if (list.isEmpty) return typed();
+          return offer(list);
         case 'empty':
           ui.say(
             l(
@@ -409,7 +685,7 @@ class Setup {
               '${c.name} 没有列出可对话的模型${d.hidden == 0 ? '' : '（${d.hidden} 个因不支持对话或工具调用被隐藏）'}。${c.kind == 'local' ? '先拉取一个，例如：ollama pull qwen3:14b' : ''}',
             ),
           );
-          return manual(c);
+          return typed();
         case 'unsupported':
           ui.say(
             l(
@@ -428,7 +704,7 @@ class Setup {
             config.connections[c.name]['discovery'] = 'off';
             config.save();
           }
-          return manual(c);
+          return typed();
         case 'forbidden':
           ui.say(
             l(
@@ -448,25 +724,68 @@ class Setup {
                 Choice(l('Use another key variable', '换一个密钥变量'), 'key'),
             ],
           );
-          if (next == 'manual') return manual(c);
+          if (next == 'manual') return typed();
           if (next != 'key' || !await changeKey(c)) return null;
           c = catalog.connection(c.name)!;
         case 'auth':
+          final tail = keyTail(c.key(env));
           ui.say(
             l(
-              '✗ ${c.name} rejected the key in ${c.apiKeyEnv} (401). Common causes: an expired key, a key for another service, or a gateway that expects a different variable.',
-              '✗ ${c.name} 拒绝了 ${c.apiKeyEnv} 里的密钥（401）。常见原因：密钥过期、用了别家服务的密钥、网关需要另一个变量。',
+              '✗ ${c.name} rejected the key · ${d.attempts.lastOrNull?.split(' → ').last ?? '401'}\n  Key from ${c.apiKeyEnv}${tail.isEmpty ? '' : ' (ends $tail)'}. Common causes: an expired key, a key for another service, or a gateway that expects a different variable.',
+              '✗ ${c.name} 拒绝了密钥 · ${d.attempts.lastOrNull?.split(' → ').last ?? '401'}\n  使用的是环境变量 ${c.apiKeyEnv}${tail.isEmpty ? '' : '（末 4 位 $tail）'}。常见原因：密钥过期、用了别家服务的密钥、网关需要另一个变量。',
             ),
           );
-          if (c.keyless || !await changeKey(c)) return null;
+          final variables = [
+            for (final k in env.keys)
+              if (RegExp(r'_(API_KEY|KEY|TOKEN)$').hasMatch(k) &&
+                  env[k]!.isNotEmpty)
+                k,
+          ]..sort();
+          final next = await ui.pick(l('What next?', '接下来？'), [
+            Choice(
+              l('Use another variable', '换一个变量'),
+              'key',
+              detail: variables.isEmpty
+                  ? ''
+                  : l(
+                      'set here: ${variables.join(', ')}',
+                      '当前环境里有：${variables.join('、')}',
+                    ),
+            ),
+            if (_pending.contains(c.name))
+              Choice(l('Change the address or protocol', '返回修改地址或协议'), 'form'),
+          ]);
+          if (next == 'form') {
+            final old = Json.from(config.connections[c.name]);
+            _drop(c.name);
+            final again = await addConnection(
+              name: c.name,
+              variable: old['apiKeyEnv'],
+              suggestBase: old['baseUrl'],
+              suggestProtocol: old['protocol'],
+            );
+            if (again == null) return null;
+            c = again;
+            continue;
+          }
+          if (next != 'key' || !await changeKey(c)) {
+            _drop(c.name);
+            return null;
+          }
           c = catalog.connection(c.name)!;
         case 'nokey':
-          return missingKey(c);
+          final spec = await missingKey(c);
+          return spec == null ? null : [spec];
         default:
           // offline or unavailable
           ui.say(
             d.status == 'offline'
-                ? l('● Could not reach ${c.name}', '● 连不上 ${c.name}')
+                ? c.kind == 'local'
+                      ? l(
+                          '● Could not reach ${safeUrl(c.baseUrl)}. Is the local server running?',
+                          '● 连不上 ${safeUrl(c.baseUrl)}，本地服务是否已启动？',
+                        )
+                      : l('● Could not reach ${c.name}', '● 连不上 ${c.name}')
                 : l(
                     '● ${c.name} is busy or failing (rate limit or server error)',
                     '● ${c.name} 暂时不可用（限流或服务端错误）',
@@ -476,40 +795,28 @@ class Setup {
           final cached = models();
           if (catalog.hasList(c) && cached.isNotEmpty) {
             ui.say(l('Using the list fetched earlier.', '先使用之前获取的模型列表。'));
-            return ui.pickModel(
-              title,
-              cached,
-              initial: recommended(c, cached),
-              custom: custom,
-            );
+            return offer(cached);
           }
           final next = await ui.pick(l('What next?', '接下来？'), [
             Choice(l('Retry', '重试'), 'retry'),
             Choice(l('Add model IDs by hand', '手动填写模型 ID'), 'manual'),
           ]);
-          if (next == 'manual') return manual(c);
+          if (next == 'manual') return typed();
           if (next != 'retry') return null;
       }
     }
   }
 
   Future<bool> changeKey(Connection c) async {
-    final typed = await ui.text(
-      l('API key environment variable', 'API key 所在的环境变量名'),
-      fallback: c.apiKeyEnv ?? '',
-    );
-    if (typed == null || typed == c.apiKeyEnv) return false;
-    if (!goodVariable(typed) || env.values.contains(typed)) {
-      ui.say(variableHint);
-      return false;
-    }
+    final typed = await askVariable(c.name, fallback: c.apiKeyEnv);
+    if (typed == null || typed == ':none' || typed == c.apiKeyEnv) return false;
     config.connections[c.name] = <String, dynamic>{
       ...?config.connections[c.name] as Json?,
       'protocol': c.protocol,
       'baseUrl': c.baseUrl,
       'apiKeyEnv': typed,
     };
-    config.save();
+    if (!_pending.contains(c.name)) config.save();
     return true;
   }
 
@@ -551,15 +858,24 @@ class Setup {
   }
 
   /// Model IDs typed by hand. Checking them costs a request each, so it
-  /// happens only when the user chooses it.
+  /// happens only when the user chooses it. Returns the first spec kept,
+  /// `:protocol` when the user asks to try another protocol, or null.
   Future<String?> manual(Connection c) async {
+    final configured = config.connections.containsKey(c.name);
     final typed = await ui.text(
-      l(
-        'Model IDs (separate several with commas or spaces)',
-        '模型 ID（可以一次输入多个，用逗号或空格分隔）',
-      ),
+      configured
+          ? l(
+              'Model IDs (separate several with commas or spaces; Ctrl+T or :protocol tries another protocol)',
+              '模型 ID（可以一次输入多个，用逗号或空格分隔；Ctrl+T 或输入 :protocol 改协议再试）',
+            )
+          : l(
+              'Model IDs (separate several with commas or spaces)',
+              '模型 ID（可以一次输入多个，用逗号或空格分隔）',
+            ),
+      ctrlT: configured ? ':protocol' : null,
     );
     if (typed == null) return null;
+    if (typed == ':protocol' && configured) return ':protocol';
     final ids = typed
         .split(RegExp(r'[,\s]+'))
         .where((s) => s.isNotEmpty)
@@ -612,27 +928,70 @@ class Setup {
     );
     if (choice != 'check') return ids;
     final kept = <String>[];
-    for (final id in ids) {
-      final problem = await probe('${c.name}/$id');
-      if (problem == null) {
-        ui.say('  ✓ $id');
-        kept.add(id);
-        continue;
+    for (var id in ids) {
+      while (true) {
+        var problem = await probe('${c.name}/$id');
+        if (problem != null &&
+            problem.contains('HTTP 400') &&
+            await probe('${c.name}/$id', tools: false) == null) {
+          problem = l(
+            'answers, but refused the tool definition; the agent needs tool calls',
+            '能回应，但拒绝了工具定义；Agent 需要工具调用',
+          );
+        }
+        if (problem != null && c.stream && !problem.contains('HTTP')) {
+          // Some gateways fail only when streaming: try once without it,
+          // and turn streaming off for the connection if that works.
+          if (await probe('${c.name}/$id', stream: false) == null) {
+            final stored = config.connections[c.name];
+            if (stored is Map) stored['stream'] = false;
+            ui.say(
+              l(
+                '  Streaming failed on ${c.name}; turned it off for this connection.',
+                '  ${c.name} 的流式请求失败，已为这个连接关闭流式。',
+              ),
+            );
+            problem = null;
+          }
+        }
+        if (problem == null) {
+          ui.say(
+            l(
+              '  ✓ $id  ${catalog.connection(c.name)!.stream ? 'streaming' : 'no streaming'} ✓ · tool calls ✓',
+              '  ✓ $id  ${catalog.connection(c.name)!.stream ? '流式' : '非流式'} ✓ · 工具调用 ✓',
+            ),
+          );
+          kept.add(id);
+          break;
+        }
+        ui.say('  ✗ $id  $problem');
+        final next = await ui.pick(l('$id did not answer', '$id 没有正常回应'), [
+          Choice(l('Edit the ID', '修改 ID'), 'edit'),
+          Choice(l('Remove it', '移除'), 'remove'),
+          Choice(l('Keep it anyway (unchecked)', '仍然保留（标记“未验证”）'), 'keep'),
+        ]);
+        if (next == 'edit') {
+          final fixed = await ui.text(l('Model ID', '模型 ID'), fallback: id);
+          if (fixed != null && RegExp(r'^\S+$').hasMatch(fixed)) {
+            id = fixed;
+            continue;
+          }
+          break;
+        }
+        if (next == 'keep') kept.add(id);
+        break;
       }
-      ui.say('  ✗ $id  $problem');
-      final keep = await ui.pick(l('Keep $id?', '保留 $id 吗？'), [
-        Choice(l('Remove it', '移除'), 'remove'),
-        Choice(l('Keep it anyway', '仍然保留'), 'keep'),
-      ]);
-      if (keep == 'keep') kept.add(id);
     }
     return kept;
   }
 
   /// Sends one minimal request to [spec]. Returns null when it answered,
   /// else why it did not.
-  Future<String?> probe(String spec) async {
+  /// The request carries one tool definition, so an endpoint that refuses
+  /// tool calling fails the check too; [tools] false leaves it out.
+  Future<String?> probe(String spec, {bool? stream, bool tools = true}) async {
     final profile = catalog.resolve(spec)..['maxOutputTokens'] = 16;
+    if (stream != null) profile['stream'] = stream;
     try {
       final client = config.host.clients.build(profile, env);
       await client
@@ -640,7 +999,14 @@ class Setup {
             [
               {'role': 'user', 'text': 'Reply with OK.'},
             ],
-            const {},
+            {
+              if (tools)
+                'noop': {
+                  'type': 'object',
+                  'properties': <String, dynamic>{},
+                  'description': 'Does nothing. Do not call it.',
+                },
+            },
             Cancellation(),
           )
           .drain<void>()
@@ -665,13 +1031,22 @@ class Setup {
   }
 
   /// The interactive path of `harness init` and the first start: choose a
-  /// connection, then a model from its list.
+  /// connection, then a model from its list. Esc on the model list goes
+  /// back to the connections.
   Future<String?> run({bool firstRun = false}) async {
-    final name = await pickConnection(demo: firstRun);
-    if (name == null) return null;
-    if (name == 'scripted') return name;
-    final spec = await chooseModel(name);
-    if (spec == null) return null;
+    String? spec;
+    while (spec == null) {
+      final name = await pickConnection(demo: firstRun);
+      if (name == null) {
+        for (final n in [..._pending]) {
+          _drop(n);
+        }
+        return null;
+      }
+      if (name == 'scripted') return name;
+      spec = await chooseModel(name);
+      _drop(name);
+    }
     var makeDefault = config.defaultModel == null;
     if (!makeDefault && config.defaultModel != spec) {
       makeDefault =
@@ -694,10 +1069,11 @@ class Setup {
           '配置已升级为新格式，原文件备份在 ${config.backup}。',
         ),
       );
+    final variable = catalog.split(spec)?.$1.apiKeyEnv;
     ui.say(
       l(
-        'Saved to ${config.file.path} · only key variable names are stored. Switch models any time with /model.',
-        '已写入 ${config.file.path} · 只保存密钥变量名。随时用 /model 切换模型。',
+        'Saved to ${config.file.path}${variable == null ? '' : ' · only the variable name $variable is stored'}. Switch models any time with /model.',
+        '配置写入 ${config.file.path}${variable == null ? '' : ' · 只保存变量名 $variable'}。随时用 /model 切换模型。',
       ),
     );
     return spec;

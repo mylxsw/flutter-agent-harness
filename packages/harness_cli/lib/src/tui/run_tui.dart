@@ -127,7 +127,12 @@ Future<int> runTui(AgentController agent) async {
   final session = agent.session;
   final (incoming, outgoing) = agent.usage();
   final l = agent.l;
-  final summary = session == null
+  final summary = agent.setupCancelled
+      ? l(
+          'Nothing changed. Run harness again, or harness init, when you are ready.',
+          '没有做任何修改。准备好后重新运行 harness 或 harness init。',
+        )
+      : session == null
       ? l('Bye.', '再见。')
       : l(
           'Session ${path.basename(session.directory.path).substring(0, 8)} saved (${session.transcript.starts.length} turns, ${incoming + outgoing} tokens). Resume with: harness -c, or pick one with harness --resume',

@@ -9,13 +9,15 @@
 //   /busy      model list answers 503
 //   /html      model list answers an HTML page
 //   /redirect  model list redirects to /gw
+//   /old       one recent model and two released over a year ago
 //   /empty     an empty list
-//   /local     no key needed, one model
+//   /local     no key needed, one model; POST /local/api/show as Ollama
 //   /anthropic Anthropic list over two pages (key an-key)
 //   /gemini    Gemini list (key ge-key; a wrong key gets 400 like Gemini)
 //
 // Chat (`POST …/chat/completions`) answers "Hello from MODEL via PREFIX"
-// when the prefix's key is right, else 401.
+// when the prefix's key is right, else 401. A model named with "typo" is
+// unknown (404); one with "notools" refuses tool definitions (400).
 //
 // Run it standalone with `dart run tool/model_fixture.dart LOG`: it prints
 // `PORT n` and appends one JSON line per request to LOG.
@@ -49,11 +51,17 @@ class ModelFixture {
     'gemini': 'ge-key',
   };
 
-  static const gatewayModels = [
+  /// Release dates relative to today, so "older than a year" stays true
+  /// for the same models whenever the tests run.
+  static int daysAgo(int days) =>
+      DateTime.now().subtract(Duration(days: days)).millisecondsSinceEpoch ~/
+      1000;
+
+  static final gatewayModels = [
     {
       'id': 'acme/coder-large',
       'name': 'Acme Coder Large',
-      'created': 1760000000,
+      'created': daysAgo(30),
       'context_length': 262144,
       'pricing': {'prompt': '0.00000022', 'completion': '0.00000095'},
       'supported_parameters': ['tools', 'temperature'],
@@ -61,7 +69,7 @@ class ModelFixture {
     },
     {
       'id': 'acme/coder-small',
-      'created': 1750000000,
+      'created': daysAgo(90),
       'context_length': 131072,
       'pricing': {'prompt': '0.00000006', 'completion': '0.00000015'},
       'supported_parameters': ['tools'],
@@ -111,6 +119,13 @@ class ModelFixture {
           return;
         }
         final model = (record['body'] as Map)['model'];
+        final tools = (record['body'] as Map)['tools'];
+        if ('$model'.contains('notools') && tools is List && tools.isNotEmpty) {
+          json({
+            'error': {'message': 'tools are not supported by this model'},
+          }, 400);
+          return;
+        }
         if ('$model'.contains('typo')) {
           json({
             'error': {'code': 'model_not_found', 'message': 'Unknown model'},
@@ -128,6 +143,13 @@ class ModelFixture {
             },
           ],
           'usage': {'prompt_tokens': 3, 'completion_tokens': 5},
+        });
+        return;
+      }
+      if (req.method == 'POST' && (prefix, rest) == ('local', 'api/show')) {
+        // Ollama's own endpoint, where the context length lives.
+        json({
+          'model_info': {'qwen3.context_length': 40960},
         });
         return;
       }
@@ -166,6 +188,15 @@ class ModelFixture {
         case ('redirect', _):
           res.statusCode = 302;
           res.headers.set('location', url('/gw/v1/models'));
+        case ('old', 'v1/models'):
+          json({
+            'object': 'list',
+            'data': [
+              {'id': 'acme/next', 'created': daysAgo(10)},
+              {'id': 'acme/legacy-1', 'created': daysAgo(500)},
+              {'id': 'acme/legacy-2', 'created': daysAgo(800)},
+            ],
+          });
         case ('empty', 'v1/models'):
           json({'object': 'list', 'data': []});
         case ('local', 'v1/models'):

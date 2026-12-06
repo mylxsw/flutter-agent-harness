@@ -99,44 +99,29 @@ class Harness {
             config.data['ui']?['mode'] ?? 'auto',
             host.environment['TERM'],
           );
-          if (tui && !hasModel(config)) {
-            // First run: choose a connection, then a model from its list.
-            final l = config.lang;
-            host.terminal.write(
-              l(
-                'No model is configured yet. Choose a connection; its models are fetched automatically.\n(Ctrl+D cancels. The offline demo is always available: harness --model scripted)\n\n',
-                '还没有配置模型。先选一个连接，模型列表会自动获取。\n（Ctrl+D 取消。随时可以用 harness --model scripted 看离线演示）\n\n',
-              ),
+          // The first start of this version upgrades a schema 1 file,
+          // keeping the original next to it.
+          String? upgraded;
+          if (config.upgrade()) {
+            upgraded = config.lang(
+              'Upgraded the configuration to schema 2; the previous file is at ${config.backup}.',
+              '配置已升级为 schemaVersion 2，原文件备份在 ${config.backup}。',
             );
-            input = Input(host.terminal.lines);
-            final sig = host.terminal.interrupts.listen((_) => input!.close());
-            String? spec;
-            try {
-              spec = await initialize(
-                config,
-                input,
-                setupFlags: const {},
-                firstRun: true,
-              );
-            } on FormatException catch (e) {
-              if (!e.message.startsWith('Setup cancelled')) rethrow;
-              host.terminal.write(
-                l(
-                  '\nNothing changed. Run harness init when you are ready.\n',
-                  '\n没有做任何修改。准备好后运行 harness init。\n',
-                ),
-              );
-              return 0;
-            } finally {
-              await sig.cancel();
-              await input.subscription.cancel();
-              input = null;
-            }
-            if (spec == 'scripted') flags['--model'] = 'scripted';
-            host.terminal.write('\n');
+            if (!tui) host.terminal.writeError('$upgraded\n');
           }
+          // Nothing configured: the full-screen UI opens with setup over the
+          // offline demo, so nothing is saved unless a model is chosen.
+          final firstRun = tui && !hasModel(config);
+          if (firstRun) flags['--model'] = 'scripted';
           if (tui) {
-            final controller = AgentController(config, workspace);
+            final controller = AgentController(config, workspace)
+              ..setupPending = firstRun
+              ..startupNote = firstRun
+                  ? config.lang(
+                      'No model is configured yet. Choose a connection; its models are fetched automatically.',
+                      '还没有可用的模型。先选一个连接，模型列表会自动拉取。',
+                    )
+                  : upgraded;
             try {
               return await tuiRunner(controller);
             } on TuiUnavailable {

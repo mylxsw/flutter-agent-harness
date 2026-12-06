@@ -50,11 +50,9 @@ const commands = '''/help                         Show commands.
 /// `/model` matched more than one model.
 class AmbiguousModel extends FormatException {
   final List<String> matches;
-  AmbiguousModel(String query, this.matches, {String? current})
+  AmbiguousModel(String query, this.matches)
     : super(
-        matches.length == 1
-            ? '$query only matches ${matches.single}, on another connection. Type it in full to switch, or $current/$query for a custom ID.'
-            : 'Several models match $query: ${matches.take(8).join(', ')}${matches.length > 8 ? ', …' : ''}. Type more of the name.',
+        'Several models match $query: ${matches.take(8).join(', ')}${matches.length > 8 ? ', …' : ''}. Type more of the name.',
       );
 }
 
@@ -80,6 +78,13 @@ class AgentController {
 
   /// Set by `--resume` in the TUI, which opens the session list at startup.
   bool resumePicker = false;
+
+  /// Nothing is configured yet: the full-screen UI opens with first-run
+  /// setup, running the offline demo underneath until a model is chosen.
+  bool setupPending = false;
+
+  /// First-run setup was left with Esc, so nothing was saved.
+  bool setupCancelled = false;
 
   /// Shown under the welcome card in the TUI, which replaces startup lines.
   String? startupNote;
@@ -167,19 +172,11 @@ class AgentController {
       chosen = catalog.resolve('$connection/$spec');
     } else {
       final found = catalog.match(spec, using: using);
-      final String? current = profile['connection'];
-      // A partial name never silently moves to another endpoint and key:
-      // only an exact ID or a match on the current connection switches.
-      final sure =
-          found.length == 1 &&
-          (current == null ||
-              !found.single.contains('/') ||
-              found.single.startsWith('$current/') ||
-              found.single.endsWith('/$spec'));
-      if (sure) {
+      // As designed: one match switches, wherever it is; several open the
+      // list. The notice names the connection, so a move is never silent.
+      if (found.length > 1) throw AmbiguousModel(spec, found);
+      if (found.length == 1) {
         chosen = catalog.resolve(found.single);
-      } else if (found.isNotEmpty) {
-        throw AmbiguousModel(spec, found, current: current);
       } else if (profile['connection'] != null) {
         chosen = catalog.resolve('${profile['connection']}/$spec');
       } else {
@@ -203,13 +200,15 @@ class AgentController {
     client = next;
   }
 
-  /// The favorites in order, for Ctrl+P.
-  String? nextFavorite() {
+  /// The favorite after the current model, or before it when [step] is -1,
+  /// for Ctrl+P and Shift+Ctrl+P.
+  String? nextFavorite([int step = 1]) {
     final list = config.favorites;
     if (list.isEmpty) return null;
     final current = profile['profile'] ?? modelName;
     final i = list.indexOf(current);
-    return list[(i + 1) % list.length];
+    if (i < 0) return step > 0 ? list.first : list.last;
+    return list[(i + step) % list.length];
   }
 
   /// The profile's instructions file, or a short default brief, followed by

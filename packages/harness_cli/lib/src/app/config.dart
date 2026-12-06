@@ -55,6 +55,19 @@ class Settings {
   Json get modelSettings => data['models'];
   List<String> get favorites => (data['favorites'] as List).cast<String>();
   String? get defaultModel => data['defaultModel'];
+
+  /// The tier a session starts with unless a model or flag says otherwise:
+  /// how far this project is trusted, which does not depend on the model.
+  String get defaultTier => parseTier(data['policy']?['defaultTier'] ?? 'safe');
+
+  /// Writes a schema 1 file in the current schema, keeping the original as
+  /// `config.v1.json`. Returns whether anything was upgraded.
+  bool upgrade() {
+    if (legacy == null) return false;
+    save();
+    return true;
+  }
+
   bool get configured =>
       defaultModel != null || aliases.isNotEmpty || connections.isNotEmpty;
   Lang get lang => Lang.detect(host.environment, data['ui']?['language']);
@@ -113,6 +126,11 @@ class Settings {
       final list = policy[key];
       if (list != null && (list is! List || list.any((v) => v is! String)))
         throw FormatException('policy.$key must be a list of strings.');
+    }
+    if (policy['defaultTier'] != null) {
+      if (policy['defaultTier'] is! String)
+        throw const FormatException('policy.defaultTier must be a tier name.');
+      parseTier(policy['defaultTier']);
     }
     final arm = ui['approvalArmMs'] ?? 400;
     if (arm is! int ||
@@ -221,8 +239,24 @@ class Settings {
     final defaultProfile = v1['defaultProfile'];
     if (defaultProfile != null && !aliases.containsKey(defaultProfile))
       throw const FormatException('Unknown default profile.');
+    // The tier is about trusting this project, not about a model, so it
+    // becomes policy.defaultTier. Only when every profile agreed, though:
+    // otherwise each alias keeps its own and no model gains permissions.
+    final tiers = {
+      for (final a in aliases.values) parseTier((a as Map)['tier'] ?? 'safe'),
+    };
+    String? tier;
+    if (tiers.length == 1) {
+      tier = tiers.single == 'safe' ? null : tiers.single;
+      for (final a in aliases.values) {
+        (a as Map).remove('tier');
+      }
+    }
+    final policy = v1['policy'];
     return {
       ...v1,
+      if (tier != null)
+        'policy': {...?(policy is Map ? policy : null), 'defaultTier': tier},
       'connections': connections,
       'aliases': aliases,
       'favorites': aliases.keys.toList(),
@@ -234,7 +268,8 @@ class Settings {
     if (item is! Json)
       throw const FormatException('Expected a connection object.');
     rejectPlaintext(item);
-    if (!providers.containsKey(item['protocol']))
+    if (item['protocol'] is! String ||
+        !providers.containsKey(canonicalProtocol(item['protocol'])))
       throw FormatException(
         'connections.$name.protocol must be one of ${providers.keys.join(', ')}.',
       );
@@ -428,6 +463,7 @@ class Settings {
     try {
       temp.writeAsStringSync('$serialized\n', flush: true);
       temp.renameSync(file.path);
+      legacy = null;
     } finally {
       if (temp.existsSync()) temp.deleteSync();
     }

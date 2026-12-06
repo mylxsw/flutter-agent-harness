@@ -37,7 +37,9 @@ Future<int> manage(Settings config, List<String> words) async {
       final url = flags['--base-url'];
       if (url == null) throw const FormatException('Pass --base-url.');
       final base = checkedEndpoint(url);
-      final protocol = flags['--protocol'] ?? guessProtocol(base);
+      final protocol = canonicalProtocol(
+        flags['--protocol'] ?? guessProtocol(base),
+      );
       if (!protocolNames.containsKey(protocol))
         throw FormatException(
           'Unknown protocol $protocol. Use one of ${protocolNames.keys.join(', ')}.',
@@ -54,17 +56,22 @@ Future<int> manage(Settings config, List<String> words) async {
         for (final m in (flags['--models'] ?? '').split(RegExp(r'[,\s]+')))
           if (m.isNotEmpty) m,
       ];
+      final noDiscovery = flags.containsKey('--no-discovery') || azure(base);
       config.connections[name] = <String, dynamic>{
         'protocol': protocol,
         'baseUrl': base,
         'apiKeyEnv': ?variable,
-        if (flags.containsKey('--no-discovery')) 'discovery': 'off',
+        if (noDiscovery) 'discovery': 'off',
         if (models.isNotEmpty) 'models': models,
       };
       config.validateConnection(config.connections[name], name);
       config.save();
       out('Saved connection $name.');
-      if (flags.containsKey('--no-discovery')) return 0;
+      if (azure(base))
+        out(
+          'Azure OpenAI lists no deployments: pass them with --models. Its api-key header is not supported by the OpenAI adapter yet.',
+        );
+      if (noDiscovery) return 0;
       final c = catalog.connection(name)!;
       final d = await catalog.refresh(c);
       out('Models: ${summary(d)}');

@@ -12,6 +12,7 @@ import 'controller.dart';
 import 'sessions.dart';
 import 'slash.dart';
 import 'text_width.dart';
+import 'welcome.dart';
 import 'workspace_info.dart';
 
 String pauseLabel(String reason, [Lang l = Lang.en]) => switch (reason) {
@@ -131,25 +132,9 @@ extension ConversationActions on ConversationScreen {
         await connect();
         return;
       case '/provider':
-        title = l('Switch connection', '切换连接');
-        hint = l('Enter switch · Esc cancel', 'Enter 切换 · Esc 取消');
-        for (final c in agent.catalog.connections) {
-          final enabled = c.ready(agent.env);
-          options.add(
-            Option(
-              c.name,
-              '/provider ${c.name}',
-              enabled: enabled,
-              cells: [
-                "${agent.using == c.name ? '● ' : '  '}${c.name}",
-                '${protocolNames[c.protocol]}',
-                c.keyless
-                    ? l('no key needed', '无需密钥')
-                    : "${c.apiKeyEnv} ${enabled ? '✓' : l('not set', '未设置')}",
-              ],
-            ),
-          );
-        }
+        // As designed, an alias of /model that opens the list.
+        await modelPicker();
+        return;
       case '/sessions' || '/resume':
         final summaries = <SessionSummary>[];
         for (final d in agent.sessions) {
@@ -256,6 +241,9 @@ extension ConversationActions on ConversationScreen {
         );
         info(l('Configuration', '配置'), data);
         return;
+      case final m when m.startsWith('/provider '):
+        await providerPicker(parseSlash(m)[1]);
+        return;
       default:
         try {
           await agent.slash(message);
@@ -305,11 +293,6 @@ extension ConversationActions on ConversationScreen {
           '权限档：${tierName(agent.tier)}，${tierSummary(agent.tier, l)}。从下一条消息起生效。',
         ),
       );
-      return;
-    }
-    if (selected.startsWith('/provider ')) {
-      agent.select(agent.modelFor(selected.substring(10)));
-      switched();
       return;
     }
     await agent.slash(selected);
@@ -365,7 +348,33 @@ extension ConversationActions on ConversationScreen {
   /// `/model`: favorites first, then every connection's models in one
   /// searchable list. Lists not fetched yet are fetched before it opens;
   /// stale ones refresh in the background for the next time.
-  Future<void> modelPicker({String filter = '', String? initial}) async {
+  /// `/provider NAME`: the model list, at that connection's group.
+  Future<void> providerPicker(String name) async {
+    final c = agent.catalog.connection(name);
+    if (c == null) {
+      notice(l('Unknown connection $name.', '没有名为 $name 的连接。'));
+      return;
+    }
+    if (c.discovery &&
+        c.ready(agent.env) &&
+        agent.catalog.cache.entry(c) == null)
+      await agent.catalog.refresh(c);
+    final models = agent.catalog.models(agent.catalog.connection(name) ?? c);
+    final first = models
+        .where((m) => !agent.config.favorites.contains(m.spec))
+        .firstOrNull;
+    await modelPicker(
+      initial: first?.spec ?? models.firstOrNull?.spec,
+      // A long list is folded; opened here so the highlight can land on it.
+      expanded: models.length > 20 ? {name} : const {},
+    );
+  }
+
+  Future<void> modelPicker({
+    String filter = '',
+    String? initial,
+    Set<String> expanded = const {},
+  }) async {
     final catalog = agent.catalog, using = agent.using;
     final missing = catalog
         .visible(using: using)
@@ -394,6 +403,7 @@ extension ConversationActions on ConversationScreen {
       String note, {
       bool searchOnly = false,
       String? label,
+      bool local = false,
     }) {
       final mark = spec == current
           ? '● '
@@ -408,7 +418,11 @@ extension ConversationActions on ConversationScreen {
         cells: [
           '$mark${label ?? spec}',
           windowLabel(info?.contextWindow),
-          info == null ? '—' : priceLabel(info),
+          info?.inputPrice == null && local
+              ? l('local', '本地')
+              : info == null
+              ? '—'
+              : priceLabel(info),
           [
             if (spec == agent.config.defaultModel) l('default', '默认'),
             note,
@@ -437,7 +451,22 @@ extension ConversationActions on ConversationScreen {
         );
       }
     }
-    for (final c in catalog.visible(using: using)) {
+    // Groups: the current connection, then official services, gateways and
+    // local servers, so search results rank the same way.
+    final groups = catalog.visible(using: using).indexed.toList()
+      ..sort((a, b) {
+        int rank(Connection c) => c.name == using
+            ? 0
+            : switch (c.kind) {
+                'native' => 1,
+                'gateway' => 2,
+                _ => 3,
+              };
+        final r = rank(a.$2) - rank(b.$2);
+        return r != 0 ? r : a.$1 - b.$1;
+      });
+    final now = catalog.now();
+    for (final (_, c) in groups) {
       final models = catalog.models(c);
       options.add(
         Option(
@@ -447,19 +476,42 @@ extension ConversationActions on ConversationScreen {
           enabled: false,
         ),
       );
-      final fold = models.length > 20;
+      final open = expanded.contains(c.name);
+      final fold = models.length > 20 && !open;
+      // Models released over a year ago fold under one row unless opened.
+      final old = fold || open
+          ? 0
+          : models.where((m) => olderThanAYear(m.info, now)).length;
       for (final m in models) {
         if (favorites.contains(m.spec)) continue;
         options.add(
           row(
             m.spec,
             m.info,
-            m.source == 'manual' ? l('added by hand', '手动') : '',
-            searchOnly: fold,
+            [
+              if (m.source == 'manual') l('added by hand', '手动'),
+              if (c.kind == 'local' && !c.ready(agent.env))
+                l('unavailable', '暂不可用'),
+            ].join(' · '),
+            searchOnly: fold || old > 0 && olderThanAYear(m.info, now),
             label: '${c.name}/${m.info.id}',
+            local: c.kind == 'local',
           ),
         );
       }
+      if (old > 0)
+        options.add(
+          Option(
+            l('  … $old older models', '  … 另外 $old 个较旧的型号'),
+            'expand ${c.name}',
+            cells: [
+              l('  … $old older models', '  … 另外 $old 个较旧的型号'),
+              '',
+              '',
+              l('Enter to show', 'Enter 展开'),
+            ],
+          ),
+        );
       if (fold)
         options.add(
           Option(
@@ -493,27 +545,43 @@ extension ConversationActions on ConversationScreen {
           ],
         ),
       );
-    Option? custom(String text) {
+    List<Option> custom(String text) {
       final query = text.trim();
-      if (!RegExp(r'^\S+$').hasMatch(query)) return null;
+      if (!RegExp(r'^\S+$').hasMatch(query)) return const [];
+      // `conn/ID` names its connection; anything else is an ID for the
+      // current one.
       final parts = catalog.split(query);
-      final spec = parts != null
-          ? query
-          : using == null || agent.demo
-          ? null
-          : '$using/$query';
-      if (spec == null) return null;
-      return Option(
-        spec,
-        '/model $spec',
-        data: spec,
-        cells: [
-          l('  Use custom ID', '  使用自定义 ID'),
-          '',
-          '',
-          l('$spec (not in the list)', '$spec（不在列表里）'),
-        ],
-      );
+      final target = parts?.$1.name ?? (agent.demo ? null : using);
+      final id = parts?.$2 ?? query;
+      final others = [
+        for (final c in catalog.visible(using: using))
+          if (c.name != target) c.name,
+      ];
+      return [
+        if (target != null)
+          Option(
+            '$target/$id',
+            '/model $target/$id',
+            data: '$target/$id',
+            cells: [
+              l('  Use custom ID', '  使用自定义 ID'),
+              '',
+              '',
+              l('$id on $target', '在 $target 上使用 $id'),
+            ],
+          ),
+        if (others.isNotEmpty)
+          Option(
+            l('Use on another connection…', '在其他连接上使用…'),
+            'other $id',
+            cells: [
+              l('  Use on another connection…', '  在其他连接上使用…'),
+              '',
+              '',
+              others.take(4).join(' · ') + (others.length > 4 ? ' …' : ''),
+            ],
+          ),
+      ];
     }
 
     final selected = await choose(
@@ -530,8 +598,8 @@ extension ConversationActions on ConversationScreen {
           '从下一条消息起生效，当前对话保留',
         ),
         hint: l(
-          'Enter switch · Tab default · Ctrl+F ★ · Ctrl+R refresh · → edit · Esc',
-          'Enter 切换 · Tab 设为默认 · Ctrl+F ★ · Ctrl+R 刷新 · → 详情 · Esc',
+          'Enter switch · Tab default · Ctrl+F ★ · Ctrl+R refresh · → edit · Ctrl+Enter custom ID once · Esc',
+          'Enter 切换 · Tab 设为默认 · Ctrl+F ★ · Ctrl+R 刷新 · → 详情 · Ctrl+Enter 自定义 ID 只用一次 · Esc',
         ),
         header: [
           l('model', '模型'),
@@ -543,6 +611,7 @@ extension ConversationActions on ConversationScreen {
           'ctrl+f': 'favorite',
           'ctrl+r': 'refresh',
           'right': 'edit',
+          'ctrl+enter': 'once',
         },
       ),
     );
@@ -591,6 +660,50 @@ extension ConversationActions on ConversationScreen {
               : results.join(' · '),
         );
         await modelPicker(filter: pickerFilter);
+      case 'once':
+        // Ctrl+Enter: switch without keeping a custom ID in the favorites.
+        agent.select(spec);
+        switched();
+      case 'other':
+        final targets = [
+          for (final c in catalog.visible(using: using))
+            if (c.name != using) c,
+        ];
+        final name = await choose(
+          Picker(l('Use $spec on…', '在哪个连接上使用 $spec？'), [
+            for (final c in targets)
+              Option(
+                c.name,
+                c.name,
+                cells: [
+                  c.name,
+                  '${protocolNames[c.protocol]}',
+                  c.keyless || c.ready(agent.env)
+                      ? ''
+                      : l('${c.apiKeyEnv} not set', '未设置 ${c.apiKeyEnv}'),
+                ],
+              ),
+          ], hint: l('Enter use · Esc back', 'Enter 使用 · Esc 返回')),
+        );
+        if (name == null) {
+          await modelPicker(filter: pickerFilter);
+          return;
+        }
+        final chosen = '$name/$spec';
+        agent.select(chosen);
+        agent.config.favor(chosen);
+        agent.config.save();
+        switched();
+      case 'expand':
+        await modelPicker(
+          filter: pickerFilter,
+          expanded: {...expanded, spec},
+          initial: catalog
+              .models(catalog.connection(spec)!)
+              .where((m) => olderThanAYear(m.info, catalog.now()))
+              .firstOrNull
+              ?.spec,
+        );
       case 'edit':
         await editModel(spec);
         await modelPicker(filter: pickerFilter, initial: spec);
@@ -602,16 +715,109 @@ extension ConversationActions on ConversationScreen {
   /// The filter of the picker that just closed, to reopen it as it was.
   String get pickerFilter => lastFilter;
 
-  /// `/connect`: add a gateway or local endpoint, then pick a model on it.
+  /// `/connect`: add a gateway or local endpoint, then check the models to
+  /// keep in the favorites. Skipping is fine: every model can be searched
+  /// in /model anyway.
   Future<void> connect() async {
     final setup = Setup(agent.config, agent.catalog, TuiSetupUi(this));
     final added = await setup.addConnection();
     if (added == null) return;
-    final spec = await setup.chooseModel(added.name);
-    if (spec == null) return;
-    setup.remember(spec);
-    agent.select(spec);
+    final chosen = await setup.chooseModels(added.name);
+    if (chosen == null || chosen.isEmpty) {
+      if (agent.catalog.connection(added.name) != null)
+        notice(
+          l(
+            'Connection ${added.name} is ready. Its models can be searched in /model.',
+            '连接 ${added.name} 已可用，以后在 /model 里搜索它的模型。',
+          ),
+        );
+      return;
+    }
+    for (final spec in chosen) {
+      agent.config.favor(spec);
+    }
+    agent.config.save();
+    agent.select(chosen.first);
+    notice(
+      l(
+        '★ Added ${chosen.length} to favorites: ${chosen.join(', ')}. Ctrl+P cycles them.',
+        '★ 已加入常用 ${chosen.length} 个：${chosen.join('、')}。用 Ctrl+P 轮换。',
+      ),
+    );
     switched();
+  }
+
+  /// The full-screen first run: choose a connection, then a model, over the
+  /// offline demo. Returns false when the user left with Esc; nothing is
+  /// saved then.
+  Future<bool> firstRun() async {
+    final setup = Setup(agent.config, agent.catalog, TuiSetupUi(this));
+    final spec = await setup.run(firstRun: true);
+    agent.setupPending = false;
+    if (spec == null) {
+      agent.setupCancelled = true;
+      return false;
+    }
+    if (spec != 'scripted') {
+      try {
+        agent.select(spec);
+      } on FormatException catch (e) {
+        // The key is not exported yet. The choice is saved for the next
+        // start; until then the offline demo stays on.
+        notice(
+          l(
+            '${e.message} The demo stays on until you restart harness.',
+            '${e.message} 在重新启动 harness 之前，先继续使用演示。',
+          ),
+        );
+        changed?.call();
+        return true;
+      }
+    }
+    final card = WelcomeBlock.of(agent);
+    for (final list in [intro, blocks]) {
+      final i = list.indexWhere((b) => b is WelcomeBlock);
+      if (i >= 0) list[i] = card;
+      list.removeWhere(
+        (b) => b.kind == BlockKind.notice && b.text == agent.startupNote,
+      );
+    }
+    agent.startupNote = null;
+    changed?.call();
+    if (spec == 'scripted') return true;
+    // Other connections with a key are listed in the background, so their
+    // models can be searched without configuring each one.
+    final others = agent.catalog
+        .visible(using: agent.using)
+        .where(
+          (c) =>
+              c.name != agent.using &&
+              c.discovery &&
+              c.ready(agent.env) &&
+              agent.catalog.cache.entry(c) == null,
+        )
+        .toList();
+    if (others.isNotEmpty)
+      unawaited(
+        agent.catalog.fetchMissing(using: agent.using).then((_) {
+          final found = [
+            for (final c in others)
+              if (agent.catalog.models(c).isNotEmpty)
+                l(
+                  '${agent.catalog.models(c).length} models on ${c.name}',
+                  '${c.name} 上的 ${agent.catalog.models(c).length} 个模型',
+                ),
+          ];
+          if (found.isNotEmpty)
+            notice(
+              l(
+                '${found.join(', ')} can be searched in /model too.',
+                '${found.join('、')}也已经可以在 /model 里搜索。',
+              ),
+            );
+        }, onError: (_) {}),
+      );
+    return true;
   }
 
   /// Overrides for one model: context, output limit, prices and an alias.
@@ -671,6 +877,23 @@ extension ConversationActions on ConversationScreen {
           detail: aliases.isEmpty ? l('none', '无') : aliases.join(', '),
         ),
         Choice(
+          l('Streaming', '流式'),
+          'stream',
+          detail: own['stream'] == null
+              ? l(
+                  'follows the connection (${c.stream ? 'on' : 'off'})',
+                  '跟随连接（${c.stream ? '开' : '关'}）',
+                )
+              : own['stream'] == true
+              ? l('on (yours)', '开（你设置的）')
+              : l('off (yours)', '关（你设置的）'),
+        ),
+        Choice(
+          l('Instructions file', '说明文件'),
+          'instructionsFile',
+          detail: own['instructionsFile'] ?? l('none', '无'),
+        ),
+        Choice(
           l('Check it', '验证'),
           'check',
           detail: l(
@@ -680,6 +903,12 @@ extension ConversationActions on ConversationScreen {
         ),
         if (own.isNotEmpty)
           Choice(l('Reset to reported values', '恢复为接口返回的值'), 'reset'),
+        if (config.connections.containsKey(c.name))
+          Choice(
+            l('Connection ${c.name}…', '连接 ${c.name}…'),
+            'connection',
+            detail: l('address, protocol, key variable', '地址、协议、密钥变量'),
+          ),
         if (manual)
           Choice(l('Remove this hand-added model', '从手动列表移除'), 'remove'),
         Choice(l('Done', '完成'), 'done'),
@@ -726,6 +955,34 @@ extension ConversationActions on ConversationScreen {
             ui.say(l('Expected two numbers.', '请输入两个数字。'));
             continue;
           }
+        case 'stream':
+          final picked = await ui.pick(l('Streaming', '流式'), [
+            Choice(l('Follow the connection', '跟随连接'), 'follow'),
+            Choice(l('On', '开'), 'on'),
+            Choice(l('Off', '关'), 'off'),
+          ]);
+          if (picked == null) continue;
+          if (picked == 'follow') {
+            own.remove('stream');
+          } else {
+            own['stream'] = picked == 'on';
+          }
+        case 'instructionsFile':
+          final typed = await ui.text(
+            l(
+              'Instructions file, relative to the config file (empty clears)',
+              '说明文件路径，相对于配置文件（留空则清除）',
+            ),
+          );
+          if (typed == null) continue;
+          if (typed.isEmpty) {
+            own.remove('instructionsFile');
+          } else {
+            own['instructionsFile'] = typed;
+          }
+        case 'connection':
+          await Setup(config, catalog, ui).editConnection(c.name);
+          continue;
         case 'alias':
           final typed = await ui.text(l('Alias name', '别名'));
           if (typed == null || typed.isEmpty) continue;
@@ -770,9 +1027,9 @@ extension ConversationActions on ConversationScreen {
     }
   }
 
-  /// Ctrl+P: the next favorite.
-  void cycleFavorite() {
-    final next = agent.nextFavorite();
+  /// Ctrl+P: the next favorite; Shift+Ctrl+P ([step] -1) the previous.
+  void cycleFavorite([int step = 1]) {
+    final next = agent.nextFavorite(step);
     if (next == null) {
       notice(
         l(
@@ -784,10 +1041,10 @@ extension ConversationActions on ConversationScreen {
     }
     agent.select(next);
     final list = agent.config.favorites;
-    notice(
+    flashStatus(
       l(
-        '★ ${list.indexOf(next) + 1}/${list.length} $next. Applies from the next message.',
-        '★ 常用 ${list.indexOf(next) + 1}/${list.length}：$next，从下一条消息起生效。',
+        '$next  ★ ${list.indexOf(next) + 1}/${list.length} · Ctrl+P next · Shift+Ctrl+P previous',
+        '$next  ★ ${list.indexOf(next) + 1}/${list.length} 常用 · Ctrl+P 下一个 · Shift+Ctrl+P 上一个',
       ),
     );
   }
@@ -908,7 +1165,11 @@ class TuiSetupUi implements SetupUi {
   @override
   void say(String text) => screen.notice(text);
   @override
-  Future<String?> text(String prompt, {String fallback = ''}) async {
+  Future<String?> text(
+    String prompt, {
+    String fallback = '',
+    String? ctrlT,
+  }) async {
     final answer = await screen.choose(
       Picker(
         fallback.isEmpty
@@ -916,8 +1177,10 @@ class TuiSetupUi implements SetupUi {
             : l('$prompt (Enter: $fallback)', '$prompt（回车使用 $fallback）'),
         [],
         textInput: true,
+        actions: {'ctrl+t': ?ctrlT},
       ),
     );
+    if (answer != null && answer == ctrlT) return answer;
     if (answer == null) return null;
     return answer.trim().isEmpty ? fallback : answer.trim();
   }
@@ -935,7 +1198,12 @@ class TuiSetupUi implements SetupUi {
         for (final c in choices)
           c.heading
               ? Option(c.label, '', heading: true, enabled: false)
-              : Option(c.label, c.value, cells: [c.label, c.detail]),
+              : Option(
+                  c.label,
+                  c.value,
+                  key: c.key,
+                  cells: [c.label, c.detail],
+                ),
       ],
       initial: initial,
       hint: hint.isEmpty
@@ -972,18 +1240,19 @@ class TuiSetupUi implements SetupUi {
         filterable: true,
         fuzzy: true,
         initial: initial,
-        custom: (text) => RegExp(r'^\S+$').hasMatch(text.trim())
-            ? Option(
+        custom: (text) => [
+          if (RegExp(r'^\S+$').hasMatch(text.trim()))
+            Option(
+              custom(text.trim()),
+              custom(text.trim()),
+              cells: [
+                l('Use custom ID', '使用自定义 ID'),
+                '',
+                '',
                 custom(text.trim()),
-                custom(text.trim()),
-                cells: [
-                  l('Use custom ID', '使用自定义 ID'),
-                  '',
-                  '',
-                  custom(text.trim()),
-                ],
-              )
-            : null,
+              ],
+            ),
+        ],
         header: [
           l('model', '模型'),
           l('context', '上下文'),
@@ -997,5 +1266,47 @@ class TuiSetupUi implements SetupUi {
       ),
     );
     return picked;
+  }
+
+  @override
+  Future<List<String>?> pickMany(
+    String title,
+    List<ModelEntry> models, {
+    String hint = '',
+  }) async {
+    final picked = await screen.choose(
+      Picker(
+        title,
+        [
+          for (final m in models)
+            Option(
+              m.spec,
+              m.spec,
+              cells: [
+                m.info.id,
+                windowLabel(m.info.contextWindow),
+                priceLabel(m.info),
+                m.info.name ?? '',
+              ],
+            ),
+        ],
+        filterable: true,
+        fuzzy: true,
+        multi: true,
+        subtitle: hint,
+        header: [
+          l('model', '模型'),
+          l('context', '上下文'),
+          l('price in/out', '价格 入/出'),
+          '',
+        ],
+        hint: l(
+          'Space check · Enter done · Esc skip, search in /model later',
+          'Space 勾选 · Enter 完成 · Esc 跳过，以后在 /model 里搜索',
+        ),
+      ),
+    );
+    if (picked == null) return null;
+    return picked.split('\n').where((s) => s.isNotEmpty).toList();
   }
 }

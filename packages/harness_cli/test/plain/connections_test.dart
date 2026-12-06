@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:harness_cli/harness_cli.dart';
 import 'package:harness_cli/src/app/catalog.dart';
 import 'package:harness_cli/src/app/config.dart';
+import 'package:harness_cli/src/app/init.dart';
 import 'package:harness_cli/src/app/providers.dart';
 import 'package:test/test.dart';
 import '../../tool/model_fixture.dart';
@@ -13,8 +14,8 @@ import '../support/cli_terminal.dart';
 final skipOpenAi = providers.containsKey('openai')
     ? false
     : 'needs the OpenAI adapter';
-void openaiTest(String name, dynamic Function() body) =>
-    test(name, body, skip: skipOpenAi);
+void openaiTest(String name, dynamic Function() body, {Object? skip}) =>
+    test(name, body, skip: skipOpenAi == false ? skip : skipOpenAi);
 
 void main() {
   late ModelFixture fx;
@@ -275,7 +276,10 @@ void main() {
           ('API key variable', 'CORP_TOKEN'),
           ('Model IDs', 'corp-a, corp-typo'),
           ('Choose [1]', '2'),
-          ('Choose [1]', ''),
+          // corp-typo failed: edit it, still wrong, then remove it.
+          ('Choose [1]', '1'),
+          ('Model ID [corp-typo]', 'corp-typo2'),
+          ('Choose [1]', '2'),
         ],
         env: {'CORP_TOKEN': 'corp-key'},
       );
@@ -289,6 +293,7 @@ void main() {
       expect(checks.map((r) => (r['body'] as Map)['model']), [
         'corp-a',
         'corp-typo',
+        'corp-typo2',
       ]);
       expect(
         checks.map((r) => r['authorization']),
@@ -310,6 +315,35 @@ void main() {
       expect(fx.requests.where((r) => r['method'] == 'GET'), isEmpty);
     },
   );
+
+  openaiTest('the check reports a model that refuses tool calls', () async {
+    final t = await drive(
+      ['init'],
+      [
+        ('Choose [', ':custom'),
+        ('Base URL', fx.url('/nolist/v1')),
+        ('Choose [1]', ''),
+        ('Connection name [local]', 'corp'),
+        ('API key variable', 'CORP_TOKEN'),
+        ('Model IDs', 'corp-notools'),
+        ('Choose [1]', '2'),
+        ('Choose [1]', '3'),
+      ],
+      env: {'CORP_TOKEN': 'corp-key'},
+    );
+    final output = t.writes.join();
+    expect(
+      output,
+      contains('corp-notools  answers, but refused the tool definition'),
+    );
+    final checks = fx.requests.where((r) => r['method'] == 'POST').toList();
+    expect(checks, hasLength(2));
+    expect((checks.first['body'] as Map)['tools'], isNotNull);
+    expect((checks.last['body'] as Map)['tools'] ?? [], hasLength(0));
+    // Kept as asked, marked by the user's choice rather than the check.
+    final saved = jsonDecode(config.readAsStringSync());
+    expect(saved['connections']['corp']['models'], ['corp-notools']);
+  });
 
   openaiTest('typed IDs are not checked unless the user chooses to', () async {
     await drive(
@@ -339,18 +373,164 @@ void main() {
           ('Choose [1]', ''),
           ('Connection name [local]', 'gw'),
           ('API key variable', 'STALE_TOKEN'),
-          ('API key environment variable [STALE_TOKEN]', 'GW_TOKEN'),
+          ('Choose [1]', '1'),
+          ('API key environment variable', 'GW_TOKEN'),
           ('Number, search or model ID [1]', ''),
         ],
-        env: {'STALE_TOKEN': 'expired', 'GW_TOKEN': 'gw-key'},
+        env: {'STALE_TOKEN': 'expired-key-ending-9f2a', 'GW_TOKEN': 'gw-key'},
       );
       final output = t.writes.join();
-      expect(output, contains('gw rejected the key in STALE_TOKEN (401)'));
-      expect(output, isNot(contains('expired')));
+      expect(output, contains('gw rejected the key · 401'));
+      // Only the variable and the last four characters are shown.
+      expect(output, contains('Key from STALE_TOKEN (ends …9f2a)'));
+      expect(output, isNot(contains('expired-key')));
       final saved = jsonDecode(config.readAsStringSync());
       expect(saved['connections']['gw']['apiKeyEnv'], 'GW_TOKEN');
       expect(saved['defaultModel'], 'gw/acme/coder-large');
     },
+  );
+
+  openaiTest('a connection whose key is rejected is not saved', () async {
+    final t = await drive(
+      ['init'],
+      [
+        ('Choose [', ':custom'),
+        ('Base URL', fx.url('/gw/v1')),
+        ('Choose [1]', ''),
+        ('Connection name [local]', 'gw'),
+        ('API key variable', 'STALE_TOKEN'),
+        // Back to the form: the address and protocol are offered again.
+        ('Choose [1]', '2'),
+        ('${fx.url('/gw/v1')}]', ''),
+        ('Choose [1]', ''),
+        ('API key variable (empty for none) [STALE_TOKEN]', ''),
+        ('Choose [1]', '<EOF>'),
+      ],
+      env: {'STALE_TOKEN': 'expired'},
+      code: 1,
+    );
+    expect(t.writes.join(), contains('gw rejected the key'));
+    // Input ended at the second rejection: nothing was written.
+    expect(config.existsSync(), isFalse);
+  });
+
+  openaiTest(
+    'a local server found on the first screen is offered, with Ollama context lengths',
+    () async {
+      final terminal = TestTerminal([
+        ('Choose [', ':local'),
+        ('Number, search or model ID [1]', ''),
+      ]);
+      final host = HarnessHost(
+        terminal,
+        Platform.operatingSystem,
+        envWith({}),
+        work,
+      );
+      final s = Settings(host, {});
+      final catalog = Catalog(s);
+      final spec = await Setup(
+        s,
+        catalog,
+        LineSetupUi(s, Input(terminal.lines)),
+        localProbe: () async => ('Ollama', fx.url('/local/v1')),
+      ).run(firstRun: true);
+      final output = terminal.writes.join();
+      expect(output, contains('Ollama found at ${fx.url('/local/v1')}'));
+      expect(spec, 'local/qwen3:14b');
+      expect(output, contains('41k'));
+      expect(
+        catalog.info(catalog.connection('local')!, 'qwen3:14b')!.contextWindow,
+        40960,
+      );
+      final saved = jsonDecode(config.readAsStringSync());
+      expect(saved['connections']['local'], {
+        'protocol': 'openai',
+        'baseUrl': fx.url('/local/v1'),
+      });
+      expect(saved['defaultModel'], 'local/qwen3:14b');
+    },
+  );
+
+  test('a known gateway key is offered on the first screen', () async {
+    final t = await drive(
+      ['init'],
+      [('Choose [', '<EOF>')],
+      env: {'OPENROUTER_API_KEY': 'or-test-key'},
+      code: 1,
+    );
+    expect(
+      t.writes.join(),
+      contains(
+        'openrouter  https://openrouter.ai/api/v1 · OpenAI Chat · OPENROUTER_API_KEY ✓',
+      ),
+    );
+    expect(config.existsSync(), isFalse);
+  }, skip: providers.containsKey('openai') ? false : 'needs the OpenAI adapter');
+
+  openaiTest(
+    'without a model list, Ctrl+T (or :protocol) tries another protocol',
+    () async {
+      final t = await drive(
+        ['init'],
+        [
+          ('Choose [', ':custom'),
+          ('Base URL', fx.url('/nolist/v1')),
+          ('Choose [1]', ''),
+          ('Connection name [local]', 'corp'),
+          ('API key variable', 'CORP_TOKEN'),
+          ('Model IDs', ':protocol'),
+          ('Choose [1]', 'anthropic'),
+          ('Model IDs', 'corp-a'),
+          ('Choose [1]', ''),
+        ],
+        env: {'CORP_TOKEN': 'corp-key'},
+      );
+      final output = t.writes.join();
+      expect(output, contains('/nolist/v1/models → 404'));
+      expect(output, contains('/nolist/v1/v1/models → 404'));
+      final lists = fx.requests.where((r) => r['method'] == 'GET').toList();
+      // The second try spoke Anthropic: its key header, not a bearer token.
+      expect(lists.last['x-api-key'], 'corp-key');
+      expect(lists.last['authorization'], isNull);
+      final saved = jsonDecode(config.readAsStringSync());
+      expect(saved['connections']['corp']['protocol'], 'anthropic');
+      expect(saved['connections']['corp']['models'], ['corp-a']);
+    },
+    skip: providers.containsKey('anthropic') ? false : 'needs Anthropic',
+  );
+
+  test(
+    'Azure OpenAI is not probed; deployments are typed',
+    () async {
+      final t = await drive(
+        [
+          'connect',
+          'add',
+          'az',
+          '--base-url',
+          'https://example-team.openai.azure.com/openai',
+          '--protocol',
+          'openai-chat',
+          '--key-env',
+          'AZ_KEY',
+          '--models',
+          'gpt-dep',
+        ],
+        [],
+        env: {'AZ_KEY': 'az-secret'},
+      );
+      expect(t.writes.join(), contains('Azure OpenAI lists no deployments'));
+      final saved = jsonDecode(config.readAsStringSync());
+      expect(saved['connections']['az'], {
+        'protocol': 'openai',
+        'baseUrl': 'https://example-team.openai.azure.com/openai',
+        'apiKeyEnv': 'AZ_KEY',
+        'discovery': 'off',
+        'models': ['gpt-dep'],
+      });
+    },
+    skip: providers.containsKey('openai') ? false : 'needs the OpenAI adapter',
   );
 
   openaiTest(
@@ -431,11 +611,14 @@ void main() {
         env: {'GW_TOKEN': 'gw-key'},
       );
       final output = t.writes.join();
-      // From another connection a partial name does not silently switch
-      // endpoints; an unknown ID stays on the current one.
-      expect(output, contains('small only matches gw/acme/coder-small'));
+      // As designed, a single match switches from any connection, and the
+      // line names it; an unknown ID stays on the current connection.
       expect(output, contains('Active model: local/llama-own'));
-      expect(output, isNot(contains('Active model: gw/acme/llama-own')));
+      expect(
+        'Active model: gw/acme/coder-small'.allMatches(output),
+        hasLength(2),
+      );
+      expect(output, contains('Active model: gw/llama-own'));
       expect(output, contains('Active model: gw/acme/coder-small'));
       expect(output, contains('Several models match acme'));
       expect(output, contains('Active model: gw/acme/brand-new'));
@@ -468,7 +651,9 @@ void main() {
       });
       config.writeAsStringSync(original);
       final s = settings();
+      // Profiles disagree on the tier, so each alias keeps its own.
       expect(s.aliases['work'], {'model': 'local/corp-a', 'tier': 'semi_auto'});
+      expect(s.defaultTier, 'safe');
       expect(s.aliases['cheap'], {'model': 'local/corp-b'});
       expect(s.aliases['official'], {'model': 'openai/gpt-4.1'});
       expect(s.connections.keys, ['local']);
@@ -479,39 +664,56 @@ void main() {
         env: {'CORP_TOKEN': 'corp-key'},
       );
       expect(chat.writes.join(), contains('Hello from corp-b via nolist'));
-      expect(config.readAsStringSync(), original);
-      expect(File('${root.path}/config.v1.json').existsSync(), isFalse);
-
-      final t = await drive(['config', 'set', 'default', 'cheap'], []);
-      expect(t.errors.join(), contains('config.v1.json'));
+      // The first start upgrades the file and keeps the original.
+      expect(chat.errors.join(), contains('config.v1.json'));
       expect(File('${root.path}/config.v1.json').readAsStringSync(), original);
-      final upgraded = jsonDecode(config.readAsStringSync());
+      var upgraded = jsonDecode(config.readAsStringSync());
       expect(upgraded['schemaVersion'], 2);
-      expect(upgraded['defaultModel'], 'cheap');
+      expect(upgraded['defaultModel'], 'work');
+      expect(upgraded['aliases']['cheap'], {'model': 'local/corp-b'});
       expect(upgraded.containsKey('profiles'), isFalse);
+
+      await drive(['config', 'set', 'default', 'cheap'], []);
+      upgraded = jsonDecode(config.readAsStringSync());
+      expect(upgraded['defaultModel'], 'cheap');
+      // --profile keeps working after the upgrade.
+      final again = await drive(
+        ['--profile', 'work'],
+        [('you> ', 'hello'), ('you> ', '/exit')],
+        env: {'CORP_TOKEN': 'corp-key'},
+      );
+      expect(again.writes.join(), contains('Hello from corp-a via nolist'));
+      expect(File('${root.path}/config.v1.json').readAsStringSync(), original);
     },
   );
 
-  openaiTest('listing models never rewrites a schema 1 file', () async {
-    final original = jsonEncode({
-      'schemaVersion': 1,
-      'defaultProfile': 'pl',
-      'profiles': {
-        'pl': {
-          'provider': 'openai',
-          'model': 'acme/coder-small',
-          'apiKeyEnv': 'GW_TOKEN',
-          'baseUrl': fx.url('/plain'),
-        },
-      },
-    });
-    config.writeAsStringSync(original);
-    final t = await drive(['models'], [], env: {'GW_TOKEN': 'gw-key'});
-    // Found under /v1, but the file stays as the user wrote it.
-    expect(t.writes.join(), contains('acme/coder-large'));
-    expect(config.readAsStringSync(), original);
-    expect(File('${root.path}/config.v1.json').existsSync(), isFalse);
-  });
+  openaiTest(
+    'a tier shared by every profile becomes policy.defaultTier',
+    () async {
+      config.writeAsStringSync(
+        jsonEncode({
+          'schemaVersion': 1,
+          'defaultProfile': 'pl',
+          'profiles': {
+            'pl': {
+              'provider': 'openai',
+              'model': 'acme/coder-small',
+              'apiKeyEnv': 'GW_TOKEN',
+              'baseUrl': fx.url('/plain'),
+              'tier': 'semi_auto',
+            },
+          },
+        }),
+      );
+      final s = settings();
+      expect(s.aliases['pl'], {'model': 'local/acme/coder-small'});
+      expect(s.defaultTier, 'semi_auto');
+      expect(s.data['policy'], {'defaultTier': 'semi_auto'});
+      // Listing models reads the list under /v1 without a session start.
+      final t = await drive(['models'], [], env: {'GW_TOKEN': 'gw-key'});
+      expect(t.writes.join(), contains('acme/coder-large'));
+    },
+  );
 
   openaiTest(
     'connect, models and config set default work without a terminal',

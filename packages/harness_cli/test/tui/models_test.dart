@@ -162,6 +162,129 @@ void main() {
   );
 
   test(
+    'a custom ID can be used on another connection, chosen from a list',
+    () => testNocterm('other connection', (t) async {
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      expect(agent.using, 'corp');
+      await t.enterText('/model');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title == 'Switch model');
+      await t.enterText('brand-x');
+      // No match: the current connection is named, and the others offered.
+      expect(t.terminalState, containsText('brand-x on corp'));
+      expect(t.terminalState, containsText('Use on another connection…'));
+      await t.sendKey(LogicalKey.arrowDown);
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title == 'Use brand-x on…');
+      expect(t.terminalState, containsText('gw'));
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker == null);
+      expect(agent.modelName, 'gw/brand-x');
+      expect(saved()['favorites'], ['gw/brand-x']);
+      await t.enterText('hello');
+      await t.sendEnter();
+      await waitFor(t, () => agent.active == null);
+      expect(t.terminalState, containsText('Hello from brand-x via gw'));
+      final chat = fx.requests.where((r) => r['method'] == 'POST').single;
+      expect(chat['path'], '/gw/v1/chat/completions');
+      expect(chat['authorization'], 'Bearer gw-key');
+    }, size: const Size(110, 40)),
+    skip: skip,
+  );
+
+  test(
+    'Ctrl+Enter uses a custom ID once; Shift+Ctrl+P cycles backwards',
+    () => testNocterm('once and reverse', (t) async {
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('/model');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title == 'Switch model');
+      await t.enterText('corp/one-off');
+      await t.sendKeyEvent(
+        KeyboardEvent(
+          logicalKey: LogicalKey.enter,
+          modifiers: const ModifierKeys(ctrl: true),
+        ),
+      );
+      await waitFor(t, () => screen.picker == null);
+      expect(agent.modelName, 'corp/one-off');
+      expect(saved()['favorites'] ?? [], hasLength(0));
+
+      final c = jsonDecode(config.readAsStringSync());
+      c['favorites'] = [
+        'gw/acme/coder-small',
+        'gw/acme/coder-large',
+        'corp/corp-a',
+      ];
+      config.writeAsStringSync(jsonEncode(c));
+      agent.config.data['favorites'] = c['favorites'];
+      Future<void> shiftCtrlP() => t.sendKeyEvent(
+        KeyboardEvent(
+          logicalKey: LogicalKey.keyP,
+          modifiers: const ModifierKeys(ctrl: true, shift: true),
+        ),
+      );
+      await ctrl(t, LogicalKey.keyP);
+      await t.pump();
+      expect(agent.modelName, 'gw/acme/coder-small');
+      await shiftCtrlP();
+      await t.pump();
+      expect(agent.modelName, 'corp/corp-a');
+      // The position shows in the status bar for a moment.
+      expect(t.terminalState, containsText('★ 3/3'));
+      expect(t.terminalState, containsText('Shift+Ctrl+P previous'));
+      await shiftCtrlP();
+      await t.pump();
+      expect(agent.modelName, 'gw/acme/coder-large');
+    }, size: const Size(110, 40)),
+    skip: skip,
+  );
+
+  test(
+    'models released over a year ago fold under one row that opens them',
+    () => testNocterm('older', (t) async {
+      final c = jsonDecode(config.readAsStringSync());
+      c['connections']['old'] = {
+        'protocol': 'openai',
+        'baseUrl': fx.url('/old/v1'),
+      };
+      config.writeAsStringSync(jsonEncode(c));
+      agent.config.connections['old'] = c['connections']['old'];
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('/provider old');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title == 'Switch model');
+      // /provider opens the list at that connection's group.
+      expect(
+        screen.picker!.options[screen.picker!.selected].data,
+        'old/acme/next',
+      );
+      expect(t.terminalState, containsText('2 older models'));
+      expect(t.terminalState, isNot(containsText('legacy-1')));
+      await t.sendKey(LogicalKey.arrowDown);
+      await t.sendEnter();
+      await waitFor(
+        t,
+        () => t.terminalState.getText().contains('old/acme/legacy-1'),
+      );
+      expect(
+        screen.picker!.options.map((o) => o.data),
+        contains('old/acme/legacy-2'),
+      );
+      await t.sendEscape();
+      await waitFor(t, () => screen.picker == null);
+      // Searching finds folded models without opening the group.
+      await t.enterText('/model');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title == 'Switch model');
+      await t.enterText('legacy-2');
+      expect(t.terminalState, containsText('old/acme/legacy-2'));
+      await t.sendEscape();
+    }, size: const Size(110, 40)),
+    skip: skip,
+  );
+
+  test(
     '→ edits a model override that the next turn uses',
     () => testNocterm('edit', (t) async {
       await t.pumpComponent(HarnessApp(screen, (_) {}));
@@ -205,10 +328,24 @@ void main() {
       await t.sendEnter();
       await waitFor(t, () => screen.picker?.title.contains('API key') == true);
       await t.sendEnter();
-      await waitFor(t, () => screen.picker?.title == 'Choose a model · local');
+      // After adding a connection its models are checked into the
+      // favorites, several at a time; the first one checked is used.
+      await waitFor(
+        t,
+        () => screen.picker?.title == 'Add models from local to favorites',
+      );
+      expect(screen.picker!.multi, isTrue);
+      // Ollama's /api/show supplied the context length.
+      expect(t.terminalState, containsText('41k'));
+      await t.sendKey(LogicalKey.space);
+      await t.pump();
+      expect(t.terminalState, containsText('☑ qwen3:14b'));
+      expect(t.terminalState, containsText('1 checked'));
       await t.sendEnter();
       await waitFor(t, () => screen.picker == null);
       expect(agent.modelName, 'local/qwen3:14b');
+      expect(saved()['favorites'], contains('local/qwen3:14b'));
+      expect(t.terminalState, containsText('Added 1 to favorites'));
       expect(saved()['connections']['local'], {
         'protocol': 'openai',
         'baseUrl': fx.url('/local/v1'),

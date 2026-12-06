@@ -1,7 +1,9 @@
 """Model configuration acceptance in a real terminal, in the order the
-design describes: first setup against a gateway, daily switching in the
-full-screen UI, a gateway without a model list, a custom ID, offline use of
-the cached list, and a schema 1 configuration that keeps working.
+design describes: first setup against a gateway inside the full-screen UI,
+daily switching, a gateway without a model list, custom IDs on this or
+another connection, checking several models of a new connection into the
+favorites, reverse cycling, offline use of the cached list, and a schema 1
+configuration that keeps working after its upgrade.
 
 Every model call goes to tool/model_fixture.dart, a deterministic HTTP
 fixture, whose request log shows which connection, key and model each chat
@@ -163,7 +165,8 @@ class Fixture:
         return [json.loads(l) for l in self.log.read_text().splitlines() if l]
 
     def chats(self):
-        return [r for r in self.requests() if r["method"] == "POST"]
+        return [r for r in self.requests()
+                if r["method"] == "POST" and r["path"].endswith("chat/completions")]
 
     def stop(self):
         if self.process.poll() is None:
@@ -242,26 +245,33 @@ def main(executable):
             step("A first run: connection, discovered list, model, default")
             terminal = ScreenTerminal(base, env)
             try:
-                terminal.expect(b"Choose a connection")
-                terminal.expect(b"+ Custom gateway")
-                terminal.expect(b"Choose [1]")
-                terminal.send(b"5\r")
-                terminal.expect(b"Base URL")
-                terminal.send(fixture.url("/gw/v1").encode() + b"\r")
-                terminal.expect(b"OpenAI Chat  guessed from the URL")
-                terminal.expect(b"Choose [1]")
+                # Setup opens inside the full-screen UI.
+                terminal.see("Choose a connection")
+                terminal.see("+ Custom gateway")
+                settle(terminal, 0.3)
+                # Rows: "No key found", openai, anthropic, gemini, "Other",
+                # local, custom gateway, demo.
+                terminal.send(b"7")
+                terminal.see("Base URL")
+                type_slowly(terminal, fixture.url("/gw/v1"))
                 terminal.send(b"\r")
-                terminal.expect(b"Connection name [local]")
-                terminal.send(b"gw\r")
-                terminal.expect(b"API key variable")
-                terminal.send(b"GW_TOKEN\r")
-                terminal.expect(b"Fetching models from gw")
-                terminal.expect(b"2 models (2 without chat or tool support hidden)")
-                terminal.expect(b"acme/coder-large")
-                terminal.expect(b"262k")
-                terminal.expect(b"Number, search or model ID [1]")
-                terminal.send(b"small\r")
-                terminal.expect(b"Default model: gw/acme/coder-small")
+                terminal.see("guessed from the URL")
+                settle(terminal, 0.2)
+                terminal.send(b"\r")
+                terminal.see("Connection name")
+                type_slowly(terminal, "gw")
+                terminal.send(b"\r")
+                terminal.see("API key variable")
+                type_slowly(terminal, "GW_TOKEN")
+                terminal.send(b"\r")
+                terminal.see("2 models (2 without chat or tool support hidden)")
+                terminal.see("Choose a model · gw")
+                terminal.see("acme/coder-large")
+                terminal.see("262k")
+                type_slowly(terminal, "small")
+                terminal.see("filter small")
+                terminal.send(b"\r")
+                terminal.see("Default model: gw/acme/coder-small")
                 terminal.see("Describe a task")
                 submit(terminal, "hello")
                 chat = wait_chat(fixture, 1, terminal)
@@ -285,7 +295,7 @@ def main(executable):
                 terminal.see("Hello from acme/coder-large via gw")
                 settle(terminal, 0.3)
                 terminal.send(b"\x10")  # Ctrl+P: the only favorite so far
-                terminal.see("1/1 gw/acme/coder-small")
+                terminal.see("gw/acme/coder-small  ★ 1/1")
 
                 step("D gateway without a model list: /connect, typed ID, no paid check")
                 type_slowly(terminal, "/connect")
@@ -324,19 +334,79 @@ def main(executable):
                 terminal.send(b"\r")
                 terminal.see("this conversation is kept")
                 type_slowly(terminal, "gw/brand-new")
-                terminal.see("gw/brand-new (not in the list)")
+                terminal.see("brand-new on gw")
                 terminal.send(b"\r")
                 terminal.see("Model: gw/brand-new")
+
+                step("E an unlisted ID on another connection, chosen from a list")
+                settle(terminal, 0.3)
+                type_slowly(terminal, "/model")
+                terminal.send(b"\r")
+                terminal.see("this conversation is kept")
+                type_slowly(terminal, "zz-preview")
+                terminal.see("zz-preview on gw")
+                terminal.see("Use on another connection")
+                terminal.send(b"\x1b[B")  # down to "on another connection"
+                settle(terminal, 0.2)
+                terminal.send(b"\r")
+                terminal.see("Use zz-preview on")
+                settle(terminal, 0.2)
+                # corp is the only other connection with a key.
+                terminal.send(b"\r")
+                terminal.see("Model: corp/zz-preview")
+                submit(terminal, "preview")
+                chat = wait_chat(fixture, before + 2, terminal)
+                assert chat["path"] == "/nolist/v1/chat/completions", chat
+                assert chat["body"]["model"] == "zz-preview", chat
+                assert chat["authorization"] == "Bearer corp-key", chat
+                terminal.see("Hello from zz-preview via nolist")
+
+                step("B2 a new connection: check several models into the favorites")
+                settle(terminal, 0.3)
+                type_slowly(terminal, "/connect")
+                terminal.send(b"\r")
+                terminal.see("Base URL")
+                type_slowly(terminal, fixture.url("/gw/v1"))
+                terminal.send(b"\r")
+                terminal.see("Protocol")
+                settle(terminal, 0.2)
+                terminal.send(b"\r")
+                terminal.see("Connection name")
+                type_slowly(terminal, "gw2")
+                terminal.send(b"\r")
+                terminal.see("API key variable")
+                type_slowly(terminal, "GW_TOKEN")
+                terminal.send(b"\r")
+                terminal.see("Add models from gw2 to favorites")
+                settle(terminal, 0.2)
+                terminal.send(b" ")
+                terminal.see("1 checked")
+                terminal.send(b"\x1b[B")
+                settle(terminal, 0.2)
+                terminal.send(b" ")
+                terminal.see("2 checked")
+                terminal.send(b"\r")
+                terminal.see("Added 2 to favorites")
+                terminal.see("Model: gw2/acme/coder-large")
+
+                step("C Shift+Ctrl+P cycles the favorites backwards")
+                settle(terminal, 0.3)
+                terminal.send(b"\x1b[112;6u")  # Shift+Ctrl+P, kitty keyboard
+                terminal.see("Shift+Ctrl+P previous")
                 finish(terminal)
             finally:
                 terminal.close()
             saved = json.loads(config.read_text())
             assert saved["connections"]["corp"]["discovery"] == "off", saved
             assert saved["connections"]["corp"]["models"] == ["corp-a"], saved
+            assert saved["favorites"][-2:] == ["gw2/acme/coder-large", "gw2/acme/coder-small"], saved
+            assert "corp/zz-preview" in saved["favorites"], saved
             assert "gw-key" not in config.read_text() and "corp-key" not in config.read_text()
             cache = Path(directory, "store", "models-cache.json").read_text()
             assert "gw-key" not in cache and "corp-key" not in cache
             for r in fixture.requests():
+                if r["path"].endswith("/api/show"):
+                    continue
                 expected = "Bearer corp-key" if r["path"].startswith("/nolist") else "Bearer gw-key"
                 assert r["authorization"] == expected, r
 
@@ -358,7 +428,7 @@ def main(executable):
             finally:
                 terminal.close()
 
-            step("F a schema 1 profile keeps working and the file is left alone")
+            step("F a schema 1 profile keeps working; the file is upgraded with a backup")
             fixture = Fixture(Path(directory, "requests-2.jsonl"))
             legacy = Path(directory, "legacy.json")
             original = json.dumps({
@@ -372,6 +442,7 @@ def main(executable):
                                  "--config", str(legacy)], env)
             try:
                 terminal.see("Describe a task")
+                terminal.see("Upgraded the configuration to schema 2")
                 submit(terminal, "hello")
                 chat = wait_chat(fixture, 1, terminal)
                 assert chat["body"]["model"] == "acme/coder-large" and chat["authorization"] == "Bearer gw-key", chat
@@ -379,7 +450,10 @@ def main(executable):
                 finish(terminal)
             finally:
                 terminal.close()
-            assert legacy.read_text() == original
+            assert Path(directory, "config.v1.json").read_text() == original
+            upgraded = json.loads(legacy.read_text())
+            assert upgraded["schemaVersion"] == 2 and upgraded["defaultModel"] == "work", upgraded
+            assert upgraded["aliases"]["work"]["model"] == "local/acme/coder-large", upgraded
         finally:
             fixture.stop()
     print("PTY models: all scenarios passed", flush=True)

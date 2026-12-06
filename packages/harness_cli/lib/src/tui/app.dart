@@ -102,6 +102,13 @@ class _HarnessState extends State<HarnessApp> {
       if (await recoverSession() || ui.agent.session?.transcript.pause != null)
         await submit('');
     });
+    if (ui.agent.setupPending) {
+      // Not run as a task: setup waits on the user, not on the model.
+      scheduleMicrotask(() async {
+        if (!await ui.firstRun()) component.exitApp(0);
+        refresh();
+      });
+    }
     if (ui.agent.resumePicker) {
       ui.agent.resumePicker = false;
       scheduleMicrotask(() => run(() => ui.command('/resume')));

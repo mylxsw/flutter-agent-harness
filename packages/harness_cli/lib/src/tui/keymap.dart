@@ -83,7 +83,7 @@ extension _Keyboard on _HarnessState {
     }
     if (e.matches(LogicalKey.keyP, ctrl: true)) {
       try {
-        ui.cycleFavorite();
+        ui.cycleFavorite(e.isShiftPressed ? -1 : 1);
       } on FormatException catch (error) {
         ui.notice(error.message);
       }
@@ -181,6 +181,12 @@ extension _Keyboard on _HarnessState {
       return true;
     }
     if (picker.textInput) {
+      if (e.matches(LogicalKey.keyT, ctrl: true) &&
+          picker.actions.containsKey('ctrl+t')) {
+        ui.resolve(picker.actions['ctrl+t']);
+        answer.clear();
+        return true;
+      }
       if (k == LogicalKey.enter) {
         ui.resolve(answer.text);
         answer.clear();
@@ -192,7 +198,32 @@ extension _Keyboard on _HarnessState {
     String? action;
     if (e.matches(LogicalKey.keyF, ctrl: true)) action = 'ctrl+f';
     if (e.matches(LogicalKey.keyR, ctrl: true)) action = 'ctrl+r';
+    if (e.matches(LogicalKey.keyT, ctrl: true)) action = 'ctrl+t';
+    // Told apart from Enter only where the terminal reports modifiers.
+    if (k == LogicalKey.enter && e.isControlPressed) action = 'ctrl+enter';
     if (k == LogicalKey.arrowRight) action = 'right';
+    if (picker.multi && k == LogicalKey.space) {
+      final o = picker.options.elementAtOrNull(picker.selected);
+      if (o != null && o.enabled && !o.heading) {
+        if (!picker.checked.remove(o.value)) picker.checked.add(o.value);
+      }
+      refresh();
+      return true;
+    }
+    if (picker.multi && k == LogicalKey.enter) {
+      final o = picker.options.elementAtOrNull(picker.selected);
+      ui.resolve(
+        picker.checked.isNotEmpty
+            ? [
+                for (final e in picker.entries)
+                  if (picker.checked.contains(e.value)) e.value,
+              ].join('\n')
+            : o != null && o.enabled && !o.heading
+            ? o.value
+            : '',
+      );
+      return true;
+    }
     if (action != null && picker.actions.containsKey(action)) {
       if (action == 'ctrl+r' || data is String) {
         ui.resolve(

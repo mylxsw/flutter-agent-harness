@@ -282,6 +282,10 @@ extension _Panels on _HarnessState {
       right.add(
         span(l('waiting for your decision', '等待你的决定'), color: palette.amber),
       );
+    } else if (ui.flash != null) {
+      right.add(span(ui.flash!, color: palette.amber));
+    } else if (agent.setupPending) {
+      right.add(span(l('no model configured', '未配置模型'), color: palette.amber));
     } else if (agent.demo) {
       right.add(
         span(
@@ -483,7 +487,9 @@ extension _Panels on _HarnessState {
         );
         continue;
       }
-      final label = o.cells.isEmpty ? ui.clean(o.label) : table(o.cells);
+      var label = o.cells.isEmpty ? ui.clean(o.label) : table(o.cells);
+      if (picker.multi)
+        label = '${picker.checked.contains(o.value) ? '☑' : '☐'} $label';
       rows.add(
         RichText(
           maxLines: 1,
@@ -590,7 +596,13 @@ extension _Panels on _HarnessState {
               '↑↓ 选择 · Enter 确认 · Esc 关闭',
             ),
           };
-    rows.add(Text('  $hint', style: TextStyle(color: palette.faint)));
+    final count = picker.multi
+        ? l(
+            ' · ${picker.checked.length} checked',
+            ' · 已选 ${picker.checked.length} 个',
+          )
+        : '';
+    rows.add(Text('  $hint$count', style: TextStyle(color: palette.faint)));
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,

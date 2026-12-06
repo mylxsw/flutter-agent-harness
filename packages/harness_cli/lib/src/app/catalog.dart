@@ -19,6 +19,13 @@ Map<String, String> get protocolNames => {
   for (final k in providers.keys) k: _protocolLabels[k] ?? k,
 };
 
+/// Other spellings accepted for a protocol, such as `openai-chat` in the
+/// design and in other tools' configurations.
+const protocolAliases = {'openai-chat': 'openai', 'chat': 'openai'};
+
+/// [name] as an adapter key, accepting the spellings in [protocolAliases].
+String canonicalProtocol(String name) => protocolAliases[name] ?? name;
+
 /// Fields a model or alias may override. They never hold credentials.
 const overrideFields = [
   'tier',
@@ -139,6 +146,53 @@ String suggestName(String url, Iterable<String> taken) {
 String suggestKeyVariable(String name) =>
     '${name.toUpperCase().replaceAll(RegExp('[^A-Z0-9]'), '_')}_API_KEY';
 
+/// Azure OpenAI lists no deployments and authenticates with an `api-key`
+/// header the OpenAI adapter does not send, so it is not probed.
+bool azure(String url) =>
+    (Uri.tryParse(url)?.host ?? '').endsWith('.openai.azure.com');
+
+/// The last four characters of a key, to tell keys apart without showing
+/// them; nothing for a key too short to stay secret with four shown.
+String keyTail(String? key) =>
+    key == null || key.length < 16 ? '' : '…${key.substring(key.length - 4)}';
+
+/// Well-known gateways found by their usual key variable, offered on the
+/// first run like the built-in services.
+const knownGateways = {
+  'OPENROUTER_API_KEY': ('openrouter', 'https://openrouter.ai/api/v1'),
+  'DEEPSEEK_API_KEY': ('deepseek', 'https://api.deepseek.com'),
+};
+
+/// Local model servers probed on the first run: Ollama and LM Studio.
+const localServers = [
+  ('Ollama', 'localhost', 11434),
+  ('LM Studio', 'localhost', 1234),
+];
+
+/// The first local server accepting connections within [timeout], as
+/// (label, base URL).
+Future<(String, String)?> probeLocal({
+  Duration timeout = const Duration(milliseconds: 200),
+}) async {
+  for (final (label, host, port) in localServers) {
+    try {
+      final socket = await Socket.connect(host, port, timeout: timeout);
+      socket.destroy();
+      return (label, 'http://$host:$port/v1');
+    } on Object {
+      continue;
+    }
+  }
+  return null;
+}
+
+/// Whether [m] was released over a year before [now]. Only the endpoint's
+/// own release date counts; a model without one is never called old.
+bool olderThanAYear(ModelInfo m, DateTime now) =>
+    m.created != null &&
+    now.difference(DateTime.fromMillisecondsSinceEpoch(m.created! * 1000)) >
+        const Duration(days: 365);
+
 /// What a list endpoint said about one model. Every field but [id] is null
 /// unless the endpoint itself reported it.
 class ModelInfo {
@@ -234,6 +288,26 @@ Future<(int, String?)> httpGet(Uri url, Map<String, String> headers) async {
   }
 }
 
+typedef HttpPost = Future<(int, String?)> Function(Uri url, String body);
+
+/// One small JSON POST to a local server, such as Ollama's `/api/show`.
+Future<(int, String?)> httpPost(Uri url, String body) async {
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(milliseconds: 500);
+  const deadline = Duration(seconds: 2);
+  try {
+    final req = await client.postUrl(url).timeout(deadline);
+    req.followRedirects = false;
+    req.headers.contentType = ContentType.json;
+    req.write(body);
+    final res = await req.close().timeout(deadline);
+    final text = await utf8.decoder.bind(res).join().timeout(deadline);
+    return (res.statusCode, res.statusCode == 200 ? text : null);
+  } finally {
+    client.close(force: true);
+  }
+}
+
 /// IDs an OpenAI-style list includes that cannot hold a chat: embeddings,
 /// speech, images and moderation.
 final _notChat = RegExp(
@@ -256,6 +330,7 @@ Future<Discovery> discover(
   Connection c,
   String key, {
   HttpGet get = httpGet,
+  HttpPost post = httpPost,
 }) async {
   final base = checkedEndpoint(c.baseUrl);
   final headers = _authHeaders(c.protocol, key);
@@ -419,6 +494,7 @@ Future<Discovery> discover(
           ),
         );
       }
+      if (loopback(found)) await _ollamaContext(found, models, post);
       return Discovery(
         models.isEmpty ? 'empty' : 'ok',
         models: models,
@@ -433,6 +509,46 @@ Future<Discovery> discover(
     hidden: hidden,
     attempts: attempts,
   );
+}
+
+/// Ollama's OpenAI-style list has no context lengths; its own `/api/show`
+/// does. Asked only on this machine, for at most 30 models, and any
+/// failure just leaves the length unknown.
+Future<void> _ollamaContext(
+  String base,
+  List<ModelInfo> models,
+  HttpPost post,
+) async {
+  final root = base.replaceFirst(RegExp(r'/v1$'), '');
+  for (var i = 0; i < models.length && i < 30; i++) {
+    final m = models[i];
+    if (m.contextWindow != null) continue;
+    try {
+      final (code, body) = await post(
+        Uri.parse('$root/api/show'),
+        jsonEncode({'model': m.id}),
+      );
+      if (code != 200) return;
+      final info = (jsonDecode(body ?? '') as Map)['model_info'];
+      if (info is! Map) continue;
+      final length = info.entries
+          .where((e) => '${e.key}'.endsWith('.context_length'))
+          .map((e) => e.value)
+          .whereType<int>()
+          .where((n) => n > 0)
+          .firstOrNull;
+      if (length == null) continue;
+      models[i] = ModelInfo(
+        m.id,
+        name: m.name,
+        contextWindow: length,
+        maxOutputTokens: m.maxOutputTokens,
+        created: m.created,
+      );
+    } on Object {
+      return;
+    }
+  }
 }
 
 /// Discovered model lists, kept in the store so the picker opens at once
@@ -515,10 +631,12 @@ class Catalog {
   final Settings config;
   final ModelCache cache;
   final HttpGet get;
+  final HttpPost post;
   final DateTime Function() now;
-  Catalog(this.config, {HttpGet? get, DateTime Function()? now})
+  Catalog(this.config, {HttpGet? get, HttpPost? post, DateTime Function()? now})
     : cache = ModelCache(File(p.join(config.store.path, 'models-cache.json'))),
       get = get ?? httpGet,
+      post = post ?? httpPost,
       now = now ?? DateTime.now;
   Map<String, String> get env => config.host.environment;
 
@@ -541,11 +659,11 @@ class Catalog {
       final c = value as Map;
       out[key] = Connection(
         name: key,
-        protocol: c['protocol'],
+        protocol: canonicalProtocol(c['protocol']),
         baseUrl: c['baseUrl'],
         apiKeyEnv: c['apiKeyEnv'],
         discovery: c['discovery'] != 'off',
-        stream: c['stream'] ?? c['protocol'] != 'openai',
+        stream: c['stream'] ?? canonicalProtocol(c['protocol']) != 'openai',
         models: [...?(c['models'] as List?)?.cast<String>()],
       );
     }
@@ -625,8 +743,16 @@ class Catalog {
     }
     if (key.isNotEmpty) config.secrets.add(key);
     Discovery d;
+    if (azure(c.baseUrl)) {
+      d = const Discovery(
+        'unsupported',
+        attempts: ['Azure OpenAI does not list deployments; not probed'],
+      );
+      cache.record(c, d, now());
+      return d;
+    }
     try {
-      d = await discover(c, key, get: get);
+      d = await discover(c, key, get: get, post: post);
     } on FormatException catch (e) {
       // An endpoint the transport would refuse, such as plain HTTP to
       // another machine.
@@ -688,7 +814,7 @@ class Catalog {
       'baseUrl': c.baseUrl,
       'apiKeyEnv': c.apiKeyEnv,
       'stream': c.stream,
-      'tier': 'safe',
+      'tier': config.defaultTier,
       if (found?.contextWindow != null) 'contextWindow': found!.contextWindow,
       if (found?.inputPrice != null && found?.outputPrice != null)
         'prices': {

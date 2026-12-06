@@ -159,9 +159,8 @@ class Picker {
         ..clear()
         ..addAll(ranked);
     }
-    final extra = custom?.call(filter);
-    if (extra != null && !found.any((o) => o.value == extra.value)) {
-      found.add(extra);
+    for (final extra in custom?.call(filter) ?? const <Option>[]) {
+      if (!found.any((o) => o.value == extra.value)) found.add(extra);
     }
     return found;
   }
@@ -169,11 +168,17 @@ class Picker {
   /// Match every word of the filter, letters in order but possibly apart.
   final bool fuzzy;
 
-  /// A last row offered while filtering, such as "use this as a custom ID".
-  final Option? Function(String filter)? custom;
+  /// Last rows offered while filtering, such as "use this as a custom ID".
+  final List<Option> Function(String filter)? custom;
+
+  /// Rows are checked with Space and Enter answers every checked value,
+  /// one per line.
+  final bool multi;
+  final checked = <String>{};
 
   /// Extra keys answered with `ACTION DATA`, where DATA is the highlighted
-  /// row's [Option.data]: `ctrl+f`, `ctrl+r` or `right`.
+  /// row's [Option.data]: `ctrl+f`, `ctrl+r`, `ctrl+t`, `ctrl+enter` or
+  /// `right`. In a text prompt the typed text is the DATA.
   final Map<String, String> actions;
 
   /// Moves the highlight off a heading, in the direction of [step].
@@ -211,6 +216,7 @@ class Picker {
     this.request,
     this.fuzzy = false,
     this.custom,
+    this.multi = false,
     this.actions = const {},
     String? initial,
     String? initialFilter,
@@ -625,6 +631,23 @@ class ConversationScreen implements AgentView {
 
   /// The filter typed into the last picker that closed.
   String lastFilter = '';
+
+  /// A short status shown in place of the usual one, such as the favorite
+  /// Ctrl+P just switched to.
+  String? flash;
+  Timer? _flashTimer;
+  void flashStatus(
+    String text, [
+    Duration duration = const Duration(seconds: 3),
+  ]) {
+    flash = text;
+    _flashTimer?.cancel();
+    _flashTimer = Timer(duration, () {
+      flash = null;
+      changed?.call();
+    });
+    changed?.call();
+  }
 
   void resolve(String? value) {
     final pending = picker?.answer;

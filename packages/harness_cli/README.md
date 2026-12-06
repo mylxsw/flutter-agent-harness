@@ -4,12 +4,12 @@ From the repository root, run `dart pub global activate --source path packages/h
 
 ## First run
 
-Run `harness` in your project. With no model configured it starts with setup, in two choices:
+Run `harness` in your project. With no model configured the full-screen UI opens on the welcome card with setup, in two choices. Esc leaves without saving anything; without a locale, `L` switches between English and Chinese.
 
-1. **A connection.** Built-in OpenAI, Anthropic and Gemini connections whose key variable (`OPENAI_API_KEY`, …) is set are listed first; Enter takes the first. "Custom gateway" asks for a base URL and guesses the protocol (OpenAI Chat, OpenAI Responses, Anthropic or Gemini), a name and a key variable from it. "Local model" adds Ollama at `http://localhost:11434/v1`, which needs no key.
-2. **A model,** from the list harness fetches from that connection. Type a number, words to search (`son55` finds `claude-sonnet-5-5`), or a full ID that is not listed.
+1. **A connection.** Connections with a key are listed first: built-in OpenAI, Anthropic and Gemini whose key variable (`OPENAI_API_KEY`, …) is set, and OpenRouter or DeepSeek when `OPENROUTER_API_KEY` or `DEEPSEEK_API_KEY` is. Enter takes the first. "Local model" points at Ollama (`localhost:11434`) or LM Studio (`localhost:1234`), whichever answered a 200 ms probe, and needs no key. "Custom gateway" asks for a base URL and guesses the protocol (OpenAI Chat, OpenAI Responses, Anthropic or Gemini), a name and a key variable from it.
+2. **A model,** from the list harness fetches from that connection. Type words to search (`son55` finds `claude-sonnet-5-5`), or a full ID that is not listed. Esc goes back to the connections.
 
-The first model chosen becomes the default. Only the key variable's name is saved, never the key. To look around without a key, run `harness --model scripted`: a clearly marked demo that walks through reading code, approvals, failures and interrupts with staged data. It calls no model and changes no files. (`scripted:test` is the instruction-driven model used by the test suite.)
+The first model chosen becomes the default, and other connections with a key are listed in the background so their models can be searched too. Only the key variable's name is saved, never the key. `harness init` runs the same setup as numbered prompts, and so does a terminal without the full-screen UI. To look around without a key, run `harness --model scripted`: a clearly marked demo that walks through reading code, approvals, failures and interrupts with staged data. It calls no model and changes no files. (`scripted:test` is the instruction-driven model used by the test suite.)
 
 ### Model lists
 
@@ -19,13 +19,14 @@ When a list cannot be fetched, harness says why and what to do:
 
 | Result | What happens |
 | --- | --- |
-| No list endpoint (404/405, not JSON) | Type model IDs; the connection stops asking for a list |
-| 401 | The key variable is named so you can fix it or name another |
+| No list endpoint (404/405, not JSON) | Type model IDs; the connection stops asking for a list. Ctrl+T (or typing `:protocol`) tries another protocol first |
+| 401 (Gemini: 400) | The key variable and its last four characters are named; name another variable, or go back to the address and protocol. A new connection whose key is rejected is not saved |
 | 403 | Either the key may not list models or it is the wrong key: type IDs or name another variable |
 | Offline, 429, 5xx | The cached list is used, marked with its age; Ctrl+R retries |
 | Empty list | Typed IDs; for Ollama, a hint to `ollama pull` first |
+| Azure OpenAI (`*.openai.azure.com`) | Not probed: deployments are typed. Its `api-key` header is not supported yet |
 
-Typed IDs can be checked with one short request each. That is billed, so it only happens when you choose **Check**; the default is **Skip**. Redirects are never followed, so a key only goes to its own connection's URL.
+Typed IDs can be checked with one short request each (at most 16 output tokens, with one tool definition so a model without tool calls is caught). That is billed, so it only happens when you choose **Check**; the default is **Skip**. A failed ID can be edited, removed or kept. If only streaming fails, streaming is turned off for that connection. Redirects are never followed, so a key only goes to its own connection's URL. For a local server, Ollama's `/api/show` supplies context lengths.
 
 On start, a welcome card shows the workspace, git state, model, permission tier, and whether `AGENTS.md` or `CLAUDE.md` was loaded as project instructions. It also lists recent sessions in this directory.
 
@@ -57,9 +58,9 @@ While a turn runs, keep typing. Your message is queued and sent when the turn en
 
 Commands include:
 
-- `/model`: favorites, then every connection's models in one searchable list. Enter switches, Tab makes the highlighted model the default, Ctrl+F adds or removes a favorite, Ctrl+R refreshes the lists and → edits the model's context window, output limit, prices or alias. A search that matches nothing offers the text as a custom ID. `/model WORDS` switches at once when one model matches.
-- Ctrl+P switches to the next favorite.
-- `/connect` adds a gateway or local endpoint; `/provider NAME` switches to a connection.
+- `/model`: favorites, then every connection's models in one searchable list: the current connection first, then official services, gateways and local servers. Lists over 20 models fold until searched, and models released over a year ago fold under one row. Enter switches, Tab makes the highlighted model the default, Ctrl+F adds or removes a favorite, Ctrl+R refreshes the lists and → edits the model's context window, output limit, prices, alias, streaming, instructions file or its connection. A search that matches nothing offers the text as a custom ID on the current connection, or "on another connection…" to choose one; Enter also adds it to the favorites, Ctrl+Enter uses it once. `/model WORDS` switches at once when one model matches and opens the list when several do.
+- Ctrl+P switches to the next favorite and Shift+Ctrl+P to the previous one (where the terminal reports Shift); the status bar shows which.
+- `/connect` adds a gateway or local endpoint, then lets you check its models into the favorites (Space checks, Enter keeps them, Esc skips). `/provider NAME` opens `/model` at that connection.
 - `/tier`, `/rules` (review or revoke saved permissions), `/new`, `/compact` and `/status`.
 - `/resume` and `/sessions`.
 
@@ -97,7 +98,7 @@ Schema 2 keeps connections, per-model settings, aliases and favorites apart:
 }
 ```
 
-A schema 1 file (`profiles`, `defaultProfile`) is read as it is: each profile becomes an alias of the same name, so `--profile NAME` and `/model NAME` keep working, and profiles sharing an endpoint and key variable share a connection. The file is rewritten in schema 2 only when harness next saves a change, and the original is kept beside it as `config.v1.json`.
+A schema 1 file (`profiles`, `defaultProfile`) is upgraded the first time a session starts, with a one-line notice; the original is kept beside it as `config.v1.json`. Each profile becomes an alias of the same name, so `--profile NAME` and `/model NAME` keep working, and profiles sharing an endpoint and key variable share a connection. A tier every profile shares moves to `policy.defaultTier`; profiles with different tiers keep their own, so no model gains permissions. `protocol` also accepts `openai-chat` for `openai`.
 
 ## Language
 
