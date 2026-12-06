@@ -414,6 +414,7 @@ extension _Panels on _HarnessState {
         Text('  ${picker.hint}', style: TextStyle(color: palette.faint)),
       );
       return Column(
+        mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: rows,
       );
@@ -434,7 +435,8 @@ extension _Panels on _HarnessState {
     final widths = <int>[];
     for (final row in [picker.header, ...picker.entries.map((o) => o.cells)]) {
       for (final (i, c) in row.indexed) {
-        final w = cells(ui.clean(c));
+        // The last cell of a row is not padded, so it never sets a width.
+        final w = i == row.length - 1 ? 0 : cells(ui.clean(c));
         if (widths.length <= i) {
           widths.add(w);
         } else if (w > widths[i]) {
@@ -574,7 +576,11 @@ extension _Panels on _HarnessState {
             ),
           };
     rows.add(Text('  $hint', style: TextStyle(color: palette.faint)));
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: rows);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: rows,
+    );
   }
 
   Component approvalPanel(Picker picker, int width) {
@@ -587,8 +593,10 @@ extension _Panels on _HarnessState {
       line([
         span('◆ ', color: palette.amber, bold: true),
         span(name, color: palette.bright, bold: true),
-        span('  '),
-        span(fitTail(resource, width - cells(name) - 6)),
+        if (e['name'] != 'run_command') ...[
+          span('  '),
+          span(fitTail(resource, width - cells(name) - 6)),
+        ],
       ]),
     ];
     if (diff.isNotEmpty) {
@@ -667,6 +675,11 @@ extension _Panels on _HarnessState {
                 '  ↑↓ scroll diff · Ctrl+O back · Esc deny',
                 '  ↑↓ 滚动 diff · Ctrl+O 返回 · Esc 拒绝',
               )
+            : diff.isEmpty
+            ? l(
+                '  ↑↓ select · 1–${picker.options.length} choose · Esc deny',
+                '  ↑↓ 选择 · 1–${picker.options.length} 直接确认 · Esc 拒绝',
+              )
             : l(
                 '  ↑↓ select · 1–${picker.options.length} choose · Ctrl+O full diff · Esc deny',
                 '  ↑↓ 选择 · 1–${picker.options.length} 直接确认 · Ctrl+O 完整 diff · Esc 拒绝',
@@ -674,6 +687,10 @@ extension _Panels on _HarnessState {
         style: TextStyle(color: palette.faint),
       ),
     );
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: rows);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: rows,
+    );
   }
 }

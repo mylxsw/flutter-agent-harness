@@ -77,6 +77,11 @@ String failureLabel(String reason, Lang l) => switch (reason) {
   'noChange' => l('nothing to change', '内容没有变化'),
   'notFound' => l('file not found', '文件不存在'),
   'timeout' || 'deadline' => l('timed out', '超时'),
+  'interrupted' => l('interrupted', '已中断'),
+  'stale' => l('changed after approval', '审批后内容有变化'),
+  'steered' => l('skipped for your new message', '因你的新消息而跳过'),
+  'expired' => l('expired', '已过期'),
+  'policy' => l('blocked by policy', '被策略禁止'),
   _ => reason,
 };
 

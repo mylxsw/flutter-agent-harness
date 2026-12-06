@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'package:flutter_agent_harness/policy_host.dart';
 import 'package:flutter_agent_harness/questions.dart';
 import 'package:flutter_agent_harness/runtime.dart';
-import 'package:path/path.dart' as path;
 import 'conversation.dart';
 import 'l10n.dart';
 import 'providers.dart';
@@ -61,11 +60,12 @@ String keyHelp(Lang l) {
     ('Ctrl+C ×2', l('Exit (the session is saved)', '退出（会话自动保存）')),
   ];
   final width = rows.map((r) => cells(r.$1)).reduce((a, b) => a > b ? a : b);
+  final usage = slashUsage.values.map(cells).reduce((a, b) => a > b ? a : b);
   return [
     for (final (k, v) in rows) '${padCells(k, width)}  $v',
     '',
     for (final c in slashUsage.keys.where((c) => c != '/quit'))
-      '${padCells(slashUsage[c]!, 32)}${slashHelp(c, l)}',
+      '${padCells(slashUsage[c]!, usage + 2)}${slashHelp(c, l)}',
   ].join('\n');
 }
 
@@ -194,7 +194,7 @@ extension ConversationActions on ConversationScreen {
         }
         title = l('Resume session', '恢复会话');
         subtitle =
-            '${homePath(agent.workspace.path, agent.env)} · ${l('${summaries.length} sessions', '${summaries.length} 个')}';
+            '${fitTail(homePath(agent.workspace.path, agent.env), 48)} · ${l('${summaries.length} sessions', '${summaries.length} 个')}';
         hint = agent.active == null
             ? l('Enter resume · Esc cancel', 'Enter 恢复 · Esc 取消')
             : l('Available when the turn ends', '本轮结束后才能切换');
@@ -205,8 +205,14 @@ extension ConversationActions on ConversationScreen {
               : s.interrupted
               ? '◆ ${l('interrupted', '中断于')} ${s.interruptedTool ?? l('a turn', '一轮对话')}'
               : [
-                  l('${s.turns} turns', '${s.turns} 轮'),
-                  l('${s.files} files', '${s.files} 文件'),
+                  l(
+                    '${s.turns} turn${s.turns == 1 ? '' : 's'}',
+                    '${s.turns} 轮',
+                  ),
+                  l(
+                    '${s.files} file${s.files == 1 ? '' : 's'}',
+                    '${s.files} 文件',
+                  ),
                   if (s.model != null) s.model!,
                 ].join(' · ');
           options.add(
@@ -222,10 +228,28 @@ extension ConversationActions on ConversationScreen {
             ),
           );
         }
-        preview = (o) => [
-          for (final (mark, text, summary) in (o.data as SessionSummary).steps)
-            (mark, clean(text).replaceAll('\n', ' '), clean(summary)),
-        ];
+        preview = (o) {
+          final steps = (o.data as SessionSummary).steps;
+          final tool = steps
+              .where((s) => s.$1 == '✓' || s.$1 == '✗')
+              .map((s) => cells(s.$2.split('  ').first))
+              .fold(0, (a, b) => a > b ? a : b);
+          return [
+            for (final (mark, text, summary) in steps)
+              (
+                mark,
+                mark == '✓' || mark == '✗'
+                    ? '${padCells(text.split('  ').first, tool)}  ${clean(text.split('  ').skip(1).join('  '))}'
+                    : clean(text)
+                          .replaceAll(
+                            RegExp(r'\*\*|`|^#+ ', multiLine: true),
+                            '',
+                          )
+                          .replaceAll(RegExp(r'\s+'), ' '),
+                clean(summary),
+              ),
+          ];
+        };
       case '/rules' || '/rules list':
         title = l('Saved permissions', '已保存的授权');
         hint = l('↑↓ select · r revoke · Esc close', '↑↓ 选择 · r 撤销 · Esc 关闭');
@@ -470,6 +494,3 @@ extension ConversationActions on ConversationScreen {
     await agent.turn('', resume: true);
   }
 }
-
-/// Used by the session picker to resolve a summary's directory name.
-String sessionId(SessionSummary s) => path.basename(s.directory.path);

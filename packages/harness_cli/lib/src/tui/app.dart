@@ -402,7 +402,8 @@ class _HarnessState extends State<HarnessApp> {
               style: TextStyle(color: palette.amber),
             ),
           if (inline)
-            Flexible(
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: c.maxHeight - 4),
               child: Focusable(
                 focused: true,
                 onKeyEvent: key,

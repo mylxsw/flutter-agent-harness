@@ -185,6 +185,11 @@ void main() {
         (e) => e['type'] == 'inputReceived' && e['kind'] == 'steer',
       );
       expect(steer.single['text'], contains('write notes.md instead'));
+      expect(steer.single['interrupt'], isTrue);
+      await waitFor(
+        t,
+        () => t.terminalState.containsText('› write notes.md instead'),
+      );
       expect(t.terminalState, containsText('✗ write_file'));
       expect(t.terminalState, containsText('denied'));
     }),
@@ -740,6 +745,11 @@ void main() {
       await waitFor(t, () => agent.active == null);
       expect(agent.rows.any((e) => e['type'] == 'cancelRequested'), isTrue);
       expect(t.terminalState, containsText('■ Interrupted.'));
+      screen.replay();
+      expect(
+        screen.blocks.where((b) => b.kind == BlockKind.interrupt),
+        hasLength(1),
+      );
     }),
   );
   test(

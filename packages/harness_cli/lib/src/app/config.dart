@@ -41,7 +41,7 @@ class Settings {
       ? 'config'
       : 'default';
   Json get profiles => data['profiles'];
-  late final Lang lang = Lang.detect(host.environment, data['ui']?['language']);
+  Lang get lang => Lang.detect(host.environment, data['ui']?['language']);
   Settings(this.host, this.flags) {
     final env = host.environment;
     file = File(paths.config);

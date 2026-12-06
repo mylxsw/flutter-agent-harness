@@ -148,7 +148,7 @@ def main(executable):
                         terminal.send(reply + b"\r")
                     terminal.expect(b'Saved profile "test".')
                 if "--model" in args:
-                    terminal.expect(b"Ready" if interactive else b"you> ")
+                    terminal.expect(b"Describe a task" if interactive else b"you> ")
                     terminal.send(b"hello\r")
                     if interactive:
                         store = Path(directory, "interactive")
@@ -162,6 +162,13 @@ def main(executable):
                         terminal.send(b"\x03")
                         terminal.await_event(store, "runFinished", lambda r: r["status"] == "cancelled")
                         verify_cleanup(job, sleep_pid)
+                        # Esc interrupts the same way as Ctrl+C.
+                        terminal.send(b"run sleep 30\r")
+                        job = terminal.await_event(store, "jobSpawned", lambda r: r.get("jobId") != job.get("jobId"))
+                        sleep_pid = wait_for_sleep(job)
+                        terminal.send(b"\x1b")
+                        terminal.await_event(store, "runFinished", lambda r: r["status"] == "cancelled" and r.get("runId") == job.get("runId"))
+                        verify_cleanup(job, sleep_pid)
                     else:
                         terminal.expect(b"You said: hello")
                     if interactive:
@@ -170,7 +177,7 @@ def main(executable):
                     terminal.send(b"/exit\r")
                     if interactive:
                         terminal.expect(b"\x1b[?1049l")
-                        terminal.expect(b"Resume with: harness --resume")
+                        terminal.expect(b"Resume with: harness -c")
                 terminal.expect(b"HARNESS_SMOKE_EXIT_0")
                 after = termios.tcgetattr(terminal.slave)
                 assert after == terminal.before, (args, terminal.before, after)

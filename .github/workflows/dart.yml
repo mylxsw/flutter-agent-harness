@@ -37,7 +37,7 @@ jobs:
           "$core" providers > "$out/providers"
           dart compile exe packages/harness_cli/bin/harness.dart -o "$exe"
           "$exe" --version
-          printf 'hello\n/exit\n' | "$exe" --config "$out/config.json" --store "$out/store" --workspace "$out/work" --model scripted > "$out/transcript"
+          printf 'hello\n/exit\n' | "$exe" --config "$out/config.json" --store "$out/store" --workspace "$out/work" --model scripted:test > "$out/transcript"
           grep -F 'You said: hello' "$out/transcript"
           if [ "$RUNNER_OS" != Windows ]; then python3 tool/pty_smoke.py "$exe"; fi
       - name: Verify global activation

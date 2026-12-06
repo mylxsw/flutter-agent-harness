@@ -372,16 +372,7 @@ class AgentController {
       view.finishStream();
       if (outcome.status == 'paused') return;
       if (outcome.status == 'cancelled') {
-        view.cancelled(
-          s.transcript.events
-              .where(
-                (e) =>
-                    e['runId'] == outcome.turnId &&
-                    e['type'] == 'toolFinished' &&
-                    e['result']?['status'] == 'ok',
-              )
-              .length,
-        );
+        view.cancelled(completedSteps(s.transcript.events, outcome.turnId));
       } else if (outcome.status != 'completed') {
         final reason =
             s.transcript.finishes[outcome.turnId]?['reason'] ??
@@ -415,3 +406,15 @@ class AgentController {
 
   int? micros(num? n) => n == null ? null : (n * 1000000).round();
 }
+
+/// Tool calls in [turnId] that finished successfully. Results carry no
+/// status when they succeed, so only explicit failures and nonzero exit
+/// codes count against them.
+int completedSteps(Iterable<Map<String, Object?>> events, String turnId) =>
+    events.where((e) {
+      if (e['runId'] != turnId || e['type'] != 'toolFinished') return false;
+      final result = e['result'];
+      if (result is! Map) return true;
+      return (result['status'] ?? 'ok') == 'ok' &&
+          (result['exitCode'] ?? 0) == 0;
+    }).length;

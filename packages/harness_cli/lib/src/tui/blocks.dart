@@ -57,6 +57,7 @@ extension _Blocks on _HarnessState {
         return welcomeCard(b as WelcomeBlock, width);
       case BlockKind.assistant:
         final text = ui.clean(b.text);
+        if (text.trim().isEmpty) return const SizedBox();
         return Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -165,7 +166,9 @@ extension _Blocks on _HarnessState {
     final mark = running ? spinner : b.mark;
     final secondsRunning = DateTime.now().difference(b.started).inSeconds;
     final summary = running
-        ? (b.change.isNotEmpty ? b.change : '${secondsRunning}s')
+        ? b.awaiting
+              ? ui.l('awaiting approval', '等待确认')
+              : (b.change.isNotEmpty ? b.change : '${secondsRunning}s')
         : b.summary;
     final rows = <Component>[
       line([
@@ -176,7 +179,11 @@ extension _Blocks on _HarnessState {
         span('  '),
         span(
           summary,
-          color: b.state == ToolState.failed ? palette.red : palette.dim,
+          color: b.state == ToolState.failed
+              ? palette.red
+              : b.awaiting
+              ? palette.amber
+              : palette.dim,
         ),
       ]),
     ];
@@ -303,7 +310,13 @@ extension _Blocks on _HarnessState {
         line([span(padCells(key, 11), color: palette.dim), ...value]);
     rows.add(
       field('workspace', [
-        span(ui.clean(w.workspace)),
+        span(
+          fitTail(
+            ui.clean(w.workspace),
+            (width - 20 - (w.git == null ? 0 : cells(w.git!.branch) + 20))
+                .clamp(16, 400),
+          ),
+        ),
         if (w.git != null) ...[
           span('   git ', color: palette.dim),
           span(ui.clean(w.git!.branch)),
@@ -449,7 +462,7 @@ extension _Blocks on _HarnessState {
             ),
             span(padCells(fitCells(ui.clean(s.title), titleW), titleW)),
             span(
-              '  ${l('${s.turns} turns · ${s.files} files changed', '${s.turns} 轮 · ${s.files} 文件改动')}',
+              '  ${l('${s.turns} turn${s.turns == 1 ? '' : 's'} · ${s.files} file${s.files == 1 ? '' : 's'} changed', '${s.turns} 轮 · ${s.files} 文件改动')}',
               color: palette.dim,
             ),
           ]),

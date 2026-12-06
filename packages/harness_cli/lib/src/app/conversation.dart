@@ -50,6 +50,7 @@ class ToolBlock extends Block {
   ToolState state = ToolState.running;
   String summary = '', change = '';
   String? diff, note;
+  bool awaiting = false;
   final output = <String>[];
   String lastLine = '';
   final DateTime started;
@@ -167,7 +168,7 @@ String resourceLabel(Map resource) {
             : jsonEncode(arg),
       )
       .join(' ');
-  return resource['cwd'] == null
+  return resource['cwd'] == null || resource['cwd'] == '.'
       ? command
       : '$command (cwd ${resource['cwd']})';
 }
@@ -227,8 +228,16 @@ class ConversationScreen implements AgentView {
   void finishStream() {
     if (partial != null) {
       partial!.buffer.write(redactor.flush());
-      partial = null;
+      dropBlank();
     }
+  }
+
+  /// A streamed reply that held only whitespace (common before a tool call)
+  /// would draw an empty bullet; remove it.
+  void dropBlank() {
+    final p = partial;
+    partial = null;
+    if (p != null && p.text.trim().isEmpty) blocks.remove(p);
   }
 
   @override
@@ -261,6 +270,10 @@ class ConversationScreen implements AgentView {
     );
   }
 
+  /// True while [replay] rebuilds blocks from the journal. Live turns get
+  /// their interrupt marker from the controller instead.
+  bool replaying = false;
+
   void replay() {
     blocks
       ..clear()
@@ -270,8 +283,13 @@ class ConversationScreen implements AgentView {
     partial = null;
     failure = null;
     redactor.flush();
-    for (final row in agent.rows) {
-      event(row);
+    replaying = true;
+    try {
+      for (final row in agent.rows) {
+        event(row);
+      }
+    } finally {
+      replaying = false;
     }
     settleOpenCalls();
     changed?.call();
@@ -344,6 +362,16 @@ class ConversationScreen implements AgentView {
   void event(Json row) {
     final id = row['toolCallId']?.toString() ?? '';
     switch (row['type']) {
+      case 'runFinished' when replaying && row['status'] == 'cancelled':
+        cancelled(completedSteps(agent.rows, row['runId']?.toString() ?? ''));
+      case 'inputReceived' when row['kind'] == 'steer':
+        final text = (row['text'] ?? '').toString();
+        final reason = RegExp(
+          r'^I denied the \S+ call on .*?\. Instead: ',
+          dotAll: true,
+        ).firstMatch(text);
+        final shown = reason == null ? text : text.substring(reason.end);
+        if (shown.trim().isNotEmpty) push(UserBlock(clean(shown), 0));
       case 'runStarted':
         final raw = (row['message'] ?? '').toString();
         final text = visibleMessage(raw);
@@ -365,7 +393,7 @@ class ConversationScreen implements AgentView {
         if (partial == null && answer is String) {
           add(BlockKind.assistant, answer);
         }
-        partial = null;
+        dropBlank();
         if (failure != null && !failure!.resolved) {
           failure!
             ..resolved = true
@@ -420,9 +448,12 @@ class ConversationScreen implements AgentView {
           }
         }
       case 'toolProposed':
+        // One row per call: a multi-line argument (a heredoc, a script)
+        // shows its first line; the approval panel shows all of it.
+        final lines = clean(target(row['arguments'] ?? {})).trim().split('\n');
         final b = ToolBlock(
           clean(row['name'].toString()),
-          clean(target(row['arguments'] ?? {})),
+          lines.length == 1 ? lines.first : '${lines.first.trimRight()} …',
         );
         push(b);
         tools[id] = b;
@@ -448,6 +479,7 @@ class ConversationScreen implements AgentView {
                 )
               : null;
           b.lastLine = '';
+          b.awaiting = false;
         }
       case 'jobSpawned' || 'jobProgress':
         final b = tools[id];
@@ -455,7 +487,10 @@ class ConversationScreen implements AgentView {
           final last = clean(row['lastLine'] ?? '');
           if (last.isNotEmpty) b.lastLine = last;
         }
+      case 'approvalDecided':
+        tools[id]?.awaiting = false;
       case 'approvalRequested' || 'effectPreviewed':
+        if (row['type'] == 'approvalRequested') tools[id]?.awaiting = true;
         final diff = row['diff'];
         if (diff is String) {
           final b = tools[id];
@@ -564,6 +599,9 @@ class ConversationScreen implements AgentView {
               .send({
                 'kind': 'steer',
                 'requestId': newId(),
+                // The denial resumes the turn at once; interrupting makes the
+                // model request it starts restart with the reason included.
+                'interrupt': true,
                 'text':
                     'I denied the ${e['name']} call on $resource. Instead: ${clean(text)}',
               })
