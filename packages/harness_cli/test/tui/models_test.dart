@@ -474,7 +474,7 @@ void main() {
       while (screen.picker!.options[screen.picker!.selected].value != 'check') {
         await t.sendKey(LogicalKey.arrowDown);
       }
-      expect(fx.requests.where((r) => r['method'] == 'POST'), isEmpty);
+      expect(fx.requests.where((r) => r['method'] == 'POST'), hasLength(0));
       await t.sendEnter();
       await waitFor(
         t,
