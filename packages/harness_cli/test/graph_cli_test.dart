@@ -1,0 +1,424 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_agent_harness/graph_io.dart';
+import 'package:flutter_agent_harness/session.dart';
+import 'package:harness_cli/harness_cli.dart';
+import 'package:harness_cli/src/app/args.dart';
+import 'package:harness_cli/src/app/graph_command.dart';
+import 'package:path/path.dart' as p;
+import 'package:test/test.dart';
+
+import 'support/cli_terminal.dart';
+
+final manifest = File(p.absolute('../../example/graphs/review.json'));
+typedef Json = Map<String, dynamic>;
+
+void main() {
+  late Directory scratch;
+  late Directory store;
+
+  late String executable;
+
+  Future<String> compile(String source, String name) async {
+    final executable = p.join(
+      scratch.path,
+      Platform.isWindows ? '$name.exe' : name,
+    );
+    final result = await Process.run(Platform.resolvedExecutable, [
+      'compile',
+      'exe',
+      source,
+      '-o',
+      executable,
+    ]);
+    expect(result.exitCode, 0, reason: '${result.stdout}\n${result.stderr}');
+    return executable;
+  }
+
+  setUpAll(() async {
+    scratch = Directory.systemTemp.createTempSync('harness-graph-cli-');
+    executable = await compile('bin/harness.dart', 'harness');
+  });
+  tearDownAll(() => scratch.deleteSync(recursive: true));
+  setUp(() => store = scratch.createTempSync('store-'));
+
+  List<String> args(String command, [List<String> options = const []]) => [
+    'graph',
+    command,
+    '--store',
+    store.path,
+    '--id',
+    'example',
+    ...options,
+  ];
+
+  Json output(ProcessResult result) {
+    expect(result.stderr, isEmpty);
+    return jsonDecode(result.stdout as String) as Json;
+  }
+
+  Iterable<Json> graphJournal() =>
+      Session.history(Directory(p.join(store.path, 'graphs', 'example')));
+
+  Iterable<Json> childJournal(String id) => Session.history(
+    Directory(p.join(store.path, 'graphs', 'example', 'workers', id)),
+  );
+
+  int effects() => Directory(
+    p.join(store.path, 'graph-effects'),
+  ).listSync().where((entry) => entry.path.endsWith('.json')).length;
+
+  test(
+    'normal CLI pauses after receipt and publishes exactly once after resume',
+    () async {
+      Future<ProcessResult> cli(
+        String command, [
+        List<String> options = const [],
+      ]) => Process.run(executable, args(command, options));
+      final first = await cli('run', [
+        '--manifest',
+        manifest.path,
+        '--pause-after-receipt',
+        'publish-a',
+      ]);
+      expect(first.exitCode, 1);
+      final paused = output(first);
+      final tasks = paused['tasks'] as Json;
+      expect(tasks['review-a']['session'], isNot(tasks['review-b']['session']));
+      expect(
+        tasks['review-a']['snapshotDigest'],
+        tasks['review-b']['snapshotDigest'],
+      );
+      expect(tasks['publish-a']['status'], 'interrupted');
+      expect(tasks['publish-b']['status'], 'committed');
+      expect((await cli('status')).exitCode, 0);
+      final resumed = output(await cli('resume'));
+      expect(resumed['state'], 'completed');
+      expect(resumed['aggregate'].map((item) => item['task']), [
+        'publish-a',
+        'publish-b',
+      ]);
+      expect(output(await cli('resume'))['digest'], resumed['digest']);
+      expect(effects(), 1);
+      expect(
+        graphJournal().where((row) => row['type'] == 'publish'),
+        hasLength(1),
+      );
+    },
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+
+  test(
+    'CLI operator resolution validates arguments and binds the receipt',
+    () async {
+      final terminal = TestTerminal([]);
+      final host = HarnessHost(
+        terminal,
+        Platform.operatingSystem,
+        {},
+        Directory.current,
+      );
+      final harness = Harness(host);
+      File(p.join(store.path, 'proposal.txt')).writeAsBytesSync(
+        File(p.join(manifest.parent.path, 'proposal.txt')).readAsBytesSync(),
+      );
+      final external = File(p.join(store.path, 'external.json'))
+        ..writeAsStringSync(
+          manifest.readAsStringSync().replaceFirst(
+            'keyed-consumer',
+            'external-consumer',
+          ),
+        );
+      final (:flags, :positional) = parseArgs(
+        args('run', ['--manifest', external.path]),
+      );
+      expect(
+        await runGraphCommand(
+          host,
+          flags,
+          positional,
+          checkpoint: (point, task) async {
+            if (point == 'afterEffect') throw const GraphPause();
+          },
+        ),
+        1,
+      );
+
+      expect(await harness.run(args('resume')), 1);
+      Json snapshot() => jsonDecode(terminal.writes.last) as Json;
+      final pending = snapshot()['tasks']['publish-a'];
+      expect(pending['status'], 'effectUnresolved');
+      final options = [
+        '--task',
+        'publish-a',
+        '--key',
+        pending['key'] as String,
+      ];
+      expect(
+        await harness.run(
+          args('resolve', [...options, '--receipt', 'verified']),
+        ),
+        1,
+      );
+      expect(terminal.errors.last, contains('--dispatch'));
+      expect(
+        await harness.run(
+          args('resolve', [
+            ...options,
+            '--dispatch',
+            '1',
+            '--receipt',
+            'verified',
+          ]),
+        ),
+        0,
+      );
+      expect(await harness.run(args('resume')), 0);
+      expect(snapshot()['tasks']['publish-a']['receiptSource'], 'operator');
+      expect(snapshot()['state'], 'completed');
+    },
+  );
+
+  group(
+    'process death',
+    () {
+      late String launcher;
+      setUpAll(() async {
+        launcher = await compile(
+          'test/support/graph_process.dart',
+          'graph-process',
+        );
+      });
+
+      File externalManifest() {
+        File(p.join(store.path, 'proposal.txt')).writeAsBytesSync(
+          File(p.join(manifest.parent.path, 'proposal.txt')).readAsBytesSync(),
+        );
+        return File(p.join(store.path, 'external.json'))..writeAsStringSync(
+          manifest.readAsStringSync().replaceFirst(
+            'keyed-consumer',
+            'external-consumer',
+          ),
+        );
+      }
+
+      Future<ProcessResult> proc(
+        String point,
+        String command, [
+        List<String> options = const [],
+      ]) => Process.run(launcher, [point, ...args(command, options)]);
+
+      for (final point in [
+        'beforeDispatch',
+        'afterDispatchIntent',
+        'afterEffect',
+        'afterReceipt',
+        'afterChild',
+        'afterBlob',
+        'afterCommit',
+        'beforePublication',
+        'afterPublication',
+      ]) {
+        test('keyed recovery at $point', () async {
+          final crash = await proc(point, 'run', ['--manifest', manifest.path]);
+          expect(
+            crash.exitCode,
+            isNegative,
+            reason: '${crash.stdout}\n${crash.stderr}',
+          );
+          final status = output(await proc('-', 'status'));
+          expect(
+            status['state'],
+            point == 'afterPublication' ? 'completed' : 'incomplete',
+          );
+          if (point == 'afterBlob') {
+            expect(status['tasks']['publish-a']['outputs'], isNull);
+          }
+          final resumed = await proc('-', 'resume');
+          expect(resumed.exitCode, 0, reason: '${resumed.stderr}');
+          final completed = output(resumed);
+          expect(
+            output(await proc('-', 'resume'))['digest'],
+            completed['digest'],
+          );
+          expect(completed['budget'], {
+            'limit': 5,
+            'charged': 5,
+            'reserved': 0,
+          });
+          expect(completed['aggregate'].map((item) => item['task']), [
+            'publish-a',
+            'publish-b',
+          ]);
+          expect(
+            completed['tasks']['publish-a']['dispatches'],
+            point == 'afterDispatchIntent' ? 2 : 1,
+          );
+          expect(effects(), 1);
+          expect(
+            File(
+              p.join(store.path, 'graph-effects', 'invocations'),
+            ).readAsLinesSync(),
+            hasLength(1),
+          );
+          expect(
+            graphJournal().where((row) => row['type'] == 'commit'),
+            hasLength(5),
+          );
+          expect(
+            graphJournal().where((row) => row['type'] == 'publish'),
+            hasLength(1),
+          );
+          for (final task in (completed['tasks'] as Json).values) {
+            expect(
+              childJournal(
+                task['session'] as String,
+              ).where((row) => row['type'] == 'runStarted'),
+              hasLength(1),
+            );
+          }
+        });
+      }
+
+      test(
+        'an unqueryable effect blocks recovery until operator records the receipt',
+        () async {
+          final unqueryable = externalManifest();
+          final crash = await proc('afterEffect', 'run', [
+            '--manifest',
+            unqueryable.path,
+          ]);
+          expect(crash.exitCode, isNegative);
+          for (var attempt = 0; attempt < 2; attempt++) {
+            final resume = await proc('-', 'resume');
+            expect(resume.exitCode, 1);
+            expect(
+              output(resume)['tasks']['publish-a']['status'],
+              'effectUnresolved',
+            );
+            expect(
+              graphJournal().where((row) => row['type'] == 'publish'),
+              isEmpty,
+            );
+          }
+          final external = Directory(p.join(store.path, 'graph-effects'))
+              .listSync()
+              .whereType<File>()
+              .singleWhere((file) => file.path.endsWith('.json'));
+          final receipt = jsonDecode(external.readAsStringSync()) as Json;
+          final options = [
+            '--task',
+            'publish-a',
+            '--key',
+            receipt['key'] as String,
+            '--dispatch',
+            '1',
+            '--receipt',
+            receipt['receipt'] as String,
+          ];
+          final incorrect = [...options]..[3] = 'another-key';
+          expect((await proc('-', 'resolve', incorrect)).exitCode, isNonZero);
+          expect((await proc('-', 'resolve', options)).exitCode, 0);
+          expect((await proc('-', 'resolve', options)).exitCode, 0);
+          final completed = output(await proc('-', 'resume'));
+          expect(completed['state'], 'completed');
+          expect(completed['tasks']['publish-a']['receiptSource'], 'operator');
+          expect(effects(), 1);
+          expect(
+            File(
+              p.join(store.path, 'graph-effects', 'invocations'),
+            ).readAsLinesSync(),
+            hasLength(1),
+          );
+          expect(
+            graphJournal().where((row) => row['type'] == 'publish'),
+            hasLength(1),
+          );
+        },
+      );
+      test(
+        'a bound no-effect attestation permits one fresh dispatch',
+        () async {
+          final unqueryable = externalManifest();
+          final crash = await proc('afterDispatchIntent', 'run', [
+            '--manifest',
+            unqueryable.path,
+          ]);
+          expect(crash.exitCode, isNegative);
+          final resume = await proc('-', 'resume');
+          expect(resume.exitCode, 1);
+          final pending = output(resume)['tasks']['publish-a'];
+          expect(pending['status'], 'effectUnresolved');
+          expect(
+            Directory(p.join(store.path, 'graph-effects')).existsSync(),
+            isFalse,
+          );
+          final options = [
+            '--task',
+            'publish-a',
+            '--key',
+            pending['key'] as String,
+            '--dispatch',
+            '1',
+            '--no-effect-evidence',
+            'Recorder never started',
+          ];
+          expect((await proc('-', 'resolve', options)).exitCode, 0);
+          expect((await proc('-', 'resolve', options)).exitCode, 0);
+          final completed = output(await proc('-', 'resume'));
+          expect(completed['state'], 'completed');
+          expect(completed['tasks']['publish-a']['dispatches'], 2);
+          expect(effects(), 1);
+          expect((await proc('-', 'resolve', options)).exitCode, 0);
+          expect(
+            graphJournal().where((row) => row['type'] == 'publish'),
+            hasLength(1),
+          );
+        },
+      );
+
+      test(
+        'another coordinator cannot publish while the run lock is held',
+        () async {
+          final active = await Process.start(launcher, [
+            'holdPublication',
+            ...args('run', ['--manifest', manifest.path]),
+          ]);
+          final activeStderr = active.stderr.transform(utf8.decoder).join();
+          final activeStdout = active.stdout.transform(utf8.decoder).join();
+          final ready = File(p.join(store.path, 'publication-ready'));
+          final release = File(p.join(store.path, 'publication-release'));
+          try {
+            for (var tries = 0; !ready.existsSync() && tries < 200; tries++) {
+              await Future<void>.delayed(const Duration(milliseconds: 20));
+            }
+            expect(ready.existsSync(), isTrue);
+            final raced = await proc('-', 'resume');
+            expect(raced.exitCode, isNonZero);
+            expect(raced.stderr, contains('Session busy'));
+            expect(
+              graphJournal().where((row) => row['type'] == 'publish'),
+              isEmpty,
+            );
+            release.createSync();
+            expect(await active.exitCode, 0, reason: await activeStderr);
+            expect(
+              (jsonDecode(await activeStdout) as Json)['state'],
+              'completed',
+            );
+            expect(
+              graphJournal().where((row) => row['type'] == 'publish'),
+              hasLength(1),
+            );
+          } finally {
+            active.kill();
+          }
+        },
+      );
+    },
+    skip: Platform.isWindows
+        ? 'Process death matrix uses POSIX SIGKILL'
+        : false,
+  );
+}

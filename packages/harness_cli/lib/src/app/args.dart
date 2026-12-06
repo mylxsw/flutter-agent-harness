@@ -36,13 +36,24 @@
     '--key-env',
     '--models',
   };
+  const graphValues = {
+    '--id',
+    '--manifest',
+    '--pause-after-receipt',
+    '--task',
+    '--key',
+    '--receipt',
+    '--dispatch',
+    '--no-effect-evidence',
+  };
   for (var i = 0; i < args.length; i++) {
     final original = args[i], key = original.split('=').first;
     if (original == '-c') {
       flags['--continue'] = 'true';
     } else if (switches.contains(original)) {
       flags[original] = 'true';
-    } else if (values.contains(key)) {
+    } else if (values.contains(key) ||
+        positional.firstOrNull == 'graph' && graphValues.contains(key)) {
       if (original.contains('=')) {
         flags[key] = original.substring(key.length + 1);
       } else if (i + 1 < args.length && !args[i + 1].startsWith('--')) {

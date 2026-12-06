@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'src/app/host.dart';
+import 'src/app/graph_command.dart';
 import 'src/app/init.dart';
 import 'src/app/config.dart';
 import 'src/app/manage.dart';
@@ -37,9 +38,13 @@ class Harness {
           'harness init [--provider NAME --model MODEL --name ALIAS --api-key-env VAR --base-url URL --stream on|off --tier TIER --default --force --non-interactive]\n'
           'harness connect list [--json] | connect add NAME --base-url URL [--protocol P] [--key-env VAR] [--models A,B] [--no-discovery] | connect remove NAME\n'
           'harness models [CONNECTION] [WORDS] [--refresh] [--json]\n'
+          'harness graph run|status|resume|resolve --id ID --store DIR [--manifest FILE]\n'
           'harness config set default CONNECTION/MODEL|ALIAS | providers | config path | config show\n',
         );
         return 0;
+      }
+      if (positional.firstOrNull == 'graph') {
+        return await runGraphCommand(host, flags, positional);
       }
       if (flags.containsKey('--color') && flags.containsKey('--no-color') ||
           flags.containsKey('--default') && flags.containsKey('--no-default') ||

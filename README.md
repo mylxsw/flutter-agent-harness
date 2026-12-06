@@ -23,6 +23,8 @@ dart compile exe packages/harness_cli/bin/harness.dart -o harness
 
 See the [terminal agent guide](packages/harness_cli/README.md) for keys, permissions and session commands.
 
+The [local task graph guide](docs/task-graphs.md) shows how to run a graph, verify its artifact handoffs and recover after interruption.
+
 ## Durable CLI sessions
 
 Run these commands from the repository root with Dart 3.14.2 and a POSIX shell. Fetch dependencies once with `dart pub get --enforce-lockfile`. The session commands below then run offline. Point `--workspace` at an existing project or use the small fixture below. Keep the store outside the workspace.

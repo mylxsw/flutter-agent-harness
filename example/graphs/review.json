@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "budget": 5,
+  "parallel": 2,
+  "snapshot": {"proposal": "proposal.txt"},
+  "tasks": [
+    {"id": "review-a", "role": "reviewer", "inputs": {}, "snapshot": ["proposal"]},
+    {"id": "review-b", "role": "reviewer", "inputs": {}, "snapshot": ["proposal"]},
+    {"id": "synthesis", "role": "synthesizer", "inputs": {"left": "review-a.review", "right": "review-b.review"}},
+    {"id": "publish-a", "role": "keyed-consumer", "inputs": {"summary": "synthesis.summary"}},
+    {"id": "publish-b", "role": "consumer", "inputs": {"summary": "synthesis.summary"}}
+  ],
+  "aggregate": ["publish-a.result", "publish-b.result"]
+}
