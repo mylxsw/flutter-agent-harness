@@ -327,6 +327,9 @@ class MemoryPolicy extends HarnessPolicy {
   String get tier => _base.tier;
 
   @override
+  set tier(String value) => _base.tier = value;
+
+  @override
   int get tighteningRevision => _base.tighteningRevision;
 
   @override
