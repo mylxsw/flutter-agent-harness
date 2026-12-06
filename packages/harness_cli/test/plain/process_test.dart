@@ -5,6 +5,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_agent_harness/session.dart';
+import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 import 'package:harness_cli/src/app/providers.dart';
 import '../../tool/model_fixture.dart';
@@ -75,6 +76,54 @@ void main() {
     return output;
   }
 
+  Future<void> expectPrivateConfig() async {
+    if (!Platform.isWindows) {
+      expect(config.statSync().mode & 0x1ff, 0x180);
+      return;
+    }
+
+    // Read the ACL on the published file using Windows' security API.
+    // An inherited grant to another account would expose the key even if
+    // the current user can still perform all of the CLI operations.
+    const script = r"""
+$ErrorActionPreference = 'Stop'
+$acl = Get-Acl -LiteralPath $env:HARNESS_TEST_CONFIG
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+ConvertTo-Json -Compress -InputObject @{
+  protected = $acl.AreAccessRulesProtected
+  grants = @($rules | ForEach-Object {
+    @{
+      currentUser = ($_.IdentityReference.Value -eq $sid)
+      allowed = ($_.AccessControlType -eq 'Allow')
+      fullControl = ($_.FileSystemRights -eq 'FullControl')
+    }
+  })
+}
+""";
+    final encoded = base64Encode([
+      for (final unit in script.codeUnits) ...[unit & 0xff, unit >> 8],
+    ]);
+    final acl = await Process.run(
+      p.join(
+        Platform.environment['SystemRoot']!,
+        'System32',
+        'WindowsPowerShell',
+        'v1.0',
+        'powershell.exe',
+      ),
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+      environment: {'HARNESS_TEST_CONFIG': config.path},
+    );
+    expect(acl.exitCode, 0, reason: acl.stderr.toString());
+    expect(jsonDecode(acl.stdout as String), {
+      'protected': true,
+      'grants': [
+        {'currentUser': true, 'allowed': true, 'fullControl': true},
+      ],
+    });
+  }
+
   List<String> repl() => ['--workspace', work.path, '--model', 'scripted:test'];
   test(
     'streams multiple turns, recalls history across restart and reports usage',
@@ -101,8 +150,9 @@ void main() {
     },
   );
   test(
-    'standalone CLI persists and switches connection keys across restarts',
+    'standalone CLI persists and switches private connection keys across restarts',
     () async {
+      config = File(p.join(root.path, 'private config.json'));
       final fixture = await ModelFixture.start();
       addTearDown(fixture.close);
       final env = {
@@ -126,6 +176,7 @@ void main() {
         environment: env,
       );
       expect(setup, contains('HTTP 401'));
+      await expectPrivateConfig();
       expect(
         setup,
         isNot(matches(r'_API_KEY|UNRELATED_TOKEN|fixture-key|gw-key')),
@@ -181,7 +232,7 @@ void main() {
         config.readAsStringSync(),
         isNot(matches(r'misleading|bad-fixture')),
       );
-      if (!Platform.isWindows) expect(config.statSync().mode & 0x1ff, 0x180);
+      await expectPrivateConfig();
       for (final key in ['gw-key', 'corp-key', 'bad-fixture-key']) {
         expect('$setup$use$restart$refresh', isNot(contains(key)));
         for (final f
