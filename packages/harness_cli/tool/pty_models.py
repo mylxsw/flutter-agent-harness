@@ -177,8 +177,28 @@ class Fixture:
 def environment(directory):
     env = {k: v for k, v in os.environ.items()
            if not k.endswith("_API_KEY") and not k.startswith("HARNESS_")}
-    env.update(HARNESS_LANG="en", GW_TOKEN="gw-key", CORP_TOKEN="corp-key")
+    env.update(HARNESS_LANG="en", GW_TOKEN="gw-key", CORP_TOKEN="corp-key",
+               CORP_TOKEN2="corp-key")
     return env
+
+
+def see_row(terminal, *parts):
+    """Waits for one screen line holding every part."""
+    deadline = time.monotonic() + 20
+    while not any(all(p in line for p in parts) for line in terminal.screen.text().splitlines()):
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"No line with {parts!r}:\n{terminal.screen.text()}")
+        terminal.drain(0.1)
+
+
+def press(terminal, key, times=1):
+    for _ in range(times):
+        terminal.send(key)
+        settle(terminal, 0.1)
+
+
+UP, DOWN, RIGHT, HOME = b"\x1b[A", b"\x1b[B", b"\x1b[C", b"\x1b[H"
+CTRL_H = b"\x1b[104;5u"  # kitty keyboard; the legacy byte 0x08 is Backspace
 
 
 def step(name):
@@ -328,6 +348,43 @@ def main(executable):
                 assert chat["authorization"] == "Bearer corp-key", chat
                 terminal.see("Hello from corp-a via nolist")
 
+                step("V an explicit check marks the model verified; changing the connection clears it")
+                settle(terminal, 0.3)
+                type_slowly(terminal, "/model")
+                terminal.send(b"\r")
+                terminal.see("this conversation is kept")
+                # Rows: Favorites, gw/acme/coder-small, corp/corp-a (current),
+                # the corp group, the gw group, ...
+                see_row(terminal, "corp/corp-a", "unchecked")
+                press(terminal, RIGHT)
+                terminal.see("source: added by hand · unchecked")
+                press(terminal, DOWN, 6)  # to "Check it"
+                checks = len(fixture.chats())
+                terminal.send(b"\r")
+                terminal.see("source: added by hand · verified")
+                assert len(fixture.chats()) == checks + 1, fixture.chats()
+                terminal.send(b"\x1b")
+                terminal.see("this conversation is kept")
+                see_row(terminal, "corp/corp-a", "verified")
+                press(terminal, DOWN)  # the corp group title
+                press(terminal, RIGHT)
+                terminal.see("Connection corp")
+                terminal.see("Key variable")
+                press(terminal, DOWN, 2)
+                terminal.send(b"\r")
+                terminal.see("API key environment variable")
+                type_slowly(terminal, "CORP_TOKEN2")
+                terminal.send(b"\r")
+                terminal.see("CORP_TOKEN2")
+                settle(terminal, 0.3)
+                terminal.send(b"\x1b")
+                terminal.see("this conversation is kept")
+                see_row(terminal, "corp/corp-a", "unchecked")
+                terminal.send(b"\x1b")
+                settle(terminal, 0.3)
+                saved = json.loads(config.read_text())
+                assert saved["connections"]["corp"]["apiKeyEnv"] == "CORP_TOKEN2", saved
+
                 step("E custom ID typed into /model")
                 settle(terminal, 0.3)
                 type_slowly(terminal, "/model")
@@ -354,8 +411,9 @@ def main(executable):
                 # corp is the only other connection with a key.
                 terminal.send(b"\r")
                 terminal.see("Model: corp/zz-preview")
+                sent = len(fixture.chats())
                 submit(terminal, "preview")
-                chat = wait_chat(fixture, before + 2, terminal)
+                chat = wait_chat(fixture, sent + 1, terminal)
                 assert chat["path"] == "/nolist/v1/chat/completions", chat
                 assert chat["body"]["model"] == "zz-preview", chat
                 assert chat["authorization"] == "Bearer corp-key", chat
@@ -378,7 +436,28 @@ def main(executable):
                 type_slowly(terminal, "GW_TOKEN")
                 terminal.send(b"\r")
                 terminal.see("Add models from gw2 to favorites")
-                settle(terminal, 0.2)
+                terminal.see("▾ Show all 4")
+                assert "acme/chat-notools" not in terminal.screen.text()
+                # Backspace, in both encodings, edits the search only.
+                type_slowly(terminal, "zz")
+                terminal.see("filter zz")
+                press(terminal, b"\x7f")
+                press(terminal, b"\x08")
+                settle(terminal, 0.3)
+                assert "filter z" not in terminal.screen.text(), terminal.screen.text()
+                assert "acme/chat-notools" not in terminal.screen.text(), terminal.screen.text()
+                # Ctrl+H, as a terminal reporting modifiers sends it.
+                terminal.send(CTRL_H)
+                terminal.see("acme/chat-notools")
+                see_row(terminal, "text-embedding-3-small", "not a chat model")
+                see_row(terminal, "acme/chat-notools", "no tool calls")
+                terminal.see("▴ Filter again")
+                # The visible row folds the list back.
+                terminal.send(b"\r")
+                terminal.see("▾ Show all 4")
+                settle(terminal, 0.3)
+                assert "acme/chat-notools" not in terminal.screen.text(), terminal.screen.text()
+                press(terminal, HOME)
                 terminal.send(b" ")
                 terminal.see("1 checked")
                 terminal.send(b"\x1b[B")
@@ -401,6 +480,13 @@ def main(executable):
             assert saved["connections"]["corp"]["models"] == ["corp-a"], saved
             assert saved["favorites"][-2:] == ["gw2/acme/coder-large", "gw2/acme/coder-small"], saved
             assert "corp/zz-preview" in saved["favorites"], saved
+            assert saved["connections"]["corp"]["apiKeyEnv"] == "CORP_TOKEN2", saved
+            cached = json.loads(Path(directory, "store", "models-cache.json").read_text())
+            others = [m["id"] for m in cached["connections"]["gw"]["others"]]
+            assert others == ["acme/chat-notools", "text-embedding-3-small"], cached
+            # The check was made with CORP_TOKEN; it does not carry over.
+            check = cached["verified"]["corp"]
+            assert "corp-a" in check["models"] and " CORP_TOKEN " in check["fingerprint"], cached
             assert "gw-key" not in config.read_text() and "corp-key" not in config.read_text()
             cache = Path(directory, "store", "models-cache.json").read_text()
             assert "gw-key" not in cache and "corp-key" not in cache

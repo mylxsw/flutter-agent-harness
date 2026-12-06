@@ -96,6 +96,14 @@ class Option {
 
   /// Shown only while filtering, for long lists folded under a heading.
   final bool searchOnly;
+
+  /// A group title that can be highlighted: Enter or → opens its settings.
+  /// Hidden while filtering, like [heading].
+  final bool group;
+
+  /// A row that acts on the list itself, such as "show all": listed even
+  /// while filtering, and never checked.
+  final bool command;
   Option(
     this.label,
     this.value, {
@@ -106,6 +114,8 @@ class Option {
     this.data,
     this.heading = false,
     this.searchOnly = false,
+    this.group = false,
+    this.command = false,
   });
   String get search => [label, ...cells].join(' ');
 }
@@ -144,6 +154,8 @@ class Picker {
         .where(
           (e) =>
               !e.heading &&
+              !e.group &&
+              !e.command &&
               (fuzzy
                   ? matchesWords(e.search, q)
                   : e.search.toLowerCase().contains(q)),
@@ -159,7 +171,10 @@ class Picker {
         ..clear()
         ..addAll(ranked);
     }
-    for (final extra in custom?.call(filter) ?? const <Option>[]) {
+    for (final extra in [
+      ...custom?.call(filter) ?? const <Option>[],
+      ...entries.where((e) => e.command),
+    ]) {
       if (!found.any((o) => o.value == extra.value)) found.add(extra);
     }
     return found;
@@ -178,7 +193,8 @@ class Picker {
 
   /// Extra keys answered with `ACTION DATA`, where DATA is the highlighted
   /// row's [Option.data]: `ctrl+f`, `ctrl+r`, `ctrl+t`, `ctrl+enter` or
-  /// `right`. In a text prompt the typed text is the DATA.
+  /// `right`. In a text prompt the typed text is the DATA. `ctrl+h` answers
+  /// its value alone, whatever is highlighted.
   final Map<String, String> actions;
 
   /// Moves the highlight off a heading, in the direction of [step].

@@ -381,4 +381,140 @@ void main() {
     }, size: const Size(110, 40)),
     skip: skip,
   );
+
+  test(
+    'the /connect checklist shows filtered models on a row or Ctrl+H; Backspace stays Backspace',
+    () => testNocterm('show all', (t) async {
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('/connect');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.textInput == true);
+      await t.enterText(fx.url('/gw/v1'));
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title == 'Protocol');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title.contains('name') == true);
+      await t.enterText('gw2');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title.contains('API key') == true);
+      await t.enterText('GW_TOKEN');
+      await t.sendEnter();
+      await waitFor(
+        t,
+        () => screen.picker?.title == 'Add models from gw2 to favorites',
+      );
+      expect(t.terminalState, containsText('▾ Show all 4'));
+      expect(t.terminalState, containsText('2 hidden'));
+      expect(t.terminalState, isNot(containsText('acme/chat-notools')));
+      // Backspace edits the search; it never toggles the list.
+      await t.enterText('zz');
+      await t.sendKey(LogicalKey.backspace);
+      await t.sendKey(LogicalKey.backspace);
+      await t.pump();
+      expect(screen.picker!.filter, '');
+      expect(t.terminalState, isNot(containsText('acme/chat-notools')));
+      // Ctrl+H, where the terminal tells it apart.
+      await ctrl(t, LogicalKey.keyH);
+      await waitFor(
+        t,
+        () => t.terminalState.getText().contains('acme/chat-notools'),
+      );
+      expect(t.terminalState, containsText('no tool calls'));
+      expect(t.terminalState, containsText('text-embedding-3-small'));
+      expect(t.terminalState, containsText('▴ Filter again'));
+      await t.sendKey(LogicalKey.arrowUp);
+      await t.sendKey(LogicalKey.arrowUp);
+      expect(
+        screen.picker!.options[screen.picker!.selected].value,
+        'gw2/acme/chat-notools',
+      );
+      await t.sendKey(LogicalKey.space);
+      await t.pump();
+      expect(t.terminalState, containsText('1 checked'));
+      // The visible row folds the list again; a checked model stays.
+      await t.sendKey(LogicalKey.arrowDown);
+      await t.sendKey(LogicalKey.arrowDown);
+      expect(screen.picker!.options[screen.picker!.selected].value, ':all');
+      await t.sendEnter();
+      await waitFor(
+        t,
+        () => t.terminalState.getText().contains('▾ Show all 4'),
+      );
+      expect(t.terminalState, isNot(containsText('text-embedding-3-small')));
+      expect(t.terminalState, containsText('☑ acme/chat-notools'));
+      // And it opens the list again.
+      await t.sendEnter();
+      await waitFor(
+        t,
+        () => t.terminalState.getText().contains('text-embedding-3-small'),
+      );
+      await t.sendKey(LogicalKey.arrowUp);
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker == null);
+      expect(saved()['favorites'], ['gw2/acme/chat-notools']);
+    }, size: const Size(110, 40)),
+    skip: skip,
+  );
+
+  test(
+    'a check marks a model verified until → on its group changes the connection',
+    () => testNocterm('verified', (t) async {
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      Option row() =>
+          screen.picker!.options.firstWhere((o) => o.data == 'corp/corp-a');
+      await t.enterText('/model');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title == 'Switch model');
+      expect(row().cells.last, contains('unchecked'));
+      expect(t.terminalState, containsText('unchecked'));
+      expect(screen.picker!.options[screen.picker!.selected], row());
+      await t.sendKey(LogicalKey.arrowRight);
+      await waitFor(t, () => screen.picker?.title == 'corp/corp-a');
+      expect(screen.picker!.subtitle, contains('unchecked'));
+      while (screen.picker!.options[screen.picker!.selected].value != 'check') {
+        await t.sendKey(LogicalKey.arrowDown);
+      }
+      expect(fx.requests.where((r) => r['method'] == 'POST'), isEmpty);
+      await t.sendEnter();
+      await waitFor(
+        t,
+        () =>
+            screen.picker?.title == 'corp/corp-a' &&
+            screen.picker!.subtitle.contains('verified'),
+      );
+      expect(screen.picker!.subtitle, isNot(contains('unchecked')));
+      expect(fx.requests.where((r) => r['method'] == 'POST'), hasLength(1));
+      await t.sendEscape();
+      await waitFor(t, () => screen.picker?.title == 'Switch model');
+      expect(row().cells.last, contains('verified'));
+      expect(row().cells.last, isNot(contains('unchecked')));
+      // The group title above it opens the connection's settings with →.
+      await t.sendKey(LogicalKey.arrowUp);
+      final group = screen.picker!.options[screen.picker!.selected];
+      expect(group.group, isTrue);
+      expect(group.value, '/connection corp');
+      await t.sendKey(LogicalKey.arrowRight);
+      await waitFor(t, () => screen.picker?.title == 'Connection corp');
+      while (screen.picker!.options[screen.picker!.selected].value !=
+          'apiKeyEnv') {
+        await t.sendKey(LogicalKey.arrowDown);
+      }
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.textInput == true);
+      await t.enterText('CORP_TOKEN2');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title == 'Connection corp');
+      await t.sendEscape();
+      await waitFor(t, () => screen.picker?.title == 'Switch model');
+      expect(saved()['connections']['corp']['apiKeyEnv'], 'CORP_TOKEN2');
+      // The check no longer applies to the changed connection.
+      expect(row().cells.last, contains('unchecked'));
+      expect(
+        screen.picker!.options[screen.picker!.selected].value,
+        '/connection corp',
+      );
+      await t.sendEscape();
+    }, size: const Size(110, 40)),
+    skip: skip,
+  );
 }

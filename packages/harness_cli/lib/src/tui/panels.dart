@@ -487,9 +487,29 @@ extension _Panels on _HarnessState {
         );
         continue;
       }
+      if (o.group) {
+        // A group title the highlight can rest on, to open its settings.
+        rows.add(
+          RichText(
+            maxLines: 1,
+            text: TextSpan(
+              children: [
+                span(active ? '❯ ' : '  ', color: palette.amber, bold: true),
+                span(
+                  fitCells(ui.clean(o.label), width - 4),
+                  color: active ? palette.bright : palette.dim,
+                  bold: active,
+                ),
+              ],
+            ),
+          ),
+        );
+        continue;
+      }
       var label = o.cells.isEmpty ? ui.clean(o.label) : table(o.cells);
-      if (picker.multi)
+      if (picker.multi && !o.command)
         label = '${picker.checked.contains(o.value) ? '☑' : '☐'} $label';
+      if (picker.multi && o.command) label = '  $label';
       rows.add(
         RichText(
           maxLines: 1,

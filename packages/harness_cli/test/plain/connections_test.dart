@@ -88,6 +88,11 @@ void main() {
           'acme/coder-small',
         ]);
         expect(d.hidden, 2);
+        // The rest of the list is kept, each with why it is filtered.
+        expect(
+          {for (final m in d.others) m.id: m.hidden},
+          {'acme/chat-notools': 'tools', 'text-embedding-3-small': 'chat'},
+        );
         final large = d.models.first;
         expect(large.contextWindow, 262144);
         expect(large.maxOutputTokens, 65536);
@@ -211,6 +216,97 @@ void main() {
       expect(offline.cache.entry(gw)!['status'], 'offline');
       s.connections['gw']['apiKeyEnv'] = 'OTHER_TOKEN';
       expect(Catalog(s).models(Catalog(s).connection('gw')!), isEmpty);
+    },
+  );
+
+  openaiTest(
+    'the full upstream list is cached; filtered models come only when asked',
+    () async {
+      config.writeAsStringSync(
+        jsonEncode({
+          'schemaVersion': 2,
+          'connections': {
+            'gw': {
+              'protocol': 'openai',
+              'baseUrl': fx.url('/gw/v1'),
+              'apiKeyEnv': 'GW_TOKEN',
+            },
+          },
+        }),
+      );
+      final s = settings({'GW_TOKEN': 'gw-key'});
+      await Catalog(s).refresh(Catalog(s).connection('gw')!);
+      // A new catalog reads the cache only.
+      final catalog = Catalog(s);
+      final gw = catalog.connection('gw')!;
+      expect(catalog.models(gw).map((m) => m.info.id), [
+        'acme/coder-large',
+        'acme/coder-small',
+      ]);
+      expect(catalog.models(gw, all: true).map((m) => m.info.id), [
+        'acme/coder-large',
+        'acme/coder-small',
+        'acme/chat-notools',
+        'text-embedding-3-small',
+      ]);
+      expect(catalog.hiddenCount(gw), 2);
+      expect(catalog.info(gw, 'acme/chat-notools')?.hidden, 'tools');
+      expect(catalog.known(), isNot(contains('gw/text-embedding-3-small')));
+    },
+  );
+
+  openaiTest(
+    'a successful check is kept per connection and model until the connection changes',
+    () async {
+      config.writeAsStringSync(
+        jsonEncode({
+          'schemaVersion': 2,
+          'connections': {
+            'gw': {
+              'protocol': 'openai',
+              'baseUrl': fx.url('/gw/v1'),
+              'apiKeyEnv': 'GW_TOKEN',
+            },
+          },
+        }),
+      );
+      final s = settings({'GW_TOKEN': 'gw-key'});
+      var catalog = Catalog(s);
+      var gw = catalog.connection('gw')!;
+      expect(catalog.verified(gw, 'acme/coder-large'), isFalse);
+      catalog.cache.check(gw, 'acme/coder-large', ok: true);
+      catalog.cache.check(gw, 'acme/coder-small', ok: false);
+      // Read back from disk.
+      catalog = Catalog(s);
+      gw = catalog.connection('gw')!;
+      expect(catalog.verified(gw, 'acme/coder-large'), isTrue);
+      expect(catalog.verified(gw, 'acme/coder-small'), isFalse);
+      final cache = File('${root.path}/store/models-cache.json');
+      expect(cache.readAsStringSync(), isNot(contains('gw-key')));
+      // A failed check clears an earlier success.
+      catalog.cache.check(gw, 'acme/coder-large', ok: false);
+      expect(catalog.verified(gw, 'acme/coder-large'), isFalse);
+      catalog.cache.check(gw, 'acme/coder-large', ok: true);
+      for (final (field, value) in [
+        ('apiKeyEnv', 'OTHER_TOKEN'),
+        ('baseUrl', fx.url('/plain/v1')),
+        ('protocol', 'anthropic'),
+        ('stream', true),
+      ]) {
+        final before = Map.of(s.connections['gw'] as Map);
+        s.connections['gw'][field] = value;
+        expect(
+          Catalog(s).verified(Catalog(s).connection('gw')!, 'acme/coder-large'),
+          isFalse,
+          reason: field,
+        );
+        s.connections['gw'] = before;
+        expect(
+          Catalog(s).verified(Catalog(s).connection('gw')!, 'acme/coder-large'),
+          isTrue,
+          reason: 'back to the checked $field',
+        );
+      }
     },
   );
 
@@ -343,7 +439,36 @@ void main() {
     // Kept as asked, marked by the user's choice rather than the check.
     final saved = jsonDecode(config.readAsStringSync());
     expect(saved['connections']['corp']['models'], ['corp-notools']);
+    final catalog = Catalog(settings({'CORP_TOKEN': 'corp-key'}));
+    expect(
+      catalog.verified(catalog.connection('corp')!, 'corp-notools'),
+      isFalse,
+    );
   });
+
+  openaiTest(
+    'a model that answers the check is recorded as verified',
+    () async {
+      await drive(
+        ['init'],
+        [
+          ('Choose [', ':custom'),
+          ('Base URL', fx.url('/nolist/v1')),
+          ('Choose [1]', ''),
+          ('Connection name [local]', 'corp'),
+          ('API key variable', 'CORP_TOKEN'),
+          ('Model IDs', 'corp-a corp-typo'),
+          ('Choose [1]', '2'),
+          ('Choose [1]', '3'),
+        ],
+        env: {'CORP_TOKEN': 'corp-key'},
+      );
+      final catalog = Catalog(settings({'CORP_TOKEN': 'corp-key'}));
+      final corp = catalog.connection('corp')!;
+      expect(catalog.verified(corp, 'corp-a'), isTrue);
+      expect(catalog.verified(corp, 'corp-typo'), isFalse);
+    },
+  );
 
   openaiTest('typed IDs are not checked unless the user chooses to', () async {
     await drive(

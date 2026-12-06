@@ -67,6 +67,11 @@ class Connection {
   /// Identifies what a cached model list was fetched from. The key itself
   /// never enters it, only the variable name.
   String get fingerprint => '$protocol $baseUrl ${apiKeyEnv ?? '-'}';
+
+  /// What a successful check depends on: the endpoint, the key variable
+  /// and whether replies stream. Changing any of them makes it stale.
+  String get checkFingerprint =>
+      '$fingerprint ${stream ? 'stream' : 'no-stream'}';
   String? key(Map<String, String> env) =>
       apiKeyEnv == null ? '' : env[apiKeyEnv];
   bool ready(Map<String, String> env) => (key(env) ?? '').isNotEmpty || keyless;
@@ -202,6 +207,11 @@ class ModelInfo {
 
   /// US dollars per million tokens, as reported by the endpoint.
   final double? inputPrice, outputPrice;
+
+  /// Why the list is filtered to leave this model out by default: `tools`
+  /// (the endpoint says it takes no tool definitions) or `chat` (an
+  /// embedding, speech, image or moderation model). Null when offered.
+  final String? hidden;
   const ModelInfo(
     this.id, {
     this.name,
@@ -210,10 +220,22 @@ class ModelInfo {
     this.created,
     this.inputPrice,
     this.outputPrice,
+    this.hidden,
   });
+  ModelInfo hide(String reason) => ModelInfo(
+    id,
+    name: name,
+    contextWindow: contextWindow,
+    maxOutputTokens: maxOutputTokens,
+    created: created,
+    inputPrice: inputPrice,
+    outputPrice: outputPrice,
+    hidden: reason,
+  );
   Json toJson() => {
     'id': id,
     if (name != null) 'name': name,
+    if (hidden != null) 'hidden': hidden,
     if (contextWindow != null) 'contextWindow': contextWindow,
     if (maxOutputTokens != null) 'maxOutputTokens': maxOutputTokens,
     if (created != null) 'created': created,
@@ -232,6 +254,7 @@ class ModelInfo {
       created: n(j['created']),
       inputPrice: d(j['inputPrice']),
       outputPrice: d(j['outputPrice']),
+      hidden: j['hidden'] is String ? j['hidden'] : null,
     );
   }
 }
@@ -246,7 +269,10 @@ class ModelInfo {
 class Discovery {
   final String status;
   final List<ModelInfo> models;
-  final int hidden;
+
+  /// The rest of the upstream list, filtered out by default; each says why
+  /// in [ModelInfo.hidden].
+  final List<ModelInfo> others;
   final List<String> attempts;
 
   /// Set when the models were found under `/v1` below the configured URL.
@@ -254,11 +280,12 @@ class Discovery {
   const Discovery(
     this.status, {
     this.models = const [],
-    this.hidden = 0,
+    this.others = const [],
     this.attempts = const [],
     this.baseUrl,
   });
   bool get listed => status == 'ok' || status == 'empty';
+  int get hidden => others.length;
 }
 
 typedef HttpGet =
@@ -371,8 +398,7 @@ Future<Discovery> discover(
     _ => 'unsupported',
   }, attempts: attempts);
 
-  final models = <ModelInfo>[];
-  var hidden = 0;
+  final models = <ModelInfo>[], others = <ModelInfo>[];
   int? positive(Object? v) => v is int && v > 0 ? v : null;
   double? perMillion(Object? v) {
     final n = v is num ? v : (v is String ? num.tryParse(v) : null);
@@ -424,18 +450,17 @@ Future<Discovery> discover(
         for (final m in (body['models'] as List?) ?? const []) {
           if (m is! Map || m['name'] is! String) continue;
           final methods = m['supportedGenerationMethods'];
-          if (methods is List && !methods.contains('generateContent')) {
-            hidden++;
-            continue;
-          }
-          models.add(
-            ModelInfo(
-              (m['name'] as String).replaceFirst('models/', ''),
-              name: m['displayName'] is String ? m['displayName'] : null,
-              contextWindow: positive(m['inputTokenLimit']),
-              maxOutputTokens: positive(m['outputTokenLimit']),
-            ),
+          final info = ModelInfo(
+            (m['name'] as String).replaceFirst('models/', ''),
+            name: m['displayName'] is String ? m['displayName'] : null,
+            contextWindow: positive(m['inputTokenLimit']),
+            maxOutputTokens: positive(m['outputTokenLimit']),
           );
+          if (methods is List && !methods.contains('generateContent')) {
+            others.add(info.hide('chat'));
+          } else {
+            models.add(info);
+          }
         }
         if (body['nextPageToken'] is! String ||
             (body['nextPageToken'] as String).isEmpty)
@@ -469,36 +494,36 @@ Future<Discovery> discover(
         if (m is! Map || m['id'] is! String) continue;
         final id = m['id'] as String;
         final params = m['supported_parameters'];
-        if (_notChat.hasMatch(id) ||
-            params is List && !params.contains('tools')) {
-          hidden++;
-          continue;
-        }
         final pricing = m['pricing'];
-        models.add(
-          ModelInfo(
-            id,
-            name: m['name'] is String && m['name'] != id ? m['name'] : null,
-            created: positive(m['created']),
-            contextWindow:
-                positive(m['context_length']) ??
-                positive(m['max_model_len']) ??
-                positive(m['context_window']),
-            maxOutputTokens: positive(
-              (m['top_provider'] as Map?)?['max_completion_tokens'],
-            ),
-            inputPrice: pricing is Map ? perMillion(pricing['prompt']) : null,
-            outputPrice: pricing is Map
-                ? perMillion(pricing['completion'])
-                : null,
+        final info = ModelInfo(
+          id,
+          name: m['name'] is String && m['name'] != id ? m['name'] : null,
+          created: positive(m['created']),
+          contextWindow:
+              positive(m['context_length']) ??
+              positive(m['max_model_len']) ??
+              positive(m['context_window']),
+          maxOutputTokens: positive(
+            (m['top_provider'] as Map?)?['max_completion_tokens'],
           ),
+          inputPrice: pricing is Map ? perMillion(pricing['prompt']) : null,
+          outputPrice: pricing is Map
+              ? perMillion(pricing['completion'])
+              : null,
         );
+        if (_notChat.hasMatch(id)) {
+          others.add(info.hide('chat'));
+        } else if (params is List && !params.contains('tools')) {
+          others.add(info.hide('tools'));
+        } else {
+          models.add(info);
+        }
       }
       if (loopback(found)) await _ollamaContext(found, models, post);
       return Discovery(
         models.isEmpty ? 'empty' : 'ok',
         models: models,
-        hidden: hidden,
+        others: others,
         attempts: attempts,
         baseUrl: found == base ? null : found,
       );
@@ -506,7 +531,7 @@ Future<Discovery> discover(
   return Discovery(
     models.isEmpty ? 'empty' : 'ok',
     models: models,
-    hidden: hidden,
+    others: others,
     attempts: attempts,
   );
 }
@@ -576,8 +601,12 @@ class ModelCache {
     return e is Map && e['fingerprint'] == c.fingerprint ? Json.from(e) : null;
   }
 
-  List<ModelInfo> models(Connection c) => [
-    for (final m in (entry(c)?['models'] as List?) ?? const [])
+  /// [c]'s offered models; with [all], the filtered ones after them.
+  List<ModelInfo> models(Connection c, {bool all = false}) => [
+    for (final m in [
+      ...?(entry(c)?['models'] as List?),
+      if (all) ...?(entry(c)?['others'] as List?),
+    ])
       ?ModelInfo.fromJson(m),
   ];
 
@@ -591,6 +620,7 @@ class ModelCache {
             'status': d.status,
             'hidden': d.hidden,
             'models': [for (final m in d.models) m.toJson()],
+            'others': [for (final m in d.others) m.toJson()],
           }
         : {
             ...?previous,
@@ -603,7 +633,46 @@ class ModelCache {
   }
 
   void forget(String name) {
-    if (_all.remove(name) != null) save();
+    final a = _all.remove(name), b = _checks.remove(name);
+    if (a != null || b != null) save();
+  }
+
+  /// Models a check answered, per connection, kept only while the
+  /// connection's [Connection.checkFingerprint] is unchanged.
+  Json get _checks =>
+      (data['verified'] is Map
+              ? data['verified']
+              : data['verified'] = <String, dynamic>{})
+          as Json;
+
+  bool verified(Connection c, String id) {
+    final e = _checks[c.name];
+    return e is Map &&
+        e['fingerprint'] == c.checkFingerprint &&
+        e['models'] is Map &&
+        (e['models'] as Map).containsKey(id);
+  }
+
+  /// Records the outcome of an explicit check of [id] on [c]. A failure
+  /// clears an earlier success.
+  void check(Connection c, String id, {required bool ok, DateTime? at}) {
+    var e = _checks[c.name];
+    if (e is! Map ||
+        e['fingerprint'] != c.checkFingerprint ||
+        e['models'] is! Map) {
+      if (!ok && e == null) return;
+      e = _checks[c.name] = <String, dynamic>{
+        'fingerprint': c.checkFingerprint,
+        'models': <String, dynamic>{},
+      };
+    }
+    final models = e['models'] as Map;
+    if (ok) {
+      models[id] = (at ?? DateTime.now()).toUtc().toIso8601String();
+    } else {
+      models.remove(id);
+    }
+    save();
   }
 
   void save() {
@@ -694,11 +763,16 @@ class Catalog {
   Json get overrides => config.modelSettings;
 
   /// Every model [c] can offer, newest first when the endpoint said.
-  List<ModelEntry> models(Connection c) {
+  /// With [all], models the list filters out by default come too, marked
+  /// by [ModelInfo.hidden].
+  List<ModelEntry> models(Connection c, {bool all = false}) {
     final seen = <String>{};
     final out = <ModelEntry>[];
-    final listed = cache.models(c)
+    final listed = cache.models(c, all: all)
       ..sort((a, b) {
+        // Filtered models come after the offered ones.
+        final shown = (a.hidden == null ? 0 : 1) - (b.hidden == null ? 0 : 1);
+        if (shown != 0) return shown;
         final byDate = (b.created ?? 0).compareTo(a.created ?? 0);
         return byDate != 0 ? byDate : a.id.compareTo(b.id);
       });
@@ -723,7 +797,15 @@ class Catalog {
   }
 
   ModelInfo? info(Connection c, String id) =>
-      cache.models(c).where((m) => m.id == id).firstOrNull;
+      cache.models(c, all: true).where((m) => m.id == id).firstOrNull;
+
+  /// Whether an explicit check of [id] on [c] succeeded with the
+  /// connection's current settings.
+  bool verified(Connection c, String id) => cache.verified(c, id);
+
+  /// Hidden models of [c] the endpoint listed.
+  int hiddenCount(Connection c) =>
+      cache.models(c, all: true).where((m) => m.hidden != null).length;
 
   bool stale(Connection c) {
     if (!c.discovery) return false;

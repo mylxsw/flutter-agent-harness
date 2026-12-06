@@ -374,6 +374,7 @@ extension ConversationActions on ConversationScreen {
     String filter = '',
     String? initial,
     Set<String> expanded = const {},
+    Set<String> unfiltered = const {},
   }) async {
     final catalog = agent.catalog, using = agent.using;
     final missing = catalog
@@ -431,13 +432,31 @@ extension ConversationActions on ConversationScreen {
       );
     }
 
-    ModelInfo? infoOf(String spec) {
-      final target = agent.config.aliases[spec] is Map
+    (Connection, String)? target(String spec) => catalog.split(
+      agent.config.aliases[spec] is Map
           ? agent.config.aliases[spec]['model'] as String
-          : spec;
-      final parts = catalog.split(target);
+          : spec,
+    );
+    ModelInfo? infoOf(String spec) {
+      final parts = target(spec);
       return parts == null ? null : catalog.info(parts.$1, parts.$2);
     }
+
+    // Verified: an explicit check answered with the connection's current
+    // settings. Unchecked: added by hand and never answered a check.
+    String checkNote(String spec) {
+      final parts = target(spec);
+      if (parts == null) return '';
+      final (c, id) = parts;
+      if (catalog.verified(c, id)) return l('verified', '已验证');
+      return catalog.info(c, id) == null ? l('unchecked', '未验证') : '';
+    }
+
+    String reason(ModelInfo m) => switch (m.hidden) {
+      'tools' => l('no tool calls', '不支持工具调用'),
+      'chat' => l('not a chat model', '非对话模型'),
+      _ => '',
+    };
 
     final options = <Option>[];
     if (favorites.isNotEmpty) {
@@ -447,7 +466,14 @@ extension ConversationActions on ConversationScreen {
       for (final f in favorites) {
         final alias = agent.config.aliases[f];
         options.add(
-          row(f, infoOf(f), alias is Map ? '→ ${alias['model']}' : ''),
+          row(
+            f,
+            infoOf(f),
+            [
+              if (alias is Map) '→ ${alias['model']}',
+              checkNote(f),
+            ].where((s) => s.isNotEmpty).join(' · '),
+          ),
         );
       }
     }
@@ -467,13 +493,14 @@ extension ConversationActions on ConversationScreen {
       });
     final now = catalog.now();
     for (final (_, c) in groups) {
-      final models = catalog.models(c);
+      final showAll = unfiltered.contains(c.name);
+      final models = catalog.models(c, all: showAll);
+      final filtered = catalog.hiddenCount(c);
       options.add(
         Option(
-          '${c.name} · ${protocolNames[c.protocol]} · ${groupNote(c, models.length)}',
-          '',
-          heading: true,
-          enabled: false,
+          '${c.name} · ${protocolNames[c.protocol]} · ${groupNote(c, models.length - (showAll ? filtered : 0))}',
+          '/connection ${c.name}',
+          group: true,
         ),
       );
       final open = expanded.contains(c.name);
@@ -490,9 +517,11 @@ extension ConversationActions on ConversationScreen {
             m.info,
             [
               if (m.source == 'manual') l('added by hand', '手动'),
+              reason(m.info),
+              checkNote(m.spec),
               if (c.kind == 'local' && !c.ready(agent.env))
                 l('unavailable', '暂不可用'),
-            ].join(' · '),
+            ].where((s) => s.isNotEmpty).join(' · '),
             searchOnly: fold || old > 0 && olderThanAYear(m.info, now),
             label: '${c.name}/${m.info.id}',
             local: c.kind == 'local',
@@ -523,6 +552,21 @@ extension ConversationActions on ConversationScreen {
             enabled: false,
           ),
         );
+      if (filtered > 0) {
+        final label = showAll
+            ? l('  Hide the $filtered filtered out', '  收起 $filtered 个已筛除的')
+            : l(
+                '  Show all ${models.length + filtered} ($filtered filtered out: no tool calls or not chat)',
+                '  显示全部 ${models.length + filtered} 个（含 $filtered 个不支持工具调用或非对话的）',
+              );
+        options.add(
+          Option(
+            label,
+            'all ${c.name}',
+            cells: [label, '', '', l('Enter', 'Enter')],
+          ),
+        );
+      }
     }
     options
       ..add(
@@ -598,8 +642,8 @@ extension ConversationActions on ConversationScreen {
           '从下一条消息起生效，当前对话保留',
         ),
         hint: l(
-          'Enter switch · Tab default · Ctrl+F ★ · Ctrl+R refresh · → edit · Ctrl+Enter custom ID once · Esc',
-          'Enter 切换 · Tab 设为默认 · Ctrl+F ★ · Ctrl+R 刷新 · → 详情 · Ctrl+Enter 自定义 ID 只用一次 · Esc',
+          'Enter switch · Tab default · Ctrl+F ★ · Ctrl+R refresh · → edit (on a group: connection) · Ctrl+Enter custom ID once · Esc',
+          'Enter 切换 · Tab 设为默认 · Ctrl+F ★ · Ctrl+R 刷新 · → 详情（组标题上：连接设置）· Ctrl+Enter 自定义 ID 只用一次 · Esc',
         ),
         header: [
           l('model', '模型'),
@@ -694,9 +738,31 @@ extension ConversationActions on ConversationScreen {
         agent.config.favor(chosen);
         agent.config.save();
         switched();
+      case 'all':
+        final open = !unfiltered.contains(spec);
+        await modelPicker(
+          filter: pickerFilter,
+          expanded: expanded,
+          unfiltered: open
+              ? {...unfiltered, spec}
+              : {
+                  for (final n in unfiltered)
+                    if (n != spec) n,
+                },
+          initial: 'all $spec',
+        );
+      case '/connection':
+        await connectionSettings(spec);
+        await modelPicker(
+          filter: pickerFilter,
+          expanded: expanded,
+          unfiltered: unfiltered,
+          initial: '/connection $spec',
+        );
       case 'expand':
         await modelPicker(
           filter: pickerFilter,
+          unfiltered: unfiltered,
           expanded: {...expanded, spec},
           initial: catalog
               .models(catalog.connection(spec)!)
@@ -710,6 +776,42 @@ extension ConversationActions on ConversationScreen {
       case '/connect':
         await connect();
     }
+  }
+
+  /// A group title's settings: address, protocol and key variable of a
+  /// configured connection. Built-in ones follow their key variable.
+  Future<void> connectionSettings(String name) async {
+    final c = agent.catalog.connection(name);
+    if (c == null) return;
+    if (!agent.config.connections.containsKey(name)) {
+      await TuiSetupUi(this).pick(
+        l('Connection $name (built in)', '连接 $name（内置）'),
+        [
+          Choice(l('Base URL', 'Base URL'), 'done', detail: safeUrl(c.baseUrl)),
+          Choice(
+            l('Key variable', '密钥变量'),
+            'done',
+            detail: c.apiKeyEnv ?? l('none', '无'),
+          ),
+        ],
+        hint: l(
+          'Built in: set ${c.apiKeyEnv} to use it; /connect adds another address · Esc back',
+          '内置连接：设置 ${c.apiKeyEnv} 即可使用；其他地址用 /connect 添加 · Esc 返回',
+        ),
+      );
+      return;
+    }
+    await Setup(
+      agent.config,
+      agent.catalog,
+      TuiSetupUi(this),
+    ).editConnection(name);
+    if (agent.using == name && agent.profile['profile'] == null)
+      try {
+        agent.select(agent.modelName);
+      } on FormatException catch (e) {
+        notice(e.message);
+      }
   }
 
   /// The filter of the picker that just closed, to reopen it as it was.
@@ -845,7 +947,16 @@ extension ConversationActions on ConversationScreen {
       final manual =
           (config.connections[c.name]?['models'] as List?)?.contains(id) ??
           false;
-      final field = await ui.pick(spec, [
+      final now = catalog.connection(c.name) ?? c;
+      final status = [
+        info == null
+            ? l('source: added by hand', '来源：手动添加')
+            : l('source: model list', '来源：模型列表'),
+        catalog.verified(now, id)
+            ? l('verified', '已验证')
+            : l('unchecked', '未验证'),
+      ].join(' · ');
+      final field = await ui.pick(spec, subtitle: status, [
         Choice(
           l('Context window', '上下文长度'),
           'contextWindow',
@@ -998,6 +1109,12 @@ extension ConversationActions on ConversationScreen {
         case 'check':
           final setup = Setup(config, catalog, ui);
           final problem = await setup.probe(spec);
+          catalog.cache.check(
+            catalog.connection(c.name) ?? c,
+            id,
+            ok: problem == null,
+            at: catalog.now(),
+          );
           ui.say(problem == null ? '✓ $spec' : '✗ $spec  $problem');
           continue;
         case 'reset':
@@ -1191,6 +1308,7 @@ class TuiSetupUi implements SetupUi {
     List<Choice> choices, {
     String? initial,
     String hint = '',
+    String subtitle = '',
   }) => screen.choose(
     Picker(
       title,
@@ -1206,6 +1324,7 @@ class TuiSetupUi implements SetupUi {
                 ),
       ],
       initial: initial,
+      subtitle: subtitle,
       hint: hint.isEmpty
           ? l('Enter choose · Esc cancel', 'Enter 确认 · Esc 取消')
           : hint,
@@ -1218,28 +1337,22 @@ class TuiSetupUi implements SetupUi {
     List<ModelEntry> models, {
     String? initial,
     required String Function(String id) custom,
+    List<ModelEntry> hidden = const [],
   }) async {
-    final picked = await screen.choose(
-      Picker(
+    var all = false, filter = '';
+    String? at = initial;
+    while (true) {
+      final picker = Picker(
         title,
         [
-          for (final m in models)
-            Option(
-              m.spec,
-              m.spec,
-              cells: [
-                m.info.id,
-                windowLabel(m.info.contextWindow),
-                priceLabel(m.info),
-                m.source == 'manual'
-                    ? l('added by hand', '手动')
-                    : (m.info.name ?? ''),
-              ],
-            ),
+          for (final m in [...models, if (all) ...hidden]) _row(m),
+          if (hidden.isNotEmpty) _showAll(models, hidden, all),
         ],
         filterable: true,
         fuzzy: true,
-        initial: initial,
+        initial: at,
+        initialFilter: filter,
+        subtitle: _filteredNote(hidden, all),
         custom: (text) => [
           if (RegExp(r'^\S+$').hasMatch(text.trim()))
             Option(
@@ -1253,19 +1366,19 @@ class TuiSetupUi implements SetupUi {
               ],
             ),
         ],
-        header: [
-          l('model', '模型'),
-          l('context', '上下文'),
-          l('price in/out', '价格 入/出'),
-          '',
-        ],
+        header: _header,
         hint: l(
-          'type to search · Enter use · Esc back',
-          '输入搜索 · Enter 使用 · Esc 返回',
+          'type to search · Enter use${hidden.isEmpty ? '' : ' · Ctrl+H ${all ? 'filter' : 'show all'}'} · Esc back',
+          '输入搜索 · Enter 使用${hidden.isEmpty ? '' : ' · Ctrl+H ${all ? '收起' : '显示全部'}'} · Esc 返回',
         ),
-      ),
-    );
-    return picked;
+        actions: {if (hidden.isNotEmpty) 'ctrl+h': ':all'},
+      );
+      final picked = await screen.choose(picker);
+      if (picked != ':all') return picked;
+      all = !all;
+      filter = picker.filter;
+      at = ':all';
+    }
   }
 
   @override
@@ -1273,40 +1386,107 @@ class TuiSetupUi implements SetupUi {
     String title,
     List<ModelEntry> models, {
     String hint = '',
+    List<ModelEntry> hidden = const [],
   }) async {
-    final picked = await screen.choose(
-      Picker(
+    var all = false, filter = '';
+    final checked = <String>{};
+    String? at;
+    while (true) {
+      final picker = Picker(
         title,
         [
-          for (final m in models)
-            Option(
-              m.spec,
-              m.spec,
-              cells: [
-                m.info.id,
-                windowLabel(m.info.contextWindow),
-                priceLabel(m.info),
-                m.info.name ?? '',
-              ],
-            ),
+          for (final m in [
+            ...models,
+            // A checked model stays listed after "show all" is folded.
+            for (final h in hidden)
+              if (all || checked.contains(h.spec)) h,
+          ])
+            _row(m),
+          if (hidden.isNotEmpty) _showAll(models, hidden, all),
         ],
         filterable: true,
         fuzzy: true,
         multi: true,
-        subtitle: hint,
-        header: [
-          l('model', '模型'),
-          l('context', '上下文'),
-          l('price in/out', '价格 入/出'),
-          '',
-        ],
+        initial: at,
+        initialFilter: filter,
+        subtitle: [
+          hint,
+          _filteredNote(hidden, all),
+        ].where((s) => s.isNotEmpty).join(' · '),
+        header: _header,
         hint: l(
-          'Space check · Enter done · Esc skip, search in /model later',
-          'Space 勾选 · Enter 完成 · Esc 跳过，以后在 /model 里搜索',
+          'Space check · Enter done${hidden.isEmpty ? '' : ' · Ctrl+H ${all ? 'filter' : 'show all'}'} · Esc skip, search in /model later',
+          'Space 勾选 · Enter 完成${hidden.isEmpty ? '' : ' · Ctrl+H ${all ? '收起' : '显示全部'}'} · Esc 跳过，以后在 /model 里搜索',
         ),
-      ),
-    );
-    if (picked == null) return null;
-    return picked.split('\n').where((s) => s.isNotEmpty).toList();
+        actions: {if (hidden.isNotEmpty) 'ctrl+h': ':all'},
+      )..checked.addAll(checked);
+      final picked = await screen.choose(picker);
+      if (picked == ':all') {
+        all = !all;
+        filter = picker.filter;
+        checked
+          ..clear()
+          ..addAll(picker.checked);
+        at = ':all';
+        continue;
+      }
+      if (picked == null) return null;
+      return picked.split('\n').where((s) => s.isNotEmpty).toList();
+    }
   }
+
+  List<String> get _header => [
+    l('model', '模型'),
+    l('context', '上下文'),
+    l('price in/out', '价格 入/出'),
+    '',
+  ];
+
+  Option _row(ModelEntry m) => Option(
+    m.spec,
+    m.spec,
+    cells: [
+      m.info.id,
+      windowLabel(m.info.contextWindow),
+      priceLabel(m.info),
+      m.info.hidden != null
+          ? hiddenReason(m.info, l)
+          : m.source == 'manual'
+          ? l('added by hand', '手动')
+          : (m.info.name ?? ''),
+    ],
+  );
+
+  /// The visible "show all" / "filter" row; Ctrl+H does the same where the
+  /// terminal reports it.
+  Option _showAll(
+    List<ModelEntry> models,
+    List<ModelEntry> hidden,
+    bool all,
+  ) => Option(
+    all
+        ? l(
+            '▴ Filter again: hide ${hidden.length} (${hiddenReasons(hidden, l)})',
+            '▴ 收起：隐藏 ${hidden.length} 个（${hiddenReasons(hidden, l)}）',
+          )
+        : l(
+            '▾ Show all ${models.length + hidden.length}, including ${hiddenReasons(hidden, l)}',
+            '▾ 显示全部 ${models.length + hidden.length} 个，含 ${hiddenReasons(hidden, l)}',
+          ),
+    ':all',
+    command: true,
+    divider: true,
+  );
+
+  String _filteredNote(List<ModelEntry> hidden, bool all) => hidden.isEmpty
+      ? ''
+      : all
+      ? l(
+          'showing all, including ${hiddenReasons(hidden, l)}',
+          '显示全部，含 ${hiddenReasons(hidden, l)}',
+        )
+      : l(
+          '${hidden.length} hidden: ${hiddenReasons(hidden, l)}',
+          '已隐藏 ${hidden.length} 个：${hiddenReasons(hidden, l)}',
+        );
 }

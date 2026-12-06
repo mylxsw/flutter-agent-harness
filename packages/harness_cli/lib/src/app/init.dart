@@ -40,14 +40,18 @@ abstract class SetupUi {
     List<Choice> choices, {
     String? initial,
     String hint = '',
+    String subtitle = '',
   });
 
   /// Chooses one of [models], or a typed ID turned into a spec by [custom].
+  /// [hidden] are the models the list filters out; a "show all" entry
+  /// brings them in.
   Future<String?> pickModel(
     String title,
     List<ModelEntry> models, {
     String? initial,
     required String Function(String id) custom,
+    List<ModelEntry> hidden = const [],
   });
 
   /// Checks any number of [models]. Null or empty means skipped.
@@ -55,6 +59,7 @@ abstract class SetupUi {
     String title,
     List<ModelEntry> models, {
     String hint = '',
+    List<ModelEntry> hidden = const [],
   });
 }
 
@@ -88,9 +93,11 @@ class LineSetupUi implements SetupUi {
     List<Choice> choices, {
     String? initial,
     String hint = '',
+    String subtitle = '',
   }) async {
     final numbered = <Choice>[];
     say('$title${hint.isEmpty ? '' : '  ($hint)'}');
+    if (subtitle.isNotEmpty) say('  $subtitle');
     for (final c in choices) {
       if (c.heading) {
         say('  ${c.label}');
@@ -128,9 +135,17 @@ class LineSetupUi implements SetupUi {
     List<ModelEntry> models, {
     String? initial,
     required String Function(String id) custom,
+    List<ModelEntry> hidden = const [],
   }) async {
     var shown = models.length <= 20 ? models : <ModelEntry>[];
     say(title);
+    if (hidden.isNotEmpty)
+      say(
+        l(
+          '  ${hidden.length} more are filtered out (${hiddenReasons(hidden, l)}); type "all" to list them.',
+          '  另有 ${hidden.length} 个已筛除（${hiddenReasons(hidden, l)}），输入 all 显示全部。',
+        ),
+      );
     if (shown.isEmpty)
       say(
         l(
@@ -167,6 +182,12 @@ class LineSetupUi implements SetupUi {
       );
       if (answer == null) return null;
       if (answer.isEmpty) continue;
+      if (answer == 'all' && hidden.isNotEmpty) {
+        models = [...models, ...hidden];
+        shown = models;
+        hidden = const [];
+        continue;
+      }
       final n = int.tryParse(answer);
       if (n != null && n >= 1 && n <= shown.length && n <= 20)
         return shown[n - 1].spec;
@@ -198,15 +219,23 @@ class LineSetupUi implements SetupUi {
     String title,
     List<ModelEntry> models, {
     String hint = '',
+    List<ModelEntry> hidden = const [],
   }) async {
     var shown = models;
     say('$title${hint.isEmpty ? '' : '  ($hint)'}');
     while (true) {
       for (final (i, m) in shown.take(20).indexed) {
         say(
-          '   ${'${i + 1}.'.padRight(4)}${m.info.id}  ${windowLabel(m.info.contextWindow)}  ${priceLabel(m.info)}',
+          '   ${'${i + 1}.'.padRight(4)}${m.info.id}  ${windowLabel(m.info.contextWindow)}  ${priceLabel(m.info)}${m.info.hidden == null ? '' : '  ${hiddenReason(m.info, l)}'}',
         );
       }
+      if (hidden.isNotEmpty)
+        say(
+          l(
+            '   ${hidden.length} more filtered out (${hiddenReasons(hidden, l)}); type "all" to list them',
+            '   另有 ${hidden.length} 个已筛除（${hiddenReasons(hidden, l)}），输入 all 显示全部',
+          ),
+        );
       if (shown.length > 20)
         say(
           l(
@@ -221,6 +250,12 @@ class LineSetupUi implements SetupUi {
         ),
       );
       if (answer == null || answer.isEmpty) return null;
+      if (answer == 'all' && hidden.isNotEmpty) {
+        models = [...models, ...hidden];
+        shown = models;
+        hidden = const [];
+        continue;
+      }
       final numbers = answer.split(RegExp(r'[\s,]+')).map(int.tryParse);
       if (numbers.every(
         (n) => n != null && n >= 1 && n <= shown.length && n <= 20,
@@ -234,6 +269,25 @@ class LineSetupUi implements SetupUi {
       }
     }
   }
+}
+
+/// Why [m] is filtered out of its list by default.
+String hiddenReason(ModelInfo m, Lang l) => switch (m.hidden) {
+  'tools' => l('no tool calls', '不支持工具调用'),
+  'chat' => l('not a chat model', '非对话模型'),
+  _ => '',
+};
+
+/// The reasons among [models], e.g. `12 no tool calls, 3 not a chat model`.
+String hiddenReasons(List<ModelEntry> models, Lang l) {
+  final counts = <String, int>{};
+  for (final m in models) {
+    final r = hiddenReason(m.info, l);
+    counts[r] = (counts[r] ?? 0) + 1;
+  }
+  return [
+    for (final e in counts.entries) '${e.value} ${e.key}',
+  ].join(l(', ', '，'));
 }
 
 /// First-run setup, `harness init`, `/connect` and the fallbacks when a
@@ -612,10 +666,17 @@ class Setup {
     var c = catalog.connection(name)!;
     Future<List<String>?> offer(List<ModelEntry> list) async {
       final title = l('Choose a model · ${c.name}', '选择模型 · ${c.name}');
+      // The full upstream list is kept; models it filters out come in
+      // through "show all".
+      final hidden = [
+        for (final m in catalog.models(c, all: true))
+          if (m.info.hidden != null) m,
+      ];
       if (many) {
         return await ui.pickMany(
               l('Add models from ${c.name} to favorites', '从 ${c.name} 加入常用'),
               list,
+              hidden: hidden,
             ) ??
             const [];
       }
@@ -624,6 +685,7 @@ class Setup {
         list,
         initial: recommended(c, list),
         custom: (id) => '${c.name}/$id',
+        hidden: hidden,
       );
       return spec == null ? null : [spec];
     }
@@ -954,6 +1016,12 @@ class Setup {
             problem = null;
           }
         }
+        catalog.cache.check(
+          catalog.connection(c.name) ?? c,
+          id,
+          ok: problem == null,
+          at: catalog.now(),
+        );
         if (problem == null) {
           ui.say(
             l(

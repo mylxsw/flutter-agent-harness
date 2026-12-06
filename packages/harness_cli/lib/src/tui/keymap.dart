@@ -194,7 +194,31 @@ extension _Keyboard on _HarnessState {
       }
       return false;
     }
-    final data = picker.options.elementAtOrNull(picker.selected)?.data;
+    final row = picker.options.elementAtOrNull(picker.selected);
+    final data = row?.data;
+    // Ctrl+H arrives as its own key only where the terminal reports
+    // modifiers; the legacy byte is Backspace and stays Backspace.
+    if (e.matches(LogicalKey.keyH, ctrl: true) &&
+        picker.actions.containsKey('ctrl+h')) {
+      ui.resolve(picker.actions['ctrl+h']);
+      return true;
+    }
+    // A group title opens its settings with Enter or →.
+    if (row != null &&
+        row.group &&
+        (k == LogicalKey.arrowRight ||
+            k == LogicalKey.enter && !e.modifiers.hasAnyModifier)) {
+      ui.resolve(row.value);
+      return true;
+    }
+    // Rows such as "show all" act at once, even in a checklist.
+    if (row != null &&
+        row.command &&
+        picker.multi &&
+        (k == LogicalKey.space || k == LogicalKey.enter)) {
+      ui.resolve(row.value);
+      return true;
+    }
     String? action;
     if (e.matches(LogicalKey.keyF, ctrl: true)) action = 'ctrl+f';
     if (e.matches(LogicalKey.keyR, ctrl: true)) action = 'ctrl+r';
@@ -204,7 +228,7 @@ extension _Keyboard on _HarnessState {
     if (k == LogicalKey.arrowRight) action = 'right';
     if (picker.multi && k == LogicalKey.space) {
       final o = picker.options.elementAtOrNull(picker.selected);
-      if (o != null && o.enabled && !o.heading) {
+      if (o != null && o.enabled && !o.heading && !o.group) {
         if (!picker.checked.remove(o.value)) picker.checked.add(o.value);
       }
       refresh();
@@ -216,7 +240,7 @@ extension _Keyboard on _HarnessState {
         picker.checked.isNotEmpty
             ? [
                 for (final e in picker.entries)
-                  if (picker.checked.contains(e.value)) e.value,
+                  if (!e.command && picker.checked.contains(e.value)) e.value,
               ].join('\n')
             : o != null && o.enabled && !o.heading
             ? o.value
