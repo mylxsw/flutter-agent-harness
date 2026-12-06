@@ -4,12 +4,20 @@ From the repository root, run `dart pub global activate --source path packages/h
 
 ## First run
 
-Run `harness` in your project. With no model configured the full-screen UI opens on the welcome card with setup, in two choices. Esc leaves without saving anything; without a locale, `L` switches between English and Chinese.
+Run `harness init` for numbered setup prompts, or run `harness` in your project to open first-run setup in the full-screen UI.
 
-1. **A connection.** Connections with a key are listed first: built-in OpenAI, Anthropic and Gemini whose key variable (`OPENAI_API_KEY`, …) is set, and OpenRouter or DeepSeek when `OPENROUTER_API_KEY` or `DEEPSEEK_API_KEY` is. Enter takes the first. "Local model" points at Ollama (`localhost:11434`) or LM Studio (`localhost:1234`), whichever answered a 200 ms probe, and needs no key. "Custom gateway" asks for a base URL and guesses the protocol (OpenAI Chat, OpenAI Responses, Anthropic or Gemini), a name and a key variable from it.
-2. **A model,** from the list harness fetches from that connection. Type words to search (`son55` finds `claude-sonnet-5-5`), or a full ID that is not listed. Esc goes back to the connections.
+1. Choose a saved connection, an official provider, or **Custom gateway**. For a gateway such as Squirrel, enter its base URL, protocol and connection name. Enter that gateway's API key when prompted. The terminal masks the key.
+2. Choose a model from the connection's list or type a model ID. The first model becomes the default.
 
-The first model chosen becomes the default, and other connections with a key are listed in the background so their models can be searched too. Only the key variable's name is saved, never the key. `harness init` runs the same setup as numbered prompts, and so does a terminal without the full-screen UI. To look around without a key, run `harness --model scripted`: a clearly marked demo that walks through reading code, approvals, failures and interrupts with staged data. It calls no model and changes no files. (`scripted:test` is the instruction-driven model used by the test suite.)
+Choose **Local model** for Ollama or LM Studio. For a custom endpoint that accepts requests without authentication, press Enter at the key prompt. Use `harness --model scripted` for an offline demo. In the full-screen setup, Esc backs out and `L` switches languages when no locale is set.
+
+### API keys
+
+Harness saves entered keys in your user configuration file, one per connection. Use `harness config path` to find it. The file is replaced atomically and restricted to your account on write (mode `0600` on macOS and Linux, a private access rule on Windows). Treat the file as a secret and keep it outside Git. Harness refuses to save keys in a Git checkout.
+
+Model discovery, verification and chat use that connection's key after restart. Config display, the model cache and session history omit the key. The setup menu does not look for credentials in your environment. Official provider entries use their official URLs. For any other address, configure its own connection.
+
+An existing connection with an explicit `apiKeyEnv` reference can still read that variable. To replace it with a saved key, run `/connect NAME` in a session. After a chat authentication error, replace the key and send your message again.
 
 ### Model lists
 
@@ -20,8 +28,8 @@ When a list cannot be fetched, harness says why and what to do:
 | Result | What happens |
 | --- | --- |
 | No list endpoint (404/405, not JSON) | Type model IDs; the connection stops asking for a list. Ctrl+T (or typing `:protocol`) tries another protocol first |
-| 401 (Gemini: 400) | The key variable and its last four characters are named; name another variable, or go back to the address and protocol. A new connection whose key is rejected is not saved |
-| 403 | Either the key may not list models or it is the wrong key: type IDs or name another variable |
+| 401 (Gemini: 400) | Enter a replacement API key in the hidden prompt to retry. A rejected key is never saved |
+| 403 | Either the key may not list models or it is the wrong key: type IDs or enter a different API key |
 | Offline, 429, 5xx | The cached list is used, marked with its age; Ctrl+R retries |
 | Empty list | Typed IDs; for Ollama, a hint to `ollama pull` first |
 | Azure OpenAI (`*.openai.azure.com`) | Not probed: deployments are typed. Its `api-key` header is not supported yet |
@@ -58,8 +66,9 @@ While a turn runs, keep typing. Your message is queued and sent when the turn en
 
 Commands include:
 
-- `/model`: favorites, then every connection's models in one searchable list: the current connection first, then official services, gateways and local servers. Lists over 20 models fold until searched, and models released over a year ago fold under one row. Enter switches, Tab makes the highlighted model the default, Ctrl+F adds or removes a favorite, Ctrl+R refreshes the lists and → edits the model's context window, output limit, prices, alias, streaming, instructions file or its connection; → on a connection's title row opens that connection's address, protocol and key variable. A model whose check answered shows *verified* and a hand-added one that was never checked *unchecked*; the mark is kept per connection and model, and changing the connection's address, protocol, key variable or streaming clears it. A search that matches nothing offers the text as a custom ID on the current connection, or "on another connection…" to choose one; Enter also adds it to the favorites, Ctrl+Enter uses it once. `/model WORDS` switches at once when one model matches and opens the list when several do.
+- `/model`: favorites, then every connection's models in one searchable list: the current connection first, then official services, gateways and local servers. Lists over 20 models fold until searched, and models released over a year ago fold under one row. Enter switches, Tab makes the highlighted model the default, Ctrl+F adds or removes a favorite, Ctrl+R refreshes the lists and → edits the model's context window, output limit, prices, alias, streaming, instructions file or its connection; → on a connection's title row opens that connection's address, protocol and API key. A model whose check answered shows *verified* and a hand-added one that was never checked *unchecked*; the mark is kept per connection and model, and changing the connection's address, protocol, key or streaming clears it. A search that matches nothing offers the text as a custom ID on the current connection, or "on another connection…" to choose one; Enter also adds it to the favorites, Ctrl+Enter uses it once. `/model WORDS` switches at once when one model matches and opens the list when several do.
 - Ctrl+P switches to the next favorite and Shift+Ctrl+P to the previous one (where the terminal reports Shift); the status bar shows which.
+- `/connect NAME` replaces that connection’s API key.
 - `/connect` adds a gateway or local endpoint, then lets you check its models into the favorites (Space checks, Enter keeps them, Esc skips). The full upstream list is cached, but models the endpoint marks as taking no tool definitions, and embedding, speech or image models, are filtered out by default: the **Show all** row at the end of the list (or Ctrl+H, where the terminal reports it apart from Backspace) brings them in and folds them away again. In line mode, type `all`. `/provider NAME` opens `/model` at that connection.
 - `/tier`, `/rules` (review or revoke saved permissions), `/new`, `/compact` and `/status`.
 - `/resume` and `/sessions`.
@@ -77,11 +86,11 @@ harness config set default openrouter/qwen/qwen3-coder
 harness --model corp/some-new-id
 ```
 
-`harness init --non-interactive --provider … --model … [--name ALIAS]` still works as before; `--name` creates an alias.
+For non-interactive initialization, pass a saved connection name or provide the environment reference explicitly with `harness init --non-interactive --provider … --model … --api-key-env VAR`. Use `--name` to create an alias.
 
 ### Configuration file
 
-Schema 2 keeps connections, per-model settings, aliases and favorites apart:
+Schema 2 keeps connections, per-model settings, aliases and favorites apart. This example uses explicit environment references and a local endpoint. Enter keys through the hidden prompt.
 
 ```json
 {

@@ -2,7 +2,7 @@ import 'l10n.dart';
 
 const slashUsage = {
   '/model': '/model [MODEL|ALIAS]',
-  '/connect': '/connect',
+  '/connect': '/connect [NAME]',
   '/tier': '/tier [safe|semi_auto|yolo]',
   '/new': '/new',
   '/resume': '/resume [ID]',
@@ -21,7 +21,7 @@ const slashUsage = {
 /// One-line descriptions for the command palette.
 String slashHelp(String command, Lang l) => switch (command) {
   '/model' => l('Switch model', '切换模型'),
-  '/connect' => l('Add a gateway or local model', '添加网关或本地模型'),
+  '/connect' => l('Add a connection or replace its API key', '添加连接或更换 API 密钥'),
   '/tier' => l('Permission tier', '权限档'),
   '/new' => l('New session', '新会话'),
   '/resume' => l('Open a past session', '打开历史会话'),
@@ -62,7 +62,7 @@ List<String> parseSlash(String input) {
     );
   }
   final valid = switch (cmd) {
-    '/model' || '/provider' || '/tier' => words.length <= 2,
+    '/model' || '/provider' || '/tier' || '/connect' => words.length <= 2,
     '/compact' => words.length == 1 || words.length == 2 && words[1] == 'now',
     '/resume' => words.length <= 2,
     '/resolve' =>

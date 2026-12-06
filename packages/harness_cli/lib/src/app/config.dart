@@ -30,6 +30,8 @@ class Settings {
   late final Json data;
   final secrets = <String>{};
   final warnings = <String>[];
+  final pendingConnections = <String>{};
+  String? _original;
 
   /// The file as it was read, when it still used schema 1. It is copied to
   /// `config.v1.json` the first time the upgraded file is written.
@@ -69,11 +71,8 @@ class Settings {
     return true;
   }
 
-  bool get configured =>
-      defaultModel != null || aliases.isNotEmpty || connections.isNotEmpty;
   Lang get lang => Lang.detect(host.environment, data['ui']?['language']);
   Settings(this.host, this.flags) {
-    final env = host.environment;
     file = File(paths.config);
     data = {
       'schemaVersion': 2,
@@ -83,7 +82,7 @@ class Settings {
       'favorites': <String>[],
     };
     if (file.existsSync()) {
-      final text = file.readAsStringSync();
+      final text = _original = file.readAsStringSync();
       Object? decoded;
       try {
         decoded = jsonDecode(text);
@@ -177,15 +176,20 @@ class Settings {
       validateOverrides(alias, 'aliases.${entry.key}', extra: const ['model']);
     }
     store = Directory(paths.store(data['store']));
-    final variables = {
-      for (final c in connections.values) c['apiKeyEnv'],
-      for (final n in providers.keys) defaults(n, env)['apiKeyEnv'],
-      for (final k in env.keys)
-        if (RegExp(r'_(API_KEY|TOKEN|SECRET)$').hasMatch(k)) k,
-    };
-    for (final v in variables) {
-      final key = env[v];
+    for (final c in connections.values) {
+      final key = host.environment[c['apiKeyEnv']];
       if (key != null && key.isNotEmpty) secrets.add(key);
+      if (c['credential'] case final Json credential) {
+        secrets.add(credential['key']);
+      }
+    }
+    if (connections.values.any((c) => c['credential'] != null)) {
+      checkPrivateLocation();
+      if (!Platform.isWindows && file.statSync().mode & 0x1ff != 0x180) {
+        throw const FormatException(
+          'The config containing API keys must have mode 0600.',
+        );
+      }
     }
   }
 
@@ -194,7 +198,6 @@ class Settings {
   /// share an endpoint and key variable share one connection; each profile
   /// name keeps working as an alias.
   Json migrate(Json v1) {
-    final env = host.environment;
     final connections = <String, dynamic>{}, aliases = <String, dynamic>{};
     final keys = <String, String>{};
     for (final MapEntry(key: name, value: profile)
@@ -215,22 +218,19 @@ class Settings {
         );
       }
       final provider = profile['provider'] as String;
-      final d = defaults(provider, env);
-      final base = profile['baseUrl'] as String?;
-      final variable = profile['apiKeyEnv'] as String? ?? d['apiKeyEnv'];
-      var connection = provider;
-      if (base != null && base != d['baseUrl'] || variable != d['apiKeyEnv']) {
-        final identity = '$provider ${base ?? d['baseUrl']} $variable';
-        connection = keys[identity] ??= suggestName(base ?? d['baseUrl'], {
-          ...providers.keys,
-          ...connections.keys,
-        });
-        connections[connection] = <String, dynamic>{
-          'protocol': provider,
-          'baseUrl': base ?? d['baseUrl'],
-          'apiKeyEnv': variable,
-        };
-      }
+      final d = defaults(provider);
+      final base = profile['baseUrl'] as String? ?? d['baseUrl'] as String;
+      final variable = profile['apiKeyEnv'] as String?;
+      final identity = '$provider $base ${variable ?? ''}';
+      final connection = keys[identity] ??=
+          base == d['baseUrl'] && !connections.containsKey(provider)
+          ? provider
+          : suggestName(base, {...providers.keys, ...connections.keys});
+      connections[connection] = <String, dynamic>{
+        'protocol': provider,
+        'baseUrl': base,
+        'apiKeyEnv': ?variable,
+      };
       aliases[name] = <String, dynamic>{
         'model': '$connection/${profile['model']}',
         for (final k in overrideFields)
@@ -283,15 +283,29 @@ class Settings {
         uri.host.isEmpty)
       throw const FormatException('Invalid base URL.');
     final variable = item['apiKeyEnv'];
-    if (variable == null && !loopback(item['baseUrl']))
-      throw FormatException(
-        'connections.$name.apiKeyEnv is required for a remote endpoint.',
-      );
     if (variable != null &&
         (variable is! String ||
             !goodVariable(variable) ||
             credential(variable)))
       throw const FormatException(variableHint);
+    final stored = item['credential'];
+    if (stored != null &&
+        (stored is! Json ||
+            stored['key'] is! String ||
+            !validApiKey(stored['key']) ||
+            stored['revision'] is! String ||
+            !RegExp(r'^[a-f0-9-]+$').hasMatch(stored['revision']) ||
+            stored['protocol'] is! String ||
+            stored['baseUrl'] is! String)) {
+      throw const FormatException('Invalid stored API key configuration.');
+    }
+    if (item.containsKey('noAuth') && item['noAuth'] is! bool ||
+        item['noAuth'] == true && (variable != null || stored != null) ||
+        variable != null && stored != null) {
+      throw const FormatException(
+        'Choose one authentication method per connection.',
+      );
+    }
     if (!['auto', 'off', null].contains(item['discovery']))
       throw FormatException('connections.$name.discovery must be auto or off.');
     if (item.containsKey('stream') && item['stream'] is! bool)
@@ -306,6 +320,8 @@ class Settings {
         'protocol',
         'baseUrl',
         'apiKeyEnv',
+        'credential',
+        'noAuth',
         'discovery',
         'stream',
         'models',
@@ -328,7 +344,7 @@ class Settings {
       ].contains(k.toLowerCase()),
     ))
       throw const FormatException(
-        'Plaintext keys are not supported; set apiKeyEnv instead.',
+        'Use harness init or /connect to enter an API key.',
       );
   }
 
@@ -341,7 +357,8 @@ class Settings {
       throw const FormatException('Unsupported profile provider.');
     if (item['model'] is! String || !RegExp(r'^\S+$').hasMatch(item['model']))
       throw const FormatException('Invalid model ID.');
-    if (item.containsKey('apiKeyEnv') && !goodVariable(item['apiKeyEnv']))
+    if (item.containsKey('apiKeyEnv') &&
+        (item['apiKeyEnv'] is! String || !goodVariable(item['apiKeyEnv'])))
       throw const FormatException(variableHint);
     if (item['baseUrl'] != null) {
       final uri = Uri.tryParse(item['baseUrl']);
@@ -401,11 +418,53 @@ class Settings {
     }
   }
 
-  /// Whether [s] is the value of a credential this run knows, such as a
-  /// key typed where its variable's name belongs.
-  bool credential(String s) =>
-      s.isNotEmpty &&
-      (secrets.contains(s) || host.environment.values.contains(s));
+  bool credential(String s) => s.isNotEmpty && secrets.contains(s);
+
+  /// An opaque revision invalidates catalog checks when a key is changed.
+  /// Binding the key to the URL and protocol also protects hand-edited files.
+  void setKey(Json connection, String key) {
+    connection.remove('apiKeyEnv');
+    connection.remove('credential');
+    connection.remove('noAuth');
+    if (key.isEmpty) {
+      connection['noAuth'] = true;
+    } else {
+      checkPrivateLocation();
+      secrets.add(key);
+      connection['credential'] = {
+        'key': key,
+        'revision': newId(),
+        'protocol': canonicalProtocol(connection['protocol']),
+        'baseUrl': connection['baseUrl'],
+      };
+    }
+  }
+
+  void checkPrivateLocation() {
+    if (FileSystemEntity.typeSync(file.path, followLinks: false) ==
+        FileSystemEntityType.link) {
+      throw const FormatException(
+        'Use a private config file that is not a symlink.',
+      );
+    }
+    var dir = file.parent;
+    while (!dir.existsSync() && dir.parent.path != dir.path) {
+      dir = dir.parent;
+    }
+    dir = Directory(dir.resolveSymbolicLinksSync());
+    while (true) {
+      final git = paths.ctx.join(dir.path, '.git');
+      if (paths.ctx.basename(dir.path) == '.git' ||
+          FileSystemEntity.typeSync(git, followLinks: false) !=
+              FileSystemEntityType.notFound) {
+        throw const FormatException(
+          'Store API keys in a user config outside the Git checkout.',
+        );
+      }
+      if (dir.parent.path == dir.path) break;
+      dir = dir.parent;
+    }
+  }
 
   String redact(String s) {
     for (final key in secrets) {
@@ -419,7 +478,8 @@ class Settings {
     'endpoint': safeUrl(c.baseUrl),
     'endpointKind': c.kind,
     'apiKeyEnv': c.apiKeyEnv,
-    'apiKeySet': c.keyless || (host.environment[c.apiKeyEnv] ?? '').isNotEmpty,
+    'authentication': c.auth,
+    'apiKeySet': c.ready(host.environment),
     'discovery': c.discovery ? 'auto' : 'off',
     if (c.builtin) 'builtin': true,
     if (c.models.isNotEmpty) 'models': c.models,
@@ -437,9 +497,7 @@ class Settings {
         if (active != null) 'active': active,
         'warnings': warnings,
         'connections': {
-          for (final c in catalog.connections)
-            if (!c.builtin || c.ready(host.environment))
-              c.name: displayConnection(c),
+          for (final c in catalog.visible()) c.name: displayConnection(c),
         },
         'aliases': aliases,
         'favorites': favorites,
@@ -458,9 +516,16 @@ class Settings {
       Iterable items => items.any(containsCredential),
       _ => false,
     };
-    if (containsCredential(data))
+    final public = {
+      ...data,
+      'connections': {
+        for (final MapEntry(:key, :value) in connections.entries)
+          key: Json.from(value)..remove('credential'),
+      },
+    };
+    if (containsCredential(public))
       throw const FormatException(
-        'A profile field contains a credential value. Use the environment variable name.',
+        'A configuration field contains an API key. Use the hidden key prompt.',
       );
 
     file.parent.createSync(recursive: true);
@@ -469,13 +534,56 @@ class Settings {
       if (!copy.existsSync()) copy.writeAsStringSync(legacy!);
       backup = copy.path;
     }
-    final temp = File('${file.path}.${newId()}.tmp');
+    final hasKeys = connections.values.any((c) => c['credential'] != null);
+    if (hasKeys) checkPrivateLocation();
+    final lock = File('${file.path}.lock').openSync(mode: FileMode.append);
     try {
-      temp.writeAsStringSync('$serialized\n', flush: true);
-      temp.renameSync(file.path);
-      legacy = null;
+      lock.lockSync(FileLock.blockingExclusive);
+      final current = file.existsSync() ? file.readAsStringSync() : null;
+      if (current != _original) {
+        throw const FormatException(
+          'Config changed in another process. Restart harness and try again.',
+        );
+      }
+      final tempDir = file.parent.createTempSync('.harness-config-');
+      try {
+        final temp = File(paths.ctx.join(tempDir.path, 'config.json'));
+        temp.createSync(exclusive: true);
+        if (hasKeys || !Platform.isWindows) _makePrivate(temp);
+        final contents = '$serialized\n';
+        temp.writeAsStringSync(contents, flush: true);
+        temp.renameSync(file.path);
+        _original = contents;
+        legacy = null;
+      } finally {
+        tempDir.deleteSync(recursive: true);
+      }
     } finally {
-      if (temp.existsSync()) temp.deleteSync();
+      lock.closeSync();
+    }
+  }
+
+  void _makePrivate(File temp) {
+    final result = Platform.isWindows
+        ? Process.runSync(
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              r"$ErrorActionPreference = 'Stop';"
+                  r"$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User;"
+                  r"$acl = New-Object System.Security.AccessControl.FileSecurity;"
+                  r"$acl.SetAccessRuleProtection($true, $false);"
+                  r"$rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'Allow');"
+                  r"$acl.AddAccessRule($rule);"
+                  r"try { Set-Acl -LiteralPath $env:HARNESS_PRIVATE_TEMP -AclObject $acl -ErrorAction Stop } catch { exit 1 }",
+            ],
+            environment: {'HARNESS_PRIVATE_TEMP': temp.path},
+          )
+        : Process.runSync('/bin/chmod', ['600', temp.path]);
+    if (result.exitCode != 0) {
+      throw const FormatException('Could not make the user config private.');
     }
   }
 
@@ -484,6 +592,9 @@ class Settings {
     if (!favorites.contains(spec)) data['favorites'] = [...favorites, spec];
   }
 }
+
+bool validApiKey(String key) =>
+    key.isNotEmpty && key.codeUnits.every((c) => c >= 0x21 && c <= 0x7e);
 
 String safeUrl(String raw) {
   final uri = Uri.parse(raw);

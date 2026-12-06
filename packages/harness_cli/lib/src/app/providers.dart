@@ -36,40 +36,39 @@ final providers = {
   ), // adapter:gemini
 };
 // dart format on
-Json defaults(String provider, Map<String, String> env) {
+Json defaults(String provider) {
   final entry =
       providers[provider] ??
       (throw FormatException('Unknown provider $provider'));
   return {
     'provider': provider,
-    'model': env['${entry.$1}_MODEL'] ?? entry.$3,
-    'baseUrl': env['${entry.$1}_BASE_URL'] ?? entry.$2,
-    'apiKeyEnv': '${entry.$1}_API_KEY',
+    'model': entry.$3,
+    'baseUrl': entry.$2,
     'stream': provider != 'openai',
     'tier': 'safe',
   };
 }
 
-Json describeProvider(String name, Map<String, String> env) {
-  final d = defaults(name, env), origin = Uri.parse(d['baseUrl']).origin;
+Json describeProvider(String name) {
+  final d = defaults(name);
   return {
     'name': name,
     'provider': name,
     'adapter': name == 'openai' ? 'openai-chat' : name,
-    'apiKeyVariable': d['apiKeyEnv'],
-    'configured': (env[d['apiKeyEnv']] ?? '').isNotEmpty,
     'model': d['model'],
-    'endpointOrigin': origin,
-    'endpointKind': origin == Uri.parse(providers[name]!.$2).origin
-        ? 'native'
-        : 'gateway',
+    'endpointOrigin': Uri.parse(d['baseUrl']).origin,
+    'endpointKind': 'native',
     'streamingDefault': d['stream'],
   };
 }
 
 class ClientFactory {
   const ClientFactory();
-  ModelClient build(Json profile, Map<String, String> env) {
+  ModelClient build(
+    Json profile,
+    Map<String, String> env, {
+    required String apiKey,
+  }) {
     if (profile['provider'] == 'scripted')
       return profile['model'] == 'test'
           ? ScriptedClient()
@@ -77,15 +76,9 @@ class ClientFactory {
     final entry =
         providers[profile['provider']] ??
         (throw FormatException('Unknown protocol ${profile['provider']}.'));
-    // A local endpoint may take no key at all.
-    final key = profile['apiKeyEnv'] == null ? '' : env[profile['apiKeyEnv']];
-    if (key == null || key.isEmpty && profile['apiKeyEnv'] != null)
-      throw FormatException(
-        'Set ${profile['apiKeyEnv']} before sending a message.',
-      );
     final client = entry.$4(
       profile['model'],
-      key,
+      apiKey,
       ioTransport(profile['baseUrl']),
       profile['stream'],
       profile['maxOutputTokens'],

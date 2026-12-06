@@ -86,7 +86,9 @@ class GeminiClient extends WireClient {
   String get path =>
       'models/${Uri.encodeComponent(model)}:${streaming ? 'streamGenerateContent?alt=sse' : 'generateContent'}';
   @override
-  Map<String, String> get headers => {'x-goog-api-key': key};
+  Map<String, String> get headers => {
+    if (key.isNotEmpty) 'x-goog-api-key': key,
+  };
   Json schema(Json value) => {
     for (final k in [
       'type',

@@ -23,7 +23,9 @@ class OpenAiResponsesClient extends WireClient {
   @override
   String get path => 'responses';
   @override
-  Map<String, String> get headers => {'Authorization': 'Bearer $key'};
+  Map<String, String> get headers => {
+    if (key.isNotEmpty) 'Authorization': 'Bearer $key',
+  };
   @override
   Json request(List<Json> messages, Map<String, Json> tools) => {
     'model': model,

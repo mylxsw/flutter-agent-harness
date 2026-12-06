@@ -8,7 +8,7 @@ class WelcomeBlock extends Block {
   final String workspace, model, tier;
   final GitStatus? git;
   final ProjectNotes? notes;
-  final String? missingKey, inferredFrom;
+  final bool missingKey;
   final int resumedTurns;
   final bool resumed, demo;
   final List<SessionSummary> recent;
@@ -19,7 +19,6 @@ class WelcomeBlock extends Block {
     required this.git,
     required this.notes,
     required this.missingKey,
-    required this.inferredFrom,
     required this.resumed,
     required this.resumedTurns,
     required this.demo,
@@ -50,8 +49,7 @@ class WelcomeBlock extends Block {
       tier: agent.tier,
       git: GitStatus.read(agent.workspace),
       notes: agent.notes,
-      missingKey: agent.client == null ? agent.profile['apiKeyEnv'] : null,
-      inferredFrom: agent.inferredFrom,
+      missingKey: agent.client == null,
       resumed: session != null,
       resumedTurns: session?.transcript.starts.length ?? 0,
       demo: agent.demo,

@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_agent_harness/session.dart';
+import 'package:harness_cli/src/app/providers.dart';
 import 'package:harness_cli/src/app/config.dart';
 import 'package:harness_cli/src/app/conversation.dart';
 import 'package:harness_cli/src/app/host.dart';
@@ -21,6 +23,18 @@ void main() {
   setUp(() {
     root = Directory.systemTemp.createTempSync();
     project = Directory('${root.path}/project')..createSync();
+    File('${root.path}/config.json').writeAsStringSync(
+      jsonEncode({
+        'schemaVersion': 2,
+        'connections': {
+          'fixture': {
+            'protocol': providers.keys.first,
+            'baseUrl': 'http://localhost:1',
+            'apiKeyEnv': 'TEST_API_KEY',
+          },
+        },
+      }),
+    );
     final host = HarnessHost(TestTerminal([]), Platform.operatingSystem, {
       'TEST_API_KEY': 'sentinel-secret-123456',
     }, project);

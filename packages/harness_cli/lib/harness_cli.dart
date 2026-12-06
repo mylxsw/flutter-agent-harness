@@ -59,9 +59,7 @@ class Harness {
         case 'providers':
           for (final name in providers.keys) {
             host.terminal.write(
-              config.redact(
-                '${jsonEncode(describeProvider(name, host.environment))}\n',
-              ),
+              config.redact('${jsonEncode(describeProvider(name))}\n'),
             );
           }
         case 'config path':
@@ -119,8 +117,8 @@ class Harness {
               ..setupPending = firstRun
               ..startupNote = firstRun
                   ? config.lang(
-                      'No model is configured yet. Choose a connection; its models are fetched automatically.',
-                      '还没有可用的模型。先选一个连接，模型列表会自动拉取。',
+                      'No model is configured yet. Choose a connection to get started.',
+                      '还没有可用的模型。请先选择一个连接。',
                     )
                   : upgraded;
             try {
@@ -132,6 +130,14 @@ class Harness {
             }
           }
           input = Input.of(host.terminal);
+          if (!hasModel(config) &&
+              host.terminal.inputIsTerminal &&
+              host.terminal.outputIsTerminal) {
+            final spec = await input.session(
+              () => initialize(config!, input!, firstRun: true),
+            );
+            if (spec == 'scripted') flags['--model'] = spec!;
+          }
           return await Repl(config, input, workspace).run();
         default:
           throw const FormatException('Unknown command. See harness --help.');
@@ -154,12 +160,13 @@ class Harness {
 }
 
 /// Whether a model is chosen already: by a flag or the configuration.
-/// Without either, the full-screen UI starts with setup; plain mode still
-/// infers a model from a key in the environment.
+/// Without either, the terminal starts with setup.
 bool hasModel(Settings config) =>
     config.flags.containsKey('--model') ||
     config.flags.containsKey('--profile') ||
-    config.configured;
+    config.defaultModel != null ||
+    config.aliases.length == 1 ||
+    config.favorites.isNotEmpty;
 
 String canonical(Directory directory) {
   var ancestor = directory.absolute;

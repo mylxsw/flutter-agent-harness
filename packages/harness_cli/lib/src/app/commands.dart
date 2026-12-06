@@ -5,7 +5,7 @@ extension AgentCommands on AgentController {
   String connectionNote(Connection c) {
     final e = catalog.cache.entry(c);
     if (!c.discovery) return '  (added by hand)';
-    if (!c.ready(env)) return '  (${c.apiKeyEnv} not set)';
+    if (!c.ready(env)) return '  (API key required)';
     return switch (e?['status']) {
       null => '',
       'ok' || 'empty' => '',
@@ -33,6 +33,14 @@ extension AgentCommands on AgentController {
     final first = catalog.models(c).firstOrNull;
     if (first != null) return first.spec;
     throw FormatException('No models known for $name. Use /model to add one.');
+  }
+
+  Future<void> replaceConnectionKey(String name, Setup setup) async {
+    final c = catalog.connection(name);
+    if (c == null) throw FormatException('Unknown connection $name.');
+    if (await setup.replaceKey(c) && using == name) {
+      select(profile['profile'] ?? modelName);
+    }
   }
 
   RuleStore get rules => RuleStore(
@@ -113,7 +121,7 @@ extension AgentCommands on AgentController {
         if (arg == null) {
           for (final c in catalog.connections) {
             line(
-              "${using == c.name ? '*' : ' '} ${c.name}  ${protocolNames[c.protocol]}  ${c.apiKeyEnv ?? 'no key'} ${c.ready(env) ? 'set' : 'not set'}",
+              "${using == c.name ? '*' : ' '} ${c.name}  ${protocolNames[c.protocol]}  ${c.auth}",
             );
           }
           line('Active model: $modelName');
@@ -128,6 +136,10 @@ extension AgentCommands on AgentController {
         if (ui == null)
           throw const FormatException('/connect needs a terminal.');
         final setup = Setup(config, catalog, ui);
+        if (arg != null) {
+          await ui.session(() => replaceConnectionKey(arg, setup));
+          return;
+        }
         final spec = await ui.session(() async {
           final added = await setup.addConnection();
           return added == null ? null : await setup.chooseModel(added.name);

@@ -1,5 +1,7 @@
 # TUI CLI Design: the `harness` Terminal Coding Agent on `nocterm`
 
+For current setup and credential behavior, see the [terminal agent guide](../packages/harness_cli/README.md). The design below records the earlier environment-variable workflow.
+
 Status: this is a design document. None of it is implemented yet. It builds
 on `main` at `47c5596`, which shipped the line REPL specified in
 `docs/interactive-cli.md`. The work lands as one pull request, built

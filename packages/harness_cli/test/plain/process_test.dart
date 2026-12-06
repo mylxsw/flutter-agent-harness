@@ -40,6 +40,7 @@ void main() {
     List<String> args,
     List<(String, String)> steps, {
     int expectedExit = 0,
+    Map<String, String> environment = const {},
   }) async {
     final proc = await Process.start(
       executable,
@@ -47,6 +48,7 @@ void main() {
       environment: {
         'CLI_TEST_KEY': 'sentinel-testing-value',
         'HARNESS_LANG': 'en',
+        ...environment,
       },
     );
     addTearDown(() => proc.kill());
@@ -99,30 +101,94 @@ void main() {
     },
   );
   test(
-    'setup fetches models from a gateway and stores only the key name',
+    'standalone CLI persists and switches connection keys across restarts',
     () async {
       final fixture = await ModelFixture.start();
       addTearDown(fixture.close);
-      final output = await run(
+      final env = {
+        'OPENAI_API_KEY': 'misleading-generic-key',
+        'OPENAI_BASE_URL': fixture.url('/wrong/v1'),
+        'OPENROUTER_API_KEY': 'misleading-gateway-key',
+        'UNRELATED_TOKEN': 'misleading-token',
+      };
+      final setup = await run(
         ['init'],
         [
           ('Choose [', ':custom'),
-          ('Base URL', fixture.url('/local/v1')),
+          ('Base URL', fixture.url('/gw/v1')),
           ('Choose [1]', ''),
-          ('Connection name', 'demo'),
-          ('API key variable', 'CLI_TEST_KEY'),
+          ('Connection name', 'squirrel'),
+          ('API key for', 'bad-fixture-key'),
+          ('What next?', '1'),
+          ('API key for', 'gw-key'),
           ('Number, search or model ID', ''),
         ],
+        environment: env,
       );
-      expect(output, isNot(contains('sentinel-testing-value')));
-      expect(output, contains('✓ demo: 1 models'));
-      final json = jsonDecode(config.readAsStringSync());
-      expect(json['connections']['demo']['apiKeyEnv'], 'CLI_TEST_KEY');
-      expect(json['defaultModel'], 'demo/qwen3:14b');
+      expect(setup, contains('HTTP 401'));
+      expect(
+        setup,
+        isNot(matches(r'_API_KEY|UNRELATED_TOKEN|fixture-key|gw-key')),
+      );
+      final use = await run(
+        ['--workspace', work.path],
+        [
+          ('you> ', 'first chat'),
+          ('Hello from acme/coder-large via gw', '/connect'),
+          ('Base URL', fixture.url('/nolist/v1')),
+          ('Choose [1]', ''),
+          ('Connection name', 'corp'),
+          ('API key for', 'corp-key'),
+          ('Model IDs', 'corp-a'),
+          ('Check this model?', '2'),
+          ('Active model: corp/corp-a', 'second chat'),
+          ('Hello from corp-a via nolist', '/provider squirrel'),
+          ('Applies from the next message.', 'third chat'),
+          ('Hello from acme/coder-large via gw', '/exit'),
+        ],
+        environment: env,
+      );
+      expect(use, contains('tool calls ✓'));
+      final restart = await run(
+        ['--workspace', work.path, '--model', 'corp/corp-a'],
+        [
+          ('you> ', 'after restart'),
+          ('Hello from corp-a via nolist', '/config'),
+          ('you> ', '/exit'),
+        ],
+      );
+      expect(restart, contains('"authentication": "stored"'));
+      final refresh = await run(['models', 'squirrel', '--refresh'], []);
+      expect(refresh, contains('squirrel/acme/coder-large'));
+      final routes = fixture.requests
+          .map((r) => (r['path'], r['authorization']))
+          .toList();
+      expect(routes, [
+        ('/gw/v1/models', 'Bearer bad-fixture-key'),
+        ('/gw/v1/models', 'Bearer gw-key'),
+        ('/gw/v1/chat/completions', 'Bearer gw-key'),
+        ('/nolist/v1/models', 'Bearer corp-key'),
+        ('/nolist/v1/chat/completions', 'Bearer corp-key'), // Explicit check.
+        ('/nolist/v1/chat/completions', 'Bearer corp-key'),
+        ('/gw/v1/chat/completions', 'Bearer gw-key'),
+        ('/nolist/v1/chat/completions', 'Bearer corp-key'),
+        ('/gw/v1/models', 'Bearer gw-key'),
+      ]);
+      final saved = jsonDecode(config.readAsStringSync());
+      expect(saved['connections']['squirrel']['credential']['key'], 'gw-key');
+      expect(saved['connections']['corp']['credential']['key'], 'corp-key');
       expect(
         config.readAsStringSync(),
-        isNot(contains('sentinel-testing-value')),
+        isNot(matches(r'misleading|bad-fixture')),
       );
+      if (!Platform.isWindows) expect(config.statSync().mode & 0x1ff, 0x180);
+      for (final key in ['gw-key', 'corp-key', 'bad-fixture-key']) {
+        expect('$setup$use$restart$refresh', isNot(contains(key)));
+        for (final f
+            in store.directory.listSync(recursive: true).whereType<File>()) {
+          expect(f.readAsStringSync(), isNot(contains(key)), reason: f.path);
+        }
+      }
     },
     skip: providers.containsKey('openai') ? false : 'needs the OpenAI adapter',
   );

@@ -49,7 +49,7 @@ class AnthropicClient extends WireClient {
   int? tokenCount(Json response) => response['input_tokens'];
   @override
   Map<String, String> get headers => {
-    'x-api-key': key,
+    if (key.isNotEmpty) 'x-api-key': key,
     'anthropic-version': '2023-06-01',
   };
   @override
