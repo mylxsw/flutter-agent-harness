@@ -81,12 +81,20 @@ extension _Panels on _HarnessState {
             '   @ file · / commands · ! shell',
             '   @ 引用文件 · / 命令 · ! 运行 shell',
           );
+    // A variable-name prompt shows names, and masks anything else (such as
+    // a key pasted by mistake) before it is submitted.
+    final variable = textInput && picker!.variable;
+    final masked =
+        variable &&
+        controller.text.isNotEmpty &&
+        !variableName(controller.text);
     final input = TextField(
       key: ValueKey(textInput),
       controller: controller,
       focused: true,
-      maxLines: 8,
+      maxLines: variable ? 1 : 8,
       minLines: 1,
+      obscureText: masked,
       showCursor: !monochrome,
       onKeyEvent: key,
       onSubmitted: submit,
@@ -746,3 +754,8 @@ extension _Panels on _HarnessState {
     );
   }
 }
+
+/// Whether [s] reads as an environment variable's name, which is safe to
+/// show: upper case, digits and underscores, and not shaped like a key.
+bool variableName(String s) =>
+    RegExp(r'^[A-Z_][A-Z0-9_]*$').hasMatch(s) && goodVariable(s);

@@ -220,6 +220,51 @@ void main() {
   );
 
   openaiTest(
+    'a key echoed in model metadata never reaches the cache or models --json',
+    () async {
+      const key = ModelFixture.echoKey;
+      final env = {'ECHO_TOKEN': key};
+      var t = await drive(
+        [
+          'connect',
+          'add',
+          'echo',
+          '--base-url',
+          fx.url('/echo/v1'),
+          '--key-env',
+          'ECHO_TOKEN',
+        ],
+        [],
+        env: env,
+      );
+      expect(t.writes.join(), contains('Models: ok (1 models, 2 hidden)'));
+      final cache = File('${root.path}/store/models-cache.json');
+      final text = cache.readAsStringSync();
+      expect(text, isNot(contains(key)));
+      // The filtered part of the list is kept, and scrubbed as well.
+      final saved = jsonDecode(text)['connections']['echo'];
+      expect(saved['models'].single['name'], 'Echo for [redacted]');
+      expect(
+        [for (final m in saved['others']) m['id']],
+        ['acme/notools-[redacted]', 'text-embedding-echo'],
+      );
+      t = await drive(['models', '--json'], [], env: env);
+      expect(t.writes.join(), isNot(contains(key)));
+      expect(t.writes.join(), contains('acme/echo'));
+      // A recorded check is written through the same scrubbing.
+      final catalog = Catalog(settings(env));
+      catalog.cache.check(catalog.connection('echo')!, 'acme/echo', ok: true);
+      expect(cache.readAsStringSync(), isNot(contains(key)));
+      expect(
+        catalog
+            .models(catalog.connection('echo')!, all: true)
+            .map((m) => '${m.info.id} ${m.info.name}'),
+        everyElement(isNot(contains(key))),
+      );
+    },
+  );
+
+  openaiTest(
     'the full upstream list is cached; filtered models come only when asked',
     () async {
       config.writeAsStringSync(

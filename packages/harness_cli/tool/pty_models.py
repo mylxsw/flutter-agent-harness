@@ -201,6 +201,17 @@ UP, DOWN, RIGHT, HOME = b"\x1b[A", b"\x1b[B", b"\x1b[C", b"\x1b[H"
 CTRL_H = b"\x1b[104;5u"  # kitty keyboard; the legacy byte 0x08 is Backspace
 
 
+PASTED = "sk-paste-synthetic-4444555566667777"  # synthetic, never a real key
+
+
+def assert_hidden(terminal):
+    """The pasted key is neither painted nor written raw to the terminal."""
+    raw = bytes(terminal.output)
+    assert PASTED.encode() not in raw, "the pasted key reached the terminal output"
+    assert b"[DEBUG]" not in raw, "debug output reached the terminal"
+    assert PASTED not in terminal.screen.text(), "the pasted key is on screen"
+
+
 def step(name):
     print(f"PTY models: {name}", flush=True)
 
@@ -282,7 +293,19 @@ def main(executable):
                 type_slowly(terminal, "gw")
                 terminal.send(b"\r")
                 terminal.see("API key variable")
+                # A key pasted where the variable NAME belongs: masked on
+                # screen, never echoed by the input parser, refused.
+                settle(terminal, 0.2)
+                terminal.send(b"\x1b[200~" + PASTED.encode() + b"\x1b[201~")
+                terminal.see("••••••••")
+                settle(terminal, 0.3)
+                assert_hidden(terminal)
+                terminal.send(b"\r")
+                terminal.see("looks like a key")
+                settle(terminal, 0.3)
+                assert_hidden(terminal)
                 type_slowly(terminal, "GW_TOKEN")
+                terminal.see("GW_TOKEN")
                 terminal.send(b"\r")
                 terminal.see("2 models (2 without chat or tool support hidden)")
                 terminal.see("Choose a model · gw")
@@ -488,6 +511,7 @@ def main(executable):
             check = cached["verified"]["corp"]
             assert "corp-a" in check["models"] and " CORP_TOKEN " in check["fingerprint"], cached
             assert "gw-key" not in config.read_text() and "corp-key" not in config.read_text()
+            assert PASTED not in config.read_text()
             cache = Path(directory, "store", "models-cache.json").read_text()
             assert "gw-key" not in cache and "corp-key" not in cache
             for r in fixture.requests():

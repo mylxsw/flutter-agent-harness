@@ -14,6 +14,8 @@
 //   /local     no key needed, one model; POST /local/api/show as Ollama
 //   /anthropic Anthropic list over two pages (key an-key)
 //   /gemini    Gemini list (key ge-key; a wrong key gets 400 like Gemini)
+//   /echo      a list that echoes the presented key in names and IDs
+//              (synthetic key [echoKey])
 //
 // Chat (`POST …/chat/completions`) answers "Hello from MODEL via PREFIX"
 // when the prefix's key is right, else 401. A model named with "typo" is
@@ -49,7 +51,11 @@ class ModelFixture {
     'nolist': 'corp-key',
     'anthropic': 'an-key',
     'gemini': 'ge-key',
+    'echo': echoKey,
   };
+
+  /// A synthetic credential, never a real one.
+  static const echoKey = 'sk-echo-synthetic-0000111122223333';
 
   /// Release dates relative to today, so "older than a year" stays true
   /// for the same models whenever the tests run.
@@ -176,6 +182,23 @@ class ModelFixture {
         return;
       }
       switch ((prefix, rest)) {
+        case ('echo', 'v1/models'):
+          // A careless gateway that repeats the caller's key back.
+          json({
+            'object': 'list',
+            'data': [
+              {
+                'id': 'acme/echo',
+                'name': 'Echo for $presented',
+                'supported_parameters': ['tools'],
+              },
+              {
+                'id': 'acme/notools-$presented',
+                'supported_parameters': ['temperature'],
+              },
+              {'id': 'text-embedding-echo', 'name': 'embed $presented'},
+            ],
+          });
         case ('gw', 'v1/models') || ('plain', 'v1/models'):
           json({'object': 'list', 'data': gatewayModels});
         case ('forbid', _):

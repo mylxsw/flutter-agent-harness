@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:harness_cli/src/app/config.dart';
@@ -6,6 +7,7 @@ import 'package:harness_cli/src/app/conversation.dart';
 import 'package:harness_cli/src/app/host.dart';
 import 'package:harness_cli/src/app/providers.dart';
 import 'package:harness_cli/src/tui/app.dart';
+import 'package:harness_cli/src/tui/run_tui.dart' show quietly;
 import 'package:nocterm/nocterm.dart' show Size;
 import 'package:nocterm/nocterm_test.dart';
 import 'package:test/test.dart';
@@ -521,5 +523,69 @@ void main() {
       await t.sendEscape();
     }, size: const Size(110, 40)),
     skip: skip,
+  );
+
+  test(
+    'a key pasted into a variable-name prompt is masked before it is submitted',
+    () => testNocterm('masked variable', (t) async {
+      // Synthetic, and not in the environment, so plain redaction cannot
+      // know it.
+      const pasted = 'sk-typo-synthetic-9999888877776666';
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('/connect');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.textInput == true);
+      await t.enterText(fx.url('/gw/v1'));
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title == 'Protocol');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title.contains('name') == true);
+      await t.enterText('gw2');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title.contains('API key') == true);
+      expect(screen.picker!.variable, isTrue);
+      await t.enterText(pasted);
+      await t.pump();
+      expect(t.terminalState, isNot(containsText(pasted)));
+      expect(t.terminalState, isNot(containsText('sk-typo')));
+      expect(t.terminalState, containsText('•' * 8));
+      await t.sendEnter();
+      await waitFor(
+        t,
+        () => t.terminalState.getText().contains('looks like a key'),
+      );
+      expect(t.terminalState, isNot(containsText(pasted)));
+      expect(screen.blocks.map((b) => b.text).join(), isNot(contains(pasted)));
+      // A variable name is shown as typed.
+      await waitFor(t, () => screen.picker?.variable == true);
+      await t.enterText('GW_TOKEN');
+      await t.pump();
+      expect(t.terminalState, containsText('GW_TOKEN'));
+      await t.sendEnter();
+      await waitFor(
+        t,
+        () => screen.picker?.title == 'Add models from gw2 to favorites',
+      );
+      await t.sendEscape();
+      await waitFor(t, () => screen.picker == null);
+      expect(config.readAsStringSync(), isNot(contains(pasted)));
+    }, size: const Size(110, 40)),
+    skip: skip,
+  );
+
+  test(
+    'the full-screen UI discards print, such as nocterm paste debugging',
+    () async {
+      final printed = <String>[];
+      await runZoned(
+        () => quietly(() async {
+          print('[DEBUG] InputParser: Pasted text: "sk-synthetic"');
+        }),
+        zoneSpecification: ZoneSpecification(
+          print: (_, _, _, line) => printed.add(line),
+        ),
+      );
+      expect(printed, hasLength(0));
+    },
   );
 }

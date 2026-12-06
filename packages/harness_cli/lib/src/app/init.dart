@@ -33,8 +33,15 @@ abstract class SetupUi {
   void say(String text);
 
   /// A line of text. When [ctrlT] is given, Ctrl+T (or typing it) answers
-  /// with that value instead.
-  Future<String?> text(String prompt, {String fallback = '', String? ctrlT});
+  /// with that value instead. A [variable] prompt asks for an environment
+  /// variable's name: text that looks like a pasted key instead is masked
+  /// before it is submitted.
+  Future<String?> text(
+    String prompt, {
+    String fallback = '',
+    String? ctrlT,
+    bool variable = false,
+  });
   Future<String?> pick(
     String title,
     List<Choice> choices, {
@@ -78,6 +85,7 @@ class LineSetupUi implements SetupUi {
     String prompt, {
     String fallback = '',
     String? ctrlT,
+    bool variable = false,
   }) async {
     t.write(
       config.redact(fallback.isEmpty ? '$prompt: ' : '$prompt [$fallback]: '),
@@ -567,6 +575,7 @@ class Setup {
                 'API key 所在的环境变量名（不是 key 本身）',
               ),
         fallback: fallback ?? (local ? '' : suggestKeyVariable(name)),
+        variable: true,
       );
       if (typed == null) return null;
       if (typed.isEmpty && local) return ':none';
@@ -895,6 +904,7 @@ class Setup {
     final typed = await ui.text(
       l('API key environment variable', 'API key 所在的环境变量名'),
       fallback: c.apiKeyEnv ?? '',
+      variable: true,
     );
     if (typed == null) return null;
     if (typed != c.apiKeyEnv) {

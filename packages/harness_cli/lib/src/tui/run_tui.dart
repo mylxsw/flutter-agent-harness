@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:path/path.dart' as path;
 import 'package:nocterm/nocterm.dart';
@@ -95,22 +96,24 @@ Future<int> runTui(AgentController agent) async {
   try {
     echo = stdin.echoMode;
     lines = stdin.lineMode;
-    final terminal = TerminalBinding(_HarnessTerminal(backend));
-    binding = terminal;
-    terminal.initialize();
-    // Save the window title, then name it after the workspace.
-    backend.writeRaw('\x1b[22;0t\x1b]0;${ui.clean(title)} — harness\x07');
-    terminal.addPostFrameCallback((_) {
-      firstFrame = true;
+    await quietly(() async {
+      final terminal = TerminalBinding(_HarnessTerminal(backend));
+      binding = terminal;
+      terminal.initialize();
+      // Save the window title, then name it after the workspace.
+      backend.writeRaw('\x1b[22;0t\x1b]0;${ui.clean(title)} — harness\x07');
+      terminal.addPostFrameCallback((_) {
+        firstFrame = true;
+      });
+      terminal.attachRootComponent(
+        HarnessApp(ui, (result) {
+          code = result;
+          terminal.shutdown();
+          backend.restored = true;
+        }, animate: true),
+      );
+      await terminal.runEventLoop();
     });
-    terminal.attachRootComponent(
-      HarnessApp(ui, (result) {
-        code = result;
-        terminal.shutdown();
-        backend.restored = true;
-      }, animate: true),
-    );
-    await terminal.runEventLoop();
   } catch (_) {
     if (!firstFrame) throw TuiUnavailable();
     rethrow;
@@ -141,3 +144,11 @@ Future<int> runTui(AgentController agent) async {
   agent.config.host.terminal.write('${ui.clean(summary)}\n');
   return code;
 }
+
+/// Runs [body] with `print` discarded. Nocterm's input parser prints
+/// debug lines, including the text of a bracketed paste, which may be a
+/// key; nothing should write around the full-screen UI anyway.
+Future<T> quietly<T>(Future<T> Function() body) => runZoned(
+  body,
+  zoneSpecification: ZoneSpecification(print: (_, _, _, _) {}),
+);

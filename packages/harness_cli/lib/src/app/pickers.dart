@@ -1281,6 +1281,7 @@ class TuiSetupUi implements SetupUi {
     String prompt, {
     String fallback = '',
     String? ctrlT,
+    bool variable = false,
   }) async {
     final answer = await screen.choose(
       Picker(
@@ -1289,6 +1290,7 @@ class TuiSetupUi implements SetupUi {
             : l('$prompt (Enter: $fallback)', '$prompt（回车使用 $fallback）'),
         [],
         textInput: true,
+        variable: variable,
         actions: {'ctrl+t': ?ctrlT},
       ),
     );

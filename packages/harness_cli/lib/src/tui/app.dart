@@ -8,6 +8,7 @@ import 'package:nocterm/nocterm.dart';
 import '../app/controller.dart' show harnessVersion;
 import '../app/conversation.dart';
 import '../app/pickers.dart';
+import '../app/config.dart' show goodVariable;
 import '../app/history.dart';
 import '../app/slash.dart';
 import '../app/text_width.dart';

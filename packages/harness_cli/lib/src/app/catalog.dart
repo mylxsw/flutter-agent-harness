@@ -580,8 +580,12 @@ Future<void> _ollamaContext(
 /// and still works offline. Holds model IDs and metadata, never keys.
 class ModelCache {
   final File file;
+
+  /// Applied to every string before the cache is written, so a key an
+  /// endpoint echoes in its metadata (or in a model ID) never reaches disk.
+  final String Function(String) redact;
   Json data = {'version': 1, 'connections': <String, dynamic>{}};
-  ModelCache(this.file) {
+  ModelCache(this.file, {this.redact = _unchanged}) {
     try {
       final decoded = jsonDecode(file.readAsStringSync());
       if (decoded is Map &&
@@ -676,12 +680,23 @@ class ModelCache {
   }
 
   void save() {
+    Object? scrub(Object? v) => switch (v) {
+      String s => redact(s),
+      Map m => <String, dynamic>{
+        for (final e in m.entries) redact('${e.key}'): scrub(e.value),
+      },
+      List l => [for (final x in l) scrub(x)],
+      _ => v,
+    };
+    data = scrub(data) as Json;
     file.parent.createSync(recursive: true);
     final temp = File('${file.path}.$pid.tmp');
     temp.writeAsStringSync(jsonEncode(data));
     temp.renameSync(file.path);
   }
 }
+
+String _unchanged(String s) => s;
 
 /// A model the picker can offer: discovered, added by hand, or named in
 /// the configuration.
@@ -703,7 +718,10 @@ class Catalog {
   final HttpPost post;
   final DateTime Function() now;
   Catalog(this.config, {HttpGet? get, HttpPost? post, DateTime Function()? now})
-    : cache = ModelCache(File(p.join(config.store.path, 'models-cache.json'))),
+    : cache = ModelCache(
+        File(p.join(config.store.path, 'models-cache.json')),
+        redact: config.redact,
+      ),
       get = get ?? httpGet,
       post = post ?? httpPost,
       now = now ?? DateTime.now;

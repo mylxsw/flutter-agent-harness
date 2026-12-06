@@ -215,6 +215,10 @@ class Picker {
   }
 
   final bool textInput;
+
+  /// A text prompt for an environment variable's name. Anything that does
+  /// not look like one, such as a pasted key, is masked while typed.
+  final bool variable;
   final DateTime armed;
   final Completer<String?> answer = Completer();
   int selected = 0;
@@ -225,6 +229,7 @@ class Picker {
     this.kind = PickerKind.list,
     this.detail = '',
     this.textInput = false,
+    this.variable = false,
     this.subtitle = '',
     this.hint = '',
     this.header = const [],
