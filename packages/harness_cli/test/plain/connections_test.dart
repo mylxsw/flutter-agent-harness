@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:harness_cli/harness_cli.dart';
 import 'package:harness_cli/src/app/catalog.dart';
 import 'package:harness_cli/src/app/config.dart';
-import 'package:harness_cli/src/app/host.dart';
 import 'package:harness_cli/src/app/init.dart';
 import 'package:harness_cli/src/app/providers.dart';
 import 'package:test/test.dart';
