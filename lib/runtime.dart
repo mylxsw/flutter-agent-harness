@@ -1,3 +1,4 @@
+import 'capability.dart';
 import 'dart:async';
 import 'dart:math';
 import 'dart:convert';
@@ -127,11 +128,13 @@ class ToolContext {
   final void Function(String, Json) emit;
   final Json? resource;
   final int? effectiveTimeoutMs;
+  final CapabilityInvocation? invocation;
   ToolContext(
     this.cancellation,
     this.emit, [
     this.resource,
     this.effectiveTimeoutMs,
+    this.invocation,
   ]);
 }
 
@@ -162,6 +165,7 @@ class Tool {
       );
   final String Function(Json)? diff, proposedVersion;
   final void Function(Json)? validate;
+  final CapabilityResource Function(Json)? resolveCapability;
   Tool(
     this.execute, {
     this.schema = const {},
@@ -171,6 +175,7 @@ class Tool {
     this.diff,
     this.proposedVersion,
     this.validate,
+    this.resolveCapability,
   }) : modelSchema = modelSchema ?? schema;
 }
 
