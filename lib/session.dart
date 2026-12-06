@@ -1,7 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
+import 'continuations.dart';
+import 'inputs.dart';
+import 'policy_host.dart' show sessionGrants;
 import 'runtime.dart';
+import 'transcript.dart';
 
 class Session implements EventLog {
   final File file;
@@ -20,6 +24,23 @@ class Session implements EventLog {
       flush: true,
     );
     length++;
+  }
+
+  /// The durable conversation messages available as branch points.
+  static String? messageAt(Json row) {
+    final text = switch (row['type']) {
+      'runStarted' => row['message'],
+      'inputApplied' when row['source'] == InputInbox.terminalSteering =>
+        row['text'],
+      'modelResponded' when row['purpose'] != 'compaction' =>
+        switch (row['kind']) {
+          'call' => row['content'],
+          'answer' => row['text'],
+          _ => null,
+        },
+      _ => null,
+    };
+    return text is String && text.trim().isNotEmpty ? text : null;
   }
 
   static Iterable<Json> history(Directory dir) sync* {
@@ -200,6 +221,16 @@ class SessionStore {
     final path = workspace.resolveSymbolicLinksSync();
     if (!Directory(path).existsSync())
       throw FormatException('Workspace must be a directory');
+    final root = _root(path);
+    final id = newId();
+    final dir = Directory(p.join(root, id))..createSync();
+    _writeHistory(dir, id, [
+      {'schemaVersion': 1, 'type': 'sessionCreated', 'workspace': path},
+    ]);
+    return dir;
+  }
+
+  String _root(String path) {
     var ancestor = directory.absolute;
     while (!ancestor.existsSync()) {
       if (ancestor.parent.path == ancestor.path)
@@ -215,13 +246,121 @@ class SessionStore {
     if (p.equals(root, path) || p.isWithin(path, root))
       throw FormatException('Choose a store outside the workspace');
     directory.createSync(recursive: true);
+    return root;
+  }
+
+  /// Creates a separate session up to and including the selected message.
+  /// The workspace itself remains shared. No source journal or files are edited.
+  Directory branch(Directory workspace, String sourceId, int sequence) {
+    final path = workspace.resolveSymbolicLinksSync();
+    final source = resolveId(sourceId);
+    final prefix = Session.history(
+      source,
+    ).take(sequence > 0 ? sequence : 0).toList();
+    final boundary = prefix.lastOrNull;
+    if (boundary == null ||
+        prefix.length != sequence ||
+        Session.messageAt(boundary) == null) {
+      throw const FormatException('Select a message in this session.');
+    }
+    for (final (index, row) in prefix.indexed) {
+      if (row['sequence'] != index + 1 || row['sessionId'] != sourceId) {
+        throw FormatException('Corrupt journal at sequence ${index + 1}');
+      }
+    }
+    final transcript = Transcript.fold(prefix);
+    if (transcript.workspace != path) {
+      throw const FormatException('Session belongs to another workspace.');
+    }
+    if (transcript.unresolved.isNotEmpty ||
+        transcript.jobs.values.any((row) => row['type'] == 'jobSpawned')) {
+      throw const FormatException('Select a message without an open effect.');
+    }
+
+    final run = transcript.unfinished.singleOrNull;
+    if (transcript.unfinished.isNotEmpty &&
+        (run == null || run['runId'] != boundary['runId'])) {
+      throw const FormatException(
+        'Select a message outside an unfinished turn.',
+      );
+    }
+    if (run != null) {
+      // Finish the copied turn without a checkpoint. A visible assistant
+      // preamble is a message here, but its proposed tools are past the cut.
+      prefix.add({
+        'type': 'runFinished',
+        'runId': run['runId'],
+        'status': 'branched',
+        if (boundary['type'] == 'modelResponded')
+          'answer': Session.messageAt(boundary),
+      });
+    }
+    final consumed = {
+      for (final row in prefix)
+        if (const {
+          'runStarted',
+          'inputApplied',
+          'inputDiscarded',
+        }.contains(row['type']))
+          row['inputId'],
+    };
+    prefix.addAll([
+      for (final row in prefix)
+        if (row['type'] == 'inputReceived' &&
+            !consumed.contains(row['inputId']))
+          {
+            'type': 'inputDiscarded',
+            'inputId': row['inputId'],
+            'runId': row['runId'],
+            'kind': row['kind'],
+            'source': row['source'],
+            'reason': 'branched',
+          },
+      for (final grant in sessionGrants(prefix))
+        {'type': 'grantRevoked', 'grantId': grant['grantId']},
+      {
+        'type': 'sessionBranched',
+        'sourceSessionId': sourceId,
+        'sourceSequence': sequence,
+      },
+    ]);
+
+    final root = _root(path);
     final id = newId();
-    final dir = Directory('$root/$id')..createSync();
-    File('${dir.path}/events.jsonl').writeAsStringSync(
-      '${jsonEncode({'schemaVersion': 1, 'sessionId': id, 'sequence': 1, 'type': 'sessionCreated', 'workspace': path})}\n',
-      flush: true,
-    );
-    return dir;
+    final staging = Directory(root).createTempSync('.branch-');
+    try {
+      final dir = Directory(p.join(staging.path, id))..createSync();
+      final oldContinuations = FileContinuations(source);
+      final continuations = FileContinuations(dir);
+      for (final row in prefix) {
+        final adapter = row['continuation']?['adapter'];
+        if (adapter is! String) continue;
+        final data = oldContinuations.read(row, adapter);
+        if (data != null) {
+          continuations.save(row['attemptId'], adapter, data['data']);
+        }
+      }
+      _writeHistory(dir, id, prefix);
+      return dir.renameSync(p.join(root, id));
+    } finally {
+      staging.deleteSync(recursive: true);
+    }
+  }
+
+  void _writeHistory(Directory dir, String id, List<Json> rows) {
+    final journal = File(
+      p.join(dir.path, 'events.jsonl'),
+    ).openSync(mode: FileMode.write);
+    try {
+      for (final (index, row) in rows.indexed) {
+        journal.writeStringSync(
+          '${jsonEncode({'schemaVersion': 1, ...row, 'sessionId': id, 'sequence': index + 1})}\n',
+        );
+      }
+      journal.flushSync();
+    } finally {
+      journal.closeSync();
+    }
   }
 
   List<Directory> list() {

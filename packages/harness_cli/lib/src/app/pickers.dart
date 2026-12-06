@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:flutter_agent_harness/policy_host.dart';
 import 'package:flutter_agent_harness/questions.dart';
 import 'package:flutter_agent_harness/runtime.dart';
+import 'package:flutter_agent_harness/session.dart';
+import 'package:path/path.dart' as p;
 import 'conversation.dart';
 import 'l10n.dart';
 import 'catalog.dart';
@@ -142,6 +144,9 @@ extension ConversationActions on ConversationScreen {
         // As designed, an alias of /model that opens the list.
         await modelPicker();
         return;
+      case '/branch':
+        await branchPicker();
+        return;
       case '/sessions' || '/resume':
         final summaries = <SessionSummary>[];
         for (final d in agent.sessions) {
@@ -175,6 +180,8 @@ extension ConversationActions on ConversationScreen {
                     '${s.files} file${s.files == 1 ? '' : 's'}',
                     '${s.files} 文件',
                   ),
+                  if (s.branchPoint != null)
+                    l('Branch at #${s.branchPoint}', '分支 #${s.branchPoint}'),
                   if (s.model != null) s.model!,
                 ].join(' · ');
           options.add(
@@ -304,6 +311,73 @@ extension ConversationActions on ConversationScreen {
     }
     await agent.slash(selected);
     if (selected.startsWith('/resume ')) replay();
+  }
+
+  Future<void> branchPicker() async {
+    final rows = agent.rows;
+    final options = <Option>[];
+    for (final row in rows.reversed) {
+      final text = Session.messageAt(row);
+      if (text == null) continue;
+      final fromModel = row['type'] == 'modelResponded';
+      final role = fromModel ? l('Assistant', '助手') : l('You', '你');
+      final visible = clean(fromModel ? text : visibleMessage(text));
+      final sequence = row['sequence'].toString();
+      options.add(
+        Option(
+          visible,
+          sequence,
+          cells: [
+            sequence,
+            role,
+            fitCells(visible.replaceAll(RegExp(r'\s+'), ' ').trim(), 58),
+          ],
+        ),
+      );
+    }
+    if (options.isEmpty) {
+      notice(l('No messages to branch from.', '没有可以创建分支的消息。'));
+      return;
+    }
+    final selected = await choose(
+      Picker(
+        l('Branch from message', '从消息创建分支'),
+        options,
+        filterable: true,
+        hint: l('Enter select · Esc cancel', 'Enter 选择 · Esc 取消'),
+      ),
+    );
+    if (selected == null) return;
+    final point = options.singleWhere((option) => option.value == selected);
+    final confirmed = await choose(
+      Picker(
+        l(
+          'Create a branch through message $selected?',
+          '创建截至消息 $selected 的分支？',
+        ),
+        [
+          Option(l('Cancel', '取消'), 'no', key: 'n'),
+          Option(l('Create branch', '创建分支'), 'yes', key: 'y'),
+        ],
+        kind: PickerKind.confirm,
+        detail: l(
+          'Branching history does not undo workspace changes. Existing changes on disk persist.',
+          '创建历史分支不会撤销工作区更改。磁盘上已有的更改会保留。',
+        ),
+        subtitle: point.cells.last,
+        hint: l('y create · n or Esc cancel', 'y 创建 · n 或 Esc 取消'),
+      ),
+    );
+    if (confirmed != 'yes') return;
+    final branch = agent.store.branch(
+      agent.workspace,
+      rows.first['sessionId'] as String,
+      int.parse(selected),
+    );
+    agent.bind(branch);
+    replay();
+    final id = p.basename(branch.path);
+    notice(l('Opened branch session $id.', '已打开分支会话 $id。'));
   }
 
   Future<bool> confirm(bool yolo) async =>

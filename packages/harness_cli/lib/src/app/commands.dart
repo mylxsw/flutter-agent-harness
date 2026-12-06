@@ -65,6 +65,8 @@ extension AgentCommands on AgentController {
         }
         open(arg);
         line('Resumed session ${p.basename(session!.directory.path)}.');
+      case '/branch':
+        line('Use /branch in the full-screen terminal UI to select a message.');
       case '/sessions':
         if (sessions.isEmpty) line('No sessions yet.');
         for (final d in sessions) {

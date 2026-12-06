@@ -41,6 +41,7 @@ const commands = '''/help                         Show commands.
 /sessions                     List workspace sessions.
 /new                          Start a fresh conversation.
 /resume [ID]                  Open a workspace session.
+/branch                       Branch from a message in the full-screen UI.
 /status                       Show session and usage.
 /config                       Show effective configuration.
 /compact [now]                Inspect or compact context.

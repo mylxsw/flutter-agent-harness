@@ -399,6 +399,90 @@ def steering_workflow(executable, directory):
         resumed.close()
 
 
+def branch_workflow(executable, directory):
+    """Branch an existing session from the message picker and reopen both IDs."""
+    from pty_models import ScreenTerminal, settle, submit, type_slowly
+
+    print("PTY smoke: branch history and keep workspace edits", flush=True)
+    work = Path(directory, "branch-work")
+    work.mkdir()
+    store = Path(directory, "branch-store")
+    args = [executable, "--workspace", str(work), "--store", str(store),
+            "--config", str(Path(directory, "branch-config.json")),
+            "--model", "scripted:test", "--tier", "yolo"]
+
+    def exit_cli(terminal):
+        submit(terminal, "/exit")
+        terminal.expect(b"HARNESS_SMOKE_EXIT_0")
+
+    terminal = ScreenTerminal(args)
+    try:
+        terminal.see("Describe a task")
+        submit(terminal, "/branch")
+        terminal.see("No messages to branch from.")
+        submit(terminal, "original prompt")
+        terminal.see("You said: original prompt")
+        submit(terminal, "write sample.txt persisted")
+        terminal.await_event(store, "runFinished", lambda r: r.get("answer") != "You said: original prompt")
+        exit_cli(terminal)
+    finally:
+        terminal.close()
+
+    original = next(store.glob("*/events.jsonl"))
+    original_bytes = original.read_bytes()
+    selected = next(r["sequence"] for r in read_events(store) if r["type"] == "runStarted")
+    sample = work / "sample.txt"
+    assert sample.read_text() == "persisted"
+    terminal = ScreenTerminal(args + ["--session", original.parent.name])
+    try:
+        terminal.see("write sample.txt persisted")
+        submit(terminal, "/branch 999")
+        terminal.see("Usage: /branch")
+        submit(terminal, "/branch")
+        terminal.see("Branch from message")
+        type_slowly(terminal, f"{selected} You original prompt")
+        terminal.send(b"\r")
+        terminal.see("Existing changes on disk persist.")
+        terminal.send(b"n")
+        settle(terminal, 0.3)
+        assert list(store.glob("*/events.jsonl")) == [original]
+        submit(terminal, "/branch")
+        terminal.see("Branch from message")
+        type_slowly(terminal, f"{selected} You original prompt")
+        terminal.send(b"\r")
+        terminal.see("Existing changes on disk persist.")
+        terminal.send(b"y")
+        terminal.see("Opened branch session")
+        assert "write sample.txt persisted" not in terminal.screen.text()
+        branch = next(p for p in store.glob("*/events.jsonl") if p != original)
+        submit(terminal, "branch follow-up")
+        terminal.see("You said: branch follow-up")
+        exit_cli(terminal)
+    finally:
+        terminal.close()
+
+    assert original.read_bytes() == original_bytes
+    branch_rows = [json.loads(line) for line in branch.read_text().splitlines()]
+    assert next(r["sourceSequence"] for r in branch_rows if r["type"] == "sessionBranched") == selected
+    assert all(r["type"] != "modelResponded" or r["sequence"] > selected
+               and r["runId"] != branch_rows[selected - 1]["runId"] for r in branch_rows)
+    assert [r["message"] for r in branch_rows if r["type"] == "runStarted"] == [
+        "original prompt", "branch follow-up",
+    ]
+    for journal, latest, absent in [
+        (original, "write sample.txt persisted", "branch follow-up"),
+        (branch, "branch follow-up", "write sample.txt persisted"),
+    ]:
+        terminal = ScreenTerminal(args + ["--session", journal.parent.name])
+        try:
+            terminal.see(latest)
+            assert absent not in terminal.screen.text()
+            assert sample.read_text() == "persisted"
+            exit_cli(terminal)
+        finally:
+            terminal.close()
+
+
 def main(executable):
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory, "work")
@@ -409,6 +493,7 @@ def main(executable):
         pending_approval(executable, directory)
         edit_workflow(executable, directory)
         steering_workflow(executable, directory)
+        branch_workflow(executable, directory)
         for args, interactive in [
             (["init", "--provider", "openai", "--base-url", "http://127.0.0.1:1/v1", "--model", "test-model"], False),
             (["--model", "scripted:test", "--plain"], False),
