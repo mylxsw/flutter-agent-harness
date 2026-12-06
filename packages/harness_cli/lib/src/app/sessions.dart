@@ -22,6 +22,7 @@ class SessionSummary {
   final Directory directory;
   final String title;
   final int turns, files;
+  final int? branchPoint;
   final DateTime updated;
   final String? model, paused, interruptedTool;
   final bool interrupted;
@@ -31,6 +32,7 @@ class SessionSummary {
     this.title,
     this.turns,
     this.files,
+    this.branchPoint,
     this.updated,
     this.model,
     this.paused,
@@ -115,6 +117,10 @@ class SessionSummary {
       (first ?? l('(empty)', '（空会话）')).replaceAll(RegExp(r'\s+'), ' '),
       t.starts.length,
       changed.length,
+      rows
+              .where((e) => e['type'] == 'sessionBranched')
+              .lastOrNull?['sourceSequence']
+          as int?,
       File(p.join(dir.path, 'events.jsonl')).lastModifiedSync(),
       model,
       pausedReason,

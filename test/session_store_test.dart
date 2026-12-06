@@ -1,6 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter_agent_harness/continuations.dart';
+import 'package:flutter_agent_harness/inputs.dart';
+import 'package:flutter_agent_harness/policy_host.dart';
 import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/transcript.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -11,6 +15,153 @@ void main() {
     expect(() => store.create(workspace), throwsFormatException);
     expect(workspace.listSync(), isEmpty);
   });
+  test(
+    'branches at user, steering, and assistant message boundaries',
+    () async {
+      final root = Directory.systemTemp.createTempSync();
+      addTearDown(() => root.deleteSync(recursive: true));
+      final work = Directory('${root.path}/work')..createSync();
+      final other = Directory('${root.path}/other')..createSync();
+      final store = SessionStore(Directory('${root.path}/store'));
+      final source = store.create(work);
+      final writer = await SessionWriter.open(source);
+      const runId = 'original-turn';
+      const attemptId = '0123456789abcdef0123456789abcdef';
+      void record(String type, Map<String, Object?> fields) {
+        writer.record({'type': type, 'runId': runId, ...fields});
+      }
+
+      late int user, steer, externalSteer, preamble, reply;
+      try {
+        record('runStarted', {'message': 'original prompt'});
+        user = writer.length;
+        record('inputReceived', {'kind': 'queue', 'inputId': 'pending'});
+        record('grantRecorded', {'grantId': 'original-only'});
+        record('inputReceived', {
+          'kind': 'steer',
+          'source': InputInbox.terminalSteering,
+          'inputId': 'steer',
+          'text': 'original steering',
+        });
+        record('inputReceived', {
+          'kind': 'steer',
+          'inputId': 'external',
+          'text': 'external steering',
+        });
+        record('inputApplied', {
+          'kind': 'steer',
+          'source': InputInbox.terminalSteering,
+          'inputId': 'steer',
+          'text': 'original steering',
+        });
+        steer = writer.length;
+        record('inputApplied', {
+          'kind': 'steer',
+          'inputId': 'external',
+          'text': 'external steering',
+        });
+        externalSteer = writer.length;
+        final ref = FileContinuations(source).save(attemptId, 'fixture', [
+          {'type': 'signed', 'value': 'fixture data'},
+        ]);
+        record('modelResponded', {
+          'attemptId': attemptId,
+          'continuation': ref,
+          'kind': 'call',
+          'content': 'assistant preamble',
+        });
+        preamble = writer.length;
+        final call = {
+          'toolCallId': 'call',
+          'name': 'read_file',
+          'arguments': {},
+        };
+        record('toolProposed', call);
+        record('toolFinished', {
+          ...call,
+          'result': {'content': 'contents'},
+        });
+        record('modelResponded', {
+          'kind': 'answer',
+          'text': 'assistant answer',
+        });
+        reply = writer.length;
+        record('runFinished', {
+          'status': 'completed',
+          'answer': 'assistant answer',
+        });
+        writer.record({
+          'type': 'runStarted',
+          'runId': 'later-turn',
+          'message': 'later user message',
+        });
+      } finally {
+        writer.close();
+      }
+      final file = File('${source.path}/events.jsonl');
+      final original = file.readAsBytesSync();
+      final id = writer.sessionId;
+      for (final sequence in [-1, 0, 1, steer - 1, preamble + 1, reply + 20]) {
+        expect(() => store.branch(work, id, sequence), throwsFormatException);
+      }
+      expect(() => store.branch(other, id, user), throwsFormatException);
+      expect(store.list(), hasLength(1));
+      for (final (sequence, text) in [
+        (user, 'original prompt'),
+        (steer, 'original steering'),
+        (externalSteer, 'external steering'),
+        (preamble, 'assistant preamble'),
+        (reply, 'assistant answer'),
+      ]) {
+        final branch = store.branch(work, id, sequence);
+        final rows = Session.history(branch).toList();
+        final state = Transcript.fold(rows);
+        expect(state.unfinished, isEmpty);
+        expect(state.pause, isNull);
+        expect(
+          state.workspace,
+          Transcript.fold(Session.history(source)).workspace,
+        );
+        expect(state.modelHistory().last['text'], text);
+        expect(rows.last['sourceSequence'], sequence);
+        expect(rows.last['sourceSessionId'], id);
+        expect(
+          rows.any((row) => row['message'] == 'later user message'),
+          isFalse,
+        );
+        expect(sessionGrants(rows), isEmpty);
+        if (sequence >= steer) {
+          final omitted = rows.where((r) => r['type'] == 'branchInputOmitted');
+          expect(omitted, hasLength(sequence == steer ? 2 : 1));
+          expect(omitted.every((r) => !r.containsKey('inputId')), isTrue);
+        }
+        if (sequence == steer) {
+          expect(rows.any((r) => r['text'] == 'external steering'), isFalse);
+        }
+        if (sequence == reply) {
+          final restored = state.modelHistory(
+            restoreContinuation: (event) =>
+                FileContinuations(branch).read(event, 'fixture'),
+          );
+          expect(
+            restored.singleWhere((m) => m['calls'] != null)['continuation'],
+            isNotNull,
+          );
+        }
+        final reopened = await SessionWriter.open(branch);
+        try {
+          expect(reopened.sessionId, isNot(id));
+          expect(reopened.length, rows.length);
+          reopened.record({'type': 'sample', 'value': 'branch only'});
+        } finally {
+          reopened.close();
+        }
+      }
+      expect(file.readAsBytesSync(), original);
+      expect(store.list(), hasLength(6));
+    },
+  );
+
   test(
     'writer claim, feed resubscription, partial bytes and invalid sequence',
     () async {

@@ -73,6 +73,19 @@ review must reject any change that does.
 9. **English only.** All repository artifacts, UI text, help text, code,
    tests and documentation are English.
 
+## Branching from a message
+
+In the full-screen CLI, open a saved session and enter `/branch`. Select a
+user message, delivered steering message, or assistant reply. The picker
+shows the message sequence so identical text can be distinguished. Confirm
+to open a new session with history through the chosen message. Use `/resume`
+or `--session ID` to reopen either session independently.
+
+Both sessions use the same workspace. Branching history does not undo changes
+to files, even when the branch ends before the edits. The new session starts
+without pending input or session-specific approvals. Choose a different point
+if a file effect or background command was still open at the selected message.
+
 ## Design rules
 
 - **R1. The journal is the truth.** The REPL holds no conversation state of

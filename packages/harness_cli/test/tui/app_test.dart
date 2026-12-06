@@ -548,6 +548,73 @@ void main() {
     }),
   );
   test(
+    'external steering remains selectable without retaining a later receipt',
+    () => testNocterm('branch from externally delivered steering', (t) async {
+      final source = agent.ensure().directory;
+      final inbox = InputInbox(source);
+      final writer = await SessionWriter.open(source);
+      const run = 'existing-turn';
+      late int selected;
+      try {
+        writer.record({
+          'type': 'runStarted',
+          'runId': run,
+          'message': 'original prompt',
+        });
+        final first = inbox.record(writer, {
+          'kind': 'steer',
+          'requestId': 'first',
+          'text': 'Keep my public API',
+        }, run);
+        final later = inbox.record(writer, {
+          'kind': 'steer',
+          'requestId': 'later',
+          'source': InputInbox.terminalSteering,
+          'text': 'Consider a later alternative',
+        }, run);
+        selected =
+            writer.record({...first, 'type': 'inputApplied'})['sequence']
+                as int;
+        writer.record({...later, 'type': 'inputApplied'});
+        writer.record({
+          'type': 'runFinished',
+          'runId': run,
+          'status': 'completed',
+          'answer': 'original reply',
+        });
+      } finally {
+        writer.close();
+      }
+      screen.replay();
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('/branch');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.title == 'Branch from message');
+      expect(
+        screen.picker!.entries.singleWhere((o) => o.value == '$selected').label,
+        'Keep my public API',
+      );
+      screen.resolve('$selected');
+      await waitFor(t, () => screen.picker?.kind == PickerKind.confirm);
+      await t.sendKey(LogicalKey.keyY);
+      await waitFor(t, () => agent.session!.directory.path != source.path);
+      final branch = agent.session!.directory;
+      agent.bind(source);
+      screen.replay();
+      expect(
+        screen.blocks.any((b) => b.text == 'Consider a later alternative'),
+        isTrue,
+      );
+      agent.bind(branch);
+      screen.replay();
+      expect(screen.blocks.any((b) => b.text == 'Keep my public API'), isTrue);
+      expect(
+        screen.blocks.any((b) => b.text == 'Consider a later alternative'),
+        isFalse,
+      );
+    }),
+  );
+  test(
     'crash recovery returns unapplied terminal steering to the composer',
     () => testNocterm('recover steering', (t) async {
       final writer = await SessionWriter.open(agent.ensure().directory);

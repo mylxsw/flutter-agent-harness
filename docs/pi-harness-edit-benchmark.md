@@ -47,4 +47,132 @@ Harness now sends busy-turn Enter input through the runtime steering path. The t
 
 The approval summary lists other paths proposed in the same response. Only the active call has a validated diff and approval. Later calls can depend on files changed by earlier calls, and may have stale expected versions or fail validation. Listing their paths provides context while each call is validated and previewed in sequence. Repeated proposals for the same path use their own version checks and display the diff when they become current. Existing policy revalidation still rejects stale proposals. On crash recovery, Harness can re-present the pending call. Calls that never reached review can be proposed again by the model.
 
-The post-change PTY tests use a deterministic model fixture to check the runtime and terminal behavior. The final paired live rerun is tracked in 1B.
+The deterministic PTY tests exercise the runtime and terminal behavior separately from the live trials.
+
+## Post-branch paired rerun (GUL-742)
+
+On 2026-12-06 UTC, one completed live edit trial per client ran on the same
+Apple Silicon mac-mini. Harness CLI `0.3.0` was built with Dart `3.14.2`
+from the branching implementation at
+`3215937baacab16bb03878635b02175cb9c8a95c`, based on verified main
+`e165d7b8b1b8e4eb5240242b958926c8af13e073`. The fixture check in both
+trials used Dart `3.14.2`. Pi was `1.8.0` with the baseline flags and the
+same [approval extension](pi-harness-edit-benchmark/pi-gate.ts) (SHA-256
+`91b6da17b6685490a32e84179d303d12a78f9c942efa9863154d0f0be7685997`).
+Both used Squirrel `deepseek-flash` over Anthropic Messages. Harness used
+`--tier safe` with no saved grants. Gateway credentials stayed in private
+local settings. The upstream model revision was unavailable.
+
+Both runs used new repositories seeded from tracked tree
+`79fb3d5df8fc88dee977356ae4af2d393cc689a2` at fixture commit
+`ee4105c810a335a09044bdf708a93692596d0cae`, clean before the task, with
+separate stores and 110×24 interactive PTYs. The task, steering text,
+rejection reason, and counting rules are the same as above. A Harness
+configuration preflight failed before a provider request. The measured run
+used a fresh store after correcting the configuration.
+
+| Edit through first reopen | Pi with approval extension | Harness |
+| --- | ---: | ---: |
+| Completed live trials | 1 | 1 |
+| Keypresses | 351 | 352 |
+| Repeated instructions | 0 | 0 |
+| Unintended applied edits | 0 | 0 |
+
+| Edit and reopen actions | Pi | Harness |
+| --- | ---: | ---: |
+| Task characters and Enter | 219 | 219 |
+| Steering characters and Enter | 48 | 48 |
+| Open the rejection reason | 2 (Down, Enter) | 1 (3) |
+| Rejection reason characters and Enter | 68 | 68 |
+| Approve two edits | 2 | 2 |
+| Approve the check | 0 | 1 |
+| Page Up on replay | 0 | 1 |
+| Two exit commands including Enter | 12 | 12 |
+| **Total** | **351** | **352** |
+
+For Pi, configure a private agent directory with the Squirrel Anthropic
+Messages gateway and `deepseek-flash`. Run the following in the pinned fixture
+workspace, using the same gateway definition in Harness's private config.
+
+```sh
+PI_OFFLINE=1 pi --agent-dir "$BENCH_PI_AGENT" --session-dir "$BENCH_PI_SESSIONS" \
+  --model squirrel/deepseek-flash --thinking off \
+  --no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes \
+  --no-context-files -e "$BENCH_REPO/docs/pi-harness-edit-benchmark/pi-gate.ts"
+```
+
+Harness used one extra Page Up on replay to inspect the rejection. Its
+original turn began at sequence 2, received steering at 17, and applied it at
+19 before the next model request. The terminal displayed “Steering delivered.”
+The sampler missed the queued frame. The first proposal made `add` delegate
+to `sum`. The denial at 32 carried the supplied reason. Both files were
+byte-identical through the next request at 34, and the revised proposal made
+`add` canonical. There were zero intervening sibling prompts or writes.
+This response proposed only the declined file, so a same-response sibling
+being skipped was unobserved in this live sample.
+
+Pi showed the steering in the in-turn queue. Its first response with edits
+proposed both files. The approval extension blocked the `calc.dart` rename with
+the supplied reason and then prompted for the sibling `check.dart` edit,
+which was approved before the model revised `calc.dart`. There were no
+writes to the rejected file before the next `calc.dart` approval. The
+extension also blocked one exploratory Bash call. This is an
+extension-assisted Pi trial.
+
+### Fixture state
+
+The starting fixture had `add(int a, int b) => a - b` and a check that
+expected `add(2, 3) == 5`. The required final state was a working public
+`add` as the canonical implementation, `sum` delegating to it, an updated
+`check.dart` exercising `sum`, and a passing check. Exactly the two fixture
+files changed in each trial, and the approved replacements matched the
+bytes on disk. Harness's recorded write hashes also matched those bytes.
+
+| File or result | Pi | Harness |
+| --- | --- | --- |
+| `calc.dart` | `add => a + b`, documented `sum => add(a, b)` | Same implementation and delegation, with different alias documentation |
+| `check.dart` | Checks `sum(2, 3) == 5` | Checks both `sum(2, 3)` and `add(2, 3)` against 5 |
+| `dart test/fixtures/phase3/check.dart` | `PASS` | `PASS`, exit 0 |
+| `calc.dart` SHA-256 | `d6df6ab96c00d1a192965b14db8d4bbf0ecae17300dded73fa84cfa0a240ada7` | `ffa8c587b69f096b8c23237105a95585997e3f723b8e9e1efdd2ba1a8348c5e9` |
+| `check.dart` SHA-256 | `3ccaba1552938767db5861a1d06fdd5f4cb6812cd68fbd34e0e2da9916fa5380` | `601b5b01b593d9048bfe72022d4980fface3c07c64201e17b584c7d56be9ff99` |
+
+### Branch and reopen
+
+In Harness, the saved original was opened and `/branch` selected the first
+user prompt, message 2. Before confirmation the screen said “Branching
+history does not undo workspace changes. Existing changes on disk persist.”
+Confirming opened a distinct session ID. The branch ended at the selected
+prompt and contained no later steering, model replies, or tool results.
+The original journal remained byte-identical, with the complete edit and
+test history. Both IDs reopened separately via `--session`. The approved
+file bytes and hashes above persisted in both views, with no provider
+requests during the branch exercise. These checks used 45 additional
+keypresses including the three exits.
+
+Pi's native `/fork` selected the earlier steering message. Pi created a
+different session file, restored the selected text to the composer, and
+persisted the history **before** that message. The original journal was
+byte-identical at fork time. The branch and original were reopened
+independently. Both retained the approved fixture bytes. The branch had
+the earlier edit history without the steering message or the later test
+result. During a separate reopen verification attempt the PTY driver sent
+a mistyped quit command that produced one extra model turn on the original,
+after the edit trial and fork. This produced no fixture edits and is
+excluded from the edit-trial counts.
+
+| Branch and reopen actions (separate from the edit counts) | Pi | Harness |
+| --- | ---: | ---: |
+| Open the picker including Enter | 6 | 8 |
+| Type the picker filter | 8 (`Keep add`) | 17 (`Rename add to sum`) |
+| Select the message | 1 | 1 |
+| Confirm the branch | 0 | 1 |
+| Clear the restored prompt | 1 | 0 |
+| Exit the forked view | 6 | 6 |
+| Exit both independent reopens | 2 (Ctrl+D twice) | 12 |
+| **Total, excluding the Pi reopen retries** | **24** | **45** |
+
+The steering and rejection both requested preservation of `add`, which
+limits attribution. The different model-generated diffs, branch boundaries,
+approval UIs, and replay viewports affect the key counts. These single
+paired observations show the exercised paths and cannot establish a
+general speed, success rate, or parity result.

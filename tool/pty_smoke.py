@@ -362,7 +362,7 @@ def read_events(store):
 
 def steering_workflow(executable, directory):
     """Distinguish queued steering from the next model request's input."""
-    from pty_models import ScreenTerminal, submit
+    from pty_models import ScreenTerminal, submit, type_slowly
 
     print("PTY smoke: steer during a running command", flush=True)
     work = Path(directory, "steer-work")
@@ -372,6 +372,7 @@ def steering_workflow(executable, directory):
             "--config", str(Path(directory, "steer-config.json")),
             "--model", "scripted:test", "--tier", "yolo"]
     message = "Keep the old API."
+    later = "A later steering line."
     terminal = ScreenTerminal(args)
     try:
         terminal.see("Describe a task")
@@ -379,9 +380,13 @@ def steering_workflow(executable, directory):
         job = terminal.await_event(store, "jobSpawned", lambda r: True)
         submit(terminal, message)
         terminal.see("Steering queued")
+        submit(terminal, later)
+        later_receipt = terminal.await_event(store, "inputReceived", lambda r: r["text"] == later)
         assert not any(r["type"] == "inputApplied" for r in read_events(store))
         applied = terminal.await_event(store, "inputApplied", lambda r: r["text"] == message)
         assert applied["runId"] == job["runId"]
+        assert later_receipt["sequence"] < applied["sequence"]
+        terminal.await_event(store, "inputApplied", lambda r: r["text"] == later)
         terminal.see("Steering delivered")
         terminal.await_event(store, "runFinished", lambda r: r["runId"] == job["runId"])
         assert sum(r["type"] == "runStarted" for r in read_events(store)) == 1
@@ -389,14 +394,121 @@ def steering_workflow(executable, directory):
         terminal.expect(b"HARNESS_SMOKE_EXIT_0")
     finally:
         terminal.close()
+    source = next(store.glob("*/events.jsonl"))
+    source_bytes = source.read_bytes()
     resumed = ScreenTerminal(args + ["-c"])
     try:
         resumed.see("Steering delivered")
         resumed.see(message)
-        resumed.send(b"/exit\r")
+        resumed.see(later)
+        submit(resumed, "/branch")
+        resumed.see("Branch from message")
+        type_slowly(resumed, f"{applied['sequence']} You {message}")
+        resumed.send(b"\r")
+        resumed.see("Existing changes on disk persist.")
+        resumed.send(b"y")
+        resumed.see("Opened branch session")
+        branch = next(p for p in store.glob("*/events.jsonl") if p != source)
+        assert source.read_bytes() == source_bytes
+        assert later not in branch.read_text()
+        submit(resumed, "/exit")
         resumed.expect(b"HARNESS_SMOKE_EXIT_0")
     finally:
         resumed.close()
+
+    child = ScreenTerminal(args + ["--session", branch.parent.name])
+    try:
+        child.see("Steering delivered")
+        child.see(message)
+        assert later not in child.screen.text()
+        submit(child, "/exit")
+        child.expect(b"HARNESS_SMOKE_EXIT_0")
+    finally:
+        child.close()
+
+
+def branch_workflow(executable, directory):
+    """Branch an existing session from the message picker and reopen both IDs."""
+    from pty_models import ScreenTerminal, settle, submit, type_slowly
+
+    print("PTY smoke: branch history and keep workspace edits", flush=True)
+    work = Path(directory, "branch-work")
+    work.mkdir()
+    store = Path(directory, "branch-store")
+    args = [executable, "--workspace", str(work), "--store", str(store),
+            "--config", str(Path(directory, "branch-config.json")),
+            "--model", "scripted:test", "--tier", "yolo"]
+
+    def exit_cli(terminal):
+        submit(terminal, "/exit")
+        terminal.expect(b"HARNESS_SMOKE_EXIT_0")
+
+    terminal = ScreenTerminal(args)
+    try:
+        terminal.see("Describe a task")
+        submit(terminal, "/branch")
+        terminal.see("No messages to branch from.")
+        submit(terminal, "original prompt")
+        terminal.see("You said: original prompt")
+        submit(terminal, "write sample.txt persisted")
+        terminal.await_event(store, "runFinished", lambda r: r.get("answer") != "You said: original prompt")
+        exit_cli(terminal)
+    finally:
+        terminal.close()
+
+    original = next(store.glob("*/events.jsonl"))
+    original_bytes = original.read_bytes()
+    selected = next(r["sequence"] for r in read_events(store) if r["type"] == "runStarted")
+    sample = work / "sample.txt"
+    assert sample.read_text() == "persisted"
+    terminal = ScreenTerminal(args + ["--session", original.parent.name])
+    try:
+        terminal.see("write sample.txt persisted")
+        submit(terminal, "/branch 999")
+        terminal.see("Usage: /branch")
+        submit(terminal, "/branch")
+        terminal.see("Branch from message")
+        type_slowly(terminal, f"{selected} You original prompt")
+        terminal.send(b"\r")
+        terminal.see("Existing changes on disk persist.")
+        terminal.send(b"n")
+        settle(terminal, 0.3)
+        assert list(store.glob("*/events.jsonl")) == [original]
+        submit(terminal, "/branch")
+        terminal.see("Branch from message")
+        type_slowly(terminal, f"{selected} You original prompt")
+        terminal.send(b"\r")
+        terminal.see("Existing changes on disk persist.")
+        terminal.send(b"y")
+        terminal.see("Opened branch session")
+        assert "write sample.txt persisted" not in terminal.screen.text()
+        branch = next(p for p in store.glob("*/events.jsonl") if p != original)
+        submit(terminal, "branch follow-up")
+        terminal.see("You said: branch follow-up")
+        exit_cli(terminal)
+    finally:
+        terminal.close()
+
+    assert original.read_bytes() == original_bytes
+    branch_rows = [json.loads(line) for line in branch.read_text().splitlines()]
+    assert next(r["sourceSequence"] for r in branch_rows if r["type"] == "sessionBranched") == selected
+    assert all(r["type"] != "modelResponded" or r["sequence"] > selected
+               and r["runId"] != branch_rows[selected - 1]["runId"] for r in branch_rows)
+    assert [r["message"] for r in branch_rows if r["type"] == "runStarted"] == [
+        "original prompt", "branch follow-up",
+    ]
+    for journal, latest, absent in [
+        (original, "write sample.txt persisted", "branch follow-up"),
+        (branch, "branch follow-up", "write sample.txt persisted"),
+    ]:
+        terminal = ScreenTerminal(args + ["--session", journal.parent.name])
+        try:
+            terminal.see(latest)
+            assert absent not in terminal.screen.text()
+            assert sample.read_text() == "persisted"
+            exit_cli(terminal)
+        finally:
+            terminal.close()
 
 
 def main(executable):
@@ -409,6 +521,7 @@ def main(executable):
         pending_approval(executable, directory)
         edit_workflow(executable, directory)
         steering_workflow(executable, directory)
+        branch_workflow(executable, directory)
         for args, interactive in [
             (["init", "--provider", "openai", "--base-url", "http://127.0.0.1:1/v1", "--model", "test-model"], False),
             (["--model", "scripted:test", "--plain"], False),
