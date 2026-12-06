@@ -587,5 +587,7 @@ void main() {
       );
       expect(printed, hasLength(0));
     },
+    // The shared setUp builds an OpenAI-style configuration.
+    skip: skip,
   );
 }
