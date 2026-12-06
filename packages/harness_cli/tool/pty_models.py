@@ -190,6 +190,19 @@ def wait_chat(fixture, count):
     return fixture.chats()[count - 1]
 
 
+def submit(terminal, text):
+    """Types a message into the full-screen composer and sends it.
+
+    The composer may still be settling after a picker closes, and a burst
+    that ends in Enter can be read as a paste, so type, settle, then send.
+    """
+    terminal.drain(0.3)
+    type_slowly(terminal, text)
+    terminal.see(text)
+    terminal.drain(0.2)
+    terminal.send(b"\r")
+
+
 def type_slowly(terminal, text):
     """Types one key at a time while reading the screen, as a terminal
     emulator would; an unread PTY stalls the UI's output."""
@@ -241,7 +254,7 @@ def main(executable):
                 terminal.send(b"small\r")
                 terminal.expect(b"Default model: gw/acme/coder-small")
                 terminal.see("Describe a task")
-                terminal.send(b"hello\r")
+                submit(terminal, "hello")
                 chat = wait_chat(fixture, 1)
                 assert chat["path"] == "/gw/v1/chat/completions", chat
                 assert chat["body"]["model"] == "acme/coder-small", chat
@@ -257,7 +270,7 @@ def main(executable):
                 terminal.see("filter large")
                 terminal.send(b"\r")
                 terminal.see("Model: gw/acme/coder-large")
-                terminal.send(b"again\r")
+                submit(terminal, "again")
                 chat = wait_chat(fixture, 2)
                 assert chat["body"]["model"] == "acme/coder-large", chat
                 terminal.see("Hello from acme/coder-large via gw")
@@ -290,7 +303,7 @@ def main(executable):
                 terminal.send(b"\r")  # the default is Skip
                 terminal.see("Model: corp/corp-a")
                 assert len(fixture.chats()) == before, "a check was sent without being chosen"
-                terminal.send(b"yo\r")
+                submit(terminal, "yo")
                 chat = wait_chat(fixture, before + 1)
                 assert chat["path"] == "/nolist/v1/chat/completions", chat
                 assert chat["authorization"] == "Bearer corp-key", chat
@@ -350,7 +363,7 @@ def main(executable):
                                  "--config", str(legacy)], env)
             try:
                 terminal.see("Describe a task")
-                terminal.send(b"hello\r")
+                submit(terminal, "hello")
                 chat = wait_chat(fixture, 1)
                 assert chat["body"]["model"] == "acme/coder-large" and chat["authorization"] == "Bearer gw-key", chat
                 terminal.see("Hello from acme/coder-large via gw")
