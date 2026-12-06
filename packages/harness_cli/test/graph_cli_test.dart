@@ -111,7 +111,9 @@ void main() {
       );
       expect(tasks['publish-a']['status'], 'interrupted');
       expect(tasks['publish-b']['status'], 'committed');
-      expect((await cli('status')).exitCode, 0);
+      final status = await cli('status');
+      expect(status.exitCode, 0);
+      expect(output(status)['state'], 'incomplete');
       final resumed = output(await cli('resume'));
       expect(resumed['state'], 'completed');
       expect(resumed['aggregate'].map((item) => item['task']), [
@@ -513,8 +515,9 @@ void main() {
               await Future<void>.delayed(const Duration(milliseconds: 20));
             }
             expect(ready.existsSync(), isTrue);
-            final raced = await proc('-', 'resume');
-            expect(raced.exitCode, isNonZero);
+            final raced = await Process.run(executable, args('resume'));
+            expect(raced.exitCode, 1);
+            expect(raced.stdout, isEmpty);
             expect(raced.stderr, contains('Session busy'));
             expect(
               graphJournal().where((row) => row['type'] == 'publish'),
@@ -522,10 +525,11 @@ void main() {
             );
             release.createSync();
             expect(await active.exitCode, 0, reason: await activeStderr);
-            expect(
-              (jsonDecode(await activeStdout) as Json)['state'],
-              'completed',
-            );
+            final completed = jsonDecode(await activeStdout) as Json;
+            expect(completed['state'], 'completed');
+            final resumed = await Process.run(executable, args('resume'));
+            expect(resumed.exitCode, 0);
+            expect(output(resumed)['digest'], completed['digest']);
             expect(
               graphJournal().where((row) => row['type'] == 'publish'),
               hasLength(1),

@@ -29,9 +29,12 @@ final _read = _libc
 const _darwinDirectory = 0x00100000;
 const _darwinCloseOnExec = 0x01000000;
 const _darwinNoFollowAny = 0x20000000;
-const _linuxDirectory = 0x10000;
 const _linuxCloseOnExec = 0x80000;
-const _linuxNoFollow = 0x20000;
+// AArch64 overrides these two flags in its Linux UAPI fcntl.h.
+final _linuxDirectoryFlags = switch (Abi.current()) {
+  Abi.linuxArm64 => (directory: 0x4000, noFollow: 0x8000),
+  _ => (directory: 0x10000, noFollow: 0x20000),
+};
 
 T _path<T>(String path, T Function(Pointer<Utf8>) use) {
   final encoded = path.toNativeUtf8();
@@ -50,7 +53,9 @@ int? lockGraphDirectory(String path) {
   final flags = Platform.isMacOS
       ? _darwinDirectory | _darwinCloseOnExec | _darwinNoFollowAny
       : Platform.isLinux
-      ? _linuxDirectory | _linuxCloseOnExec | _linuxNoFollow
+      ? _linuxDirectoryFlags.directory |
+            _linuxCloseOnExec |
+            _linuxDirectoryFlags.noFollow
       : throw const FormatException('Graph coordinator locking is unavailable');
   final fd = _path(
     Directory(path).resolveSymbolicLinksSync(),
@@ -141,7 +146,12 @@ int _openRoot(Pointer<Utf8> name) {
   }
   // The canonical absolute root itself must also reject symlinks in all
   // components. RESOLVE_BENEATH is used for relative inputs below.
-  return _linuxOpen(-100, name, _linuxDirectory | _linuxCloseOnExec, 0x04);
+  return _linuxOpen(
+    -100,
+    name,
+    _linuxDirectoryFlags.directory | _linuxCloseOnExec,
+    0x04,
+  );
 }
 
 int _openRelative(int root, Pointer<Utf8> name) {

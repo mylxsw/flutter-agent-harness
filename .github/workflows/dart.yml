@@ -47,6 +47,21 @@ jobs:
           dart pub global activate --source path packages/harness_cli
           dart pub global run harness_cli:harness --version
       - run: dart test -x isolation
+  graph-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.14.2
+          architecture: arm64
+      - run: dart pub get --enforce-lockfile
+      - name: Verify graph CLI on Linux arm64
+        working-directory: packages/harness_cli
+        run: |
+          test "$(uname -m)" = aarch64
+          dart pub get --enforce-lockfile
+          dart test test/graph_cli_test.dart
   isolation:
     runs-on: ubuntu-latest
     steps:
