@@ -1,0 +1,2 @@
+Keep one durable task result per declared output.
+Send both reviewers the same approved proposal.
