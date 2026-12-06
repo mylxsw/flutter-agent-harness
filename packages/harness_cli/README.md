@@ -47,9 +47,11 @@ Type a task in plain language and press Enter. Each tool call appears as one row
 - `3` denies and lets you tell the model what to do instead
 - `e` opens the proposed change in `$VISUAL`/`$EDITOR` to read it in full
 
-These keys mean the same thing in every panel, and a number that is not offered does nothing. The panel never creates a workspace-wide rule. Esc also denies. Approval keys are ignored for a moment after the panel appears, so type-ahead cannot answer it.
+The approval applies to the displayed call. When the same model response proposes edits to other files, the panel lists their paths as a preview of upcoming reviews. Each file gets its own diff and approval. Sequential edits to the same file are checked against the current version when their turn comes. If a file changes after approval, Harness rejects the stale proposal. On crash recovery, Harness reviews the interrupted call again and the model can propose any remaining edits.
 
-While a turn runs, keep typing. Your message is queued and sent when the turn ends. ↑ edits it, and Ctrl+U withdraws it. Esc (or Ctrl+C) interrupts the turn, keeps completed steps, and puts a queued message back in the composer.
+Esc denies, or returns to the approval choices from an expanded diff. With option `3`, Enter sends the optional reason and Esc denies without it. A denial sends the remaining calls from that response back to the model as skipped so it can revise. The approval and reason prompts briefly ignore type-ahead. In line mode, use `r` to deny with a reason or `n` to deny immediately.
+
+While a turn runs, press Enter to steer it. The conversation distinguishes steering queued in the runtime from steering added to model context. A running tool can finish first. If the turn ends before delivery, the text returns to the composer. Alt+Enter queues a separate follow-up on terminals that report the shortcut. ↑ edits that follow-up and Ctrl+U withdraws it. A shell command entered during a turn is queued for afterward. Esc or Ctrl+C interrupts the turn and keeps completed steps.
 
 | Key | Action |
 | --- | --- |

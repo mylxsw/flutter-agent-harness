@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter_agent_harness/inputs.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:harness_cli/src/app/providers.dart';
 import 'package:harness_cli/src/app/config.dart';
@@ -134,7 +135,9 @@ void main() {
         expectLine('- deep removal', red);
         expectLine('+ deep addition', green);
         await t.sendEscape();
-        expect(await decision, 'deny');
+        expect(screen.picker?.showDetail, isFalse);
+        await t.sendEscape();
+        expect((await decision).grant, 'deny');
       }, size: const Size(100, 40)),
     );
   }
@@ -206,7 +209,9 @@ void main() {
       ]);
       expect(t.terminalState, containsText('1–3 choose'));
       await t.enterText('3');
-      expect(await answer, 'deny');
+      await waitFor(t, () => screen.picker?.kind == PickerKind.approvalReason);
+      await t.sendEscape();
+      expect((await answer).grant, 'deny');
       // Without a session offer, 3 still means deny and 2 does nothing.
       answer = screen.approve({
         'offers': ['once'],
@@ -220,7 +225,9 @@ void main() {
       await t.pump();
       expect(screen.picker, isNotNull);
       await t.enterText('3');
-      expect(await answer, 'deny');
+      await waitFor(t, () => screen.picker?.kind == PickerKind.approvalReason);
+      await t.sendEscape();
+      expect((await answer).grant, 'deny');
     }),
   );
   test(
@@ -342,14 +349,17 @@ void main() {
           expect(rowsOf(denied, 'toolStarted'), hasLength(0));
           await t.enterText('3');
           await waitFor(t, () => view.picker?.textInput == true);
-          await t.sendEscape();
+          await t.enterText('Keep the original file.');
+          await t.sendEnter();
           await waitFor(t, () => denied.active == null);
         });
         expect(File('${project.path}/sample.txt').existsSync(), isFalse);
         expect(rowsOf(denied, 'toolStarted'), hasLength(0));
         expect(rowsOf(denied, 'grantRecorded'), hasLength(0));
         expect(denied.rules.list(), hasLength(0));
-        expect(rowsOf(denied, 'approvalDecided').last['approved'], isFalse);
+        final decision = rowsOf(denied, 'approvalDecided').last;
+        expect(decision['approved'], isFalse);
+        expect(decision['feedback'], 'Keep the original file.');
 
         // Same crash, approve once this time.
         final approved = reopen(stores[1]);
@@ -369,7 +379,7 @@ void main() {
     );
   });
   test(
-    'denying with a reason steers the running turn',
+    'denying with a reason attaches feedback to the tool result',
     () => testNocterm('deny with reason', (t) async {
       agent.config.data['ui'] = {'approvalArmMs': 0};
       await t.pumpComponent(HarnessApp(screen, (_) {}));
@@ -383,14 +393,15 @@ void main() {
       await t.sendEnter();
       await waitFor(t, () => agent.active == null);
       expect(File('${project.path}/sample.txt').existsSync(), false);
-      final steer = agent.rows.where(
-        (e) => e['type'] == 'inputReceived' && e['kind'] == 'steer',
-      );
-      expect(steer.single['text'], contains('write notes.md instead'));
-      expect(steer.single['interrupt'], isTrue);
-      await waitFor(
-        t,
-        () => t.terminalState.containsText('› write notes.md instead'),
+      expect(agent.rows.any((e) => e['type'] == 'inputReceived'), isFalse);
+      final result = agent.rows.lastWhere((e) => e['type'] == 'toolFinished');
+      expect(result['result'], {
+        'status': 'denied',
+        'feedback': 'write notes.md instead',
+      });
+      expect(
+        t.terminalState,
+        containsText('Rejection reason · write notes.md instead'),
       );
       expect(t.terminalState, containsText('✗ write_file'));
       expect(t.terminalState, containsText('denied'));
@@ -444,10 +455,15 @@ void main() {
       await t.enterText('stream 8 slow');
       await t.sendEnter();
       await waitFor(t, () => screen.partial != null);
-      await t.enterText('two');
-      await t.sendEnter();
-      await t.enterText('three');
-      await t.sendEnter();
+      for (final message in ['two', 'three']) {
+        await t.enterText(message);
+        await t.sendKeyEvent(
+          const KeyboardEvent(
+            logicalKey: LogicalKey.enter,
+            modifiers: ModifierKeys(alt: true),
+          ),
+        );
+      }
       await waitFor(
         t,
         () => agent.rows.any((e) => e['answer'] == 'You said: three'),
@@ -503,9 +519,67 @@ void main() {
       await t.sendEnter();
       await waitFor(t, () => screen.picker != null);
       expect(t.terminalState, containsText('token budget reached'));
+      // A pause can leave a steering receipt pending at a model boundary.
+      const text = 'I denied the edit_file call on a.txt. Instead: keep it.';
+      final session = agent.session!;
+      final writer = await SessionWriter.open(session.directory);
+      try {
+        final row = writer.record({
+          'type': 'inputReceived',
+          'kind': 'steer',
+          'source': InputInbox.terminalSteering,
+          'inputId': 'pending-steer',
+          'runId': session.transcript.pause!['runId'],
+          'text': text,
+        });
+        screen.event(row);
+      } finally {
+        writer.close();
+      }
       await t.sendKey(LogicalKey.keyX);
-      await waitFor(t, () => agent.session?.transcript.pause == null);
+      await waitFor(
+        t,
+        () => t.terminalState.containsText('Undelivered steering returned'),
+      );
+      expect(agent.session?.transcript.pause, isNull);
       expect(t.terminalState, containsText('Turn cancelled.'));
+      expect(t.terminalState, containsText('› $text'));
+      expect(t.terminalState, containsText('Steering discarded'));
+    }),
+  );
+  test(
+    'crash recovery returns unapplied terminal steering to the composer',
+    () => testNocterm('recover steering', (t) async {
+      final writer = await SessionWriter.open(agent.ensure().directory);
+      try {
+        writer.record({
+          'type': 'runStarted',
+          'runId': 'crashed',
+          'message': 'old task',
+        });
+        writer.record({
+          'type': 'inputReceived',
+          'kind': 'steer',
+          'runId': 'crashed',
+          'inputId': 'pending-steer',
+          'source': InputInbox.terminalSteering,
+          'text': 'Keep the old API.',
+        });
+      } finally {
+        writer.close();
+      }
+      screen.replay();
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await waitFor(
+        t,
+        () => t.terminalState.containsText('Undelivered steering returned'),
+      );
+      expect(t.terminalState, containsText('› Keep the old API.'));
+      expect(t.terminalState, containsText('Steering discarded'));
+      expect(
+        agent.rows.where((e) => e['type'] == 'inputApplied'),
+        hasLength(0),
+      );
     }),
   );
   test(
@@ -873,42 +947,62 @@ void main() {
       await t.sendEscape();
     }, size: const Size(100, 40)),
   );
+  for (final deny in [false, true]) {
+    test(
+      'demo mode shows the ${deny ? 'denied' : 'approved'} edit and writes nothing',
+      () => testNocterm('demo', (t) async {
+        final a = controllerFor('scripted');
+        final view = a.view as ConversationScreen;
+        a.config.data['ui'] = {'approvalArmMs': 0};
+        expect(a.demo, isTrue);
+        await t.pumpComponent(HarnessApp(view, (_) {}));
+        expect(t.terminalState, containsText('DEMO'));
+        expect(t.terminalState, containsText('harness init'));
+        await t.enterText('hello there');
+        await t.sendEnter();
+        await waitFor(t, () => view.picker != null);
+        expect(t.terminalState, containsText('This is demo mode'));
+        expect(t.terminalState, isNot(containsText('You said')));
+        expect(t.terminalState, containsText('2  Change a file'));
+        await t.enterText('2');
+        await waitFor(t, () => view.picker?.kind == PickerKind.approval);
+        expect(
+          t.terminalState,
+          containsText('Allow changing lib/routes/orders.dart?'),
+        );
+        if (deny) {
+          await t.enterText('3');
+          await waitFor(
+            t,
+            () => view.picker?.kind == PickerKind.approvalReason,
+          );
+          await t.sendEscape();
+          await waitFor(
+            t,
+            () => t.terminalState.getText().contains("won't change"),
+          );
+          expect(t.terminalState, containsText('✗ edit_file'));
+          expect(t.terminalState, isNot(containsText('Done.')));
+        } else {
+          await t.enterText('1');
+          await waitFor(
+            t,
+            () => t.terminalState.getText().contains('Approvals appear right'),
+          );
+          expect(t.terminalState, containsText('✓ edit_file'));
+        }
+        expect(a.session, isNull);
+        expect(Directory('${project.path}/lib').existsSync(), isFalse);
+      }, size: const Size(100, 40)),
+    );
+  }
   test(
-    'demo mode explains itself, plays a flow and writes nothing',
-    () => testNocterm('demo', (t) async {
-      final a = controllerFor('scripted');
-      final view = a.view as ConversationScreen;
-      a.config.data['ui'] = {'approvalArmMs': 0};
-      expect(a.demo, isTrue);
-      await t.pumpComponent(HarnessApp(view, (_) {}));
-      expect(t.terminalState, containsText('DEMO'));
-      expect(t.terminalState, containsText('harness init'));
-      await t.enterText('hello there');
-      await t.sendEnter();
-      await waitFor(t, () => view.picker != null);
-      expect(t.terminalState, containsText('This is demo mode'));
-      expect(t.terminalState, isNot(containsText('You said')));
-      expect(t.terminalState, containsText('2  Change a file'));
-      await t.enterText('2');
-      await waitFor(t, () => view.picker?.kind == PickerKind.approval);
-      expect(
-        t.terminalState,
-        containsText('Allow changing lib/routes/orders.dart?'),
-      );
-      await t.enterText('1');
-      await waitFor(
-        t,
-        () => t.terminalState.getText().contains('Approvals appear right'),
-      );
-      expect(t.terminalState, containsText('✓ edit_file'));
-      expect(a.session, isNull);
-      expect(Directory('${project.path}/lib').existsSync(), isFalse);
-    }, size: const Size(100, 40)),
-  );
-  test(
-    'a shell command shows its output and goes with the next message',
+    'a shell command queued during a turn runs locally and shares its output',
     () => testNocterm('shell', (t) async {
       await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('stream 30 slow');
+      await t.sendEnter();
+      await waitFor(t, () => screen.partial != null);
       await t.enterText('!echo shell-says-hi');
       await t.sendEnter();
       await waitFor(t, () => t.terminalState.getText().contains('✓ !'));
@@ -916,7 +1010,11 @@ void main() {
       await t.enterText('remember this');
       await t.sendEnter();
       await waitFor(t, () => agent.active == null && agent.rows.isNotEmpty);
-      final start = agent.rows.firstWhere((e) => e['type'] == 'runStarted');
+      final start = agent.rows.lastWhere((e) => e['type'] == 'runStarted');
+      expect(
+        agent.rows.where((e) => e['type'] == 'inputReceived'),
+        hasLength(0),
+      );
       expect(start['message'], contains('shell-says-hi'));
       expect(start['message'], endsWith('remember this'));
       expect(t.terminalState, containsText('(+1 terminal output)'));
@@ -966,7 +1064,12 @@ void main() {
       await t.sendEnter();
       await waitFor(t, () => screen.partial != null);
       await t.enterText('follow up');
-      await t.sendEnter();
+      await t.sendKeyEvent(
+        const KeyboardEvent(
+          logicalKey: LogicalKey.enter,
+          modifiers: ModifierKeys(alt: true),
+        ),
+      );
       await waitFor(t, () => t.terminalState.getText().contains('follow up'));
       expect(t.terminalState, containsText('Ctrl+U withdraw'));
       await t.sendEscape();

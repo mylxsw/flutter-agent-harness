@@ -229,7 +229,12 @@ class Transcript {
         yield {
           ...e,
           'type': 'toolFinished',
-          'result': {'status': status},
+          'result': {
+            'status': status,
+            if (status == 'denied')
+              for (final field in ['feedback', 'reason'])
+                if (e[field] != null) field: e[field],
+          },
           'recovered': true,
         };
       }

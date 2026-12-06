@@ -5,9 +5,11 @@ import 'runtime.dart';
 import 'session.dart';
 
 class InputInbox {
+  static const terminalSteering = 'terminal-steering';
+
   final Directory session;
-  final void Function(Json)? onReceive;
-  InputInbox(this.session, {this.onReceive});
+  final void Function(Json)? onReceive, onStatus;
+  InputInbox(this.session, {this.onReceive, this.onStatus});
   Directory get directory => Directory(p.join(session.path, 'control'));
   List<Json> get rows => Session.history(session).toList();
   Json? received(List<Json> events, Json input) {
@@ -134,7 +136,7 @@ class InputInbox {
                 e['kind'] == 'context' && e['visibility'] != 'host'),
       ))
         renderInput(
-          writer.record({
+          _update(writer, {
             ...input,
             'type': 'inputApplied',
             'runId': turn,
@@ -144,7 +146,12 @@ class InputInbox {
     ];
   }
 
-  void discardForTurn(SessionWriter writer, String turn, String reason) {
+  void discardForTurn(
+    SessionWriter writer,
+    String turn,
+    String reason, {
+    bool keepFollowUps = false,
+  }) {
     final history = rows;
     final consumed = history
         .where(
@@ -160,16 +167,26 @@ class InputInbox {
       (e) =>
           e['type'] == 'inputReceived' &&
           !consumed.contains(e['inputId']) &&
-          (e['kind'] == 'queue' || e['kind'] == 'steer' && e['runId'] == turn),
+          ((!keepFollowUps && e['kind'] == 'queue') ||
+              e['kind'] == 'steer' &&
+                  e['runId'] == turn &&
+                  (!keepFollowUps || e['source'] == terminalSteering)),
     )) {
-      writer.record({
+      _update(writer, {
         'type': 'inputDiscarded',
         'runId': turn,
         'inputId': input['inputId'],
         'kind': input['kind'],
+        if (input['source'] != null) 'source': input['source'],
         'reason': reason,
       });
     }
+  }
+
+  Json _update(SessionWriter writer, Json data) {
+    final row = writer.record(data);
+    onStatus?.call(row);
+    return row;
   }
 
   Future<Json> discard(String inputId, String request) async {

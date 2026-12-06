@@ -239,6 +239,166 @@ def pending_approval(executable, directory):
             terminal.close()
 
 
+def edit_workflow(executable, directory):
+    """Review a batch, reject it, and review each revised write at the CLI."""
+    from pty_models import Fixture, Screen, ScreenTerminal, settle, submit
+
+    root = Path(directory)
+    fixture = Fixture(root / "edit-requests.jsonl")
+    try:
+        for decision in ("reason", "empty", "escape", "plain"):
+            print(f"PTY smoke: reject edit proposal ({decision})", flush=True)
+            work = root / f"edits-{decision}"
+            work.mkdir()
+            store = root / f"store-{decision}"
+            config = root / f"config-{decision}.json"
+            config.write_text(json.dumps({
+                "schemaVersion": 2, "defaultModel": "fixture/coder",
+                "connections": {"fixture": {"baseUrl": fixture.url("/edits/v1"),
+                                            "protocol": "openai", "noAuth": True,
+                                            "discovery": "off"}},
+                "ui": {"language": "en"},
+            }))
+            args = [executable, "--workspace", str(work), "--store", str(store),
+                    "--config", str(config)]
+            plain = decision == "plain"
+            terminal = (Terminal(args + ["--plain"]) if plain else ScreenTerminal(args))
+            try:
+                if plain:
+                    terminal.expect(b"you> ")
+                    terminal.send(b"Prepare both files\r")
+                    terminal.expect(b"Other proposed files")
+                    terminal.expect(b"approve> ")
+                    terminal.send(b"r\r")
+                    terminal.expect(b"reason> ")
+                    terminal.send(b"Keep both files independent.\r")
+                else:
+                    terminal.screen = Screen(cols=57)
+                    terminal.resize(57)
+                    terminal.see("Describe a task")
+                    submit(terminal, "Prepare both files")
+                    terminal.see("Other proposed files (1)")
+                    terminal.see("second.txt")
+                    terminal.see("3  Deny")
+                    assert not list(work.iterdir())
+                    # Inspect the active file diff and go back without deciding.
+                    terminal.send(b"d")
+                    terminal.see("scroll diff")
+                    terminal.send(b"\x1b")
+                    terminal.see("3  Deny")
+                    settle(terminal, 0.45)
+                    terminal.send(b"3")
+                    terminal.see("What should it do instead?")
+                    # The reason prompt has its own arming delay.
+                    terminal.send(b"\r")
+                    settle(terminal, 0.45)
+                    assert "What should it do instead?" in terminal.screen.text()
+                    if decision == "reason":
+                        submit(terminal, "Keep both files independent.")
+                    else:
+                        terminal.send(b"\x1b" if decision == "escape" else b"\r")
+
+                first = terminal.await_event(store, "approvalRequested",
+                                             lambda r: "+revised first.txt" in r.get("diff", ""))
+                assert not list(work.iterdir()), "a rejected proposal changed the workspace"
+                events = read_events(store)
+                denied = next(r for r in events if r["type"] == "approvalDecided")
+                feedback = "Keep both files independent." if decision in ("reason", "plain") else None
+                assert denied["approved"] is False and denied.get("feedback") == feedback, denied
+                if feedback is None:
+                    assert denied["reason"] == "userDeniedWithoutReason", denied
+                skipped = next(r for r in events if r["type"] == "toolFinished"
+                               and r["arguments"].get("path") == "second.txt")
+                assert skipped["result"] == {"status": "skipped", "reason": "approvalDenied"}, skipped
+                assert [r["toolCallId"] for r in events if r["type"] == "approvalRequested"] == [
+                    denied["toolCallId"], first["toolCallId"],
+                ]
+                sent = fixture.chats()[-1]["body"]["messages"]
+                results = [json.loads(m["content"]) for m in sent if m["role"] == "tool"]
+                assert results[0]["status"] == "denied" and results[0].get("feedback") == feedback
+                if feedback is None:
+                    assert results[0]["reason"] == "userDeniedWithoutReason", results
+                assert results[1]["reason"] == "approvalDenied"
+                for path in ("first.txt", "second.txt"):
+                    proposed = terminal.await_event(store, "approvalRequested",
+                                                    lambda r: f"+revised {path}" in r.get("diff", ""))
+                    assert not (work / path).exists()
+                    if plain:
+                        terminal.expect(b"approve> ")
+                        terminal.send(b"y\r")
+                    else:
+                        settle(terminal, 0.45)
+                        terminal.send(b"1")
+                    terminal.await_event(store, "toolFinished", lambda r: r["toolCallId"] ==
+                                         proposed["toolCallId"] and r["result"]["status"] == "ok")
+                    assert (work / path).read_text() == f"revised {path}\n"
+                terminal.await_event(store, "runFinished", lambda r: r["status"] == "completed")
+                terminal.send(b"/exit\r")
+                terminal.expect(b"HARNESS_SMOKE_EXIT_0")
+            finally:
+                terminal.close()
+            if decision == "reason":
+                resumed = ScreenTerminal(args + ["-c"])
+                try:
+                    resumed.see("Rejection reason")
+                    submit(resumed, "Check history")
+                    resumed.await_event(store, "runFinished",
+                                        lambda r: r["sequence"] > first["sequence"]
+                                        and sum(e["type"] == "runFinished" for e in read_events(store)) == 2)
+                    history = fixture.chats()[-1]["body"]["messages"]
+                    assert any(m["role"] == "tool" and feedback in m["content"] for m in history)
+                    resumed.send(b"/exit\r")
+                    resumed.expect(b"HARNESS_SMOKE_EXIT_0")
+                finally:
+                    resumed.close()
+    finally:
+        fixture.stop()
+
+
+def read_events(store):
+    return [json.loads(line) for journal in store.glob("*/events.jsonl")
+            for line in journal.read_bytes().split(b"\n")[:-1]]
+
+
+def steering_workflow(executable, directory):
+    """Distinguish queued steering from the next model request's input."""
+    from pty_models import ScreenTerminal, submit
+
+    print("PTY smoke: steer during a running command", flush=True)
+    work = Path(directory, "steer-work")
+    work.mkdir()
+    store = Path(directory, "steer-store")
+    args = [executable, "--workspace", str(work), "--store", str(store),
+            "--config", str(Path(directory, "steer-config.json")),
+            "--model", "scripted:test", "--tier", "yolo"]
+    message = "Keep the old API."
+    terminal = ScreenTerminal(args)
+    try:
+        terminal.see("Describe a task")
+        submit(terminal, "run sleep 8")
+        job = terminal.await_event(store, "jobSpawned", lambda r: True)
+        submit(terminal, message)
+        terminal.see("Steering queued")
+        assert not any(r["type"] == "inputApplied" for r in read_events(store))
+        applied = terminal.await_event(store, "inputApplied", lambda r: r["text"] == message)
+        assert applied["runId"] == job["runId"]
+        terminal.see("Steering delivered")
+        terminal.await_event(store, "runFinished", lambda r: r["runId"] == job["runId"])
+        assert sum(r["type"] == "runStarted" for r in read_events(store)) == 1
+        terminal.send(b"/exit\r")
+        terminal.expect(b"HARNESS_SMOKE_EXIT_0")
+    finally:
+        terminal.close()
+    resumed = ScreenTerminal(args + ["-c"])
+    try:
+        resumed.see("Steering delivered")
+        resumed.see(message)
+        resumed.send(b"/exit\r")
+        resumed.expect(b"HARNESS_SMOKE_EXIT_0")
+    finally:
+        resumed.close()
+
+
 def main(executable):
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory, "work")
@@ -247,6 +407,8 @@ def main(executable):
                 "--config", directory + "/config.json"]
         first_run(executable, directory)
         pending_approval(executable, directory)
+        edit_workflow(executable, directory)
+        steering_workflow(executable, directory)
         for args, interactive in [
             (["init", "--provider", "openai", "--base-url", "http://127.0.0.1:1/v1", "--model", "test-model"], False),
             (["--model", "scripted:test", "--plain"], False),

@@ -66,7 +66,12 @@ extension _Panels on _HarnessState {
     final placeholder = textInput
         ? l('Type your answer…', '输入你的回答…')
         : busy
-        ? l('Keep typing; it is sent when this turn ends…', '继续输入，本轮结束后发送…')
+        ? ui.agent.active != null && !ui.agent.demo
+              ? l('Enter to steer the current turn…', '按 Enter 引导当前轮…')
+              : l(
+                  'Keep typing; it is sent when this turn ends…',
+                  '继续输入，本轮结束后发送…',
+                )
         : pauseReason != null
         ? l(
             'Turn paused · Enter on empty input to continue',
@@ -101,6 +106,10 @@ extension _Panels on _HarnessState {
       },
       onPaste: (s) {
         final picker = ui.picker;
+        if (picker?.kind == PickerKind.approvalReason &&
+            DateTime.now().isBefore(picker!.armed)) {
+          return true;
+        }
         final edit = picker?.textInput == true ? answer : composer;
         if (picker != null && !picker.textInput) {
           if (picker.filterable) {
@@ -406,8 +415,10 @@ extension _Panels on _HarnessState {
     ];
   }
 
-  Component pickerPanel(Picker picker, int width) {
-    if (picker.kind == PickerKind.approval) return approvalPanel(picker, width);
+  Component pickerPanel(Picker picker, int width, int height) {
+    if (picker.kind == PickerKind.approval) {
+      return approvalPanel(picker, width, height);
+    }
     final l = ui.l;
     final rows = <Component>[
       line([
@@ -633,7 +644,7 @@ extension _Panels on _HarnessState {
     );
   }
 
-  Component approvalPanel(Picker picker, int width) {
+  Component approvalPanel(Picker picker, int width, int height) {
     final l = ui.l;
     final e = picker.request ?? {};
     final name = ui.clean('${e['name'] ?? ''}');
@@ -649,6 +660,29 @@ extension _Panels on _HarnessState {
         ],
       ]),
     ];
+    final remaining = (e['remainingEditPaths'] as List? ?? []).cast<String>();
+    if (remaining.isNotEmpty) {
+      final count = remaining.length;
+      rows.add(
+        Text(
+          '  ${fitCells(l('Other proposed files ($count)', '其他提议文件（$count）'), width - 2)}',
+          style: palette.style(color: palette.dim),
+        ),
+      );
+      final limit = (height - 13).clamp(1, 3);
+      for (final path in remaining.take(limit)) {
+        rows.add(
+          Text(
+            '    ${fitTail(ui.clean(path).replaceAll('\n', ' '), width - 5)}',
+          ),
+        );
+      }
+      if (count > limit) {
+        rows.add(
+          Text(l('    +${count - limit} more', '    另有 ${count - limit} 个文件')),
+        );
+      }
+    }
     if (diff.isNotEmpty) {
       final (a, r, hunks) = diffStats(diff);
       rows.add(
@@ -666,7 +700,11 @@ extension _Panels on _HarnessState {
       rows.addAll(
         diffLines(
           diff,
-          picker.showDetail ? 20 : 12,
+          // Keep the decision keys visible below the diff.
+          (height - rows.length - picker.options.length - 4).clamp(
+            0,
+            picker.showDetail ? 20 : 12,
+          ),
           width,
           indent: 4,
           offset: picker.showDetail ? picker.detailOffset : 0,
@@ -715,7 +753,16 @@ extension _Panels on _HarnessState {
               span(active ? '  ❯ ' : '    ', color: palette.amber, bold: true),
               span('${o.key}  ', color: palette.dim),
               span(
-                fitCells(ui.clean(o.label), width - 10),
+                fitCells(
+                  width < 60
+                      ? switch (o.value) {
+                          'once' => l('Allow once', '允许一次'),
+                          'session' => l('Allow this session', '本会话允许'),
+                          _ => l('Deny…', '拒绝…'),
+                        }
+                      : ui.clean(o.label),
+                  width - 10,
+                ),
                 color: !armed
                     ? palette.dim
                     : active
@@ -728,17 +775,20 @@ extension _Panels on _HarnessState {
         ),
       );
     }
+    final keysHint = picker.showDetail
+        ? l('↑↓ scroll diff · Esc back', '↑↓ 滚动 diff · Esc 返回')
+        : width < 60
+        ? l(
+            '$keys choose · Ctrl+O diff · Esc deny',
+            '$keys 确认 · Ctrl+O 差异 · Esc 拒绝',
+          )
+        : l(
+            '↑↓ select · $keys choose${diff.isEmpty ? '' : ' · Ctrl+O full diff'} · e open in \$EDITOR · Esc deny',
+            '↑↓ 选择 · $keys 直接确认${diff.isEmpty ? '' : ' · Ctrl+O 完整 diff'} · e 用 \$EDITOR 打开 · Esc 拒绝',
+          );
     rows.add(
       Text(
-        picker.showDetail
-            ? l(
-                '  ↑↓ scroll diff · Ctrl+O back · Esc deny',
-                '  ↑↓ 滚动 diff · Ctrl+O 返回 · Esc 拒绝',
-              )
-            : l(
-                '  ↑↓ select · $keys choose${diff.isEmpty ? '' : ' · Ctrl+O full diff'} · e open in \$EDITOR · Esc deny',
-                '  ↑↓ 选择 · $keys 直接确认${diff.isEmpty ? '' : ' · Ctrl+O 完整 diff'} · e 用 \$EDITOR 打开 · Esc 拒绝',
-              ),
+        '  ${fitCells(keysHint, width - 2)}',
         style: TextStyle(color: palette.faint),
       ),
     );

@@ -426,7 +426,7 @@ class DurableSession {
   /// asks for a fresh decision. Returns false when there was nothing to
   /// recover, another process holds the session, or an effect is
   /// unresolved.
-  Future<bool> recover() async {
+  Future<bool> recover({void Function(Json)? onInputStatus}) async {
     if (transcript.interrupted.isEmpty || SessionWriter.active(directory))
       return false;
     final SessionWriter writer;
@@ -442,6 +442,7 @@ class DurableSession {
       for (final interrupted in state.interrupted) {
         InputInbox(
           directory,
+          onStatus: onInputStatus,
         ).discardForTurn(writer, interrupted['runId'], 'interrupted');
       }
       for (final event in state.recoveryRecords()) writer.record(event);
@@ -451,7 +452,10 @@ class DurableSession {
     }
   }
 
-  Future<String?> cancelPaused(String request) async {
+  Future<String?> cancelPaused(
+    String request, {
+    void Function(Json)? onInputStatus,
+  }) async {
     final writer = await SessionWriter.open(directory, redact: redactJournal);
     try {
       final pause = transcript.pause;
@@ -488,7 +492,10 @@ class DurableSession {
               },
         });
       }
-      InputInbox(directory).discardForTurn(writer, turn, 'cancelled');
+      InputInbox(
+        directory,
+        onStatus: onInputStatus,
+      ).discardForTurn(writer, turn, 'cancelled');
       writer.record({
         'type': 'runFinished',
         'status': 'cancelled',
@@ -591,6 +598,7 @@ class DurableSession {
     final steering = Steering();
     final inbox = InputInbox(
       directory,
+      onStatus: onEvent,
       onReceive: (e) {
         if (e['interrupt'] == true) steering.interrupt(e['inputId']);
         onEvent?.call(e);
@@ -877,8 +885,12 @@ class DurableSession {
             ? null
             : (status) {
                 inbox.poll(writer, turn);
-                if (status != 'completed')
-                  inbox.discardForTurn(writer, turn, status);
+                inbox.discardForTurn(
+                  writer,
+                  turn,
+                  status,
+                  keepFollowUps: status == 'completed',
+                );
               },
         checkpointCalls: checkpointCalls,
         logDeltas: logDeltas,
@@ -952,6 +964,7 @@ class DurableSession {
         clock: wallClock,
         policy: gate,
         decide: policy?.decide,
+        decideWithReason: policy?.decideWithReason,
         shutdown: gate?.commands.shutdown,
         onPause: gate == null
             ? null

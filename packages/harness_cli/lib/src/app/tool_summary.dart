@@ -80,6 +80,7 @@ String failureLabel(String reason, Lang l) => switch (reason) {
   'interrupted' => l('interrupted', '已中断'),
   'stale' => l('changed after approval', '审批后内容有变化'),
   'steered' => l('skipped for your new message', '因你的新消息而跳过'),
+  'approvalDenied' => l('skipped for revision', '等待修改后重新提议'),
   'expired' => l('expired', '已过期'),
   'policy' => l('blocked by policy', '被策略禁止'),
   _ => reason,

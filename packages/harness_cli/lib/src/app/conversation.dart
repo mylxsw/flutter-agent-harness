@@ -37,6 +37,8 @@ class StreamingBlock extends Block {
 }
 
 class UserBlock extends Block {
+  String? label;
+
   /// Number of `!` command outputs sent along with the message.
   final int attachments;
   UserBlock(String text, this.attachments) : super(BlockKind.user, text);
@@ -120,7 +122,15 @@ class Option {
   String get search => [label, ...cells].join(' ');
 }
 
-enum PickerKind { list, approval, question, rules, help, confirm }
+enum PickerKind {
+  list,
+  approval,
+  approvalReason,
+  question,
+  rules,
+  help,
+  confirm,
+}
 
 class Picker {
   final String title, detail;
@@ -128,7 +138,9 @@ class Picker {
   final bool filterable;
   final PickerKind kind;
   bool get runtimePrompt =>
-      kind == PickerKind.approval || kind == PickerKind.question;
+      kind == PickerKind.approval ||
+      kind == PickerKind.approvalReason ||
+      kind == PickerKind.question;
   String filter = '';
   int detailOffset = 0;
   bool showDetail = false;
@@ -373,12 +385,16 @@ class ConversationScreen implements AgentView {
   /// their interrupt marker from the controller instead.
   bool replaying = false;
 
+  final _steering = <Object?, UserBlock>{};
+  final steeringDrafts = <String>[];
+
   void replay() {
     blocks
       ..clear()
       ..addAll(intro);
     lineCount = 0;
     tools.clear();
+    _steering.clear();
     partial = null;
     failure = null;
     redactor.flush();
@@ -466,13 +482,36 @@ class ConversationScreen implements AgentView {
         cancelled(completedSteps(agent.rows, row['runId']?.toString() ?? ''));
       case 'inputReceived' when row['kind'] == 'steer':
         final text = (row['text'] ?? '').toString();
-        final reason = RegExp(
-          r'^I denied the \S+ call on .*?\. Instead: ',
-          dotAll: true,
-        ).firstMatch(text);
+        final reason = row['source'] == InputInbox.terminalSteering
+            ? null
+            : RegExp(
+                r'^I denied the \S+ call on .*?\. Instead: ',
+                dotAll: true,
+              ).firstMatch(text);
         final shown = reason == null ? text : text.substring(reason.end);
-        if (shown.trim().isNotEmpty) push(UserBlock(clean(shown), 0));
+        if (shown.trim().isNotEmpty) {
+          final block = UserBlock(clean(shown), 0)
+            ..label = l('Steering queued', '引导已排队');
+          _steering[row['inputId']] = block;
+          push(block);
+        }
+      case 'inputApplied' when row['kind'] == 'steer':
+        _steering[row['inputId']]?.label = l('Steering delivered', '引导已送达');
+      case 'inputDiscarded':
+        final block = _steering[row['inputId']];
+        if (block != null) {
+          block.label = l('Steering discarded', '引导已丢弃');
+          if (!replaying && row['source'] == InputInbox.terminalSteering) {
+            steeringDrafts.add(block.text);
+          }
+        }
       case 'runStarted':
+        final promoted = _steering[row['inputId']];
+        if (promoted != null) {
+          promoted.label = l('Steering sent as a new turn', '引导已作为新轮发送');
+          failure = null;
+          break;
+        }
         final raw = (row['message'] ?? '').toString();
         final text = visibleMessage(raw);
         final shared = shellContext.firstMatch(raw);
@@ -595,6 +634,13 @@ class ConversationScreen implements AgentView {
           if (last.isNotEmpty) b.lastLine = last;
         }
       case 'approvalDecided':
+        final feedback = row['feedback'];
+        if (feedback is String) {
+          push(
+            UserBlock(clean(feedback), 0)
+              ..label = l('Rejection reason', '拒绝理由'),
+          );
+        }
         tools[id]?.awaiting = false;
       case 'approvalRequested' || 'effectPreviewed':
         if (row['type'] == 'approvalRequested') tools[id]?.awaiting = true;
@@ -675,7 +721,7 @@ class ConversationScreen implements AgentView {
   }
 
   @override
-  Future<String> approve(Json e) async {
+  Future<ApprovalDecision> approve(Json e) async {
     final offers = e['offers'] as List;
     final resource = clean(resourceLabel(e['resource'] ?? {}));
     final command = e['name'] == 'run_command';
@@ -712,45 +758,27 @@ class ConversationScreen implements AgentView {
       ),
     );
     final answer = await choose(picker) ?? 'deny';
-    if (answer != 'explain') return offers.contains(answer) ? answer : 'deny';
-    if (agent.active != null) {
-      final reason = await choose(
-        Picker(
-          l(
-            'What should it do instead? (Enter sends, Esc skips)',
-            '它应该怎么做？（Enter 发送，Esc 跳过）',
-          ),
-          [],
-          textInput: true,
-        ),
-      );
-      final text = reason?.trim() ?? '';
-      final session = agent.session;
-      if (text.isNotEmpty && session != null) {
-        unawaited(
-          InputInbox(session.directory)
-              .send({
-                'kind': 'steer',
-                'requestId': newId(),
-                // The denial resumes the turn at once; interrupting makes the
-                // model request it starts restart with the reason included.
-                'interrupt': true,
-                'text':
-                    'I denied the ${e['name']} call on $resource. Instead: ${clean(text)}',
-              })
-              .then<void>((_) {})
-              .catchError((Object _) {
-                notice(
-                  l(
-                    'Could not deliver the reason; send it as a new message.',
-                    '理由没能送达，请作为新消息发送。',
-                  ),
-                );
-              }),
-        );
-      }
+    if (answer != 'explain') {
+      return ApprovalDecision(offers.contains(answer) ? answer : 'deny');
     }
-    return 'deny';
+    final reason = await choose(
+      Picker(
+        l(
+          'What should it do instead? (Enter sends, Esc skips)',
+          '它应该怎么做？（Enter 发送，Esc 跳过）',
+        ),
+        [],
+        kind: PickerKind.approvalReason,
+        textInput: true,
+        delay: Duration(
+          milliseconds: agent.config.data['ui']?['approvalArmMs'] ?? 400,
+        ),
+      ),
+    );
+    return ApprovalDecision(
+      'deny',
+      reason: reason == null ? null : clean(reason),
+    );
   }
 
   @override

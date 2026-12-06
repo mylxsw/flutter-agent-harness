@@ -53,6 +53,10 @@ extension _Keyboard on _HarnessState {
       return true;
     }
     if (picker != null) return pickerKey(e, picker);
+    if (busy && k == LogicalKey.enter && e.isAltPressed) {
+      unawaited(submit(composer.text, followUp: true));
+      return true;
+    }
     if (k == LogicalKey.tab && e.isShiftPressed) {
       unawaited(cycleTier());
       return true;
@@ -176,11 +180,18 @@ extension _Keyboard on _HarnessState {
   bool pickerKey(KeyboardEvent e, Picker picker) {
     final k = e.logicalKey;
     if (k == LogicalKey.escape) {
+      if (picker.kind == PickerKind.approval && picker.showDetail) {
+        picker.showDetail = false;
+        picker.detailOffset = 0;
+        refresh();
+        return true;
+      }
       ui.resolve(null);
       answer.clear();
       return true;
     }
     if (picker.textInput) {
+      if (DateTime.now().isBefore(picker.armed)) return true;
       if (e.matches(LogicalKey.keyT, ctrl: true) &&
           picker.actions.containsKey('ctrl+t')) {
         ui.resolve(picker.actions['ctrl+t']);

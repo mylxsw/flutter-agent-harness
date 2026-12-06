@@ -49,7 +49,7 @@ class Repl extends AgentController implements AgentView {
   @override
   void turnEnded() => input.interrupt();
   @override
-  Future<String> approve(Json event) => approval(event);
+  Future<ApprovalDecision> approve(Json event) => approval(event);
   @override
   Future<Json?> ask(Json value) => question(value);
   @override
@@ -75,7 +75,16 @@ class Repl extends AgentController implements AgentView {
           line(
             '    ... ${diff.length - limit} more lines; enter d for full diff.',
           );
+      case 'inputReceived' when e['kind'] == 'steer':
+        line("  Steering queued: ${e['text']}");
+      case 'inputApplied' when e['kind'] == 'steer':
+        line("  Steering delivered: ${e['text']}");
+      case 'inputDiscarded' when e['kind'] == 'steer':
+        line('  Steering discarded.');
       case 'approvalDecided':
+        if (e['feedback'] case final String feedback) {
+          line('  Rejection reason: $feedback');
+        }
         if (e['ruleId'] != null || e['grantId'] != null)
           line(
             "Granted. Revoke with /rules revoke ${e['ruleId'] ?? e['grantId']}.",
@@ -137,7 +146,7 @@ class Repl extends AgentController implements AgentView {
         // so an approval left open comes back as a pause right away.
         if (session != null && session!.transcript.interrupted.isNotEmpty) {
           try {
-            await session!.recover();
+            await session!.recover(onInputStatus: event);
           } on Object catch (e) {
             line('Error: $e');
           }

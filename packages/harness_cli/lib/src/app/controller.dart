@@ -320,7 +320,7 @@ class AgentController {
   };
   PolicyOptions get policy => PolicyOptions(
     tier: tier,
-    decide: view.approve,
+    decideWithReason: view.approve,
     filterOutput: config.secrets.isEmpty
         ? null
         : (stream) => redactCommandOutput(stream, config.secrets),
@@ -341,6 +341,20 @@ class AgentController {
       outgoing += row['usage']?['outputTokens'] as int? ?? 0;
     }
     return (incoming, outgoing);
+  }
+
+  Future<void> steer(String message) async {
+    final s = session;
+    if (s == null || active == null || active!.cancelled) {
+      throw StateError('No active turn to steer');
+    }
+    await InputInbox(s.directory).send({
+      'kind': 'steer',
+      'source': InputInbox.terminalSteering,
+      'requestId': newId(),
+      'interrupt': true,
+      'text': message,
+    });
   }
 
   Future<void> turn(

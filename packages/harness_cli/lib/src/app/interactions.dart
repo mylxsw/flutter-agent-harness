@@ -8,6 +8,6 @@ abstract interface class AgentView {
   void cancelled(int completedSteps);
   void delta(String text);
   void event(Json event);
-  Future<String> approve(Json event);
+  Future<ApprovalDecision> approve(Json event);
   Future<Json?> ask(Json question);
 }

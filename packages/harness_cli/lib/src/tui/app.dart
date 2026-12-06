@@ -175,10 +175,11 @@ class _HarnessState extends State<HarnessApp> {
     }
   }
 
-  Future<void> submit(String raw) async {
+  Future<void> submit(String raw, {bool followUp = false}) async {
     final message = ui.clean(raw).trim();
     final isCommand =
         message.startsWith('/') && !message.startsWith('//') || message == '?';
+    final isShell = message.startsWith('!') && message.length > 1;
     if (busy && isCommand) {
       composer.clear();
       try {
@@ -202,7 +203,18 @@ class _HarnessState extends State<HarnessApp> {
     composer.clear();
     paletteIndex = 0;
     if (busy) {
-      if (message.isNotEmpty) {
+      if (!followUp &&
+          !isShell &&
+          message.isNotEmpty &&
+          ui.agent.active != null &&
+          !ui.agent.demo) {
+        final text = message.startsWith('//') ? message.substring(1) : message;
+        try {
+          await ui.agent.steer(text);
+        } on Object {
+          restoreSteering([message]);
+        }
+      } else if (message.isNotEmpty) {
         hint = '';
         queued = message;
       }
@@ -224,7 +236,7 @@ class _HarnessState extends State<HarnessApp> {
           component.exitApp(0);
           return;
         }
-      } else if (message.startsWith('!') && message.length > 1) {
+      } else if (isShell) {
         await runShell(message.substring(1).trim());
       } else if (message.isNotEmpty && ui.agent.demo) {
         await demo.handle(message);
@@ -237,16 +249,35 @@ class _HarnessState extends State<HarnessApp> {
       if (!ui.agent.deferredPause && ui.agent.session?.transcript.pause != null)
         await ui.handlePause();
     });
+    final drafts = [...ui.steeringDrafts];
+    ui.steeringDrafts.clear();
     if (queued.isNotEmpty) {
       final next = queued;
       queued = '';
       if (ui.agent.lastTurnStatus == 'completed' || ui.agent.demo) {
-        await submit(next);
+        final followUp = submit(next);
+        if (drafts.isNotEmpty) restoreSteering(drafts);
+        await followUp;
+        return;
       } else {
-        composer.text = next;
+        composer.text = [
+          next,
+          if (composer.text.isNotEmpty) composer.text,
+        ].join('\n');
         refresh();
       }
     }
+    if (drafts.isNotEmpty) restoreSteering(drafts);
+  }
+
+  void restoreSteering(List<String> drafts) {
+    composer.text = [
+      ...drafts,
+      if (composer.text.isNotEmpty) composer.text,
+    ].join('\n');
+    ui.notice(
+      ui.l('Undelivered steering returned to the composer.', '未送达的引导已放回输入框。'),
+    );
   }
 
   /// Runs a slash command. Shell output waiting to go with the next message
@@ -266,7 +297,7 @@ class _HarnessState extends State<HarnessApp> {
     final session = ui.agent.session;
     if (session == null || ui.agent.active != null) return false;
     try {
-      if (!await session.recover()) return false;
+      if (!await session.recover(onInputStatus: ui.event)) return false;
     } on Object catch (e) {
       ui.notice('${ui.l('Error', '错误')}: $e');
       return false;
@@ -539,7 +570,11 @@ class _HarnessState extends State<HarnessApp> {
                 onKeyEvent: key,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 1),
-                  child: pickerPanel(picker, width - 2),
+                  child: pickerPanel(
+                    picker,
+                    width - 2,
+                    (c.maxHeight - 4).floor(),
+                  ),
                 ),
               ),
             )

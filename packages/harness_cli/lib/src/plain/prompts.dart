@@ -8,7 +8,7 @@ extension _Prompts on Repl {
     }
   }
 
-  Future<String> approval(Json event) async {
+  Future<ApprovalDecision> approval(Json event) async {
     input.interrupt();
     discard();
     final offers = event['offers'] as List, resource = event['resource'];
@@ -24,20 +24,38 @@ extension _Prompts on Repl {
       line(
         "    [a] always   allow $scope in ${event['workspace']} until revoked",
       );
-    line('    [n] deny');
+    if (event['remainingEditPaths'] case final List paths) {
+      line('    Other proposed files in this response:');
+      for (final path in paths) {
+        line('      ${jsonEncode(path)}');
+      }
+    }
+    line('    [n] deny  [r] deny and give a reason');
     for (var i = 0; i < 3; i++) {
-      if (active?.cancelled == true) return 'deny';
+      if (active?.cancelled == true) return const ApprovalDecision('deny');
       write('approve> ');
       final answer = (await input.next())?.trim().toLowerCase();
       switch (answer) {
         case 'y' || 'yes':
-          return 'once';
+          return const ApprovalDecision('once');
         case 's' || 'session':
-          return offers.contains('session') ? 'session' : 'deny';
+          return ApprovalDecision(
+            offers.contains('session') ? 'session' : 'deny',
+          );
         case 'a' || 'always':
-          return offers.contains('workspace') ? 'workspace' : 'deny';
+          return ApprovalDecision(
+            offers.contains('workspace') ? 'workspace' : 'deny',
+          );
         case 'n' || 'no' || '' || null:
-          return 'deny';
+          return const ApprovalDecision('deny');
+        case 'r' || 'reason':
+          discard();
+          write('reason> ');
+          final reason = await input.next();
+          return ApprovalDecision(
+            'deny',
+            reason: reason == null ? null : config.redact(reason),
+          );
         case 'd' || 'diff':
           line(event['diff'] ?? 'No diff available.');
           i--;
@@ -45,7 +63,7 @@ extension _Prompts on Repl {
           line('Enter one of the offered choices.');
       }
     }
-    return 'deny';
+    return const ApprovalDecision('deny');
   }
 
   Future<Json?> question(Json q) async {
@@ -159,7 +177,7 @@ extension _Prompts on Repl {
     }
     final parts = answer.trim().split(RegExp(r'\s+'));
     if (answer == 'x') {
-      await s.cancelPaused(newId());
+      await s.cancelPaused(newId(), onInputStatus: event);
       line('Turn cancelled.');
       return;
     }
