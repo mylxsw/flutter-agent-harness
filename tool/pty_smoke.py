@@ -125,11 +125,6 @@ class Terminal:
         self.process.wait(timeout=5)
 
 
-SETUP = [(b"Choose a connection", b""), (b"Choose [", b"1"),
-         (b"API key environment variable [OPENAI_API_KEY]", b"HARNESS_SMOKE_KEY"),
-         (b"Model ID [", b"test-model")]
-
-
 def setup_env():
     env = {k: v for k, v in os.environ.items()
            if not k.endswith("_API_KEY") and k != "HARNESS_CONFIG"}
@@ -147,7 +142,8 @@ def first_run(executable, directory):
     # The full-screen UI paints cell by cell; read it through the small
     # screen emulator of the model acceptance script.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages/harness_cli/tool"))
-    from pty_models import ScreenTerminal, settle, type_slowly
+    from pty_models import Fixture, ScreenTerminal, settle, type_slowly
+    fixture = Fixture(Path(directory, "first-requests.jsonl"))
     terminal = ScreenTerminal([executable, "--workspace", str(work), "--store", directory + "/first-store",
                                "--config", str(config), "--tier", "yolo"], setup_env())
     try:
@@ -155,16 +151,22 @@ def first_run(executable, directory):
         terminal.see("Choose a connection")
         terminal.see("no model configured")
         settle(terminal, 0.3)
-        # Rows: "No key found", openai, anthropic, gemini, "Other", ...
-        terminal.send(b"2")
-        terminal.see("OPENAI_API_KEY is not set")
-        terminal.see("API key environment variable")
-        type_slowly(terminal, "HARNESS_SMOKE_KEY")
+        terminal.send(b"8")  # Custom gateway.
+        terminal.see("Base URL")
+        type_slowly(terminal, fixture.url("/gw/v1"))
         terminal.send(b"\r")
-        terminal.see("Model ID")
-        type_slowly(terminal, "test-model")
+        terminal.see("Protocol")
         terminal.send(b"\r")
-        terminal.see("Default model: openai/test-model")
+        terminal.see("Connection name")
+        type_slowly(terminal, "fixture")
+        terminal.send(b"\r")
+        terminal.see("API key for fixture")
+        type_slowly(terminal, "gw-key")
+        terminal.see("••••••")
+        terminal.send(b"\r")
+        terminal.see("Choose a model · fixture")
+        terminal.send(b"\r")
+        terminal.see("Default model: fixture/acme/coder-large")
         settle(terminal, 0.3)
         type_slowly(terminal, "/exit")
         terminal.send(b"\r")
@@ -173,9 +175,10 @@ def first_run(executable, directory):
         assert terminal.process.wait(timeout=15) == 0
     finally:
         terminal.close()
+        fixture.stop()
     saved = json.loads(config.read_text())
-    assert saved["defaultModel"] == "openai/test-model", saved
-    assert saved["connections"]["openai"]["apiKeyEnv"] == "HARNESS_SMOKE_KEY", saved
+    assert saved["defaultModel"] == "fixture/acme/coder-large", saved
+    assert saved["connections"]["fixture"]["credential"]["key"] == "gw-key", saved
     assert '"tier"' not in config.read_text(), saved
 
 
@@ -245,21 +248,19 @@ def main(executable):
         first_run(executable, directory)
         pending_approval(executable, directory)
         for args, interactive in [
-            (["init"], False),
+            (["init", "--provider", "openai", "--base-url", "http://127.0.0.1:1/v1", "--model", "test-model"], False),
             (["--model", "scripted:test", "--plain"], False),
             (["--model", "scripted:test"], True),
         ]:
             print(f"PTY smoke: {args}", flush=True)
             terminal = Terminal(base + args + (["--store", directory + "/interactive", "--tier", "yolo"] if interactive else []),
-                                setup_env() if args == ["init"] else None)
+                                setup_env() if args[0] == "init" else None)
             try:
-                if args == ["init"]:
-                    for prompt, reply in SETUP:
-                        terminal.expect(prompt)
-                        if reply:
-                            terminal.send(reply + b"\r")
-                    terminal.expect(b"Default model: openai/test-model")
-                if "--model" in args:
+                if args[0] == "init":
+                    terminal.expect(b"API key for local")
+                    terminal.send(b"smoke-fixture-key\r")
+                    terminal.expect(b"Saved local/test-model")
+                else:
                     terminal.expect(b"Describe a task" if interactive else b"you> ")
                     terminal.send(b"hello\r")
                     if interactive:
