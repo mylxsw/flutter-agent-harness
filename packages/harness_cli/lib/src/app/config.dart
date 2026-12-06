@@ -564,27 +564,37 @@ class Settings {
   }
 
   void _makePrivate(File temp) {
-    final result = Platform.isWindows
-        ? Process.runSync(
-            'powershell.exe',
-            [
-              '-NoProfile',
-              '-NonInteractive',
-              '-Command',
-              r"$ErrorActionPreference = 'Stop';"
-                  r"$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User;"
-                  r"$acl = New-Object System.Security.AccessControl.FileSecurity;"
-                  r"$acl.SetAccessRuleProtection($true, $false);"
-                  r"$rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'Allow');"
-                  r"$acl.AddAccessRule($rule);"
-                  r"try { Set-Acl -LiteralPath $env:HARNESS_PRIVATE_TEMP -AclObject $acl -ErrorAction Stop } catch { exit 1 }",
-            ],
-            environment: {'HARNESS_PRIVATE_TEMP': temp.path},
-          )
-        : Process.runSync('/bin/chmod', ['600', temp.path]);
-    if (result.exitCode != 0) {
-      throw const FormatException('Could not make the user config private.');
+    if (!Platform.isWindows) {
+      if (Process.runSync('/bin/chmod', ['600', temp.path]).exitCode == 0) {
+        return;
+      }
+    } else {
+      final root = Platform.environment['SystemRoot'];
+      if (root != null) {
+        final system = paths.ctx.join(root, 'System32');
+        final user = Process.runSync(paths.ctx.join(system, 'whoami.exe'), [
+          '/user',
+          '/fo',
+          'csv',
+          '/nh',
+        ]);
+        final sid = RegExp(
+          r'"(S-1-[0-9-]+)"',
+        ).firstMatch(user.stdout as String)?.group(1);
+        if (user.exitCode == 0 && sid != null) {
+          // The file is still empty. Only write the key after removing its
+          // inherited permissions and granting access to the current user.
+          final result = Process.runSync(paths.ctx.join(system, 'icacls.exe'), [
+            temp.path,
+            '/grant:r',
+            '*$sid:F',
+            '/inheritancelevel:r',
+          ]);
+          if (result.exitCode == 0) return;
+        }
+      }
     }
+    throw const FormatException('Could not make the user config private.');
   }
 
   /// Adds [spec] to the favorites, once.
