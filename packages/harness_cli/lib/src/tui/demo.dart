@@ -244,7 +244,7 @@ class DemoPlayer {
           'demo': true,
         });
         if (cancelled) return;
-        if (answer == 'deny') {
+        if (answer.grant == 'deny') {
           b
             ..state = ToolState.failed
             ..summary = l('denied', '已拒绝');

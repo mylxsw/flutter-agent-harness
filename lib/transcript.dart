@@ -231,8 +231,9 @@ class Transcript {
           'type': 'toolFinished',
           'result': {
             'status': status,
-            if (status == 'denied' && e['feedback'] != null)
-              'feedback': e['feedback'],
+            if (status == 'denied')
+              for (final field in ['feedback', 'reason'])
+                if (e[field] != null) field: e[field],
           },
           'recovered': true,
         };

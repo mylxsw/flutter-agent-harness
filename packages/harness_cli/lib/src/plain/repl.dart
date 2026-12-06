@@ -146,7 +146,7 @@ class Repl extends AgentController implements AgentView {
         // so an approval left open comes back as a pause right away.
         if (session != null && session!.transcript.interrupted.isNotEmpty) {
           try {
-            await session!.recover();
+            await session!.recover(onInputStatus: event);
           } on Object catch (e) {
             line('Error: $e');
           }

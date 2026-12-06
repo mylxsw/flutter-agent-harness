@@ -51,7 +51,7 @@ The approval applies to the displayed call. When the same model response propose
 
 Esc denies, or returns to the approval choices from an expanded diff. With option `3`, Enter sends the optional reason and Esc denies without it. A denial sends the remaining calls from that response back to the model as skipped so it can revise. The approval and reason prompts briefly ignore type-ahead. In line mode, use `r` to deny with a reason or `n` to deny immediately.
 
-While a turn runs, press Enter to steer it. The conversation distinguishes steering queued in the runtime from steering added to model context. A running tool can finish first. If the turn ends before delivery, the text returns to the composer. Alt+Enter queues a separate follow-up on terminals that report the shortcut. ↑ edits that follow-up and Ctrl+U withdraws it. Esc or Ctrl+C interrupts the turn and keeps completed steps.
+While a turn runs, press Enter to steer it. The conversation distinguishes steering queued in the runtime from steering added to model context. A running tool can finish first. If the turn ends before delivery, the text returns to the composer. Alt+Enter queues a separate follow-up on terminals that report the shortcut. ↑ edits that follow-up and Ctrl+U withdraws it. A shell command entered during a turn is queued for afterward. Esc or Ctrl+C interrupts the turn and keeps completed steps.
 
 | Key | Action |
 | --- | --- |

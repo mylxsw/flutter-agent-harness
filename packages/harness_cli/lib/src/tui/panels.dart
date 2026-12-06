@@ -669,7 +669,7 @@ extension _Panels on _HarnessState {
           style: palette.style(color: palette.dim),
         ),
       );
-      final limit = (height - 13).clamp(0, 3);
+      final limit = (height - 13).clamp(1, 3);
       for (final path in remaining.take(limit)) {
         rows.add(
           Text(
@@ -677,7 +677,7 @@ extension _Panels on _HarnessState {
           ),
         );
       }
-      if (limit > 0 && count > limit) {
+      if (count > limit) {
         rows.add(
           Text(l('    +${count - limit} more', '    另有 ${count - limit} 个文件')),
         );

@@ -305,6 +305,8 @@ def edit_workflow(executable, directory):
                 denied = next(r for r in events if r["type"] == "approvalDecided")
                 feedback = "Keep both files independent." if decision in ("reason", "plain") else None
                 assert denied["approved"] is False and denied.get("feedback") == feedback, denied
+                if feedback is None:
+                    assert denied["reason"] == "userDeniedWithoutReason", denied
                 skipped = next(r for r in events if r["type"] == "toolFinished"
                                and r["arguments"].get("path") == "second.txt")
                 assert skipped["result"] == {"status": "skipped", "reason": "approvalDenied"}, skipped
@@ -314,6 +316,8 @@ def edit_workflow(executable, directory):
                 sent = fixture.chats()[-1]["body"]["messages"]
                 results = [json.loads(m["content"]) for m in sent if m["role"] == "tool"]
                 assert results[0]["status"] == "denied" and results[0].get("feedback") == feedback
+                if feedback is None:
+                    assert results[0]["reason"] == "userDeniedWithoutReason", results
                 assert results[1]["reason"] == "approvalDenied"
                 for path in ("first.txt", "second.txt"):
                     proposed = terminal.await_event(store, "approvalRequested",

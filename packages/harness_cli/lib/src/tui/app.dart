@@ -179,6 +179,7 @@ class _HarnessState extends State<HarnessApp> {
     final message = ui.clean(raw).trim();
     final isCommand =
         message.startsWith('/') && !message.startsWith('//') || message == '?';
+    final isShell = message.startsWith('!') && message.length > 1;
     if (busy && isCommand) {
       composer.clear();
       try {
@@ -203,6 +204,7 @@ class _HarnessState extends State<HarnessApp> {
     paletteIndex = 0;
     if (busy) {
       if (!followUp &&
+          !isShell &&
           message.isNotEmpty &&
           ui.agent.active != null &&
           !ui.agent.demo) {
@@ -234,7 +236,7 @@ class _HarnessState extends State<HarnessApp> {
           component.exitApp(0);
           return;
         }
-      } else if (message.startsWith('!') && message.length > 1) {
+      } else if (isShell) {
         await runShell(message.substring(1).trim());
       } else if (message.isNotEmpty && ui.agent.demo) {
         await demo.handle(message);
@@ -253,7 +255,10 @@ class _HarnessState extends State<HarnessApp> {
       final next = queued;
       queued = '';
       if (ui.agent.lastTurnStatus == 'completed' || ui.agent.demo) {
-        await submit(next);
+        final followUp = submit(next);
+        if (drafts.isNotEmpty) restoreSteering(drafts);
+        await followUp;
+        return;
       } else {
         composer.text = [
           next,
@@ -292,7 +297,7 @@ class _HarnessState extends State<HarnessApp> {
     final session = ui.agent.session;
     if (session == null || ui.agent.active != null) return false;
     try {
-      if (!await session.recover()) return false;
+      if (!await session.recover(onInputStatus: ui.event)) return false;
     } on Object catch (e) {
       ui.notice('${ui.l('Error', '错误')}: $e');
       return false;

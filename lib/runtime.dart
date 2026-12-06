@@ -455,7 +455,7 @@ class Run {
                 ? diff != null
                 : proposal['verdict'] == 'ask';
             var allowed = true;
-            String? rejectionReason;
+            Json denial = const {};
             Json saved = {};
             if (ask) {
               final offers = gate?.offers(proposal!) ?? ['once'];
@@ -499,9 +499,9 @@ class Run {
                 final reason = answer.reason?.trim();
                 if (!allowed && decideWithReason != null) {
                   revise = true;
-                  if (reason != null && reason.isNotEmpty) {
-                    rejectionReason = reason;
-                  }
+                  denial = reason == null || reason.isEmpty
+                      ? {'reason': 'userDeniedWithoutReason'}
+                      : {'feedback': reason};
                 }
                 if (allowed && gate != null)
                   saved = gate.persist(answer.grant, name, proposal!, {
@@ -512,7 +512,7 @@ class Run {
                   ...call,
                   'approved': allowed,
                   if (gate != null && allowed) 'grant': answer.grant,
-                  if (rejectionReason != null) 'feedback': rejectionReason,
+                  ...denial,
                   ...saved,
                 });
               }
@@ -543,10 +543,7 @@ class Run {
             if (cancellation.cancelled) {
               result = {'status': 'cancelled'};
             } else if (!allowed) {
-              result = {
-                'status': 'denied',
-                if (rejectionReason != null) 'feedback': rejectionReason,
-              };
+              result = {'status': 'denied', ...denial};
             } else {
               tool.validate?.call(arguments);
               Json? answer;

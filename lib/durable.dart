@@ -426,7 +426,7 @@ class DurableSession {
   /// asks for a fresh decision. Returns false when there was nothing to
   /// recover, another process holds the session, or an effect is
   /// unresolved.
-  Future<bool> recover() async {
+  Future<bool> recover({void Function(Json)? onInputStatus}) async {
     if (transcript.interrupted.isEmpty || SessionWriter.active(directory))
       return false;
     final SessionWriter writer;
@@ -442,6 +442,7 @@ class DurableSession {
       for (final interrupted in state.interrupted) {
         InputInbox(
           directory,
+          onStatus: onInputStatus,
         ).discardForTurn(writer, interrupted['runId'], 'interrupted');
       }
       for (final event in state.recoveryRecords()) writer.record(event);
