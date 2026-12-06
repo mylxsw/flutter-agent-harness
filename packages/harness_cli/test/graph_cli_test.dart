@@ -53,6 +53,25 @@ void main() {
     ...options,
   ];
 
+  File fixture({bool unqueryable = false, int? budget}) {
+    if (!Platform.isWindows && !unqueryable && budget == null) return manifest;
+    final plan = jsonDecode(manifest.readAsStringSync()) as Json;
+    if (budget != null) plan['budget'] = budget;
+    if (Platform.isWindows) plan['snapshot'] = <String, String>{};
+    for (final task in (plan['tasks'] as List).cast<Json>()) {
+      if (Platform.isWindows) task.remove('snapshot');
+      if (unqueryable && task['id'] == 'publish-a')
+        task['role'] = 'external-consumer';
+    }
+    if (!Platform.isWindows) {
+      File(p.join(store.path, 'proposal.txt')).writeAsBytesSync(
+        File(p.join(manifest.parent.path, 'proposal.txt')).readAsBytesSync(),
+      );
+    }
+    return File(p.join(store.path, 'fixture.json'))
+      ..writeAsStringSync(jsonEncode(plan));
+  }
+
   Json output(ProcessResult result) {
     expect(result.stderr, isEmpty);
     return jsonDecode(result.stdout as String) as Json;
@@ -78,7 +97,7 @@ void main() {
       ]) => Process.run(executable, args(command, options));
       final first = await cli('run', [
         '--manifest',
-        manifest.path,
+        fixture().path,
         '--pause-after-receipt',
         'publish-a',
       ]);
@@ -120,16 +139,7 @@ void main() {
         Directory.current,
       );
       final harness = Harness(host);
-      File(p.join(store.path, 'proposal.txt')).writeAsBytesSync(
-        File(p.join(manifest.parent.path, 'proposal.txt')).readAsBytesSync(),
-      );
-      final external = File(p.join(store.path, 'external.json'))
-        ..writeAsStringSync(
-          manifest.readAsStringSync().replaceFirst(
-            'keyed-consumer',
-            'external-consumer',
-          ),
-        );
+      final external = fixture(unqueryable: true);
       final (:flags, :positional) = parseArgs(
         args('run', ['--manifest', external.path]),
       );
@@ -180,6 +190,59 @@ void main() {
     },
   );
 
+  test(
+    'rejects invalid and effect-free pause targets without creating a store',
+    () async {
+      for (final target in ['publsh-a', 'publish-b', 'PUBLISH']) {
+        final missing = p.join(store.path, 'untouched');
+        final result = await Process.run(executable, [
+          'graph',
+          'run',
+          '--store',
+          missing,
+          '--id',
+          'example',
+          '--manifest',
+          fixture().path,
+          '--pause-after-receipt',
+          target,
+        ]);
+        expect(result.exitCode, 1);
+        expect(result.stdout, isEmpty);
+        expect(
+          result.stderr,
+          contains(target == 'PUBLISH' ? 'identifier' : 'task with an effect'),
+        );
+        expect(
+          FileSystemEntity.typeSync(missing),
+          FileSystemEntityType.notFound,
+        );
+      }
+    },
+  );
+
+  test(
+    'a Windows snapshot run fails closed before creating a graph or effect',
+    () async {
+      final result = await Process.run(
+        executable,
+        args('run', [
+          '--manifest',
+          manifest.path,
+          '--pause-after-receipt',
+          'publish-a',
+        ]),
+      );
+      expect(result.exitCode, 1);
+      expect(
+        result.stderr,
+        contains('Secure graph snapshot capture is unavailable'),
+      );
+      expect(store.listSync(), isEmpty);
+    },
+    skip: !Platform.isWindows,
+  );
+
   group(
     'process death',
     () {
@@ -190,18 +253,6 @@ void main() {
           'graph-process',
         );
       });
-
-      File externalManifest() {
-        File(p.join(store.path, 'proposal.txt')).writeAsBytesSync(
-          File(p.join(manifest.parent.path, 'proposal.txt')).readAsBytesSync(),
-        );
-        return File(p.join(store.path, 'external.json'))..writeAsStringSync(
-          manifest.readAsStringSync().replaceFirst(
-            'keyed-consumer',
-            'external-consumer',
-          ),
-        );
-      }
 
       Future<ProcessResult> proc(
         String point,
@@ -214,6 +265,7 @@ void main() {
         'afterDispatchIntent',
         'afterEffect',
         'afterReceipt',
+        'beforeWorkerFinish',
         'afterChild',
         'afterBlob',
         'afterCommit',
@@ -221,7 +273,12 @@ void main() {
         'afterPublication',
       ]) {
         test('keyed recovery at $point', () async {
-          final crash = await proc(point, 'run', ['--manifest', manifest.path]);
+          final answerBoundary = point == 'beforeWorkerFinish';
+          final budget = answerBoundary ? 5 : 6;
+          final crash = await proc(point, 'run', [
+            '--manifest',
+            fixture(budget: answerBoundary ? budget : null).path,
+          ]);
           expect(
             crash.exitCode,
             isNegative,
@@ -235,6 +292,16 @@ void main() {
           if (point == 'afterBlob') {
             expect(status['tasks']['publish-a']['outputs'], isNull);
           }
+          if (answerBoundary) {
+            expect(status['budget'], {'limit': 5, 'charged': 4, 'reserved': 1});
+            final session = status['tasks']['publish-a']['session'] as String;
+            expect(childJournal(session).last['type'], 'modelResponded');
+            expect(childJournal(session).last['kind'], 'answer');
+            expect(
+              graphJournal().where((row) => row['type'] == 'publish'),
+              isEmpty,
+            );
+          }
           final resumed = await proc('-', 'resume');
           expect(
             resumed.exitCode,
@@ -247,7 +314,7 @@ void main() {
             completed['digest'],
           );
           expect(completed['budget'], {
-            'limit': 6,
+            'limit': budget,
             'charged': 5,
             'reserved': 0,
           });
@@ -274,6 +341,19 @@ void main() {
             graphJournal().where((row) => row['type'] == 'publish'),
             hasLength(1),
           );
+          if (answerBoundary) {
+            final session =
+                completed['tasks']['publish-a']['session'] as String;
+            final finish = childJournal(
+              session,
+            ).singleWhere((row) => row['type'] == 'runFinished');
+            expect(finish['recovered'], isTrue);
+            expect(completed['tasks']['publish-a']['attempt'], 1);
+            expect(
+              graphJournal().where((row) => row['type'] == 'admit'),
+              hasLength(5),
+            );
+          }
           for (final task in (completed['tasks'] as Json).values) {
             expect(
               childJournal(
@@ -288,7 +368,7 @@ void main() {
       test(
         'an unqueryable effect blocks recovery until operator records the receipt',
         () async {
-          final unqueryable = externalManifest();
+          final unqueryable = fixture(unqueryable: true);
           final crash = await proc('afterEffect', 'run', [
             '--manifest',
             unqueryable.path,
@@ -379,7 +459,7 @@ void main() {
       test(
         'a bound no-effect attestation permits one fresh dispatch',
         () async {
-          final unqueryable = externalManifest();
+          final unqueryable = fixture(unqueryable: true);
           final crash = await proc('afterDispatchIntent', 'run', [
             '--manifest',
             unqueryable.path,

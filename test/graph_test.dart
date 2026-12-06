@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:flutter_agent_harness/graph.dart';
 import 'package:flutter_agent_harness/graph_io.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/src/graph_files.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
@@ -46,18 +48,21 @@ Json plan({
   int budget = 8,
   bool writers = false,
   String target = 'report.txt',
+  bool? snapshot,
 }) => {
   'version': 1,
   'budget': budget,
   'parallel': 2,
-  'snapshot': {'proposal': 'proposal.txt'},
+  'snapshot': (snapshot ?? supportsSnapshotCapture)
+      ? {'proposal': 'proposal.txt'}
+      : <String, String>{},
   'tasks': [
     for (final id in ['a', 'b'])
       {
         'id': id,
         'role': 'read',
         'inputs': <String, dynamic>{},
-        'snapshot': ['proposal'],
+        if (snapshot ?? supportsSnapshotCapture) 'snapshot': ['proposal'],
       },
     {
       'id': 'join',
@@ -77,6 +82,18 @@ Json plan({
       ? ['w1.out', 'w2.out']
       : ['a.report', 'b.report', 'join.out'],
 };
+
+Future<String> _resumeInIsolate(String store) => Isolate.run(() async {
+  final runner = GraphStore(Directory(store), policy, {
+    for (final role in policy.roles.keys)
+      role: (_) async => throw StateError('Unexpected worker dispatch'),
+  });
+  try {
+    return (await runner.resume('run'))['state'] as String;
+  } on SessionBusy {
+    return 'busy';
+  }
+});
 
 void main() {
   late Directory root, store;
@@ -181,23 +198,98 @@ void main() {
     expect(store.existsSync(), isFalse);
   });
 
-  test('rejects a symlink snapshot source before creating a run', () async {
-    final link = Link(p.join(root.path, 'alias'));
-    try {
-      link.createSync(proposal.path);
-    } on FileSystemException {
-      if (Platform.isWindows) {
-        markTestSkipped('Symlink creation requires privileges on Windows');
-        return;
+  test(
+    'rejects symlinked file, symlinked parent and FIFO before creating a run',
+    () async {
+      final outside = Directory(p.join(root.path, 'outside'))..createSync();
+      File(p.join(outside.path, 'hidden.txt')).writeAsStringSync('outside');
+      Link(p.join(root.path, 'alias')).createSync(proposal.path);
+      Link(p.join(root.path, 'redirect')).createSync(outside.path);
+      final fifo = p.join(root.path, 'pipe');
+      expect((await Process.run('mkfifo', [fifo])).exitCode, 0);
+      for (final source in ['alias', 'redirect/hidden.txt', 'pipe']) {
+        final invalid = plan()..['snapshot'] = {'proposal': source};
+        await expectLater(run(invalid), throwsFormatException);
+        expect(store.existsSync(), isFalse, reason: source);
+        expect(calls, isEmpty);
       }
-      rethrow;
+    },
+    skip: !supportsSnapshotCapture,
+  );
+
+  test('a replacement path cannot redirect a pinned manifest directory', () {
+    final package = Directory(p.join(root.path, 'package'))..createSync();
+    final originalManifest = File(p.join(package.path, 'graph.json'))
+      ..writeAsStringSync('original manifest');
+    File(
+      p.join(package.path, 'source.txt'),
+    ).writeAsStringSync('original source');
+    final capture = GraphCapture.open(originalManifest);
+    try {
+      package.renameSync(p.join(root.path, 'moved'));
+      package.createSync();
+      File(originalManifest.path).writeAsStringSync('replacement manifest');
+      File(
+        p.join(package.path, 'source.txt'),
+      ).writeAsStringSync('replacement source');
+      expect(utf8.decode(capture.read('graph.json', 100)), 'original manifest');
+      expect(utf8.decode(capture.read('source.txt', 100)), 'original source');
+    } finally {
+      capture.close();
     }
+  }, skip: !supportsSnapshotCapture);
+
+  test('rejects snapshots when secure capture is unavailable', () async {
     await expectLater(
-      run(plan()..['snapshot'] = {'proposal': 'alias'}),
-      throwsFormatException,
+      run(plan(snapshot: true)),
+      throwsA(
+        isA<FormatException>().having(
+          (error) => error.message,
+          'message',
+          contains('Secure graph snapshot capture is unavailable'),
+        ),
+      ),
     );
     expect(store.existsSync(), isFalse);
-  });
+    expect(calls, isEmpty);
+  }, skip: supportsSnapshotCapture);
+
+  test(
+    'hashes exact snapshot bytes while workers receive decoded text',
+    () async {
+      const text = 'Résumé\r\n';
+      final plain = utf8.encode(text);
+      final bom = [0xef, 0xbb, 0xbf, ...plain];
+      final runner = GraphStore(store, policy, workers);
+      manifest.writeAsStringSync(graphJson(plan()));
+      Future<String> hash(String id, List<int> bytes) async {
+        proposal.writeAsBytesSync(bytes);
+        final result = await runner.run(id, manifest);
+        final dir = Directory(p.join(store.path, id));
+        final digest =
+            Session.history(dir).first['snapshot']['proposal'] as String;
+        expect(digest, graphDigest(bytes));
+        expect(
+          File(p.join(dir.path, 'blobs', digest)).readAsBytesSync(),
+          bytes,
+        );
+        expect(
+          result['tasks']['a']['snapshotDigest'],
+          result['tasks']['b']['snapshotDigest'],
+        );
+        return result['tasks']['a']['snapshotDigest'] as String;
+      }
+
+      expect(await hash('plain', plain), isNot(await hash('bom', bom)));
+      final reviews = calls.where((work) => work.role == 'read');
+      expect(reviews, hasLength(4));
+      expect(
+        reviews.map((work) => work.snapshot['proposal']),
+        everyElement(text),
+      );
+    },
+    skip: !supportsSnapshotCapture,
+  );
 
   test(
     'scopes inputs, snapshots immutable bytes and publishes in manifest order',
@@ -245,6 +337,7 @@ void main() {
         hasLength(1),
       );
     },
+    skip: !supportsSnapshotCapture,
   );
 
   test(
@@ -376,6 +469,94 @@ void main() {
       final resumed = await GraphStore(store, policy, workers).resume('run');
       expect(resumed['state'], 'completed');
       expect(calls.where((work) => work.task == 'a'), hasLength(1));
+    },
+  );
+
+  test(
+    'a second isolate cannot fold or publish while the coordinator holds the run',
+    () async {
+      final phase = Completer<void>(), release = Completer<void>();
+      final running = run(
+        plan(snapshot: false),
+        checkpoint: (point, task) async {
+          if (point == 'beforePublication') {
+            phase.complete();
+            await release.future;
+          }
+        },
+      );
+      await phase.future;
+      try {
+        expect(await _resumeInIsolate(store.path), 'busy');
+        expect(
+          Session.history(journal()).where((row) => row['type'] == 'publish'),
+          isEmpty,
+        );
+      } finally {
+        release.complete();
+        await running;
+      }
+      expect(await _resumeInIsolate(store.path), 'completed');
+      expect(
+        Session.history(journal()).where((row) => row['type'] == 'publish'),
+        hasLength(1),
+      );
+    },
+  );
+
+  test(
+    'rejects unbound or invalid durable terminal answers before retry admission',
+    () async {
+      for (final change in ['ports', 'request', 'attempt']) {
+        final id = 'bad-$change';
+        manifest.writeAsStringSync(graphJson(plan(budget: 4, snapshot: false)));
+        final root = Directory(p.join(store.path, id));
+        final runner = GraphStore(
+          store,
+          policy,
+          workers,
+          checkpoint: (point, task) async {
+            if (point == 'afterChild' && task == 'a') throw const GraphPause();
+          },
+        );
+        final first = await runner.run(id, manifest);
+        final session = first['tasks']['a']['session'] as String;
+        final dir = Directory(p.join(root.path, 'workers', session));
+        final rows = Session.history(dir).toList();
+        final response = rows.singleWhere(
+          (row) => row['type'] == 'modelResponded',
+        );
+        rows.removeLast();
+        switch (change) {
+          case 'ports':
+            response['text'] = '{"unapproved":"output"}';
+          case 'request':
+            final start = rows.singleWhere(
+              (row) => row['type'] == 'runStarted',
+            );
+            start['requestId'] = 'foreign-run/a/attempt-1';
+          case 'attempt':
+            response['runId'] = 'attempt-2';
+        }
+        File(p.join(dir.path, 'events.jsonl')).writeAsStringSync(
+          '${rows.map(jsonEncode).join('\n')}\n',
+          flush: true,
+        );
+        final before = calls.length;
+        await expectLater(
+          GraphStore(store, policy, workers).resume(id),
+          throwsFormatException,
+        );
+        expect(calls, hasLength(before));
+        expect(
+          Session.history(root).where((row) => row['type'] == 'admit'),
+          hasLength(2),
+        );
+        expect(
+          Session.history(root).where((row) => row['type'] == 'publish'),
+          isEmpty,
+        );
+      }
     },
   );
 

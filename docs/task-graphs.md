@@ -5,7 +5,7 @@ Dart host can supply its own trusted roles, workers, and effect adapter through
 `lib/graph.dart` and `lib/graph_io.dart`. The graph code has no dependency
 on the terminal UI.
 
-From the repository root:
+From the repository root on macOS or supported Linux:
 
 ```sh
 cd packages/harness_cli
@@ -19,7 +19,8 @@ graph resume
 ```
 
 The first command exits 1 with `publish-a` interrupted after its receipt.
-`publish-b` can finish independently. The two reviewers have distinct
+The pause target must exist and have an effect. Invalid targets are rejected
+before a run is created. `publish-b` can finish independently. The two reviewers have distinct
 session IDs and the same snapshot digest. The synthesis task receives only
 their two approved reports. Both consumers receive only its summary. Resume
 recovers `publish-a` and reports the aggregate in manifest order. The second
@@ -45,9 +46,16 @@ the current trusted policy against its recorded digest. A deployment that
 changes worker semantics must update the role revision.
 
 Snapshot aliases point to UTF-8 regular files relative to the manifest.
-The coordinator checks each path component and reads the approved files into
-content-addressed storage before launching tasks. It sends each worker an
-immutable map of only that worker's bound values. Workers have no CLI shell,
+The coordinator opens the manifest and the snapshot files from the same
+pinned directory. The kernel rejects symlink traversal. The coordinator
+verifies the opened file and reads its bytes from that descriptor. It hashes
+and stores those exact bytes, including a byte-order mark if present, before
+sending a decoded immutable text view of each worker's bound values.
+
+Snapshot capture requires macOS with `O_NOFOLLOW_ANY` support or Linux x64
+or arm64 with `openat2` (Linux 5.6+) and `statx`. A platform without the
+required capture primitives rejects new runs with snapshots before creating
+the store. Windows supports runs whose manifests declare no snapshot sources. Workers have no CLI shell,
 workspace path, session store or dynamic tool access through their task
 context. Model output is accepted only on declared ports. A path or digest
 embedded in a value remains text. The coordinator validates the run, producer,
@@ -66,7 +74,8 @@ the original bases.
 
 ## Recovery
 
-A single coordinator holds the run lock. It admits parallel tasks from the same
+A single coordinator holds an OS lock that excludes separate processes and
+Dart isolates. It admits parallel tasks from the same
 published state and reserves their fixed units against a single budget before
 dispatch. Each new worker attempt has its own reservation. Completion or
 conflict settles the reservation, and retrying an incomplete worker attempt
@@ -80,6 +89,7 @@ per-attempt bounds and account for all charges on a keyed operation.
 | Admission or effect intent, before dispatch marker | Reuses the reserved attempt and dispatches the effect. |
 | Dispatch marker without receipt | Looks up the same key and payload. A keyed adapter may safely retry the key. An ambiguous unqueryable effect blocks its task. |
 | Receipt, before worker completion | Reuses the receipt. An incomplete worker execution may consume a new bounded attempt. |
+| Terminal worker answer, before the finish record | Verifies the answer, its request and approved inputs, then records completion for the same attempt. |
 | Worker completion or blob staging | Recovers the completed worker output and commits it with verified artifact references. |
 | Task commit | Reuses the declared result. Identical duplicate result records fold once. A conflicting result is rejected. |
 | Aggregate staged or published | Recomputes the same ordered bytes before publication. After publication, returns the recorded digest. |
@@ -119,8 +129,10 @@ cd packages/harness_cli
 dart test test/graph_cli_test.dart
 ```
 
-The CLI tests kill the coordinator at nine boundaries and replay each run
-twice. A separate process records the effect. They also cover unqueryable
-effects, operator resolution, interrupted siblings, and concurrent coordinators. The portable CLI
-test runs the pause and recovery example through the compiled binary. The
-SIGKILL matrix runs on POSIX hosts.
+The CLI tests kill the coordinator at ten boundaries and replay each run
+twice. A separate process records the effect. The tests also cover unqueryable
+effects, operator resolution, interrupted siblings, and competing coordinators.
+The core suite checks isolate contention, byte identity and fail-closed capture.
+The portable CLI test runs the pause and recovery example through the compiled
+binary, with a snapshot-free manifest on Windows. The SIGKILL matrix runs on
+macOS and Linux.

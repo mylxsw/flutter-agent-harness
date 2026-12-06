@@ -176,7 +176,6 @@ Future<int> runGraphCommand(
       p.normalize(p.isAbsolute(value) ? value : p.join(host.cwd.path, value));
   final root = Directory(absolute(require('--store')));
   final pause = flags['--pause-after-receipt'];
-  if (pause != null) graphId(pause);
   final graph = GraphStore(
     Directory(p.join(root.path, 'graphs')),
     _policy,
@@ -184,12 +183,7 @@ Future<int> runGraphCommand(
     effects:
         effects ??
         OfflineGraphEffects(Directory(p.join(root.path, 'graph-effects'))),
-    checkpoint: (point, task) async {
-      await checkpoint?.call(point, task);
-      if (pause != null && point == 'afterReceipt' && task == pause) {
-        throw const GraphPause();
-      }
-    },
+    checkpoint: checkpoint,
   );
   final noEffect = flags['--no-effect-evidence'];
   final receipt = flags['--receipt'];
@@ -203,7 +197,11 @@ Future<int> runGraphCommand(
     );
   }
   final result = switch (command) {
-    'run' => await graph.run(id, File(absolute(require('--manifest')))),
+    'run' => await graph.run(
+      id,
+      File(absolute(require('--manifest'))),
+      pauseAfterReceipt: pause,
+    ),
     'resume' => await graph.resume(id),
     'resolve' => await graph.resolve(
       id,

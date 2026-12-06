@@ -3,12 +3,14 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
 import 'graph.dart';
 import 'runtime.dart';
 import 'session.dart';
+import 'src/graph_files.dart';
 
 typedef GraphWorker = Future<Map<String, String>> Function(GraphWork work);
 typedef GraphCheckpoint = Future<void> Function(String point, String? task);
@@ -67,40 +69,47 @@ class GraphStore {
   Directory _run(String id) =>
       Directory(p.join(directory.path, graphPath(graphId(id))));
 
-  Future<Json> run(String id, File manifest) async {
+  Future<Json> run(
+    String id,
+    File manifest, {
+    String? pauseAfterReceipt,
+  }) async {
     final dir = _run(id);
-    final plan = _plan(
-      jsonDecode(_readText(manifest, graphArtifactLimit)) as Json,
-    );
-    final root = manifest.parent.resolveSymbolicLinksSync();
-    final captured = <String, String>{};
-    var snapshotBytes = 0;
-    for (final source in plan.sources.entries) {
-      var path = root;
-      final components = source.value.split('/');
-      for (final (index, part) in components.indexed) {
-        path = p.join(path, part);
-        final expected = index == components.length - 1
-            ? FileSystemEntityType.file
-            : FileSystemEntityType.directory;
-        if (FileSystemEntity.typeSync(path, followLinks: false) != expected) {
-          throw FormatException(
-            'Snapshot source must be a regular file: ${source.value}',
-          );
-        }
-      }
-      final file = File(path);
-      if (!p.isWithin(root, file.resolveSymbolicLinksSync())) {
+    final capture = supportsSnapshotCapture
+        ? GraphCapture.open(manifest)
+        : null;
+    final captured = <String, Uint8List>{};
+    late final GraphPlan plan;
+    try {
+      final manifestBytes =
+          capture?.read(p.basename(manifest.path), graphArtifactLimit) ??
+          _readBytes(manifest, graphArtifactLimit);
+      plan = _plan(jsonDecode(utf8.decode(manifestBytes)) as Json);
+      if (pauseAfterReceipt != null &&
+          plan.tasks[graphId(pauseAfterReceipt)]?.role.effect == null) {
         throw const FormatException(
-          'Snapshot source escapes manifest directory',
+          'Pause target must name a graph task with an effect',
         );
       }
-      final content = _readText(file, graphArtifactLimit);
-      snapshotBytes += utf8.encode(content).length;
-      if (snapshotBytes > 8 * graphArtifactLimit) {
-        throw const FormatException('Graph snapshot exceeds size limit');
+      if (capture == null && plan.sources.isNotEmpty) {
+        throw const FormatException(
+          'Secure graph snapshot capture is unavailable',
+        );
       }
-      captured[source.key] = content;
+      var snapshotBytes = 0;
+      for (final source in plan.sources.entries) {
+        final content = capture!.read(source.value, graphArtifactLimit);
+        utf8.decode(
+          content,
+        ); // Verify the worker text view before creating a run.
+        snapshotBytes += content.length;
+        if (snapshotBytes > 8 * graphArtifactLimit) {
+          throw const FormatException('Graph snapshot exceeds size limit');
+        }
+        captured[source.key] = content;
+      }
+    } finally {
+      capture?.close();
     }
     final generation = newId();
     _initialize(dir, generation, (staging) {
@@ -113,11 +122,15 @@ class GraphStore {
         'authority': plan.authority,
         'snapshot': {
           for (final entry in captured.entries)
-            entry.key: blobs.stage(entry.value),
+            entry.key: blobs.stageBytes(entry.value),
         },
       };
     });
-    return resume(id);
+    return _locked(
+      id,
+      (execution) => execution.resume(),
+      pauseAfterReceipt: pauseAfterReceipt,
+    );
   }
 
   GraphPlan _plan(Json json) {
@@ -160,15 +173,18 @@ class GraphStore {
 
   Future<Json> _locked(
     String id,
-    Future<Json> Function(_Execution) action,
-  ) async {
+    Future<Json> Function(_Execution) action, {
+    String? pauseAfterReceipt,
+  }) async {
     final dir = _run(id);
     if (FileSystemEntity.typeSync(dir.path, followLinks: false) !=
         FileSystemEntityType.directory) {
       throw const FormatException('Unknown graph run');
     }
-    final writer = await SessionWriter.open(dir);
+    final lock = lockGraphDirectory(dir.path);
+    SessionWriter? writer;
     try {
+      writer = await SessionWriter.open(dir);
       final rows = Session.history(dir).toList();
       final start = rows.first;
       if (start['type'] != 'graphCreated' || start['run'] != id) {
@@ -189,6 +205,7 @@ class GraphStore {
         writer,
         GraphState(plan, writer.sessionId),
         (start['snapshot'] as Json).cast<String, String>(),
+        pauseAfterReceipt,
       );
       if (execution.snapshot.keys
               .toSet()
@@ -203,7 +220,11 @@ class GraphStore {
       execution.verifyPublished();
       return await action(execution);
     } finally {
-      writer.close();
+      try {
+        writer?.close();
+      } finally {
+        if (lock != null) closeGraphLock(lock);
+      }
     }
   }
 }
@@ -229,7 +250,7 @@ void _initialize(Directory dir, String id, Json Function(Directory) header) {
   }
 }
 
-String _readText(File file, int limit) {
+Uint8List _readBytes(File file, int limit) {
   if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
       FileSystemEntityType.file) {
     throw const FormatException('Expected a regular graph file');
@@ -239,7 +260,7 @@ String _readText(File file, int limit) {
     final bytes = reader.readSync(limit + 1);
     if (bytes.length > limit)
       throw const FormatException('Graph file exceeds size limit');
-    return utf8.decode(bytes);
+    return bytes;
   } finally {
     reader.closeSync();
   }
@@ -261,8 +282,10 @@ class _Blobs {
     return File(p.join(directory.path, digest));
   }
 
-  String stage(String text, {int limit = graphArtifactLimit}) {
-    final bytes = utf8.encode(text);
+  String stage(String text, {int limit = graphArtifactLimit}) =>
+      stageBytes(utf8.encode(text), limit: limit);
+
+  String stageBytes(List<int> bytes, {int limit = graphArtifactLimit}) {
     if (bytes.length > limit)
       throw const FormatException('Graph output exceeds size limit');
     final digest = graphDigest(bytes), file = _file(digest);
@@ -277,18 +300,24 @@ class _Blobs {
         if (temp.existsSync()) temp.deleteSync();
       }
     }
-    read(digest, length: bytes.length, limit: limit);
+    readBytes(digest, length: bytes.length, limit: limit);
     return digest;
   }
 
-  String read(String digest, {int? length, int limit = graphArtifactLimit}) {
-    final text = _readText(_file(digest), limit);
-    final bytes = utf8.encode(text);
+  String read(String digest, {int? length, int limit = graphArtifactLimit}) =>
+      utf8.decode(readBytes(digest, length: length, limit: limit));
+
+  Uint8List readBytes(
+    String digest, {
+    int? length,
+    int limit = graphArtifactLimit,
+  }) {
+    final bytes = _readBytes(_file(digest), limit);
     if ((length != null && length != bytes.length) ||
         graphDigest(bytes) != digest) {
       throw const FormatException('Graph blob content failed verification');
     }
-    return text;
+    return bytes;
   }
 }
 
@@ -300,6 +329,7 @@ class _Execution {
   final SessionWriter journal;
   final GraphState state;
   final Map<String, String> snapshot;
+  final String? pauseAfterReceipt;
   final issues = <String, Json>{};
   bool _journalFailed = false;
   late final _Blobs blobs = _Blobs(Directory(p.join(directory.path, 'blobs')));
@@ -310,6 +340,7 @@ class _Execution {
     this.journal,
     this.state,
     this.snapshot,
+    this.pauseAfterReceipt,
   );
 
   GraphPlan get plan => state.plan;
@@ -326,8 +357,14 @@ class _Execution {
     }
   }
 
-  Future<void> point(String point, [String? task]) async =>
-      await host.checkpoint?.call(point, task);
+  Future<void> point(String point, [String? task]) async {
+    await host.checkpoint?.call(point, task);
+    if (pauseAfterReceipt != null &&
+        task == pauseAfterReceipt &&
+        point == 'afterReceipt') {
+      throw const GraphPause();
+    }
+  }
 
   String _artifact(GraphRef ref) {
     final artifact = state.commits[ref.task]![ref.port]!;
@@ -347,7 +384,7 @@ class _Execution {
 
   void verifyPublished() {
     for (final digest in snapshot.values) {
-      blobs.read(digest);
+      blobs.readBytes(digest);
     }
     for (final artifacts in state.commits.values) {
       for (final artifact in artifacts.values) {
@@ -403,11 +440,22 @@ class _Execution {
         rows.indexed.any(
           (entry) =>
               entry.$2['sessionId'] != admission.session ||
-              entry.$2['sequence'] != entry.$1 + 1,
+              entry.$2['sequence'] != entry.$1 + 1 ||
+              !_isAdmittedAttempt(entry.$2['runId'], admission.attempt),
         )) {
       throw const FormatException('Graph worker is bound to another task');
     }
     return rows;
+  }
+
+  bool _isAdmittedAttempt(Object? runId, int lastAttempt) {
+    if (runId == null) return true;
+    if (runId is! String || !runId.startsWith('attempt-')) return false;
+    final attempt = int.tryParse(runId.substring('attempt-'.length));
+    return attempt != null &&
+        attempt > 0 &&
+        attempt <= lastAttempt &&
+        runId == 'attempt-$attempt';
   }
 
   Json? _turn(List<Json> history, String type, int attempt) => _unique(
@@ -416,11 +464,87 @@ class _Execution {
     ),
   );
 
-  String? _answer(List<Json> history, int attempt) {
+  String _requestId(GraphTask task, int attempt) =>
+      '${state.run}/${task.id}/attempt-$attempt';
+
+  Json _context(GraphTask task) {
+    final snapshots = _snapshotBindings(task);
+    final snapshotDigest = _snapshotDigest(snapshots);
+    return {
+      'inputs': task.bindings.map((key, ref) => MapEntry(key, _artifact(ref))),
+      'snapshot': snapshots.map(
+        (key, digest) => MapEntry(key, blobs.read(digest)),
+      ),
+      if (snapshotDigest != null) 'snapshotDigest': snapshotDigest,
+    };
+  }
+
+  String? _answer(
+    GraphTask task,
+    GraphAdmission admission,
+    List<Json> history,
+  ) {
+    final attempt = admission.attempt;
     final finish = _turn(history, 'runFinished', attempt);
-    return finish?['status'] == 'completed'
-        ? finish!['answer'] as String
-        : null;
+    final response = _turn(history, 'modelResponded', attempt);
+    if (response?['kind'] != 'answer') {
+      if (finish?['status'] == 'completed') {
+        throw const FormatException(
+          'Completed graph worker has no terminal answer',
+        );
+      }
+      return null;
+    }
+
+    // This worker runs one tool-free turn. The flushed model answer is
+    // sufficient to recover if the coordinator died before runFinished.
+    final start = _turn(history, 'runStarted', attempt);
+    final request = _turn(history, 'modelRequested', attempt);
+    final text = response!['text'];
+    if (start == null ||
+        request == null ||
+        text is! String ||
+        start['requestId'] != _requestId(task, attempt) ||
+        request['sequence'] != (start['sequence'] as int) + 1 ||
+        response['sequence'] != (request['sequence'] as int) + 1 ||
+        finish != null &&
+            (finish['status'] != 'completed' ||
+                finish['answer'] != text ||
+                finish['sequence'] != (response['sequence'] as int) + 1)) {
+      throw const FormatException(
+        'Terminal answer is not bound to this graph worker attempt',
+      );
+    }
+
+    final context = _context(task);
+    final effect = _effectProgress(task, history, graphJson(context));
+    final receipt = effect?.receipt;
+    if (effect != null &&
+        (receipt == null ||
+            (receipt['sequence'] as int) >= (start['sequence'] as int))) {
+      throw const FormatException(
+        'Terminal answer has no preceding effect receipt',
+      );
+    }
+    final message = graphJson({
+      ...context,
+      if (receipt != null) 'receipt': receipt['outcome'],
+    });
+    if (start['message'] != message) {
+      throw const FormatException(
+        'Terminal answer does not match approved graph input',
+      );
+    }
+    _decodeOutputs(task, text);
+    return text;
+  }
+
+  Map<String, String> _decodeOutputs(GraphTask task, String answer) {
+    final value = jsonDecode(answer);
+    if (value is! Json || value.values.any((item) => item is! String)) {
+      throw const FormatException('Invalid graph worker answer');
+    }
+    return _validateOutputs(task, value.cast<String, String>());
   }
 
   GraphAdmission? _admit(GraphTask task) {
@@ -428,8 +552,7 @@ class _Execution {
     if (previous != null) {
       final history = _history(task, previous);
       final started = _turn(history, 'runStarted', previous.attempt) != null;
-      if (!started || _answer(history, previous.attempt) != null)
-        return previous;
+      if (!started || _answer(task, previous, history) != null) return previous;
     }
     if (task.role.units > plan.budget - state.allocated) {
       issues[task.id] = {'status': 'budget'};
@@ -480,15 +603,8 @@ class _Execution {
   }
 
   Future<void> _execute(GraphTask task, GraphAdmission admission) async {
-    final snapshots = _snapshotBindings(task);
-    final snapshotDigest = _snapshotDigest(snapshots);
-    final context = {
-      'inputs': task.bindings.map((key, ref) => MapEntry(key, _artifact(ref))),
-      'snapshot': snapshots.map(
-        (key, digest) => MapEntry(key, blobs.read(digest)),
-      ),
-      if (snapshotDigest != null) 'snapshotDigest': snapshotDigest,
-    };
+    final context = _context(task);
+    final snapshotDigest = context['snapshotDigest'] as String?;
     final dir = _childDir(admission.session);
     if (_history(task, admission).isEmpty) {
       _initialize(
@@ -507,7 +623,8 @@ class _Execution {
     final child = await SessionWriter.open(dir);
     try {
       final rows = _history(task, admission);
-      String? answer = _answer(rows, admission.attempt);
+      String? answer = _answer(task, admission, rows);
+      final runId = 'attempt-${admission.attempt}';
       if (answer == null) {
         final receipt = await _effect(task, child, rows, graphJson(context));
         if (task.role.effect != null && receipt == null) return;
@@ -521,11 +638,11 @@ class _Execution {
           snapshotDigest,
           receipt,
         );
-        final runId = 'attempt-${admission.attempt}';
         final status =
             await Run(
               log: child,
-              requestId: '${state.run}/${task.id}/$runId',
+              requestId: _requestId(task, admission.attempt),
+              shutdown: () => point('beforeWorkerFinish', task.id),
               maxTurns: 1,
               model: (_, _) async {
                 await point('beforeWorker', task.id);
@@ -552,13 +669,18 @@ class _Execution {
           };
           return;
         }
-        answer = _answer(_history(task, admission), admission.attempt)!;
+        answer = _answer(task, admission, _history(task, admission))!;
         await point('afterChild', task.id);
+      } else if (_turn(rows, 'runFinished', admission.attempt) == null) {
+        child.record({
+          'type': 'runFinished',
+          'runId': runId,
+          'status': 'completed',
+          'answer': answer,
+          'recovered': true,
+        });
       }
-      final outputs = _validateOutputs(
-        task,
-        (jsonDecode(answer) as Json).cast<String, String>(),
-      );
+      final outputs = _decodeOutputs(task, answer);
       final artifacts = {
         for (final entry in outputs.entries)
           entry.key: GraphArtifact(
@@ -613,21 +735,34 @@ class _Execution {
     return outputs;
   }
 
+  _EffectProgress? _effectProgress(
+    GraphTask task,
+    List<Json> rows,
+    String payload,
+  ) {
+    final kind = task.role.effect;
+    if (kind == null) return null;
+    final effect = _EffectProgress(rows, '${state.run}/${task.id}', kind);
+    final intent = effect.intent;
+    if (intent != null &&
+        intent['payload'] != graphDigest(utf8.encode(payload))) {
+      throw const FormatException('Effect intent differs from approved input');
+    }
+    return effect;
+  }
+
   Future<String?> _effect(
     GraphTask task,
     SessionWriter child,
     List<Json> rows,
     String payload,
   ) async {
-    final kind = task.role.effect;
-    if (kind == null) return null;
+    final effect = _effectProgress(task, rows, payload);
+    if (effect == null) return null;
     final key = '${state.run}/${task.id}';
+    final kind = task.role.effect!;
     final digest = graphDigest(utf8.encode(payload));
-    final effect = _EffectProgress(rows, key, kind);
     final intent = effect.intent;
-    if (intent != null && intent['payload'] != digest) {
-      throw const FormatException('Effect intent differs from approved input');
-    }
     if (effect.receipt case final receipt?) return receipt['outcome'] as String;
     final request = GraphEffectRequest(key, payload, kind);
     if (intent == null) {
@@ -751,7 +886,7 @@ class _Execution {
         admission != null &&
         _turn(rows, 'runStarted', admission.attempt) != null;
     final finished =
-        admission != null && _answer(rows, admission.attempt) != null;
+        admission != null && _answer(task, admission, rows) != null;
     if ((admission == null || start && !finished) &&
         task.role.units > plan.budget - state.allocated)
       return 'budget';
