@@ -87,18 +87,15 @@ void main() {
     // the current user can still perform all of the CLI operations.
     const script = r"""
 $ErrorActionPreference = 'Stop'
-$acl = Get-Acl -LiteralPath $env:HARNESS_TEST_CONFIG
+$acl = [System.IO.File]::GetAccessControl($env:HARNESS_TEST_CONFIG)
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
-ConvertTo-Json -Compress -InputObject @{
-  protected = $acl.AreAccessRulesProtected
-  grants = @($rules | ForEach-Object {
-    @{
-      currentUser = ($_.IdentityReference.Value -eq $sid)
-      allowed = ($_.AccessControlType -eq 'Allow')
-      fullControl = ($_.FileSystemRights -eq 'FullControl')
-    }
-  })
+[Console]::WriteLine("protected=" + $acl.AreAccessRulesProtected)
+foreach ($rule in $rules) {
+  $current = $rule.IdentityReference.Value -eq $sid
+  $allow = $rule.AccessControlType -eq 'Allow'
+  $full = $rule.FileSystemRights -eq 'FullControl'
+  [Console]::WriteLine("currentUser=$current allow=$allow fullControl=$full")
 }
 """;
     final encoded = base64Encode([
@@ -116,12 +113,10 @@ ConvertTo-Json -Compress -InputObject @{
       environment: {'HARNESS_TEST_CONFIG': config.path},
     );
     expect(acl.exitCode, 0, reason: acl.stderr.toString());
-    expect(jsonDecode(acl.stdout as String), {
-      'protected': true,
-      'grants': [
-        {'currentUser': true, 'allowed': true, 'fullControl': true},
-      ],
-    });
+    expect(LineSplitter.split(acl.stdout as String), [
+      'protected=True',
+      'currentUser=True allow=True fullControl=True',
+    ]);
   }
 
   List<String> repl() => ['--workspace', work.path, '--model', 'scripted:test'];
