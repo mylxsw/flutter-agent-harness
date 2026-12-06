@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'continuations.dart';
-import 'inputs.dart';
 import 'policy_host.dart' show sessionGrants;
 import 'runtime.dart';
 import 'transcript.dart';
@@ -30,8 +29,7 @@ class Session implements EventLog {
   static String? messageAt(Json row) {
     final text = switch (row['type']) {
       'runStarted' => row['message'],
-      'inputApplied' when row['source'] == InputInbox.terminalSteering =>
-        row['text'],
+      'inputApplied' when row['kind'] == 'steer' => row['text'],
       'modelResponded' when row['purpose'] != 'compaction' =>
         switch (row['kind']) {
           'call' => row['content'],
@@ -304,18 +302,15 @@ class SessionStore {
         }.contains(row['type']))
           row['inputId'],
     };
+    // A receipt can precede the cutoff even when its delivery comes after it.
+    // Keep the sequence slot for journal references without copying that input.
+    for (final (index, row) in prefix.indexed) {
+      if (row['type'] == 'inputReceived' &&
+          !consumed.contains(row['inputId'])) {
+        prefix[index] = {'type': 'branchInputOmitted'};
+      }
+    }
     prefix.addAll([
-      for (final row in prefix)
-        if (row['type'] == 'inputReceived' &&
-            !consumed.contains(row['inputId']))
-          {
-            'type': 'inputDiscarded',
-            'inputId': row['inputId'],
-            'runId': row['runId'],
-            'kind': row['kind'],
-            'source': row['source'],
-            'reason': 'branched',
-          },
       for (final grant in sessionGrants(prefix))
         {'type': 'grantRevoked', 'grantId': grant['grantId']},
       {

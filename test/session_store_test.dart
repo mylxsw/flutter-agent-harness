@@ -31,7 +31,7 @@ void main() {
         writer.record({'type': type, 'runId': runId, ...fields});
       }
 
-      late int user, steer, preamble, reply;
+      late int user, steer, externalSteer, preamble, reply;
       try {
         record('runStarted', {'message': 'original prompt'});
         user = writer.length;
@@ -43,6 +43,11 @@ void main() {
           'inputId': 'steer',
           'text': 'original steering',
         });
+        record('inputReceived', {
+          'kind': 'steer',
+          'inputId': 'external',
+          'text': 'external steering',
+        });
         record('inputApplied', {
           'kind': 'steer',
           'source': InputInbox.terminalSteering,
@@ -50,6 +55,12 @@ void main() {
           'text': 'original steering',
         });
         steer = writer.length;
+        record('inputApplied', {
+          'kind': 'steer',
+          'inputId': 'external',
+          'text': 'external steering',
+        });
+        externalSteer = writer.length;
         final ref = FileContinuations(source).save(attemptId, 'fixture', [
           {'type': 'signed', 'value': 'fixture data'},
         ]);
@@ -98,6 +109,7 @@ void main() {
       for (final (sequence, text) in [
         (user, 'original prompt'),
         (steer, 'original steering'),
+        (externalSteer, 'external steering'),
         (preamble, 'assistant preamble'),
         (reply, 'assistant answer'),
       ]) {
@@ -119,10 +131,12 @@ void main() {
         );
         expect(sessionGrants(rows), isEmpty);
         if (sequence >= steer) {
-          expect(
-            rows.where((r) => r['type'] == 'inputDiscarded').single['inputId'],
-            'pending',
-          );
+          final omitted = rows.where((r) => r['type'] == 'branchInputOmitted');
+          expect(omitted, hasLength(sequence == steer ? 2 : 1));
+          expect(omitted.every((r) => !r.containsKey('inputId')), isTrue);
+        }
+        if (sequence == steer) {
+          expect(rows.any((r) => r['text'] == 'external steering'), isFalse);
         }
         if (sequence == reply) {
           final restored = state.modelHistory(
@@ -144,7 +158,7 @@ void main() {
         }
       }
       expect(file.readAsBytesSync(), original);
-      expect(store.list(), hasLength(5));
+      expect(store.list(), hasLength(6));
     },
   );
 

@@ -57,7 +57,7 @@ from the branching implementation at
 `3215937baacab16bb03878635b02175cb9c8a95c`, based on verified main
 `e165d7b8b1b8e4eb5240242b958926c8af13e073`. The fixture check in both
 trials used Dart `3.14.2`. Pi was `1.8.0` with the baseline flags and the
-same approval extension (SHA-256
+same [approval extension](pi-harness-edit-benchmark/pi-gate.ts) (SHA-256
 `91b6da17b6685490a32e84179d303d12a78f9c942efa9863154d0f0be7685997`).
 Both used Squirrel `deepseek-flash` over Anthropic Messages. Harness used
 `--tier safe` with no saved grants. Gateway credentials stayed in private
@@ -77,6 +77,29 @@ used a fresh store after correcting the configuration.
 | Keypresses | 351 | 352 |
 | Repeated instructions | 0 | 0 |
 | Unintended applied edits | 0 | 0 |
+
+| Edit and reopen actions | Pi | Harness |
+| --- | ---: | ---: |
+| Task characters and Enter | 219 | 219 |
+| Steering characters and Enter | 48 | 48 |
+| Open the rejection reason | 2 (Down, Enter) | 1 (3) |
+| Rejection reason characters and Enter | 68 | 68 |
+| Approve two edits | 2 | 2 |
+| Approve the check | 0 | 1 |
+| Page Up on replay | 0 | 1 |
+| Two exit commands including Enter | 12 | 12 |
+| **Total** | **351** | **352** |
+
+For Pi, configure a private agent directory with the Squirrel Anthropic
+Messages gateway and `deepseek-flash`. Run the following in the pinned fixture
+workspace, using the same gateway definition in Harness's private config.
+
+```sh
+PI_OFFLINE=1 pi --agent-dir "$BENCH_PI_AGENT" --session-dir "$BENCH_PI_SESSIONS" \
+  --model squirrel/deepseek-flash --thinking off \
+  --no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes \
+  --no-context-files -e "$BENCH_REPO/docs/pi-harness-edit-benchmark/pi-gate.ts"
+```
 
 Harness used one extra Page Up on replay to inspect the rejection. Its
 original turn began at sequence 2, received steering at 17, and applied it at
@@ -136,6 +159,17 @@ result. During a separate reopen verification attempt the PTY driver sent
 a mistyped quit command that produced one extra model turn on the original,
 after the edit trial and fork. This produced no fixture edits and is
 excluded from the edit-trial counts.
+
+| Branch and reopen actions (separate from the edit counts) | Pi | Harness |
+| --- | ---: | ---: |
+| Open the picker including Enter | 6 | 8 |
+| Type the picker filter | 8 (`Keep add`) | 17 (`Rename add to sum`) |
+| Select the message | 1 | 1 |
+| Confirm the branch | 0 | 1 |
+| Clear the restored prompt | 1 | 0 |
+| Exit the forked view | 6 | 6 |
+| Exit both independent reopens | 2 (Ctrl+D twice) | 12 |
+| **Total, excluding the Pi reopen retries** | **24** | **45** |
 
 The steering and rejection both requested preservation of `add`, which
 limits attribution. The different model-generated diffs, branch boundaries,

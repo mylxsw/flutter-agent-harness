@@ -362,7 +362,7 @@ def read_events(store):
 
 def steering_workflow(executable, directory):
     """Distinguish queued steering from the next model request's input."""
-    from pty_models import ScreenTerminal, submit
+    from pty_models import ScreenTerminal, submit, type_slowly
 
     print("PTY smoke: steer during a running command", flush=True)
     work = Path(directory, "steer-work")
@@ -372,6 +372,7 @@ def steering_workflow(executable, directory):
             "--config", str(Path(directory, "steer-config.json")),
             "--model", "scripted:test", "--tier", "yolo"]
     message = "Keep the old API."
+    later = "A later steering line."
     terminal = ScreenTerminal(args)
     try:
         terminal.see("Describe a task")
@@ -379,9 +380,13 @@ def steering_workflow(executable, directory):
         job = terminal.await_event(store, "jobSpawned", lambda r: True)
         submit(terminal, message)
         terminal.see("Steering queued")
+        submit(terminal, later)
+        later_receipt = terminal.await_event(store, "inputReceived", lambda r: r["text"] == later)
         assert not any(r["type"] == "inputApplied" for r in read_events(store))
         applied = terminal.await_event(store, "inputApplied", lambda r: r["text"] == message)
         assert applied["runId"] == job["runId"]
+        assert later_receipt["sequence"] < applied["sequence"]
+        terminal.await_event(store, "inputApplied", lambda r: r["text"] == later)
         terminal.see("Steering delivered")
         terminal.await_event(store, "runFinished", lambda r: r["runId"] == job["runId"])
         assert sum(r["type"] == "runStarted" for r in read_events(store)) == 1
@@ -389,14 +394,37 @@ def steering_workflow(executable, directory):
         terminal.expect(b"HARNESS_SMOKE_EXIT_0")
     finally:
         terminal.close()
+    source = next(store.glob("*/events.jsonl"))
+    source_bytes = source.read_bytes()
     resumed = ScreenTerminal(args + ["-c"])
     try:
         resumed.see("Steering delivered")
         resumed.see(message)
-        resumed.send(b"/exit\r")
+        resumed.see(later)
+        submit(resumed, "/branch")
+        resumed.see("Branch from message")
+        type_slowly(resumed, f"{applied['sequence']} You {message}")
+        resumed.send(b"\r")
+        resumed.see("Existing changes on disk persist.")
+        resumed.send(b"y")
+        resumed.see("Opened branch session")
+        branch = next(p for p in store.glob("*/events.jsonl") if p != source)
+        assert source.read_bytes() == source_bytes
+        assert later not in branch.read_text()
+        submit(resumed, "/exit")
         resumed.expect(b"HARNESS_SMOKE_EXIT_0")
     finally:
         resumed.close()
+
+    child = ScreenTerminal(args + ["--session", branch.parent.name])
+    try:
+        child.see("Steering delivered")
+        child.see(message)
+        assert later not in child.screen.text()
+        submit(child, "/exit")
+        child.expect(b"HARNESS_SMOKE_EXIT_0")
+    finally:
+        child.close()
 
 
 def branch_workflow(executable, directory):
