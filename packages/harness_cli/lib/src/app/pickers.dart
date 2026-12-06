@@ -1207,7 +1207,7 @@ extension ConversationActions on ConversationScreen {
       );
       if (action == null) return;
       if (action == 'stop') {
-        await session.cancelPaused(newId());
+        await session.cancelPaused(newId(), onInputStatus: event);
         notice(l('Turn cancelled.', '本轮已取消。'));
         return;
       }

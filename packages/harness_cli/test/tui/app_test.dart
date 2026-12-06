@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter_agent_harness/inputs.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:harness_cli/src/app/providers.dart';
 import 'package:harness_cli/src/app/config.dart';
@@ -518,9 +519,32 @@ void main() {
       await t.sendEnter();
       await waitFor(t, () => screen.picker != null);
       expect(t.terminalState, containsText('token budget reached'));
+      // A pause can leave a steering receipt pending at a model boundary.
+      const text = 'I denied the edit_file call on a.txt. Instead: keep it.';
+      final session = agent.session!;
+      final writer = await SessionWriter.open(session.directory);
+      try {
+        final row = writer.record({
+          'type': 'inputReceived',
+          'kind': 'steer',
+          'source': InputInbox.terminalSteering,
+          'inputId': 'pending-steer',
+          'runId': session.transcript.pause!['runId'],
+          'text': text,
+        });
+        screen.event(row);
+      } finally {
+        writer.close();
+      }
       await t.sendKey(LogicalKey.keyX);
-      await waitFor(t, () => agent.session?.transcript.pause == null);
+      await waitFor(
+        t,
+        () => t.terminalState.containsText('Undelivered steering returned'),
+      );
+      expect(agent.session?.transcript.pause, isNull);
       expect(t.terminalState, containsText('Turn cancelled.'));
+      expect(t.terminalState, containsText('› $text'));
+      expect(t.terminalState, containsText('Steering discarded'));
     }),
   );
   test(

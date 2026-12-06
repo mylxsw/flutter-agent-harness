@@ -451,7 +451,10 @@ class DurableSession {
     }
   }
 
-  Future<String?> cancelPaused(String request) async {
+  Future<String?> cancelPaused(
+    String request, {
+    void Function(Json)? onInputStatus,
+  }) async {
     final writer = await SessionWriter.open(directory, redact: redactJournal);
     try {
       final pause = transcript.pause;
@@ -488,7 +491,10 @@ class DurableSession {
               },
         });
       }
-      InputInbox(directory).discardForTurn(writer, turn, 'cancelled');
+      InputInbox(
+        directory,
+        onStatus: onInputStatus,
+      ).discardForTurn(writer, turn, 'cancelled');
       writer.record({
         'type': 'runFinished',
         'status': 'cancelled',

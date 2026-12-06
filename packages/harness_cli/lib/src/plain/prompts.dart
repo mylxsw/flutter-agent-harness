@@ -177,7 +177,7 @@ extension _Prompts on Repl {
     }
     final parts = answer.trim().split(RegExp(r'\s+'));
     if (answer == 'x') {
-      await s.cancelPaused(newId());
+      await s.cancelPaused(newId(), onInputStatus: event);
       line('Turn cancelled.');
       return;
     }

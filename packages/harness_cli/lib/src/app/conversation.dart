@@ -482,10 +482,12 @@ class ConversationScreen implements AgentView {
         cancelled(completedSteps(agent.rows, row['runId']?.toString() ?? ''));
       case 'inputReceived' when row['kind'] == 'steer':
         final text = (row['text'] ?? '').toString();
-        final reason = RegExp(
-          r'^I denied the \S+ call on .*?\. Instead: ',
-          dotAll: true,
-        ).firstMatch(text);
+        final reason = row['source'] == InputInbox.terminalSteering
+            ? null
+            : RegExp(
+                r'^I denied the \S+ call on .*?\. Instead: ',
+                dotAll: true,
+              ).firstMatch(text);
         final shown = reason == null ? text : text.substring(reason.end);
         if (shown.trim().isNotEmpty) {
           final block = UserBlock(clean(shown), 0)
