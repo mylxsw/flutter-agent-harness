@@ -125,29 +125,33 @@ class Terminal:
         self.process.wait(timeout=5)
 
 
+SETUP = [(b"Choose a connection", b""), (b"Choose [1]", b"1"),
+         (b"API key environment variable [OPENAI_API_KEY]", b"HARNESS_SMOKE_KEY"),
+         (b"Model ID [", b"test-model")]
+
+
+def setup_env():
+    env = {k: v for k, v in os.environ.items()
+           if not k.endswith("_API_KEY") and k != "HARNESS_CONFIG"}
+    env["HARNESS_LANG"] = "en"
+    return env
+
+
 def first_run(executable, directory):
-    """With no model configured, harness offers setup. Session flags such as
-    --tier yolo must not end up in the saved profile."""
+    """With no model configured, harness starts with setup. Session flags
+    such as --tier yolo must not end up in the saved configuration."""
     print("PTY smoke: first run", flush=True)
     work = Path(directory, "first-work")
     work.mkdir()
     config = Path(directory, "first.json")
-    env = {k: v for k, v in os.environ.items()
-           if not k.endswith("_API_KEY") and k != "HARNESS_CONFIG"}
-    env["HARNESS_LANG"] = "en"
     terminal = Terminal([executable, "--workspace", str(work), "--store", directory + "/first-store",
-                         "--config", str(config), "--tier", "yolo"], env)
+                         "--config", str(config), "--tier", "yolo"], setup_env())
     try:
-        terminal.expect(b"Run setup now?")
-        terminal.send(b"y\r")
-        for prompt, reply in [(b"Language", b"en"), (b"Choose provider", b"1"), (b"Model", b"test-model"),
-                              (b"API key environment variable", b"HARNESS_SMOKE_KEY"),
-                              (b"Base URL", b""), (b"Stream responses", b""),
-                              (b"Default permission tier", b""), (b"Profile name", b"first"),
-                              (b"default profile", b"y")]:
+        for prompt, reply in SETUP:
             terminal.expect(prompt)
-            terminal.send(reply + b"\r")
-        terminal.expect(b'Saved profile "first".')
+            if reply:
+                terminal.send(reply + b"\r")
+        terminal.expect(b"Default model: openai/test-model")
         terminal.expect(b"Describe a task")
         terminal.send(b"/exit\r")
         terminal.expect(b"HARNESS_SMOKE_EXIT_0")
@@ -156,7 +160,9 @@ def first_run(executable, directory):
     finally:
         terminal.close()
     saved = json.loads(config.read_text())
-    assert saved["profiles"]["first"]["tier"] == "safe", saved
+    assert saved["defaultModel"] == "openai/test-model", saved
+    assert saved["connections"]["openai"]["apiKeyEnv"] == "HARNESS_SMOKE_KEY", saved
+    assert '"tier"' not in config.read_text(), saved
 
 
 def pending_approval(executable, directory):
@@ -230,17 +236,15 @@ def main(executable):
             (["--model", "scripted:test"], True),
         ]:
             print(f"PTY smoke: {args}", flush=True)
-            terminal = Terminal(base + args + (["--store", directory + "/interactive", "--tier", "yolo"] if interactive else []))
+            terminal = Terminal(base + args + (["--store", directory + "/interactive", "--tier", "yolo"] if interactive else []),
+                                setup_env() if args == ["init"] else None)
             try:
                 if args == ["init"]:
-                    for prompt, reply in [(b"Language", b""), (b"Choose provider", b"1"), (b"Model", b"test-model"),
-                                          (b"API key environment variable", b"HARNESS_SMOKE_KEY"),
-                                          (b"Base URL", b""), (b"Stream responses", b""),
-                                          (b"Default permission tier", b""), (b"Profile name", b"test"),
-                                          (b"default profile", b"y")]:
+                    for prompt, reply in SETUP:
                         terminal.expect(prompt)
-                        terminal.send(reply + b"\r")
-                    terminal.expect(b'Saved profile "test".')
+                        if reply:
+                            terminal.send(reply + b"\r")
+                    terminal.expect(b"Default model: openai/test-model")
                 if "--model" in args:
                     terminal.expect(b"Describe a task" if interactive else b"you> ")
                     terminal.send(b"hello\r")

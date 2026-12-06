@@ -90,6 +90,12 @@ class Option {
   /// Draws a rule above this row, separating it from the rows before.
   final bool divider;
   final Object? data;
+
+  /// A group title: never selected, and hidden while filtering.
+  final bool heading;
+
+  /// Shown only while filtering, for long lists folded under a heading.
+  final bool searchOnly;
   Option(
     this.label,
     this.value, {
@@ -98,6 +104,8 @@ class Option {
     this.cells = const [],
     this.divider = false,
     this.data,
+    this.heading = false,
+    this.searchOnly = false,
   });
   String get search => [label, ...cells].join(' ');
 }
@@ -130,9 +138,59 @@ class Picker {
   /// The approval request this picker answers.
   Json? request;
   List<Option> get options {
-    if (filter.isEmpty) return entries;
+    if (filter.isEmpty) return entries.where((e) => !e.searchOnly).toList();
     final q = filter.toLowerCase();
-    return entries.where((e) => e.search.toLowerCase().contains(q)).toList();
+    final found = entries
+        .where(
+          (e) =>
+              !e.heading &&
+              (fuzzy
+                  ? matchesWords(e.search, q)
+                  : e.search.toLowerCase().contains(q)),
+        )
+        .toList();
+    if (fuzzy) {
+      // Rows containing each word outright come before looser matches.
+      final words = q.split(RegExp(r'\s+')).where((w) => w.isNotEmpty);
+      bool close(Option o) =>
+          words.every((w) => o.label.toLowerCase().contains(w));
+      final ranked = [...found.where(close), ...found.where((o) => !close(o))];
+      found
+        ..clear()
+        ..addAll(ranked);
+    }
+    final extra = custom?.call(filter);
+    if (extra != null && !found.any((o) => o.value == extra.value)) {
+      found.add(extra);
+    }
+    return found;
+  }
+
+  /// Match every word of the filter, letters in order but possibly apart.
+  final bool fuzzy;
+
+  /// A last row offered while filtering, such as "use this as a custom ID".
+  final Option? Function(String filter)? custom;
+
+  /// Extra keys answered with `ACTION DATA`, where DATA is the highlighted
+  /// row's [Option.data]: `ctrl+f`, `ctrl+r` or `right`.
+  final Map<String, String> actions;
+
+  /// Moves the highlight off a heading, in the direction of [step].
+  void settle([int step = 1]) {
+    final list = options;
+    if (list.isEmpty) return;
+    var i = selected.clamp(0, list.length - 1);
+    while (list[i].heading) {
+      final next = i + (step < 0 ? -1 : 1);
+      if (next < 0 || next >= list.length) {
+        step = -step;
+        if (list.every((o) => o.heading)) return;
+        continue;
+      }
+      i = next;
+    }
+    selected = i;
   }
 
   final bool textInput;
@@ -151,8 +209,20 @@ class Picker {
     this.header = const [],
     this.preview,
     this.request,
+    this.fuzzy = false,
+    this.custom,
+    this.actions = const {},
+    String? initial,
+    String? initialFilter,
     Duration delay = Duration.zero,
-  }) : armed = DateTime.now().add(delay);
+  }) : armed = DateTime.now().add(delay) {
+    if (initialFilter != null) filter = initialFilter;
+    final i = options.indexWhere(
+      (o) => o.value == initial || o.data == initial,
+    );
+    selected = i < 0 ? 0 : i;
+    settle();
+  }
 }
 
 String resourceLabel(Map resource) {
@@ -547,10 +617,14 @@ class ConversationScreen implements AgentView {
     try {
       return await value.answer.future;
     } finally {
+      lastFilter = value.filter;
       overlays.remove(value);
       changed?.call();
     }
   }
+
+  /// The filter typed into the last picker that closed.
+  String lastFilter = '';
 
   void resolve(String? value) {
     final pending = picker?.answer;
@@ -664,4 +738,19 @@ class ConversationScreen implements AgentView {
     if (value == '/decline') return {'decline': true};
     return choices.isEmpty ? {'text': clean(value)} : {'choice': value};
   }
+}
+
+/// Whether every word of [query] appears in [text], letters in order.
+bool matchesWords(String text, String query) {
+  final t = text.toLowerCase();
+  for (final word in query.toLowerCase().split(RegExp(r'\s+'))) {
+    if (word.isEmpty) continue;
+    var i = 0;
+    for (final ch in word.split('')) {
+      i = t.indexOf(ch, i);
+      if (i < 0) return false;
+      i++;
+    }
+  }
+  return true;
 }

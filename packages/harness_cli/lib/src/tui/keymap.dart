@@ -81,6 +81,15 @@ extension _Keyboard on _HarnessState {
       unawaited(searchHistory());
       return true;
     }
+    if (e.matches(LogicalKey.keyP, ctrl: true)) {
+      try {
+        ui.cycleFavorite();
+      } on FormatException catch (error) {
+        ui.notice(error.message);
+      }
+      refresh();
+      return true;
+    }
     if (composer.text.isEmpty &&
         !busy &&
         (e.character == '?' || e.character == '？')) {
@@ -179,6 +188,19 @@ extension _Keyboard on _HarnessState {
       }
       return false;
     }
+    final data = picker.options.elementAtOrNull(picker.selected)?.data;
+    String? action;
+    if (e.matches(LogicalKey.keyF, ctrl: true)) action = 'ctrl+f';
+    if (e.matches(LogicalKey.keyR, ctrl: true)) action = 'ctrl+r';
+    if (k == LogicalKey.arrowRight) action = 'right';
+    if (action != null && picker.actions.containsKey(action)) {
+      if (action == 'ctrl+r' || data is String) {
+        ui.resolve(
+          '${picker.actions[action]} ${data is String ? data : ''}'.trimRight(),
+        );
+      }
+      return true;
+    }
     if (e.isControlPressed || e.isAltPressed || e.isMetaPressed) return true;
     final char =
         e.character ?? k.debugName.replaceFirst('key', '').toLowerCase();
@@ -214,12 +236,14 @@ extension _Keyboard on _HarnessState {
     if (picker.showDetail || DateTime.now().isBefore(picker.armed)) return true;
     if (step != 0 || k == LogicalKey.home || k == LogicalKey.end) {
       final last = picker.options.length - 1;
-      if (last >= 0)
+      if (last >= 0) {
         picker.selected = k == LogicalKey.home
             ? 0
             : k == LogicalKey.end
             ? last
             : (picker.selected + step).clamp(0, last);
+        picker.settle(k == LogicalKey.end ? -1 : step);
+      }
       refresh();
       return true;
     }
@@ -236,6 +260,7 @@ extension _Keyboard on _HarnessState {
         picker.filter = ui.clean(picker.filter + e.character!);
       }
       picker.selected = 0;
+      picker.settle();
       refresh();
       return true;
     }

@@ -170,7 +170,7 @@ void main() {
       expect(config.readAsStringSync(), first);
       await drive([...args, '--name', 'other', '--no-default'], []);
       final display = (await drive(['config', 'show'], [])).writes.join();
-      expect(jsonDecode(display)['defaultProfile'], 'demo');
+      expect(jsonDecode(display)['defaultModel'], 'demo');
       expect(display, isNot(contains('secret-test-value')));
     },
   );

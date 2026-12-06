@@ -74,9 +74,12 @@ class ClientFactory {
       return profile['model'] == 'test'
           ? ScriptedClient()
           : DemoClient(profile['uiLanguage'] == 'zh');
-    final entry = providers[profile['provider']]!;
-    final key = env[profile['apiKeyEnv']];
-    if (key == null || key.isEmpty)
+    final entry =
+        providers[profile['provider']] ??
+        (throw FormatException('Unknown protocol ${profile['provider']}.'));
+    // A local endpoint may take no key at all.
+    final key = profile['apiKeyEnv'] == null ? '' : env[profile['apiKeyEnv']];
+    if (key == null || key.isEmpty && profile['apiKeyEnv'] != null)
       throw FormatException(
         'Set ${profile['apiKeyEnv']} before sending a message.',
       );

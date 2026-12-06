@@ -16,7 +16,9 @@ import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/transcript.dart';
 import 'package:flutter_agent_harness/http_transport.dart';
+import 'catalog.dart';
 import 'config.dart';
+import 'init.dart';
 import 'l10n.dart';
 import 'providers.dart';
 import 'workspace_info.dart';
@@ -31,8 +33,9 @@ String noModelMessage(Lang l) => l(
 );
 
 const commands = '''/help                         Show commands.
-/model [PROFILE|PROVIDER/MODEL] List or switch models.
-/provider [NAME]              List or switch providers.
+/model [MODEL|ALIAS]          List or switch models (words match by name).
+/provider [NAME]              List connections or switch to one.
+/connect                      Add a gateway or local endpoint.
 /tier [safe|semi_auto|yolo]   Inspect or change permission tier.
 /rules [list|revoke ID]       Inspect or revoke permissions.
 /sessions                     List workspace sessions.
@@ -43,6 +46,17 @@ const commands = '''/help                         Show commands.
 /compact [now]                Inspect or compact context.
 /resolve CALL [--terminate]   Reconcile an interrupted effect.
 /exit, /quit                  Leave harness.''';
+
+/// `/model` matched more than one model.
+class AmbiguousModel extends FormatException {
+  final List<String> matches;
+  AmbiguousModel(String query, this.matches, {String? current})
+    : super(
+        matches.length == 1
+            ? '$query only matches ${matches.single}, on another connection. Type it in full to switch, or $current/$query for a custom ID.'
+            : 'Several models match $query: ${matches.take(8).join(', ')}${matches.length > 8 ? ', …' : ''}. Type more of the name.',
+      );
+}
 
 class AgentController {
   final Settings config;
@@ -61,6 +75,9 @@ class AgentController {
   /// The TUI shows usage in its status bar instead of after every turn.
   bool usageLines = true;
 
+  /// The screen setup flows such as `/connect` talk to.
+  SetupUi Function()? setupUi;
+
   /// Set by `--resume` in the TUI, which opens the session list at startup.
   bool resumePicker = false;
 
@@ -69,6 +86,7 @@ class AgentController {
 
   /// The credential variable a model was inferred from, without a config file.
   String? inferredFrom;
+  late final catalog = Catalog(config);
   late final ProjectNotes? notes = ProjectNotes.find(workspace);
   Lang get l => config.lang;
   bool get demo =>
@@ -88,7 +106,8 @@ class AgentController {
   List<Json> get rows => session?.transcript.events ?? [];
   void write(String text) => view.notice(text);
   void line(String s) => write('$s\n');
-  String get modelName => "${profile['provider']}/${profile['model']}";
+  String get modelName =>
+      "${profile['connection'] ?? profile['provider']}/${profile['model']}";
   List<Directory> get sessions => store
       .list()
       .where((dir) => Session.history(dir).first['workspace'] == workspace.path)
@@ -104,14 +123,23 @@ class AgentController {
   }
 
   DurableSession ensure() => session ?? bind(store.create(workspace));
+
+  /// The connection the active model is called through, if any.
+  String? get using => profile['connection'] ?? profile['provider'];
+
+  /// Resolves [spec] to session settings: `scripted`, an alias, a
+  /// `connection/model` pair, or a bare model ID. At startup a bare ID uses
+  /// the default model's connection, as before; later it is matched
+  /// against the known models, and an ID nothing knows is used as a custom
+  /// ID on the current connection.
   void select(String spec, {bool startup = false}) {
     Json chosen;
     if (startup &&
         config.flags.containsKey('--profile') &&
-        !config.profiles.containsKey(spec))
+        !config.aliases.containsKey(spec))
       throw FormatException('Unknown profile $spec.');
     if (spec.trim().isEmpty || spec.endsWith('/'))
-      throw const FormatException('Expected a model ID or profile name.');
+      throw const FormatException('Expected a model ID or alias.');
     if (spec == 'scripted' || spec == 'scripted:test') {
       // `scripted` is the offline demo; `scripted:test` keeps the
       // instruction-driven test model.
@@ -122,31 +150,38 @@ class AgentController {
         'stream': true,
         'uiLanguage': l.zh ? 'zh' : 'en',
       };
-    } else if (config.profiles.containsKey(spec)) {
-      final named = config.profiles[spec];
-      chosen = {...defaults(named['provider'], env), ...named, 'profile': spec};
-    } else if (spec.contains('/')) {
-      final i = spec.indexOf('/');
-      chosen = {
-        ...defaults(spec.substring(0, i), env),
-        'model': spec.substring(i + 1),
-      };
+    } else if (config.aliases.containsKey(spec) || spec.contains('/')) {
+      chosen = catalog.resolve(spec);
+    } else if (startup) {
+      final fallback = config.defaultModel == null
+          ? null
+          : catalog.resolve(config.defaultModel!)['connection'];
+      final connection =
+          fallback ??
+          catalog.connections
+              .where((c) => c.builtin && c.ready(env))
+              .firstOrNull
+              ?.name;
+      if (connection == null)
+        throw FormatException('Unknown provider for model $spec.');
+      chosen = catalog.resolve('$connection/$spec');
     } else {
-      if (startup) {
-        final name =
-            config.data['defaultProfile'] ??
-            (config.profiles.length == 1 ? config.profiles.keys.single : null);
-        final named = config.profiles[name];
-        final provider =
-            named?['provider'] ??
-            providers.keys
-                .where(
-                  (n) => (env[defaults(n, env)['apiKeyEnv']] ?? '').isNotEmpty,
-                )
-                .firstOrNull;
-        if (provider == null)
-          throw FormatException('Unknown provider for model $spec.');
-        chosen = {...defaults(provider, env), ...?named, 'model': spec};
+      final found = catalog.match(spec, using: using);
+      final String? current = profile['connection'];
+      // A partial name never silently moves to another endpoint and key:
+      // only an exact ID or a match on the current connection switches.
+      final sure =
+          found.length == 1 &&
+          (current == null ||
+              !found.single.contains('/') ||
+              found.single.startsWith('$current/') ||
+              found.single.endsWith('/$spec'));
+      if (sure) {
+        chosen = catalog.resolve(found.single);
+      } else if (found.isNotEmpty) {
+        throw AmbiguousModel(spec, found, current: current);
+      } else if (profile['connection'] != null) {
+        chosen = catalog.resolve('${profile['connection']}/$spec');
       } else {
         chosen = {...profile, 'model': spec, 'profile': null};
       }
@@ -160,11 +195,21 @@ class AgentController {
         config.flags.containsKey('--model') ||
         config.flags.containsKey('--profile') ||
         chosen['provider'] == 'scripted' ||
+        chosen['apiKeyEnv'] == null ||
         (env[chosen['apiKeyEnv']] ?? '').isNotEmpty)
       next = config.host.clients.build(chosen, env);
     if (next is WireClient) next.instructions = instructions(next.instructions);
     profile = chosen;
     client = next;
+  }
+
+  /// The favorites in order, for Ctrl+P.
+  String? nextFavorite() {
+    final list = config.favorites;
+    if (list.isEmpty) return null;
+    final current = profile['profile'] ?? modelName;
+    final i = list.indexOf(current);
+    return list[(i + 1) % list.length];
   }
 
   /// The profile's instructions file, or a short default brief, followed by
@@ -224,12 +269,10 @@ class AgentController {
     for (final warning in config.warnings) line(warning);
     String? inferred;
     inferredFrom = null;
-    var spec =
-        flags['--profile'] ??
-        flags['--model'] ??
-        config.data['defaultProfile'] as String?;
-    if (spec == null && config.profiles.length == 1)
-      spec = config.profiles.keys.single;
+    var spec = flags['--profile'] ?? flags['--model'] ?? config.defaultModel;
+    if (spec == null && config.aliases.length == 1)
+      spec = config.aliases.keys.single;
+    spec ??= config.favorites.firstOrNull;
     if (spec == null) {
       for (final n in providers.keys) {
         final d = defaults(n, env);
@@ -286,6 +329,7 @@ class AgentController {
     'provider': profile['provider'],
     'model': profile['model'],
     'profile': profile['profile'],
+    if (profile['connection'] != null) 'connection': profile['connection'],
     'adapter': client?.adapter,
     'apiKeyVariable': profile['apiKeyEnv'],
     'stream': profile['stream'],
@@ -293,11 +337,13 @@ class AgentController {
     'maxOutputTokens': profile['maxOutputTokens'] ?? 8192,
     if (profile['baseUrl'] != null) ...{
       'endpointOrigin': Uri.parse(profile['baseUrl']).origin,
-      'endpointKind':
-          Uri.parse(profile['baseUrl']).origin ==
-              Uri.parse(providers[profile['provider']]!.$2).origin
-          ? 'native'
-          : 'gateway',
+      'endpointKind': Connection(
+        name: '',
+        protocol: profile['provider'],
+        baseUrl: profile['baseUrl'],
+        apiKeyEnv: null,
+        stream: false,
+      ).kind,
     },
   };
   PolicyOptions get policy => PolicyOptions(

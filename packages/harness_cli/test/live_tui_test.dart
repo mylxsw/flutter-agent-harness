@@ -39,9 +39,8 @@ void main() {
           '--store': '${root.path}/store',
         });
         // Keep the gateway URL and key in the environment.
-        settings.profiles['live-stream'] = {
-          'provider': provider,
-          'model': profile['model'],
+        settings.aliases['live-stream'] = {
+          'model': '$provider/${profile['model']}',
           'stream': true,
         };
         final agent = AgentController(settings, work);

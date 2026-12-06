@@ -104,6 +104,7 @@ extension _Panels on _HarnessState {
           if (picker.filterable) {
             picker.filter = ui.clean(picker.filter + s);
             picker.selected = 0;
+            picker.settle();
             refresh();
           }
           return true;
@@ -471,6 +472,16 @@ extension _Panels on _HarnessState {
             style: TextStyle(color: palette.faint),
           ),
         );
+      }
+      if (o.heading) {
+        rows.add(
+          Text(
+            '  ${fitCells(ui.clean(o.label), width - 4)}',
+            style: TextStyle(color: palette.dim),
+            maxLines: 1,
+          ),
+        );
+        continue;
       }
       final label = o.cells.isEmpty ? ui.clean(o.label) : table(o.cells);
       rows.add(

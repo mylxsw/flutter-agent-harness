@@ -6,6 +6,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:test/test.dart';
+import 'package:harness_cli/src/app/providers.dart';
+import '../../tool/model_fixture.dart';
 
 void main() {
   late Directory root, work;
@@ -42,7 +44,10 @@ void main() {
     final proc = await Process.start(
       executable,
       [...args, '--config', config.path, '--store', store.directory.path],
-      environment: {'CLI_TEST_KEY': 'sentinel-testing-value'},
+      environment: {
+        'CLI_TEST_KEY': 'sentinel-testing-value',
+        'HARNESS_LANG': 'en',
+      },
     );
     addTearDown(() => proc.kill());
     final errors = proc.stderr.transform(utf8.decoder).join();
@@ -93,26 +98,34 @@ void main() {
       );
     },
   );
-  test('wizard stores named profile and only the key variable name', () async {
-    final output = await run(
-      ['init'],
-      [
-        ('Language', ''),
-        ('Choose provider', '1'),
-        ('Model', 'test-model'),
-        ('API key environment variable', 'CLI_TEST_KEY'),
-        ('Base URL', ''),
-        ('Stream responses', ''),
-        ('Default permission tier', ''),
-        ('Profile name', 'demo'),
-        ('default profile', ''),
-      ],
-    );
-    expect(output, isNot(contains('sentinel-testing-value')));
-    final json = jsonDecode(config.readAsStringSync());
-    expect(json['profiles']['demo']['apiKeyEnv'], 'CLI_TEST_KEY');
-    expect(json['defaultProfile'], 'demo');
-  });
+  test(
+    'setup fetches models from a gateway and stores only the key name',
+    () async {
+      final fixture = await ModelFixture.start();
+      addTearDown(fixture.close);
+      final output = await run(
+        ['init'],
+        [
+          ('Choose [', ':custom'),
+          ('Base URL', fixture.url('/local/v1')),
+          ('Choose [1]', ''),
+          ('Connection name', 'demo'),
+          ('API key variable', 'CLI_TEST_KEY'),
+          ('Number, search or model ID', ''),
+        ],
+      );
+      expect(output, isNot(contains('sentinel-testing-value')));
+      expect(output, contains('✓ demo: 1 models'));
+      final json = jsonDecode(config.readAsStringSync());
+      expect(json['connections']['demo']['apiKeyEnv'], 'CLI_TEST_KEY');
+      expect(json['defaultModel'], 'demo/qwen3:14b');
+      expect(
+        config.readAsStringSync(),
+        isNot(contains('sentinel-testing-value')),
+      );
+    },
+    skip: providers.containsKey('openai') ? false : 'needs the OpenAI adapter',
+  );
   test(
     'inline approval creates reusable rule, inline question consumes only its answer',
     () async {

@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'src/app/host.dart';
 import 'src/app/init.dart';
 import 'src/app/config.dart';
+import 'src/app/manage.dart';
 import 'src/app/providers.dart';
 import 'src/app/controller.dart';
 import 'src/plain/repl.dart';
@@ -32,7 +33,11 @@ class Harness {
       }
       if (flags.containsKey('--help') || flags.containsKey('-h')) {
         host.terminal.write(
-          'harness [--plain] [--workspace DIR] [--store DIR] [--config FILE] [--model SPEC | --profile NAME] [--tier TIER] [-c | --resume | --session ID]\nharness init [--provider NAME --model MODEL --name PROFILE --api-key-env VAR --base-url URL --stream on|off --tier TIER --default --force --non-interactive]\nharness providers | config path | config show\n',
+          'harness [--plain] [--workspace DIR] [--store DIR] [--config FILE] [--model CONNECTION/MODEL | --model ALIAS | --profile ALIAS] [--tier TIER] [-c | --resume | --session ID]\n'
+          'harness init [--provider NAME --model MODEL --name ALIAS --api-key-env VAR --base-url URL --stream on|off --tier TIER --default --force --non-interactive]\n'
+          'harness connect list [--json] | connect add NAME --base-url URL [--protocol P] [--key-env VAR] [--models A,B] [--no-discovery] | connect remove NAME\n'
+          'harness models [CONNECTION] [WORDS] [--refresh] [--json]\n'
+          'harness config set default CONNECTION/MODEL|ALIAS | providers | config path | config show\n',
         );
         return 0;
       }
@@ -47,6 +52,9 @@ class Harness {
               1)
         throw const FormatException('Conflicting options. See harness --help.');
       config = Settings(host, flags);
+      if (['connect', 'models'].contains(positional.firstOrNull) ||
+          positional.take(2).join(' ') == 'config set')
+        return await manage(config, positional);
       switch (positional.join(' ')) {
         case 'providers':
           for (final name in providers.keys) {
@@ -92,31 +100,39 @@ class Harness {
             host.environment['TERM'],
           );
           if (tui && !hasModel(config)) {
-            // First run: offer setup instead of failing or silently
-            // falling back to the demo model.
+            // First run: choose a connection, then a model from its list.
             final l = config.lang;
             host.terminal.write(
               l(
-                'No model is connected yet. harness init sets one up in about 30 seconds.\nYou can also try the offline demo first: harness --model scripted\n\nRun setup now? [Y/n] ',
-                '还没有连接模型。harness init 大约 30 秒就能配好。\n也可以先用离线演示看看：harness --model scripted\n\n现在开始配置？[Y/n] ',
+                'No model is configured yet. Choose a connection; its models are fetched automatically.\n(Ctrl+D cancels. The offline demo is always available: harness --model scripted)\n\n',
+                '还没有配置模型。先选一个连接，模型列表会自动获取。\n（Ctrl+D 取消。随时可以用 harness --model scripted 看离线演示）\n\n',
               ),
             );
             input = Input(host.terminal.lines);
-            final reply = (await input.next())?.trim().toLowerCase();
-            if (reply == null || !['', 'y', 'yes', '是', '好'].contains(reply)) {
-              await input.subscription.cancel();
-              input = null;
+            final sig = host.terminal.interrupts.listen((_) => input!.close());
+            String? spec;
+            try {
+              spec = await initialize(
+                config,
+                input,
+                setupFlags: const {},
+                firstRun: true,
+              );
+            } on FormatException catch (e) {
+              if (!e.message.startsWith('Setup cancelled')) rethrow;
               host.terminal.write(
                 l(
-                  'Run harness init when you are ready.\n',
-                  '准备好后运行 harness init。\n',
+                  '\nNothing changed. Run harness init when you are ready.\n',
+                  '\n没有做任何修改。准备好后运行 harness init。\n',
                 ),
               );
               return 0;
+            } finally {
+              await sig.cancel();
+              await input.subscription.cancel();
+              input = null;
             }
-            await initialize(config, input, setupFlags: const {});
-            await input.subscription.cancel();
-            input = null;
+            if (spec == 'scripted') flags['--model'] = 'scripted';
             host.terminal.write('\n');
           }
           if (tui) {
@@ -151,21 +167,13 @@ class Harness {
   }
 }
 
-/// Whether a model can be chosen without asking: a flag, a saved profile,
-/// or a provider credential in the environment.
+/// Whether a model is chosen already: by a flag or the configuration.
+/// Without either, the full-screen UI starts with setup; plain mode still
+/// infers a model from a key in the environment.
 bool hasModel(Settings config) =>
     config.flags.containsKey('--model') ||
     config.flags.containsKey('--profile') ||
-    config.profiles.isNotEmpty ||
-    providers.keys.any(
-      (n) =>
-          (config.host.environment[defaults(
-                    n,
-                    config.host.environment,
-                  )['apiKeyEnv']] ??
-                  '')
-              .isNotEmpty,
-    );
+    config.configured;
 
 String canonical(Directory directory) {
   var ancestor = directory.absolute;
