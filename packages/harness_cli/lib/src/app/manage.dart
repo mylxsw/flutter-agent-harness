@@ -25,7 +25,7 @@ Future<int> manage(Settings config, List<String> words) async {
         out(
           flags.containsKey('--json')
               ? jsonEncode(row)
-              : '${c.name.padRight(18)} ${protocolNames[c.protocol]!.padRight(16)} ${safeUrl(c.baseUrl)}  ${c.keyless ? 'no key' : '${c.apiKeyEnv} ${c.ready(env) ? 'set' : 'not set'}'}  ${c.discovery ? '${row['cachedModels']} cached${e?['status'] == null ? '' : ', last ${e!['status']}'}' : 'added by hand'}',
+              : '${c.name.padRight(18)} ${protocolNames[c.protocol]!.padRight(16)} ${safeUrl(c.baseUrl)}  ${c.auth}  ${c.discovery ? '${row['cachedModels']} cached${e?['status'] == null ? '' : ', last ${e!['status']}'}' : 'added by hand'}',
         );
       }
     case ['connect', 'add', final name]:
@@ -48,10 +48,13 @@ Future<int> manage(Settings config, List<String> words) async {
       if (variable != null &&
           (!goodVariable(variable) || config.credential(variable)))
         throw const FormatException(variableHint);
-      if (variable == null && !loopback(base))
+      if (variable == null && !loopback(base)) {
         throw const FormatException(
-          'Pass --key-env with the name of the variable holding the key.',
+          'Run harness init to enter an API key, or pass an explicit --key-env reference.',
         );
+      }
+      final key = env[variable];
+      if (key != null && key.isNotEmpty) config.secrets.add(key);
       final models = [
         for (final m in (flags['--models'] ?? '').split(RegExp(r'[,\s]+')))
           if (m.isNotEmpty) m,

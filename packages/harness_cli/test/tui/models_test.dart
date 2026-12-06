@@ -364,11 +364,17 @@ void main() {
       expect(saved()['connections']['local'], {
         'protocol': 'openai',
         'baseUrl': fx.url('/local/v1'),
+        'noAuth': true,
       });
       await t.enterText('hello');
       await t.sendEnter();
       await waitFor(t, () => agent.active == null);
       expect(t.terminalState, containsText('Hello from qwen3:14b via local'));
+      final local = fx.requests.where(
+        (r) => (r['path'] as String).startsWith('/local/'),
+      );
+      expect(local.map((r) => r['authorization']), everyElement(isNull));
+      expect(local.any((r) => r['method'] == 'POST'), isTrue);
     }, size: const Size(110, 40)),
     skip: skip,
   );
@@ -412,7 +418,7 @@ void main() {
       await t.enterText('gw2');
       await t.sendEnter();
       await waitFor(t, () => screen.picker?.title.contains('API key') == true);
-      await t.enterText('GW_TOKEN');
+      await t.enterText('gw-key');
       await t.sendEnter();
       await waitFor(
         t,
@@ -510,18 +516,18 @@ void main() {
       expect(group.value, '/connection corp');
       await t.sendKey(LogicalKey.arrowRight);
       await waitFor(t, () => screen.picker?.title == 'Connection corp');
-      while (screen.picker!.options[screen.picker!.selected].value !=
-          'apiKeyEnv') {
+      while (screen.picker!.options[screen.picker!.selected].value != 'key') {
         await t.sendKey(LogicalKey.arrowDown);
       }
       await t.sendEnter();
       await waitFor(t, () => screen.picker?.textInput == true);
-      await t.enterText('CORP_TOKEN2');
+      await t.enterText('corp-key');
       await t.sendEnter();
       await waitFor(t, () => screen.picker?.title == 'Connection corp');
       await t.sendEscape();
       await waitFor(t, () => screen.picker?.title == 'Switch model');
-      expect(saved()['connections']['corp']['apiKeyEnv'], 'CORP_TOKEN2');
+      expect(saved()['connections']['corp']['credential']['key'], 'corp-key');
+      expect(saved()['connections']['corp']['apiKeyEnv'], isNull);
       // The check no longer applies to the changed connection.
       expect(row().cells.last, contains('unchecked'));
       expect(
@@ -534,7 +540,7 @@ void main() {
   );
 
   test(
-    'a key pasted into a variable-name prompt is masked before it is submitted',
+    'a rejected pasted key is hidden and can be replaced',
     () => testNocterm('masked variable', (t) async {
       // Synthetic, and not in the environment, so plain redaction cannot
       // know it.
@@ -551,24 +557,21 @@ void main() {
       await t.enterText('gw2');
       await t.sendEnter();
       await waitFor(t, () => screen.picker?.title.contains('API key') == true);
-      expect(screen.picker!.variable, isTrue);
+      expect(screen.picker!.secret, isTrue);
       await t.enterText(pasted);
       await t.pump();
       expect(t.terminalState, isNot(containsText(pasted)));
       expect(t.terminalState, isNot(containsText('sk-typo')));
-      expect(t.terminalState, containsText('•' * 8));
+      expect(t.terminalState, containsText('•' * 6));
       await t.sendEnter();
-      await waitFor(
-        t,
-        () => t.terminalState.getText().contains('looks like a key'),
-      );
+      await waitFor(t, () => screen.picker?.title == 'What next?');
       expect(t.terminalState, isNot(containsText(pasted)));
       expect(screen.blocks.map((b) => b.text).join(), isNot(contains(pasted)));
-      // A variable name is masked as well while typed, then accepted.
-      await waitFor(t, () => screen.picker?.variable == true);
-      await t.enterText('GW_TOKEN');
+      await t.sendEnter();
+      await waitFor(t, () => screen.picker?.secret == true);
+      await t.enterText('gw-key');
       await t.pump();
-      expect(t.terminalState, containsText('•' * 8));
+      expect(t.terminalState, containsText('•' * 6));
       await t.sendEnter();
       await waitFor(
         t,
@@ -596,41 +599,6 @@ void main() {
       expect(printed, hasLength(0));
     },
     // The shared setUp builds an OpenAI-style configuration.
-    skip: skip,
-  );
-
-  test(
-    'a registered key shaped like a variable name is masked and refused',
-    () => testNocterm('shaped key', (t) async {
-      await t.pumpComponent(HarnessApp(screen, (_) {}));
-      await t.enterText('/connect');
-      await t.sendEnter();
-      await waitFor(t, () => screen.picker?.textInput == true);
-      await t.enterText(fx.url('/gw/v1'));
-      await t.sendEnter();
-      await waitFor(t, () => screen.picker?.title == 'Protocol');
-      await t.sendEnter();
-      await waitFor(t, () => screen.picker?.title.contains('name') == true);
-      await t.enterText('gw2');
-      await t.sendEnter();
-      await waitFor(t, () => screen.picker?.title.contains('API key') == true);
-      for (final ch in shaped.split('')) {
-        await t.enterText(ch);
-        // No prefix of it is ever painted.
-        expect(t.terminalState, isNot(containsText('SYNTH')));
-      }
-      expect(t.terminalState, isNot(containsText(shaped)));
-      await t.sendEnter();
-      await waitFor(
-        t,
-        () => t.terminalState.getText().contains('looks like a key'),
-      );
-      expect(t.terminalState, isNot(containsText(shaped)));
-      await waitFor(t, () => screen.picker?.variable == true);
-      await t.sendEscape();
-      await waitFor(t, () => screen.picker == null);
-      expect(config.readAsStringSync(), isNot(contains(shaped)));
-    }, size: const Size(110, 40)),
     skip: skip,
   );
 
@@ -663,22 +631,12 @@ void main() {
       await t.sendEnter();
       await waitFor(
         t,
-        () => t.terminalState.getText().contains('looks like a key'),
+        () => screen.picker?.title == 'Add models from acme to favorites',
       );
+      await t.sendEscape();
+      await waitFor(t, () => screen.picker == null);
+      expect(saved()['connections']?['acme']?['credential']['key'], acme);
       expect(t.terminalState, isNot(containsText(acme.substring(0, 3))));
-      // The variable's own name is a valid answer and is saved.
-      await waitFor(t, () => screen.picker?.variable == true);
-      for (final ch in 'ACME_AUTH'.split('')) {
-        await t.enterText(ch);
-        await t.pump();
-        expect(t.terminalState, isNot(containsText('ACME_')));
-      }
-      await t.sendEnter();
-      await waitFor(
-        t,
-        () => saved()['connections']?['acme']?['apiKeyEnv'] == 'ACME_AUTH',
-      );
-      expect(config.readAsStringSync(), isNot(contains(acme)));
     }, size: const Size(110, 40)),
     skip: skip,
   );

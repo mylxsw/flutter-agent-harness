@@ -131,6 +131,12 @@ extension ConversationActions on ConversationScreen {
       case '/connect':
         await connect();
         return;
+      case final m when m.startsWith('/connect '):
+        await agent.replaceConnectionKey(
+          parseSlash(m)[1],
+          Setup(agent.config, agent.catalog, TuiSetupUi(this)),
+        );
+        return;
       case '/provider':
         // As designed, an alias of /model that opens the list.
         await modelPicker();
@@ -325,8 +331,7 @@ extension ConversationActions on ConversationScreen {
   /// Status shown beside a connection's group title.
   String groupNote(Connection c, int count) {
     final e = agent.catalog.cache.entry(c);
-    if (!c.ready(agent.env))
-      return l('${c.apiKeyEnv} not set', '未设置 ${c.apiKeyEnv}');
+    if (!c.ready(agent.env)) return l('API key required', '需要 API 密钥');
     if (!c.discovery) return l('added by hand · $count', '手动 · $count 个');
     final fetched = DateTime.tryParse(e?['fetchedAt'] ?? '');
     final age = fetched == null ? '' : ago(fetched.toLocal(), l);
@@ -719,7 +724,7 @@ extension ConversationActions on ConversationScreen {
                   '${protocolNames[c.protocol]}',
                   c.keyless || c.ready(agent.env)
                       ? ''
-                      : l('${c.apiKeyEnv} not set', '未设置 ${c.apiKeyEnv}'),
+                      : l('API key required', '需要 API 密钥'),
                 ],
               ),
           ], hint: l('Enter use · Esc back', 'Enter 使用 · Esc 返回')),
@@ -773,37 +778,17 @@ extension ConversationActions on ConversationScreen {
     }
   }
 
-  /// A group title's settings: address, protocol and key variable of a
-  /// configured connection. Built-in ones follow their key variable.
+  /// A connection group's address, protocol and API key settings.
   Future<void> connectionSettings(String name) async {
-    final c = agent.catalog.connection(name);
-    if (c == null) return;
-    if (!agent.config.connections.containsKey(name)) {
-      await TuiSetupUi(this).pick(
-        l('Connection $name (built in)', '连接 $name（内置）'),
-        [
-          Choice(l('Base URL', 'Base URL'), 'done', detail: safeUrl(c.baseUrl)),
-          Choice(
-            l('Key variable', '密钥变量'),
-            'done',
-            detail: c.apiKeyEnv ?? l('none', '无'),
-          ),
-        ],
-        hint: l(
-          'Built in: set ${c.apiKeyEnv} to use it; /connect adds another address · Esc back',
-          '内置连接：设置 ${c.apiKeyEnv} 即可使用；其他地址用 /connect 添加 · Esc 返回',
-        ),
-      );
-      return;
-    }
+    if (agent.catalog.connection(name) == null) return;
     await Setup(
       agent.config,
       agent.catalog,
       TuiSetupUi(this),
     ).editConnection(name);
-    if (agent.using == name && agent.profile['profile'] == null)
+    if (agent.using == name)
       try {
-        agent.select(agent.modelName);
+        agent.select(agent.profile['profile'] ?? agent.modelName);
       } on FormatException catch (e) {
         notice(e.message);
       }
@@ -1013,7 +998,7 @@ extension ConversationActions on ConversationScreen {
           Choice(
             l('Connection ${c.name}…', '连接 ${c.name}…'),
             'connection',
-            detail: l('address, protocol, key variable', '地址、协议、密钥变量'),
+            detail: l('address, protocol, API key', '地址、协议、API 密钥'),
           ),
         if (manual)
           Choice(l('Remove this hand-added model', '从手动列表移除'), 'remove'),
@@ -1283,7 +1268,7 @@ class TuiSetupUi implements SetupUi {
     String prompt, {
     String fallback = '',
     String? ctrlT,
-    bool variable = false,
+    bool secret = false,
   }) async {
     final answer = await screen.choose(
       Picker(
@@ -1292,7 +1277,7 @@ class TuiSetupUi implements SetupUi {
             : l('$prompt (Enter: $fallback)', '$prompt（回车使用 $fallback）'),
         [],
         textInput: true,
-        variable: variable,
+        secret: secret,
         actions: {'ctrl+t': ?ctrlT},
       ),
     );

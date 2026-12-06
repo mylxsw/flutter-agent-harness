@@ -16,8 +16,12 @@ import 'support/cli_terminal.dart';
 
 void main() {
   for (final provider in providers.keys) {
-    final profile = defaults(provider, Platform.environment);
-    final variable = profile['apiKeyEnv'];
+    final prefix = providers[provider]!.$1;
+    final variable = '${prefix}_API_KEY';
+    final profile = defaults(provider);
+    final base =
+        Platform.environment['${prefix}_BASE_URL'] ?? profile['baseUrl'];
+    final model = Platform.environment['${prefix}_MODEL'] ?? profile['model'];
     test(
       '$provider edits, asks and cancels through the terminal UI',
       () => testNocterm('live conversation', (t) async {
@@ -38,9 +42,13 @@ void main() {
           '--config': '${root.path}/config',
           '--store': '${root.path}/store',
         });
-        // Keep the gateway URL and key in the environment.
+        settings.connections[provider] = {
+          'protocol': provider,
+          'baseUrl': base,
+          'apiKeyEnv': variable,
+        };
         settings.aliases['live-stream'] = {
-          'model': '$provider/${profile['model']}',
+          'model': '$provider/$model',
           'stream': true,
         };
         final agent = AgentController(settings, work);

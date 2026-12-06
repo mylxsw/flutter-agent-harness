@@ -265,52 +265,27 @@ void main() {
   );
 
   openaiTest(
-    'a registered key shaped like a variable name is refused as apiKeyEnv',
+    'misleading credentials and endpoint variables are ignored',
     () async {
-      // Synthetic, and a valid variable name by its shape.
-      const shaped = 'SYNTHETIC_SHAPED_KEY_1234';
+      final env = {
+        'OPENAI_API_KEY': 'bogus-generic',
+        'OPENAI_BASE_URL': fx.url('/gw/v1'),
+        'OPENROUTER_API_KEY': 'bogus-gateway',
+        'UNRELATED_TOKEN': 'bogus-other',
+      };
+      await drive([], [], env: env, code: 1);
       final t = await drive(
         ['init'],
-        [
-          ('Choose [', ':custom'),
-          ('Base URL', fx.url('/nolist/v1')),
-          ('Choose [1]', ''),
-          ('Connection name [local]', 'corp'),
-          ('API key variable', shaped),
-          ('API key variable', 'CORP_TOKEN'),
-          ('Model IDs', 'corp-a'),
-          ('Choose [1]', ''),
-        ],
-        env: {'CORP_TOKEN': 'corp-key', 'SHAPED_TOKEN': shaped},
-      );
-      expect(t.writes.join(), contains('looks like a key'));
-      expect(t.writes.join(), isNot(contains(shaped)));
-      expect(config.readAsStringSync(), isNot(contains(shaped)));
-      // Every other way into apiKeyEnv refuses it too.
-      final s = settings({'SHAPED_TOKEN': shaped});
-      expect(
-        () => s.validateConnection({
-          'protocol': 'openai',
-          'baseUrl': 'https://gw.example/v1',
-          'apiKeyEnv': shaped,
-        }, 'gw'),
-        throwsFormatException,
-      );
-      await drive(
-        [
-          'connect',
-          'add',
-          'gw',
-          '--base-url',
-          'https://gw.example/v1',
-          '--key-env',
-          shaped,
-        ],
-        [],
-        env: {'SHAPED_TOKEN': shaped},
+        [('Choose [', '<EOF>')],
+        env: env,
         code: 1,
       );
-      expect(config.readAsStringSync(), isNot(contains(shaped)));
+      expect(
+        t.writes.join(),
+        isNot(matches(r'API_KEY|TOKEN|Key found|openrouter|bogus')),
+      );
+      expect(fx.requests, isEmpty);
+      expect(config.existsSync(), isFalse);
     },
   );
 
@@ -505,7 +480,7 @@ void main() {
           ('Base URL', fx.url('/gw/v1')),
           ('Choose [1]', ''),
           ('Connection name [local]', 'gw'),
-          ('API key variable (empty for none)', 'GW_TOKEN'),
+          ('API key for', 'gw-key'),
           ('Number, search or model ID [1]', 'small'),
         ],
         env: {'GW_TOKEN': 'gw-key'},
@@ -518,18 +493,19 @@ void main() {
       expect(output, contains('Default model: gw/acme/coder-small'));
       final saved = jsonDecode(config.readAsStringSync());
       expect(saved['schemaVersion'], 2);
-      expect(saved['connections']['gw'], {
-        'protocol': 'openai',
-        'baseUrl': fx.url('/gw/v1'),
-        'apiKeyEnv': 'GW_TOKEN',
-      });
+      final gw = saved['connections']['gw'];
+      expect(gw['protocol'], 'openai');
+      expect(gw['baseUrl'], fx.url('/gw/v1'));
+      expect(gw['credential']['key'], 'gw-key');
+      expect(gw['apiKeyEnv'], isNull);
       expect(saved['defaultModel'], 'gw/acme/coder-small');
-      expect(config.readAsStringSync(), isNot(contains('gw-key')));
+      expect(output, isNot(contains('gw-key')));
+      if (!Platform.isWindows) expect(config.statSync().mode & 0x1ff, 0x180);
 
       final chat = await drive(
         [],
         [('you> ', 'hello'), ('you> ', '/exit')],
-        env: {'GW_TOKEN': 'gw-key'},
+        env: {'GW_TOKEN': 'wrong-value'},
       );
       expect(
         chat.writes.join(),
@@ -554,7 +530,7 @@ void main() {
           ('Base URL', fx.url('/nolist/v1')),
           ('Choose [1]', ''),
           ('Connection name [local]', 'corp'),
-          ('API key variable', 'CORP_TOKEN'),
+          ('API key for', 'corp-key'),
           ('Model IDs', 'corp-a, corp-typo'),
           ('Choose [1]', '2'),
           // corp-typo failed: edit it, still wrong, then remove it.
@@ -605,7 +581,7 @@ void main() {
         ('Base URL', fx.url('/nolist/v1')),
         ('Choose [1]', ''),
         ('Connection name [local]', 'corp'),
-        ('API key variable', 'CORP_TOKEN'),
+        ('API key for', 'corp-key'),
         ('Model IDs', 'corp-notools'),
         ('Choose [1]', '2'),
         ('Choose [1]', '3'),
@@ -641,7 +617,7 @@ void main() {
           ('Base URL', fx.url('/nolist/v1')),
           ('Choose [1]', ''),
           ('Connection name [local]', 'corp'),
-          ('API key variable', 'CORP_TOKEN'),
+          ('API key for', 'corp-key'),
           ('Model IDs', 'corp-a corp-typo'),
           ('Choose [1]', '2'),
           ('Choose [1]', '3'),
@@ -663,7 +639,7 @@ void main() {
         ('Base URL', fx.url('/nolist/v1')),
         ('Choose [1]', ''),
         ('Connection name [local]', 'corp'),
-        ('API key variable', 'CORP_TOKEN'),
+        ('API key for', 'corp-key'),
         ('Model IDs', 'corp-a'),
         ('Choose [1]', ''),
       ],
@@ -673,7 +649,7 @@ void main() {
   });
 
   openaiTest(
-    'a rejected key names the variable and accepts another one',
+    'a 401 accepts a replacement key without exposing either key',
     () async {
       final t = await drive(
         ['init'],
@@ -682,20 +658,19 @@ void main() {
           ('Base URL', fx.url('/gw/v1')),
           ('Choose [1]', ''),
           ('Connection name [local]', 'gw'),
-          ('API key variable', 'STALE_TOKEN'),
+          ('API key for', 'expired-key-ending-9f2a'),
           ('Choose [1]', '1'),
-          ('API key environment variable', 'GW_TOKEN'),
+          ('API key for', 'gw-key'),
           ('Number, search or model ID [1]', ''),
         ],
         env: {'STALE_TOKEN': 'expired-key-ending-9f2a', 'GW_TOKEN': 'gw-key'},
       );
       final output = t.writes.join();
-      expect(output, contains('gw rejected the key · 401'));
-      // Only the variable and the last four characters are shown.
-      expect(output, contains('Key from STALE_TOKEN (ends …9f2a)'));
+      expect(output, contains('gw rejected authentication (HTTP 401)'));
+      expect(output, isNot(contains('9f2a')));
       expect(output, isNot(contains('expired-key')));
       final saved = jsonDecode(config.readAsStringSync());
-      expect(saved['connections']['gw']['apiKeyEnv'], 'GW_TOKEN');
+      expect(saved['connections']['gw']['credential']['key'], 'gw-key');
       expect(saved['defaultModel'], 'gw/acme/coder-large');
     },
   );
@@ -708,18 +683,18 @@ void main() {
         ('Base URL', fx.url('/gw/v1')),
         ('Choose [1]', ''),
         ('Connection name [local]', 'gw'),
-        ('API key variable', 'STALE_TOKEN'),
+        ('API key for', 'expired-key-ending-9f2a'),
         // Back to the form: the address and protocol are offered again.
         ('Choose [1]', '2'),
         ('${fx.url('/gw/v1')}]', ''),
         ('Choose [1]', ''),
-        ('API key variable (empty for none) [STALE_TOKEN]', ''),
+        ('API key for', 'wrong-replacement'),
         ('Choose [1]', '<EOF>'),
       ],
       env: {'STALE_TOKEN': 'expired'},
       code: 1,
     );
-    expect(t.writes.join(), contains('gw rejected the key'));
+    expect(t.writes.join(), contains('gw rejected authentication'));
     // Input ended at the second rejection: nothing was written.
     expect(config.existsSync(), isFalse);
   });
@@ -757,26 +732,11 @@ void main() {
       expect(saved['connections']['local'], {
         'protocol': 'openai',
         'baseUrl': fx.url('/local/v1'),
+        'noAuth': true,
       });
       expect(saved['defaultModel'], 'local/qwen3:14b');
     },
   );
-
-  test('a known gateway key is offered on the first screen', () async {
-    final t = await drive(
-      ['init'],
-      [('Choose [', '<EOF>')],
-      env: {'OPENROUTER_API_KEY': 'or-test-key'},
-      code: 1,
-    );
-    expect(
-      t.writes.join(),
-      contains(
-        'openrouter  https://openrouter.ai/api/v1 · OpenAI Chat · OPENROUTER_API_KEY ✓',
-      ),
-    );
-    expect(config.existsSync(), isFalse);
-  }, skip: providers.containsKey('openai') ? false : 'needs the OpenAI adapter');
 
   openaiTest(
     'without a model list, Ctrl+T (or :protocol) tries another protocol',
@@ -788,9 +748,10 @@ void main() {
           ('Base URL', fx.url('/nolist/v1')),
           ('Choose [1]', ''),
           ('Connection name [local]', 'corp'),
-          ('API key variable', 'CORP_TOKEN'),
+          ('API key for', 'corp-key'),
           ('Model IDs', ':protocol'),
           ('Choose [1]', 'anthropic'),
+          ('API key for', 'corp-key'),
           ('Model IDs', 'corp-a'),
           ('Choose [1]', ''),
         ],
@@ -937,6 +898,98 @@ void main() {
   );
 
   openaiTest(
+    'replacing an explicit env reference persists after restart',
+    () async {
+      final legacy = {
+        'schemaVersion': 2,
+        'defaultModel': 'squirrel/acme/coder-large',
+        'connections': {
+          'squirrel': {
+            'protocol': 'openai',
+            'baseUrl': fx.url('/gw/v1'),
+            'apiKeyEnv': 'OLD_SQUIRREL_KEY',
+          },
+        },
+      };
+      config.writeAsStringSync(jsonEncode(legacy));
+      final t = await drive(
+        [],
+        [
+          ('you> ', 'first attempt'),
+          ('you> ', '/connect squirrel'),
+          ('API key for squirrel', 'gw-key'),
+          ('you> ', 'second attempt'),
+          ('you> ', '/exit'),
+        ],
+        env: {'OLD_SQUIRREL_KEY': 'expired-gateway-credential'},
+      );
+      expect(t.writes.join(), contains('then send your message again'));
+      expect(t.writes.join(), contains('Hello from acme/coder-large via gw'));
+      expect(config.readAsStringSync(), isNot(contains('OLD_SQUIRREL_KEY')));
+      expect(
+        config.readAsStringSync(),
+        isNot(contains('expired-gateway-credential')),
+      );
+      await drive([], [('you> ', 'after restart'), ('you> ', '/exit')]);
+      expect(fx.requests.map((r) => r['authorization']), [
+        'Bearer expired-gateway-credential',
+        'Bearer gw-key',
+        'Bearer gw-key',
+        'Bearer gw-key',
+      ]);
+
+      // Editing a key's endpoint outside the CLI cannot send it to that route.
+      final changed = jsonDecode(config.readAsStringSync());
+      changed['connections']['squirrel']['baseUrl'] = fx.url('/nolist/v1');
+      config.writeAsStringSync(jsonEncode(changed));
+      fx.requests.clear();
+      final blocked = await drive([], [
+        ('you> ', 'keep private'),
+        ('you> ', '/exit'),
+      ]);
+      expect(blocked.writes.join(), contains('API key required for squirrel'));
+      expect(fx.requests, isEmpty);
+    },
+  );
+
+  openaiTest('a key cannot be saved in a Git checkout', () async {
+    Directory('${work.path}/.git').createSync();
+    final path = '${work.path}/config.json';
+    final t = await drive(
+      ['init', '--config', path],
+      [
+        ('Choose [', ':custom'),
+        ('Base URL', fx.url('/gw/v1')),
+        ('Choose [1]', ''),
+        ('Connection name', 'gw'),
+        ('API key for', 'gw-key'),
+      ],
+      code: 1,
+    );
+    expect(t.errors.join(), contains('outside the Git checkout'));
+    expect(File(path).existsSync(), isFalse);
+    expect(fx.requests, isEmpty);
+  });
+
+  test(
+    'a stale config writer cannot overwrite a key saved by another process',
+    () {
+      final first = settings(), second = settings();
+      first.connections['fixture'] = <String, dynamic>{
+        'protocol': providers.keys.first,
+        'baseUrl': fx.url('/gw/v1'),
+      };
+      first.setKey(first.connections['fixture'], 'initial-key');
+      first.save();
+      expect(() => second.save(), throwsFormatException);
+      expect(
+        settings().connections['fixture']['credential']['key'],
+        'initial-key',
+      );
+    },
+  );
+
+  openaiTest(
     'schema 1 profiles keep working and are upgraded with a backup on the first change',
     () async {
       final original = const JsonEncoder.withIndent('  ').convert({
@@ -966,7 +1019,8 @@ void main() {
       expect(s.defaultTier, 'safe');
       expect(s.aliases['cheap'], {'model': 'local/corp-b'});
       expect(s.aliases['official'], {'model': 'openai/gpt-4.1'});
-      expect(s.connections.keys, ['local']);
+      expect(s.connections.keys, ['local', 'openai']);
+      expect(Catalog(s).connection('openai')!.key(s.host.environment), isNull);
       expect(s.defaultModel, 'work');
       final chat = await drive(
         ['--profile', 'cheap'],

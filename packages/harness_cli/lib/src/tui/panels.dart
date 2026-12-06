@@ -81,24 +81,20 @@ extension _Panels on _HarnessState {
             '   @ file · / commands · ! shell',
             '   @ 引用文件 · / 命令 · ! 运行 shell',
           );
-    // A variable-name prompt is masked for as long as it is typed: a key
-    // pasted or typed there by mistake is never shown, not even in part.
-    // A valid name is still recognized and saved once submitted.
-    final variable = textInput && picker!.variable;
-    final masked = variable && controller.text.isNotEmpty;
+    final secret = textInput && picker!.secret;
     final input = TextField(
       key: ValueKey(textInput),
       controller: controller,
       focused: true,
-      maxLines: variable ? 1 : 8,
+      maxLines: secret ? 1 : 8,
       minLines: 1,
-      obscureText: masked,
+      obscureText: secret,
       showCursor: !monochrome,
       onKeyEvent: key,
       onSubmitted: submit,
       onChanged: (s) {
         final edit = ui.picker?.textInput == true ? answer : composer;
-        final safe = ui.clean(s);
+        final safe = secret ? s : ui.clean(s);
         if (s != safe) edit.text = safe;
         paletteIndex = 0;
         refresh();
@@ -117,7 +113,8 @@ extension _Panels on _HarnessState {
         }
         final start = edit.selection.start.clamp(0, edit.text.length);
         final end = edit.selection.end.clamp(start, edit.text.length);
-        edit.text = ui.clean(edit.text.replaceRange(start, end, s));
+        final text = edit.text.replaceRange(start, end, s);
+        edit.text = secret ? text : ui.clean(text);
         refresh();
         return true;
       },

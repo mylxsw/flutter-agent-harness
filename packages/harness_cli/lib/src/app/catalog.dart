@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter_agent_harness/runtime.dart';
+import 'package:flutter_agent_harness/model.dart';
 import 'package:path/path.dart' as p;
 import 'config.dart';
 import 'providers.dart';
@@ -49,6 +50,8 @@ class Connection {
   /// The environment variable holding the key; null for a local endpoint
   /// that takes none.
   final String? apiKeyEnv;
+  final Json? storedCredential;
+  final bool? noAuth;
   final bool builtin, discovery, stream;
 
   /// Model IDs added by hand.
@@ -58,24 +61,58 @@ class Connection {
     required this.protocol,
     required this.baseUrl,
     required this.apiKeyEnv,
+    this.storedCredential,
+    this.noAuth,
     this.builtin = false,
     this.discovery = true,
     required this.stream,
     this.models = const [],
   });
 
-  /// Identifies what a cached model list was fetched from. The key itself
-  /// never enters it, only the variable name.
-  String get fingerprint => '$protocol $baseUrl ${apiKeyEnv ?? '-'}';
+  /// The opaque revision, unlike the key, can appear in the model cache.
+  String get fingerprint =>
+      '$protocol $baseUrl ${storedCredential?['revision'] ?? apiKeyEnv ?? '-'}';
 
-  /// What a successful check depends on: the endpoint, the key variable
-  /// and whether replies stream. Changing any of them makes it stale.
   String get checkFingerprint =>
       '$fingerprint ${stream ? 'stream' : 'no-stream'}';
-  String? key(Map<String, String> env) =>
-      apiKeyEnv == null ? '' : env[apiKeyEnv];
-  bool ready(Map<String, String> env) => (key(env) ?? '').isNotEmpty || keyless;
-  bool get keyless => apiKeyEnv == null;
+
+  bool get hasStoredKey =>
+      storedCredential != null &&
+      storedCredential!['baseUrl'] == baseUrl &&
+      storedCredential!['protocol'] == protocol;
+
+  String? key(Map<String, String> env) {
+    if (keyless) return '';
+    if (hasStoredKey) return storedCredential!['key'];
+    final value = env[apiKeyEnv];
+    return value == null || value.isEmpty ? null : value;
+  }
+
+  bool ready(Map<String, String> env) => key(env) != null;
+  bool get keyless =>
+      storedCredential == null &&
+      apiKeyEnv == null &&
+      (noAuth ?? loopback(baseUrl));
+
+  String get auth => keyless
+      ? 'none'
+      : hasStoredKey
+      ? 'stored'
+      : apiKeyEnv != null
+      ? 'environment'
+      : 'required';
+
+  Json toConfig() => {
+    'protocol': protocol,
+    'baseUrl': baseUrl,
+    'apiKeyEnv': ?apiKeyEnv,
+    'credential': ?storedCredential,
+    'noAuth': ?noAuth,
+    if (!discovery) 'discovery': 'off',
+    'stream': stream,
+    if (models.isNotEmpty) 'models': models,
+  };
+
   String get kind {
     final origin = Uri.parse(baseUrl).origin;
     if (loopback(baseUrl)) return 'local';
@@ -147,26 +184,10 @@ String suggestName(String url, Iterable<String> taken) {
   return name;
 }
 
-/// `OPENROUTER_API_KEY` for a connection named `openrouter`.
-String suggestKeyVariable(String name) =>
-    '${name.toUpperCase().replaceAll(RegExp('[^A-Z0-9]'), '_')}_API_KEY';
-
 /// Azure OpenAI lists no deployments and authenticates with an `api-key`
 /// header the OpenAI adapter does not send, so it is not probed.
 bool azure(String url) =>
     (Uri.tryParse(url)?.host ?? '').endsWith('.openai.azure.com');
-
-/// The last four characters of a key, to tell keys apart without showing
-/// them; nothing for a key too short to stay secret with four shown.
-String keyTail(String? key) =>
-    key == null || key.length < 16 ? '' : '…${key.substring(key.length - 4)}';
-
-/// Well-known gateways found by their usual key variable, offered on the
-/// first run like the built-in services.
-const knownGateways = {
-  'OPENROUTER_API_KEY': ('openrouter', 'https://openrouter.ai/api/v1'),
-  'DEEPSEEK_API_KEY': ('deepseek', 'https://api.deepseek.com'),
-};
 
 /// Local model servers probed on the first run: Ollama and LM Studio.
 const localServers = [
@@ -751,12 +772,12 @@ class Catalog {
   List<Connection> get connections {
     final out = <String, Connection>{};
     for (final n in providers.keys) {
-      final d = defaults(n, env);
+      final d = defaults(n);
       out[n] = Connection(
         name: n,
         protocol: n,
         baseUrl: d['baseUrl'],
-        apiKeyEnv: d['apiKeyEnv'],
+        apiKeyEnv: null,
         builtin: true,
         stream: d['stream'],
       );
@@ -768,6 +789,8 @@ class Catalog {
         protocol: canonicalProtocol(c['protocol']),
         baseUrl: c['baseUrl'],
         apiKeyEnv: c['apiKeyEnv'],
+        storedCredential: c['credential'],
+        noAuth: c['noAuth'],
         discovery: c['discovery'] != 'off',
         stream: c['stream'] ?? canonicalProtocol(c['protocol']) != 'openai',
         models: [...?(c['models'] as List?)?.cast<String>()],
@@ -779,14 +802,10 @@ class Catalog {
   Connection? connection(String name) =>
       connections.where((c) => c.name == name).firstOrNull;
 
-  /// Connections worth listing: configured ones, and built-in ones whose key
-  /// is set. `openai-responses` repeats the OpenAI list, so it is listed only
-  /// when configured or in use.
+  /// Configured connections and the active connection.
   List<Connection> visible({String? using}) => [
     for (final c in connections)
-      if (!c.builtin ||
-          c.ready(env) && (c.name != 'openai-responses' || using == c.name))
-        c,
+      if (!c.builtin || using == c.name) c,
   ];
 
   /// The connection and model ID in [spec], when it names a connection.
@@ -854,10 +873,10 @@ class Catalog {
 
   /// Fetches [c]'s models and caches them. A failure keeps the last good
   /// list and records why it could not be refreshed.
-  Future<Discovery> refresh(Connection c) async {
+  Future<Discovery> refresh(Connection c, {bool saveEndpoint = true}) async {
     if (!c.discovery) return const Discovery('manual');
     final key = c.key(env);
-    if (key == null || key.isEmpty && !c.keyless) {
+    if (key == null) {
       return const Discovery('nokey');
     }
     if (key.isNotEmpty) config.secrets.add(key);
@@ -877,11 +896,21 @@ class Catalog {
       // another machine.
       d = Discovery('unsupported', attempts: [e.message]);
     }
+    // A refresh started before a key or endpoint edit must not update
+    // the newer connection, or overwrite its cache entry on completion.
+    final current = connection(c.name);
+    if (current?.fingerprint != c.fingerprint) return d;
     var target = c;
     if (d.baseUrl != null && config.connections.containsKey(c.name)) {
-      config.connections[c.name]['baseUrl'] = d.baseUrl;
+      final stored = config.connections[c.name] as Json;
+      stored['baseUrl'] = d.baseUrl;
+      // Discovery validated the /v1 suffix on the same endpoint.
+      if (c.hasStoredKey) stored['credential']['baseUrl'] = d.baseUrl;
       // A schema 1 file is only rewritten when the user changes something.
-      if (config.legacy == null) config.save();
+      if (saveEndpoint &&
+          config.legacy == null &&
+          config.pendingConnections.isEmpty)
+        config.save();
       target = connection(c.name)!;
     }
     cache.record(target, d, now());
@@ -944,6 +973,28 @@ class Catalog {
       for (final k in overrideFields)
         if (own.containsKey(k)) k: own[k],
     };
+  }
+
+  /// Passes the connection key straight to its client, outside the profile
+  /// and session metadata.
+  String? keyFor(Json profile) {
+    if (profile['provider'] == 'scripted') return '';
+    final c = connection(profile['connection']);
+    if (c == null ||
+        c.baseUrl != profile['baseUrl'] ||
+        c.protocol != profile['provider'])
+      return null;
+    return c.key(env);
+  }
+
+  String keyRequired(String? name) =>
+      'API key required for ${name ?? 'this connection'}. Run harness init or /connect ${name ?? ''}.';
+
+  ModelClient build(Json profile) {
+    final key = keyFor(profile);
+    if (key == null) throw FormatException(keyRequired(profile['connection']));
+    if (key.isNotEmpty) config.secrets.add(key);
+    return config.host.clients.build(profile, env, apiKey: key);
   }
 
   /// Every spec the user can name: aliases, then each model of each visible

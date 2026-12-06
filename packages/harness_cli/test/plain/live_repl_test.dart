@@ -11,8 +11,14 @@ import '../support/cli_terminal.dart';
 
 void main() {
   for (final name in providers.keys) {
-    final profile = defaults(name, Platform.environment),
-        key = profile['apiKeyEnv'];
+    final prefix = providers[name]!.$1;
+    final key = '${prefix}_API_KEY';
+    final profile = defaults(name);
+    profile['apiKeyEnv'] = key;
+    profile['baseUrl'] =
+        Platform.environment['${prefix}_BASE_URL'] ?? profile['baseUrl'];
+    profile['model'] =
+        Platform.environment['${prefix}_MODEL'] ?? profile['model'];
     test(
       '$name edits a disposable workspace and recalls the edit',
       () async {

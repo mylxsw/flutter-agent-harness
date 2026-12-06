@@ -11,7 +11,11 @@ import 'package:test/test.dart';
 
 class OfflineFactory extends ClientFactory {
   @override
-  ModelClient build(Json profile, Map<String, String> env) => ScriptedClient();
+  ModelClient build(
+    Json profile,
+    Map<String, String> env, {
+    required String apiKey,
+  }) => ScriptedClient();
 }
 
 void main() {

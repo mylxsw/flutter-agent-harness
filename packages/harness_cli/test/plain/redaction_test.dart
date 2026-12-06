@@ -1,9 +1,26 @@
+import 'dart:convert';
 import 'dart:io';
+import 'package:harness_cli/src/app/providers.dart';
 import 'package:harness_cli/harness_cli.dart';
 import 'package:test/test.dart';
 import '../support/cli_terminal.dart';
 
 void main() {
+  void configure(File file, String variable) {
+    file.writeAsStringSync(
+      jsonEncode({
+        'schemaVersion': 2,
+        'connections': {
+          'fixture': {
+            'protocol': providers.keys.first,
+            'baseUrl': 'http://localhost:1',
+            'apiKeyEnv': variable,
+          },
+        },
+      }),
+    );
+  }
+
   test(
     'workspace credentials never reach the initial session record',
     () async {
@@ -11,6 +28,7 @@ void main() {
       final root = Directory.systemTemp.createTempSync();
       addTearDown(() => root.deleteSync(recursive: true));
       final work = Directory('${root.path}/$key')..createSync();
+      configure(File('${root.path}/config'), 'MY_API_KEY');
       final terminal = TestTerminal([('you> ', 'hello'), ('you> ', '/exit')]);
       await Harness(
         HarnessHost(terminal, Platform.operatingSystem, {
@@ -49,6 +67,7 @@ void main() {
     );
     final file = File('${root.path}/config-$secret');
     final flags = ['--config', file.path, '--store', '${root.path}/store'];
+    configure(file, 'CUSTOM_GATEWAY');
     expect(await app.run([...flags, 'config', 'path']), 0);
     expect(terminal.writes.join(), isNot(contains(secret)));
     expect(
@@ -57,7 +76,7 @@ void main() {
         'init',
         '--non-interactive',
         '--provider',
-        'openai',
+        providers.keys.first,
         '--api-key-env',
         'CUSTOM_GATEWAY',
         '--model',
@@ -65,15 +84,17 @@ void main() {
       ]),
       1,
     );
-    expect(file.existsSync(), isFalse);
+    expect(file.readAsStringSync(), isNot(contains(secret)));
   });
   test('credentials in tool results never reach the session journal', () async {
     const key = 'sentinel-key-12345678';
     final root = Directory.systemTemp.createTempSync();
     addTearDown(() => root.deleteSync(recursive: true));
     final work = Directory('${root.path}/work')..createSync();
+    configure(File('${root.path}/config'), 'SAMPLE_API_KEY');
     File('${work.path}/note')..writeAsStringSync(key);
-    File('${work.path}/emit.dart').writeAsStringSync("""import 'dart:io';
+    File('${work.path}/emit.dart').writeAsStringSync("""import 'dart:convert';
+import 'dart:io';
 Future<void> main() async {
   stdout.write('sentinel-');
   await stdout.flush();

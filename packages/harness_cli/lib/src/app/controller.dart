@@ -28,14 +28,14 @@ part 'commands.dart';
 const harnessVersion = '0.3.0';
 
 String noModelMessage(Lang l) => l(
-  'no model configured. Run harness init (about 30 seconds), set OPENAI_API_KEY, ANTHROPIC_API_KEY or GEMINI_API_KEY, or try the offline demo with harness --model scripted.',
-  '还没有连接模型。运行 harness init（约 30 秒），或设置 OPENAI_API_KEY、ANTHROPIC_API_KEY、GEMINI_API_KEY；也可以先用 harness --model scripted 看看离线演示。',
+  'No model configured. Run harness init to choose a connection, or run harness --model scripted for the demo.',
+  '还没有配置模型。运行 harness init 选择连接，或运行 harness --model scripted 查看演示。',
 );
 
 const commands = '''/help                         Show commands.
 /model [MODEL|ALIAS]          List or switch models (words match by name).
 /provider [NAME]              List connections or switch to one.
-/connect                      Add a gateway or local endpoint.
+/connect [NAME]               Add a connection or replace its API key.
 /tier [safe|semi_auto|yolo]   Inspect or change permission tier.
 /rules [list|revoke ID]       Inspect or revoke permissions.
 /sessions                     List workspace sessions.
@@ -89,8 +89,6 @@ class AgentController {
   /// Shown under the welcome card in the TUI, which replaces startup lines.
   String? startupNote;
 
-  /// The credential variable a model was inferred from, without a config file.
-  String? inferredFrom;
   late final catalog = Catalog(config);
   late final ProjectNotes? notes = ProjectNotes.find(workspace);
   Lang get l => config.lang;
@@ -158,15 +156,9 @@ class AgentController {
     } else if (config.aliases.containsKey(spec) || spec.contains('/')) {
       chosen = catalog.resolve(spec);
     } else if (startup) {
-      final fallback = config.defaultModel == null
+      final connection = config.defaultModel == null
           ? null
           : catalog.resolve(config.defaultModel!)['connection'];
-      final connection =
-          fallback ??
-          catalog.connections
-              .where((c) => c.builtin && c.ready(env))
-              .firstOrNull
-              ?.name;
       if (connection == null)
         throw FormatException('Unknown provider for model $spec.');
       chosen = catalog.resolve('$connection/$spec');
@@ -188,13 +180,8 @@ class AgentController {
         chosen['instructionsFile'],
       );
     ModelClient? next;
-    if (!startup ||
-        config.flags.containsKey('--model') ||
-        config.flags.containsKey('--profile') ||
-        chosen['provider'] == 'scripted' ||
-        chosen['apiKeyEnv'] == null ||
-        (env[chosen['apiKeyEnv']] ?? '').isNotEmpty)
-      next = config.host.clients.build(chosen, env);
+    if (!startup || catalog.keyFor(chosen) != null)
+      next = catalog.build(chosen);
     if (next is WireClient) next.instructions = instructions(next.instructions);
     profile = chosen;
     client = next;
@@ -266,25 +253,12 @@ class AgentController {
   void initialize({bool banner = true}) {
     final flags = config.flags;
     for (final warning in config.warnings) line(warning);
-    String? inferred;
-    inferredFrom = null;
     var spec = flags['--profile'] ?? flags['--model'] ?? config.defaultModel;
     if (spec == null && config.aliases.length == 1)
       spec = config.aliases.keys.single;
     spec ??= config.favorites.firstOrNull;
-    if (spec == null) {
-      for (final n in providers.keys) {
-        final d = defaults(n, env);
-        if ((env[d['apiKeyEnv']] ?? '').isNotEmpty) {
-          inferred = d['apiKeyEnv'];
-          spec = "$n/${d['model']}";
-          break;
-        }
-      }
-    }
     if (spec == null) throw FormatException(noModelMessage(l));
     select(spec, startup: true);
-    inferredFrom = inferred;
     tier = parseTier(flags['--tier'] ?? profile['tier']);
     if (flags['--session'] != null) {
       open(flags['--session']!);
@@ -306,10 +280,9 @@ class AgentController {
     }
     if (banner)
       line(
-        'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${session!.transcript.starts.length} turns)'}\n  model      $modelName${inferred == null ? '' : ' (from $inferred, no config file)'}\n  tier       $tier\n  store      ${store.directory.path}\n  note       $isolationWarning\nType a message, or /help.',
+        'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${session!.transcript.starts.length} turns)'}\n  model      $modelName\n  tier       $tier\n  store      ${store.directory.path}\n  note       $isolationWarning\nType a message, or /help.',
       );
-    if (client == null && banner)
-      line("Set ${profile['apiKeyEnv']} before sending a message.");
+    if (client == null && banner) line(catalog.keyRequired(using));
     for (final d in sessions) {
       final state = Transcript.fold(Session.history(d));
       if (state.pause != null && session?.directory.path != d.path)
@@ -379,7 +352,7 @@ class AgentController {
   }) async {
     lastTurnStatus = null;
     if (client == null) {
-      final built = config.host.clients.build(profile, env);
+      final built = catalog.build(profile);
       if (built is WireClient) {
         built.instructions = instructions(built.instructions);
       }
@@ -432,6 +405,21 @@ class AgentController {
             outcome.answer ??
             'unknown reason';
         line('error: turn ${outcome.status}: $reason');
+        if (using != null &&
+            s.transcript.events.any(
+              (e) =>
+                  e['runId'] == outcome.turnId &&
+                  e['type'] == 'modelAttemptFailed' &&
+                  (e['error']?['httpStatus'] == 401 ||
+                      e['error']?['kind'] == 'authentication'),
+            )) {
+          line(
+            l(
+              'Use /connect $using to replace the API key, then send your message again.',
+              '用 /connect $using 更换 API 密钥，然后重新发送消息。',
+            ),
+          );
+        }
       } else if (!streamed && outcome.answer != null)
         line(outcome.answer!);
       if (outcome.code == 0) queued = InputInbox(s.directory).queued;

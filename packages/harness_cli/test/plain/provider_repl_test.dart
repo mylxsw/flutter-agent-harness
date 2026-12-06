@@ -125,7 +125,8 @@ void main() {
             await req.response.close();
           });
           final profile = {
-            ...defaults('openai', {}),
+            ...defaults('openai'),
+            'apiKeyEnv': 'OPENAI_API_KEY',
             'baseUrl': 'http://127.0.0.1:${server.port}',
             'stream': streaming,
           };

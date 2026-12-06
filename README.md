@@ -12,7 +12,7 @@ harness init
 harness
 ```
 
-Add the pub cache's bin directory to your PATH. During setup, enter the name of the environment variable holding your provider key. For an offline conversation, run `harness --model scripted`. Use `harness --plain` for line input. Piped input selects plain mode automatically.
+Add the pub cache's bin directory to your PATH. During setup, select a connection and enter its API key at the hidden prompt. Harness saves the key for that connection in your private user configuration file. For an offline conversation, run `harness --model scripted`. Use `harness --plain` for line input. Piped input selects plain mode automatically.
 
 To build a standalone executable from the repository root:
 

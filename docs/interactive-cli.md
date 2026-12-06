@@ -1,5 +1,7 @@
 # Interactive CLI Design: the `harness` Coding Agent REPL
 
+For current setup and credential behavior, see the [terminal agent guide](../packages/harness_cli/README.md). The design below records the earlier environment-variable workflow.
+
 Status: architecture only. Nothing in this document is implemented yet. The
 feature lands as one pull request on top of `main` at `7cbec0e` (milestones 1
 to 4, ending with `docs/fourth-milestone.md`). It is built test-first in the

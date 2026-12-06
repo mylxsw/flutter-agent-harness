@@ -331,16 +331,8 @@ extension _Blocks on _HarnessState {
     rows.add(
       field('model', [
         span(w.demo ? l('scripted (demo)', 'scripted（演示）') : ui.clean(w.model)),
-        if (w.missingKey != null)
-          span(
-            l('   ✗ ${w.missingKey} not set', '   ✗ 未设置 ${w.missingKey}'),
-            color: palette.red,
-          )
-        else if (w.inferredFrom != null)
-          span(
-            l('   from ${w.inferredFrom}', '   来自 ${w.inferredFrom}'),
-            color: palette.dim,
-          ),
+        if (w.missingKey)
+          span(l('   API key required', '   需要 API 密钥'), color: palette.red),
         span(l('   /model to switch', '   /model 切换'), color: palette.dim),
       ]),
     );
@@ -391,12 +383,12 @@ extension _Blocks on _HarnessState {
         ),
       ),
     ];
-    if (w.missingKey != null) {
+    if (w.missingKey) {
       children.add(
         Text(
           l(
-            'Set ${w.missingKey} and restart, or exit and run harness init (about 30 seconds).',
-            '设置 ${w.missingKey} 后重启，或者退出后运行 harness init（约 30 秒）。',
+            'Use /connect NAME to enter an API key for your connection.',
+            '用 /connect NAME 为连接输入 API 密钥。',
           ),
           style: TextStyle(color: palette.amber),
         ),

@@ -16,6 +16,7 @@ import json
 import os
 import re
 import select
+import stat
 import subprocess
 import unicodedata
 import sys
@@ -175,11 +176,12 @@ class Fixture:
             self.process.wait(timeout=10)
 
 
-def environment(directory):
+def environment(fixture):
     env = {k: v for k, v in os.environ.items()
            if not k.endswith("_API_KEY") and not k.startswith("HARNESS_")}
-    env.update(HARNESS_LANG="en", GW_TOKEN="gw-key", CORP_TOKEN="corp-key",
-               CORP_TOKEN2="corp-key", SHAPED_TOKEN=SHAPED, ACME_AUTH=ACME)
+    env.update(HARNESS_LANG="en", GW_TOKEN="gw-key", OPENAI_API_KEY="wrong-generic",
+               OPENAI_BASE_URL=fixture.url("/wrong/v1"), OPENROUTER_API_KEY="wrong-gateway",
+               UNRELATED_TOKEN="wrong-token")
     return env
 
 
@@ -203,9 +205,6 @@ CTRL_H = b"\x1b[104;5u"  # kitty keyboard; the legacy byte 0x08 is Backspace
 
 
 PASTED = "sk-paste-synthetic-4444555566667777"  # synthetic, never a real key
-SHAPED = "SYNTHETIC_SHAPED_KEY_1234"  # synthetic, registered as SHAPED_TOKEN
-# Synthetic, in a custom variable with no _TOKEN-like suffix that no
-# connection uses yet, so nothing registers it as a secret in advance.
 ACME = "ACMESYNTHETICAUTHVALUE42"
 
 
@@ -239,9 +238,7 @@ class LineTerminal(Terminal):
 
 
 def init_in_line_mode(executable, directory, work, fixture, env):
-    """harness init, the line-mode entry: a key pasted at the variable-name
-    prompt the moment it appears is not echoed; echo is back afterwards,
-    after Ctrl+C too; piped input keeps working (see the CI smoke step)."""
+    """Setup keeps type-ahead keys hidden and restores terminal echo."""
     config = Path(directory, "init.json")
     args = [executable, "init", "--workspace", str(work), "--store", directory + "/init-store",
             "--config", str(config)]
@@ -255,39 +252,23 @@ def init_in_line_mode(executable, directory, work, fixture, env):
         terminal.expect(b"Choose [1]")  # protocol, guessed
         terminal.send(b"\r")
         terminal.expect(b"Connection name")
-        # The name and, on the next line, the key arrive in one paste,
-        # before the variable-name prompt exists.
-        terminal.send(b"gw\r" + PASTED.encode() + b"\r")
-        terminal.expect(b"API key variable")
-        terminal.expect(b"looks like a key")
-        terminal.expect(b"API key variable")
-        terminal.expect(b": ")
-        # Pasted as soon as the prompt is on screen.
-        terminal.send(PASTED.encode() + b"\r")
-        terminal.expect(b"looks like a key")
-        terminal.expect(b"API key variable")
-        terminal.expect(b": ")
-        # A registered key that is shaped like a variable name.
-        terminal.send(SHAPED.encode() + b"\r")
-        terminal.expect(b"looks like a key")
-        terminal.expect(b"API key variable")
-        terminal.expect(b": ")
-        terminal.send(b"GW_TOKEN\r")
+        # The name and key arrive together, before the key prompt exists.
+        terminal.send(b"gw\r" + b"gw-key\r")
+        terminal.expect(b"API key for gw")
         terminal.expect(b"Number, search or model ID")
         terminal.send(b"1\r")
         terminal.expect(b"HARNESS_SMOKE_EXIT_0")
         assert terminal.echo_on(), "echo was not restored"
         assert terminal.canonical(), "line editing was not restored"
-        assert PASTED.encode() not in terminal.everything, "the pasted key was echoed"
-        assert SHAPED.encode() not in terminal.everything, "the registered key was echoed"
+        assert b"gw-key" not in terminal.everything, "the pasted key was echoed"
         assert b"gw\r\n" in terminal.everything or b"gw\n" in terminal.everything, "the name was not shown"
         os.write(terminal.release_fd, b"verified\n")
         assert terminal.process.wait(timeout=15) == 0
     finally:
         terminal.close()
-    saved = config.read_text()
-    assert '"apiKeyEnv":"GW_TOKEN"' in saved.replace(" ", "") and PASTED not in saved
-    assert SHAPED not in saved
+    saved = json.loads(config.read_text())
+    assert saved["connections"]["gw"]["credential"]["key"] == "gw-key"
+    assert stat.S_IMODE(config.stat().st_mode) == 0o600
 
     # Ctrl+C at the hidden prompt cancels and gives the echo back.
     config.unlink()
@@ -301,11 +282,11 @@ def init_in_line_mode(executable, directory, work, fixture, env):
         terminal.send(b"\r")
         terminal.expect(b"Connection name")
         terminal.send(b"gw\r")
-        terminal.expect(b"API key variable")
+        terminal.expect(b"API key for")
         terminal.expect(b": ")
         terminal.send(PASTED[:12].encode())
         settle(terminal, 0.3)
-        assert not terminal.echo_on(), "echo is on at the variable-name prompt"
+        assert not terminal.echo_on(), "echo is on at the key prompt"
         terminal.send(b"\x03")
         terminal.expect(b"HARNESS_SMOKE_EXIT_")
         assert terminal.echo_on(), "echo was not restored after Ctrl+C"
@@ -319,10 +300,7 @@ def init_in_line_mode(executable, directory, work, fixture, env):
 
 
 def plain_connect(executable, directory, work, fixture, env):
-    """/connect in the plain REPL: a name and a key pasted together, then an
-    unregistered key shaped like a variable name, typed key by key; then
-    the variable's own name is saved. Nothing of either key is echoed and
-    the terminal is back to normal line editing afterwards."""
+    """Typing a key in /connect keeps it hidden and restores line editing."""
     root = Path(directory, "plain-connect")
     (root / "work").mkdir(parents=True)
     config = root / "config.json"
@@ -337,20 +315,14 @@ def plain_connect(executable, directory, work, fixture, env):
         terminal.expect(b"Choose [1]")
         terminal.send(b"\r")
         terminal.expect(b"Connection name")
-        terminal.send(b"acme\r" + PASTED.encode() + b"\r")
-        terminal.expect(b"looks like a key")
-        terminal.expect(b"API key variable")
+        terminal.send(b"acme\r")
+        terminal.expect(b"API key for acme")
         terminal.expect(b": ")
         for ch in ACME:
             terminal.send(ch.encode())
             settle(terminal, 0.02)
-        settle(terminal, 0.2)
-        assert not terminal.echo_on(), "echo is on at the variable-name prompt"
+        assert not terminal.echo_on(), "echo is on at the key prompt"
         terminal.send(b"\r")
-        terminal.expect(b"looks like a key")
-        terminal.expect(b"API key variable")
-        terminal.expect(b": ")
-        terminal.send(b"ACME_AUTH\r")
         terminal.expect(b"Number, search or model ID")
         terminal.send(b"1\r")
         terminal.expect(b"Active model: acme/")
@@ -359,15 +331,13 @@ def plain_connect(executable, directory, work, fixture, env):
         terminal.send(b"/exit\r")
         terminal.expect(b"HARNESS_SMOKE_EXIT_0")
         assert terminal.echo_on() and terminal.canonical()
-        for secret in (PASTED, ACME):
-            assert secret[:6].encode() not in terminal.everything, "a key was echoed"
+        assert ACME[:6].encode() not in terminal.everything, "a key was echoed"
         os.write(terminal.release_fd, b"verified\n")
         assert terminal.process.wait(timeout=15) == 0
     finally:
         terminal.close()
     saved = json.loads(config.read_text())
-    assert saved["connections"]["acme"]["apiKeyEnv"] == "ACME_AUTH", saved
-    assert PASTED not in config.read_text() and ACME not in config.read_text()
+    assert saved["connections"]["acme"]["credential"]["key"] == ACME, saved
 
 
 def step(name):
@@ -429,7 +399,7 @@ def main(executable):
         config = Path(directory, "config.json")
         base = [executable, "--workspace", str(work), "--store", directory + "/store",
                 "--config", str(config)]
-        env = environment(directory)
+        env = environment(fixture)
         try:
             step("A first run: connection, discovered list, model, default")
             terminal = ScreenTerminal(base, env)
@@ -438,9 +408,9 @@ def main(executable):
                 terminal.see("Choose a connection")
                 terminal.see("+ Custom gateway")
                 settle(terminal, 0.3)
-                # Rows: "No key found", openai, anthropic, gemini, "Other",
-                # local, custom gateway, demo.
-                terminal.send(b"7")
+                for unrelated in ("Key found", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "UNRELATED_TOKEN"):
+                    assert unrelated not in terminal.screen.text()
+                terminal.send(b"8")  # Custom gateway
                 terminal.see("Base URL")
                 type_slowly(terminal, fixture.url("/gw/v1"))
                 terminal.send(b"\r")
@@ -450,20 +420,23 @@ def main(executable):
                 terminal.see("Connection name")
                 type_slowly(terminal, "gw")
                 terminal.send(b"\r")
-                terminal.see("API key variable")
-                # A key pasted where the variable NAME belongs: masked on
-                # screen, never echoed by the input parser, refused.
+                terminal.see("API key for")
+                # The fixture rejects the pasted key. It is masked both
+                # before the request and when reporting the 401.
                 settle(terminal, 0.2)
                 terminal.send(b"\x1b[200~" + PASTED.encode() + b"\x1b[201~")
                 terminal.see("••••••••")
                 settle(terminal, 0.3)
                 assert_hidden(terminal)
                 terminal.send(b"\r")
-                terminal.see("looks like a key")
+                terminal.see("rejected authentication (HTTP 401)")
+                terminal.see("Enter a different API key")
+                terminal.send(b"\r")
+                terminal.see("API key for gw")
                 settle(terminal, 0.3)
                 assert_hidden(terminal)
-                type_slowly(terminal, "GW_TOKEN")
-                terminal.see("••••••••")  # names are masked while typed too
+                type_slowly(terminal, "gw-key")
+                terminal.see("••••••")
                 terminal.send(b"\r")
                 terminal.see("2 models (2 without chat or tool support hidden)")
                 terminal.see("Choose a model · gw")
@@ -510,8 +483,8 @@ def main(executable):
                 terminal.see("Connection name")
                 type_slowly(terminal, "corp")
                 terminal.send(b"\r")
-                terminal.see("API key variable")
-                type_slowly(terminal, "CORP_TOKEN")
+                terminal.see("API key for")
+                type_slowly(terminal, "corp-key")
                 terminal.send(b"\r")
                 terminal.see("corp does not offer a model list")
                 terminal.see("Model IDs")
@@ -550,13 +523,13 @@ def main(executable):
                 press(terminal, DOWN)  # the corp group title
                 press(terminal, RIGHT)
                 terminal.see("Connection corp")
-                terminal.see("Key variable")
+                terminal.see("Replace API key")
                 press(terminal, DOWN, 2)
                 terminal.send(b"\r")
-                terminal.see("API key variable")
-                type_slowly(terminal, "CORP_TOKEN2")
+                terminal.see("API key for")
+                type_slowly(terminal, "corp-key")
                 terminal.send(b"\r")
-                terminal.see("CORP_TOKEN2")
+                terminal.see("Saved API key for corp")
                 settle(terminal, 0.3)
                 terminal.send(b"\x1b")
                 terminal.see("this conversation is kept")
@@ -564,7 +537,7 @@ def main(executable):
                 terminal.send(b"\x1b")
                 settle(terminal, 0.3)
                 saved = json.loads(config.read_text())
-                assert saved["connections"]["corp"]["apiKeyEnv"] == "CORP_TOKEN2", saved
+                assert saved["connections"]["corp"]["credential"]["key"] == "corp-key", saved
 
                 step("E custom ID typed into /model")
                 settle(terminal, 0.3)
@@ -613,8 +586,8 @@ def main(executable):
                 terminal.see("Connection name")
                 type_slowly(terminal, "gw2")
                 terminal.send(b"\r")
-                terminal.see("API key variable")
-                type_slowly(terminal, "GW_TOKEN")
+                terminal.see("API key for")
+                type_slowly(terminal, "gw-key")
                 terminal.send(b"\r")
                 terminal.see("Add models from gw2 to favorites")
                 terminal.see("▾ Show all 4")
@@ -661,27 +634,30 @@ def main(executable):
             assert saved["connections"]["corp"]["models"] == ["corp-a"], saved
             assert saved["favorites"][-2:] == ["gw2/acme/coder-large", "gw2/acme/coder-small"], saved
             assert "corp/zz-preview" in saved["favorites"], saved
-            assert saved["connections"]["corp"]["apiKeyEnv"] == "CORP_TOKEN2", saved
+            assert saved["connections"]["corp"]["credential"]["key"] == "corp-key", saved
             cached = json.loads(Path(directory, "store", "models-cache.json").read_text())
             others = [m["id"] for m in cached["connections"]["gw"]["others"]]
             assert others == ["acme/chat-notools", "text-embedding-3-small"], cached
-            # The check was made with CORP_TOKEN; it does not carry over.
+            # The check was made with an earlier key revision.
             check = cached["verified"]["corp"]
-            assert "corp-a" in check["models"] and " CORP_TOKEN " in check["fingerprint"], cached
-            assert "gw-key" not in config.read_text() and "corp-key" not in config.read_text()
+            assert "corp-a" in check["models"] and saved["connections"]["corp"]["credential"]["revision"] not in check["fingerprint"], cached
+            assert saved["connections"]["gw"]["credential"]["key"] == "gw-key"
+            assert stat.S_IMODE(config.stat().st_mode) == 0o600
             assert PASTED not in config.read_text()
             cache = Path(directory, "store", "models-cache.json").read_text()
             assert "gw-key" not in cache and "corp-key" not in cache
-            for r in fixture.requests():
+            requests = fixture.requests()
+            assert requests[0]["authorization"] == "Bearer " + PASTED
+            for r in requests[1:]:
                 if r["path"].endswith("/api/show"):
                     continue
                 expected = "Bearer corp-key" if r["path"].startswith("/nolist") else "Bearer gw-key"
                 assert r["authorization"] == expected, r
 
-            step("I harness init in line mode hides a key pasted as the variable name")
+            step("I harness init in line mode hides a pasted key")
             init_in_line_mode(executable, directory, work, fixture, env)
 
-            step("P /connect in the plain REPL hides keys typed or pasted as the variable name")
+            step("P /connect in the plain REPL hides a typed key")
             plain_connect(executable, directory, work, fixture, env)
 
             step("D offline: the cached list stays usable; an old cache holding a key is cleaned first")

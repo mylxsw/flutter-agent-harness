@@ -85,7 +85,8 @@ void main() {
     () => testNocterm('first run', (t) async {
       final (agent, screen) = start({
         'HARNESS_LANG': 'en',
-        'GW_TOKEN': 'gw-key',
+        'OPENAI_API_KEY': 'misleading-openai-key',
+        'OPENAI_BASE_URL': fx.url('/wrong/v1'),
       });
       await t.pumpComponent(HarnessApp(screen, (_) {}));
       await waitFor(t, () => screen.picker?.title == 'Choose a connection');
@@ -102,7 +103,10 @@ void main() {
       await t.enterText('gw');
       await t.sendEnter();
       await waitFor(t, () => screen.picker?.title.contains('API key') == true);
-      await t.enterText('GW_TOKEN');
+      expect(screen.picker!.secret, isTrue);
+      await t.enterText('gw-key');
+      await t.pump();
+      expect(t.terminalState, isNot(containsText('gw-key')));
       await t.sendEnter();
       await waitFor(t, () => screen.picker?.title == 'Choose a model · gw');
       expect(t.terminalState, containsText('acme/coder-large'));
@@ -118,8 +122,9 @@ void main() {
       expect(t.terminalState, isNot(containsText('no model configured')));
       final saved = jsonDecode(config.readAsStringSync());
       expect(saved['defaultModel'], 'gw/acme/coder-small');
-      expect(saved['connections']['gw']['apiKeyEnv'], 'GW_TOKEN');
-      expect(config.readAsStringSync(), isNot(contains('gw-key')));
+      expect(saved['connections']['gw']['credential']['key'], 'gw-key');
+      expect(saved['connections']['gw']['apiKeyEnv'], isNull);
+      expect(fx.requests.first['authorization'], 'Bearer gw-key');
       await t.enterText('hello');
       await t.sendEnter();
       await waitFor(t, () => agent.active == null);
