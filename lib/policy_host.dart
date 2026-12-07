@@ -124,7 +124,7 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
           ),
         ),
         'match': 'exact',
-        if (name == 'write_file' || name == 'edit_file')
+        if (const {'write_file', 'edit_file', 'delete_file'}.contains(name))
           'sandbox': commands.sandbox.verified,
       };
     } catch (_) {
