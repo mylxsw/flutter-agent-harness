@@ -1428,6 +1428,8 @@ class Run {
           checkedAnswer = validateAnswer!(protectedText(reply.text));
         } on FormatException catch (error) {
           validationError = error.message;
+        } catch (_) {
+          validationError = 'The answer validator failed.';
         }
       }
       final responseCalls = [
@@ -1437,7 +1439,8 @@ class Run {
       emit('modelResponded', {
         ...metadata,
         if (planner != null) 'nextCalibration': planner!.calibration,
-        if (continuation != null &&
+        if (validationError == null &&
+            continuation != null &&
             saveContinuation != null &&
             !protectedTurn &&
             !checkedCalls.any((call) => call['argumentsRedacted'] == true))

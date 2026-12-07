@@ -123,7 +123,7 @@ Future<int> runExec(
           when reason == 'awaitingApproval' || reason == 'awaitingAnswer' =>
         2,
       'paused' when reason == 'costBudget' || reason == 'tokenBudget' => 4,
-      'completed' when outcome.code == 0 => 0,
+      'completed' => 0,
       _ => 1,
     };
     if (code != 0) {
@@ -197,7 +197,14 @@ String _validatedOutput(JsonSchema schema, Settings config, String answer) {
     throw const FormatException('Schema validation requires a JSON answer.');
   }
   // Check the canonical form that can be written to stdout and the journal.
-  final output = config.redact(jsonEncode(value));
+  final String output;
+  try {
+    output = config.redact(jsonEncode(value));
+  } on JsonUnsupportedObjectError {
+    throw const FormatException(
+      'Schema validation requires finite JSON numbers.',
+    );
+  }
   final bool valid;
   try {
     valid = schema.validate(jsonDecode(output)).isValid;

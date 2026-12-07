@@ -93,6 +93,44 @@ final class _Recovery extends _Answer {
   }
 }
 
+final class _ConflictRecovery extends _Answer {
+  const _ConflictRecovery() : super('{"updated":true}');
+
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    final results = history.where((row) => row['role'] == 'tool').toList();
+    final (name, arguments) = switch (results.length) {
+      0 => ('write_file', {'path': 'note.txt', 'content': 'updated'}),
+      1 => ('read_file', {'path': 'note.txt'}),
+      2 => (
+        'edit_file',
+        {
+          'path': 'note.txt',
+          'oldText': 'readable',
+          'newText': 'updated',
+          'expectedVersion': results.last['result']['version'],
+        },
+      ),
+      _ => ('', <String, dynamic>{}),
+    };
+    if (name.isEmpty) {
+      yield* super.stream(history, schemas, cancel);
+    } else {
+      yield CallFragment(
+        0,
+        jsonEncode(arguments),
+        name: name,
+        id: 'conflict-${results.length}',
+      );
+      yield AttemptCompleted('toolUse', 'call');
+    }
+  }
+}
+
 void main() {
   late Directory root, work;
   late File config;
@@ -179,6 +217,60 @@ void main() {
     expect(events(result.out).single, containsPair('type', 'error'));
     expect(result.errors, contains('Unknown option'));
   });
+
+  test(
+    'a repaired file conflict preserves the structured successful answer',
+    () async {
+      final schema = File('${root.path}/schema.json')
+        ..writeAsStringSync('{"type":"object"}');
+      final recovered = await run([
+        'exec',
+        '--json',
+        '--tier',
+        'yolo',
+        '--schema',
+        schema.path,
+        'update',
+      ], clients: const _ConflictRecovery());
+      expect(recovered.code, 0, reason: recovered.errors);
+      final rows = events(recovered.out);
+      expect(
+        rows
+            .where((row) => row['type'] == 'tool_finished')
+            .map((row) => row['status']),
+        ['conflict', 'ok', 'ok'],
+      );
+      expect(rows.last['answer'], {'updated': true});
+      expect(File('${work.path}/note.txt').readAsStringSync(), 'updated');
+      expect(
+        recorded(rows.first['sessionId']).finishes[rows.last['turnId']],
+        containsPair('status', 'completed'),
+      );
+    },
+  );
+
+  test(
+    'out-of-range JSON numbers produce a durable validation failure',
+    () async {
+      final schema = File('${root.path}/schema.json')
+        ..writeAsStringSync('{"type":"number"}');
+      final failed = await run([
+        'exec',
+        '--json',
+        '--schema',
+        schema.path,
+        'number',
+      ], clients: const _Answer('1e400'));
+      expect(failed.code, 1);
+      expect(failed.errors, contains('finite JSON numbers'));
+      final rows = events(failed.out);
+      final finish = recorded(
+        rows.first['sessionId'],
+      ).finishes[rows.last['turnId']];
+      expect(finish, containsPair('status', 'failed'));
+      expect(finish, containsPair('reason', 'answerValidation'));
+    },
+  );
 
   test('reads a multiline stdin prompt and streams only NDJSON', () async {
     final result = await run(['exec', '--json'], input: ['line 1', 'line 2']);
