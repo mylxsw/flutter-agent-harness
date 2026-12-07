@@ -249,6 +249,16 @@ class ResponseAssembler {
 List<Json> schemaErrors(Json schema, Object? value, [String path = r'$']) {
   final errors = <Json>[];
   void issue(String message) => errors.add({'path': path, 'message': message});
+  for (final key in ['anyOf', 'oneOf']) {
+    if (schema[key] case final List branches) {
+      final matches = branches
+          .whereType<Json>()
+          .where((branch) => schemaErrors(branch, value, path).isEmpty)
+          .length;
+      if (matches == 0 || key == 'oneOf' && matches != 1)
+        issue('Value does not match $key');
+    }
+  }
   final valid = switch (schema['type']) {
     'object' => value is Json,
     'array' => value is List,

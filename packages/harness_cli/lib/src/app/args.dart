@@ -50,6 +50,10 @@
   const memoryValues = {'--id', '--revision', '--request'};
   for (var i = 0; i < args.length; i++) {
     final original = args[i], key = original.split('=').first;
+    if (original == '--' && positional.take(2).join(' ') == 'mcp add') {
+      positional.addAll(args.skip(i + 1));
+      break;
+    }
     if (original == '-c') {
       flags['--continue'] = 'true';
     } else if (switches.contains(original) ||

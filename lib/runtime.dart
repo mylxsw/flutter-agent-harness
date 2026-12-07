@@ -161,6 +161,10 @@ class ToolContext {
   ]);
 }
 
+abstract interface class ConnectedToolRegistry {
+  Future<Map<String, Tool>> connectedTools();
+}
+
 abstract interface class PolicyGate {
   Json decision(String name, Tool tool, Json args);
   List<String> offers(Json decision);
@@ -213,6 +217,21 @@ class Tool {
     this.discoveryRoles,
     this.credentialValues,
   }) : modelSchema = modelSchema ?? schema;
+}
+
+/// A capability supplied by a live connection. Its descriptor can change
+/// between model requests.
+class ConnectedTool extends Tool {
+  ConnectedTool(
+    super.execute, {
+    required super.schema,
+    required super.modelSchema,
+    required super.meta,
+    required super.resolveCapability,
+    required super.discoveryRoles,
+    required super.credentialValues,
+    required super.start,
+  });
 }
 
 abstract interface class EventLog {
@@ -276,12 +295,13 @@ class Run {
   final int? maxTurns;
   final Map<String, Tool> _tools;
   final String? parentRunId;
-  late final Map<String, Json> _schemas = Map.unmodifiable(
+  late Map<String, Json> _schemas = _snapshotSchemas();
+  Map<String, Json> _snapshotSchemas() => Map.unmodifiable(
     Map.fromEntries(
       _tools.entries.where((entry) => entry.value.discoverableBy(policy?.role)),
     ).map((name, tool) => MapEntry(name, _freeze(tool.modelSchema) as Json)),
   );
-  late final List<Json> _inventory = List.unmodifiable([
+  List<Json> get _inventory => List.unmodifiable([
     for (final entry in _schemas.entries)
       Map<String, dynamic>.unmodifiable({
         'id': entry.key,
@@ -334,11 +354,9 @@ class Run {
     this.observe,
   }) : now = clock ?? DateTime.now,
        cancellation = cancellation ?? Cancellation(),
-       _tools = Map.unmodifiable(
-         Map.fromEntries(
-           tools.entries.where(
-             (e) => e.value.metaFor(e.key).visibility == ToolVisibility.model,
-           ),
+       _tools = Map.fromEntries(
+         tools.entries.where(
+           (e) => e.value.metaFor(e.key).visibility == ToolVisibility.model,
          ),
        ) {
     if ((model == null) == (client == null))
@@ -422,7 +440,7 @@ class Run {
       if (result is Json && result['feedback'] is String) {
         result['feedback'] = protectedText(result['feedback']);
       }
-      if (event['name'] == 'mcp_invoke' && result is Json) {
+      if (isMcpInvocation(event['name']) && result is Json) {
         sanitized['result'] = protectMcpCompaction(
           result,
           evidenceSecrets,
@@ -457,7 +475,7 @@ class Run {
                 type == 'modelResponded' ||
                 type == 'runFinished' ||
                 event.containsKey('responseModel') ||
-                event['name'] == 'mcp_invoke' ||
+                isMcpInvocation(event['name']) ||
                 event.containsKey('feedback') ||
                 event['result'] is Json &&
                     (event['result'] as Json).containsKey('feedback')
@@ -875,6 +893,17 @@ class Run {
     }
     for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
       if (cancellation.cancelled) return finish('cancelled');
+      if (policy case final ConnectedToolRegistry registry when mcp != null) {
+        final connected = await registry.connectedTools();
+        if (connected.isNotEmpty ||
+            _tools.values.any((tool) => tool is ConnectedTool)) {
+          _tools.removeWhere((_, tool) => tool is ConnectedTool);
+          for (final entry in connected.entries) {
+            _tools.putIfAbsent(entry.key, () => entry.value);
+          }
+          _schemas = _snapshotSchemas();
+        }
+      }
       if (pendingInputs != null) {
         final inputs = pendingInputs!();
         for (final input in inputs) {

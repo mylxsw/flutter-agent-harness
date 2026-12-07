@@ -387,6 +387,14 @@ extension AgentCommands on AgentController {
         } else {
           await pipedPermissions(ui);
         }
+      case '/mcp':
+        await mcpCommand(
+          config,
+          workspace.path,
+          words.skip(1).toList(),
+          line,
+          capabilities: this.capabilities,
+        );
       case '/skills':
         showSkills();
       case '/memory':
