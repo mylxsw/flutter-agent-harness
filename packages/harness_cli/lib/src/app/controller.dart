@@ -24,6 +24,7 @@ import 'config.dart';
 import 'init.dart';
 import 'l10n.dart';
 import 'providers.dart';
+import 'usage.dart';
 import 'workspace_info.dart';
 import 'workspace_capabilities.dart';
 
@@ -47,6 +48,7 @@ const commands = '''/help                         Show commands.
 /resume [ID]                  Open a workspace session.
 /branch                       Branch from a message in the full-screen UI.
 /status                       Show session and usage.
+/usage                        Show token usage for this session.
 /config                       Show effective configuration.
 /compact [now]                Inspect or compact context.
 /resolve CALL [--terminate]   Reconcile an interrupted effect.
@@ -75,9 +77,6 @@ class AgentController {
   String? lastTurnStatus;
   bool exiting = false;
   bool deferredPause = false;
-
-  /// The TUI shows usage in its status bar instead of after every turn.
-  bool usageLines = true;
 
   /// The screen setup flows such as `/connect` talk to.
   SetupUi Function()? setupUi;
@@ -179,6 +178,7 @@ class AgentController {
   void line(String s) => write('$s\n');
   String get modelName =>
       "${profile['connection'] ?? profile['provider']}/${profile['model']}";
+  UsageModel get selectedUsageModel => usageModel(profile);
   List<Directory> get sessions => store
       .list()
       .where((dir) => Session.history(dir).first['workspace'] == workspace.path)
@@ -398,19 +398,62 @@ class AgentController {
     passEnv: Set<String>.from(config.data['policy']?['passEnv'] ?? []),
     block: Set<String>.from(config.data['policy']?['block'] ?? []),
   );
+  UsageTotals reportedUsage([String? turn]) => UsageTotals(
+    modelUsage(rows).where((a) => turn == null || a.runId == turn),
+  );
+
   (int, int) usage([String? turn]) {
-    var incoming = 0, outgoing = 0;
-    for (final row in rows.where((r) => turn == null || r['runId'] == turn)) {
-      if (![
-        'modelResponded',
-        'modelAttemptAborted',
-        'modelAttemptFailed',
-      ].contains(row['type']))
-        continue;
-      incoming += row['usage']?['inputTokens'] as int? ?? 0;
-      outgoing += row['usage']?['outputTokens'] as int? ?? 0;
+    final totals = reportedUsage(turn);
+    return (totals[UsageCounter.input] ?? 0, totals[UsageCounter.output] ?? 0);
+  }
+
+  void showUsageFooter(Iterable<Json> evidence) {
+    if (usageFooter(modelUsage(evidence), l) case final String footer) {
+      view.usageFooter(footer);
     }
-    return (incoming, outgoing);
+  }
+
+  Future<void> showSessionUsage() async {
+    final s = session;
+    final selected = modelLabel(selectedUsageModel, l);
+    if (s == null) {
+      view.usageReport(
+        '${l('No session yet.', '还没有会话。')}\n${l('Current model', '当前模型')}  $selected',
+      );
+      return;
+    }
+    final evidence = modelUsage(s.transcript.events);
+    final groups = usageByModel(evidence).values;
+    final totals = UsageTotals(evidence);
+    final current = await s.inspectContext(
+      profile['contextWindow'] ?? 128000,
+      profile['maxOutputTokens'] ?? 8192,
+      policy,
+      summarizer: client,
+    );
+    final estimate = current['estimate'];
+    final context = RequestContext(
+      estimate['total'],
+      estimate['window'],
+      'heuristic',
+    );
+    view.usageReport(
+      [
+        '${l('Session usage', '会话用量')}  ${p.basename(s.directory.path)}',
+        '${l('Current model', '当前模型')}  $selected',
+        '${l('Current context', '当前上下文')}  ${context.label(l)}',
+        '${l('Reported totals', '已报告用量')}  ${totals.label(l, details: true)}',
+        if (groups.length > 1)
+          for (final group in groups)
+            '  ${usageModelLabel(group, l)}  ${UsageTotals(group).label(l, details: true)}',
+        if (totals[UsageCounter.input] != null ||
+            totals[UsageCounter.output] != null)
+          l(
+            '— unavailable · ≥ some attempts omitted this count',
+            '— 无数据 · ≥ 部分请求未报告此项',
+          ),
+      ].join('\n'),
+    );
   }
 
   Future<void> steer(String message) async {
@@ -437,6 +480,8 @@ class AgentController {
       client = built;
     }
     final s = ensure();
+    final firstEvent = s.transcript.events.length;
+    final turnConnection = using;
     active = Cancellation();
     var streamed = false;
     ({String text, String evidence, String requestId})? queued;
@@ -482,16 +527,16 @@ class AgentController {
       );
       lastTurnStatus = outcome.status;
       view.finishStream();
-      if (outcome.status == 'paused') return;
+      if (outcome.duplicate) return;
       if (outcome.status == 'cancelled') {
         view.cancelled(completedSteps(s.transcript.events, outcome.turnId));
-      } else if (outcome.status != 'completed') {
+      } else if (outcome.status != 'completed' && outcome.status != 'paused') {
         final reason =
             s.transcript.finishes[outcome.turnId]?['reason'] ??
             outcome.answer ??
             'unknown reason';
         line('error: turn ${outcome.status}: $reason');
-        if (using != null &&
+        if (turnConnection != null &&
             s.transcript.events.any(
               (e) =>
                   e['runId'] == outcome.turnId &&
@@ -501,27 +546,22 @@ class AgentController {
             )) {
           line(
             l(
-              'Use /connect $using to replace the API key, then send your message again.',
-              '用 /connect $using 更换 API 密钥，然后重新发送消息。',
+              'Use /connect $turnConnection to replace the API key, then send your message again.',
+              '用 /connect $turnConnection 更换 API 密钥，然后重新发送消息。',
             ),
           );
         }
-      } else if (!streamed && outcome.answer != null) {
+      } else if (outcome.status == 'completed' &&
+          !streamed &&
+          outcome.answer != null) {
         view.nonStreamedAnswer(outcome.answer!);
       }
       if (outcome.code == 0) queued = s.queuedInput;
-      final (a, b) = usage(outcome.turnId);
-      final (x, y) = usage();
-      final prices = profile['prices'];
-      final cost = prices == null
-          ? ''
-          : ', cost ${prices['currency']} ${((a * prices['inputPerMillion'] + b * prices['outputPerMillion']) / 1000000).toStringAsFixed(4)} (estimate)';
-      if (usageLines)
-        line(
-          a + b == 0
-              ? '  usage: not reported by provider'
-              : '  usage: $a in / $b out tokens (turn), ${x + y} total (session)$cost',
-        );
+      showUsageFooter(
+        s.transcript.events
+            .skip(firstEvent)
+            .where((e) => e['runId'] == outcome.turnId),
+      );
     } finally {
       active = null;
       view.turnEnded();

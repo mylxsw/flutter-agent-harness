@@ -241,6 +241,7 @@ class Run {
   final EventLog log;
   final Model? model;
   final ModelClient? client;
+  final Json? modelIdentity;
   final Steering? steering;
   final bool logDeltas;
   final void Function(Json)? onDelta;
@@ -292,6 +293,7 @@ class Run {
     required this.log,
     this.model,
     this.client,
+    this.modelIdentity,
     this.steering,
     this.onDelta,
     this.logDeltas = true,
@@ -394,6 +396,9 @@ class Run {
             ? protectedText(value)
             : maskKnownCredentials(value, proseSecrets);
       }
+      if (sanitized['responseModel'] case final String name) {
+        sanitized['responseModel'] = protectedText(name);
+      }
       final result = sanitized['result'];
       if (result is Json && result['feedback'] is String) {
         result['feedback'] = protectedText(result['feedback']);
@@ -432,6 +437,7 @@ class Run {
         type == 'runStarted' ||
                 type == 'modelResponded' ||
                 type == 'runFinished' ||
+                event.containsKey('responseModel') ||
                 event['name'] == 'mcp_invoke' ||
                 event.containsKey('feedback') ||
                 event['result'] is Json &&
@@ -848,6 +854,7 @@ class Run {
           'purpose': 'turn',
           if (recovery != null) 'continuations': {'flattened': true},
           'provider': {'adapter': native.adapter},
+          if (modelIdentity?.isNotEmpty == true) 'model': modelIdentity,
         },
       };
       var view = history;
@@ -943,7 +950,21 @@ class Run {
           },
       });
       late Reply reply;
-      final assembler = ResponseAssembler();
+      final assembler = ResponseAssembler(
+        onAccounting: (data) =>
+            emit('modelUsageReported', {'attemptId': attemptId, ...data}),
+      );
+      void settleUsage(int fallbackOutput) {
+        final input = assembler.usage['inputTokens'] as int? ?? inputEstimate;
+        final output =
+            assembler.usage['outputTokens'] as int? ?? fallbackOutput;
+        ledger?.settle(attemptId, input + output, output: output);
+      }
+
+      Json interruptedEvidence() => {
+        ...assembler.accounting(partial: true),
+        'partial': {'textChars': assembler.text.length},
+      };
       final attemptCancel = Cancellation();
       steering?.attempt = attemptCancel;
       if (steering?.inputId != null) attemptCancel.cancel();
@@ -1038,9 +1059,9 @@ class Run {
                   ? 'superseded'
                   : 'deadline',
               if (steering?.inputId != null) 'inputId': steering!.inputId,
-              'partial': {'textChars': assembler.text.length},
+              ...interruptedEvidence(),
             });
-          ledger?.settle(attemptId, inputEstimate);
+          settleUsage(0);
           if (!cancellation.cancelled && steering?.inputId != null) {
             turn--;
             attempt = 1;
@@ -1054,10 +1075,7 @@ class Run {
         reply = response;
       } catch (e) {
         flush();
-        ledger?.settle(
-          attemptId,
-          inputEstimate + tokens(assembler.text.toString()),
-        );
+        settleUsage(tokens(assembler.text.toString()));
         if (native == null) return finish('failed', {'reason': e.toString()});
         final error = e is ModelError ? e : const ModelError('protocol');
         if (error is ContinuationRecovery && recovery == null) {
@@ -1065,6 +1083,7 @@ class Run {
             ...metadata,
             'error': error.toJson(),
             'disposition': 'retry',
+            ...interruptedEvidence(),
           });
           recovery = error;
           attempt++;
@@ -1080,6 +1099,7 @@ class Run {
             'error': error.toJson(),
             'disposition': retry ? 'retry' : 'pause',
             if (planner != null) 'nextCalibration': planner!.calibration,
+            ...interruptedEvidence(),
           });
           if (!retry) return pause('contextOverflow');
           forceReduce = true;
@@ -1106,13 +1126,7 @@ class Run {
               : error.retryable
               ? 'pause'
               : 'fail',
-          'partial': {'textChars': assembler.text.length},
-          'usage': {
-            'inputTokens': inputEstimate,
-            'outputTokens': tokens(assembler.text.toString()),
-            'source': 'estimated',
-            'partial': true,
-          },
+          ...interruptedEvidence(),
         });
         if (!retry)
           return error.retryable
@@ -1135,12 +1149,7 @@ class Run {
         timeout?.cancel();
         completed.complete();
       }
-      ledger?.settle(
-        attemptId,
-        (assembler.usage['inputTokens'] as int? ?? inputEstimate) +
-            (assembler.usage['outputTokens'] as int? ?? tokens(reply.text)),
-        output: assembler.usage['outputTokens'] as int? ?? tokens(reply.text),
-      );
+      settleUsage(tokens(reply.text));
       attempt = 1;
       forceReduce = false;
       recovery = null;
@@ -1177,10 +1186,7 @@ class Run {
           'content': assembler.text.toString(),
           'stopReason': assembler.terminal!.reason,
           'rawStopReason': assembler.terminal!.raw,
-          'usage': {
-            ...assembler.usage,
-            'source': assembler.usage.isEmpty ? 'estimated' : 'provider',
-          },
+          ...assembler.accounting(),
           'calls': responseCalls,
         },
       });

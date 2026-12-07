@@ -86,6 +86,7 @@ extension ConversationActions on ConversationScreen {
             '/provider',
             '/tier',
             '/status',
+            '/usage',
             '/config',
             '/help',
             '/rules',

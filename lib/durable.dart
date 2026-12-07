@@ -21,6 +21,11 @@ import 'session.dart';
 import 'transcript.dart';
 import 'workspace.dart';
 
+Json _attemptModel(PolicyOptions? options) => {
+  for (final field in ['connection', 'provider', 'model'])
+    if (options?.model[field] case final String value) field: value,
+};
+
 class UnknownEffect implements Exception {
   final String session, call;
   UnknownEffect(this.session, this.call);
@@ -285,17 +290,22 @@ class DurableSession {
             e.key: e.value.modelSchema,
       };
       Json? latest;
-      final planner = ContextPlanner(window, reserve, () => state.events, (
-        type,
-        data,
-      ) {
-        if (type == 'compactionCommitted') latest = data;
-        writer?.record({
-          'type': type,
-          ...data,
-          if (state.starts.isNotEmpty) 'runId': state.starts.keys.last,
-        });
-      }, dryRun ? null : summarizer);
+      final planner = ContextPlanner(
+        window,
+        reserve,
+        () => state.events,
+        (type, data) {
+          if (type == 'compactionCommitted') latest = data;
+          writer?.record({
+            'type': type,
+            ...data,
+            'standalone': true,
+            if (state.starts.isNotEmpty) 'runId': state.starts.keys.last,
+          });
+        },
+        dryRun ? null : summarizer,
+        modelIdentity: _attemptModel(options),
+      );
       final history = await planner.prepare(
         state.modelHistory(),
         schemas,
@@ -1067,6 +1077,7 @@ class DurableSession {
                 record,
                 client,
                 ledger: ledger,
+                modelIdentity: _attemptModel(policy),
               ),
         pendingInputs: client == null
             ? null
@@ -1089,6 +1100,7 @@ class DurableSession {
         log: writer,
         model: model,
         client: client,
+        modelIdentity: _attemptModel(policy),
         history: state.modelHistory(
           restoreContinuation: (e) => continuations.read(e, client?.adapter),
         ),

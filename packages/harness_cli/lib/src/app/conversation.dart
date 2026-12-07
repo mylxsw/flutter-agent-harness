@@ -21,6 +21,7 @@ enum BlockKind {
   interrupt,
   failure,
   compaction,
+  usage,
 }
 
 class Block {
@@ -311,9 +312,7 @@ class ConversationScreen implements AgentView {
   }
 
   late final redactor = StreamRedactor(agent.config.secrets);
-  ConversationScreen(this.agent) {
-    agent.usageLines = false;
-  }
+  ConversationScreen(this.agent);
   String clean(String value) => agent.config.redact(
     agent.config
         .redact(value)
@@ -403,8 +402,27 @@ class ConversationScreen implements AgentView {
     redactor.flush();
     replaying = true;
     try {
+      final pending = <Object?, List<Json>>{};
+      final standalone = <Json>[];
       for (final row in agent.rows) {
         event(row);
+        final run = row['runId'];
+        final type = row['type'];
+        if (row['standalone'] == true) {
+          standalone.add(row);
+          if (type == 'compactionCommitted') {
+            agent.showUsageFooter(standalone);
+            standalone.clear();
+          }
+        } else if (type == 'runFinished' || type == 'runPaused') {
+          agent.showUsageFooter(pending.remove(run) ?? const []);
+        } else if (type == 'configSnapshot' ||
+            type == 'runResumed' ||
+            type is String &&
+                type.startsWith('model') &&
+                type != 'modelOutputDelta') {
+          (pending[run] ??= []).add(row);
+        }
       }
     } finally {
       replaying = false;
@@ -444,6 +462,12 @@ class ConversationScreen implements AgentView {
 
   @override
   void notice(String message) => add(BlockKind.notice, message.trimRight());
+
+  @override
+  void usageFooter(String message) => add(BlockKind.usage, message);
+
+  @override
+  void usageReport(String message) => add(BlockKind.info, message);
 
   @override
   void nonStreamedAnswer(String text) {

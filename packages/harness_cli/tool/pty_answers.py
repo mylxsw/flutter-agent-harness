@@ -72,6 +72,9 @@ def tui_turns(args, env, store, messages, answer, streaming=False, tool=False):
             if tool:
                 see_row(terminal, "✓", "read_file", "fixture.txt", "1 lines")
             assert_answers(terminal, answer, count)
+            terminal.see("usage:")
+            see_row(terminal, "300 in / 24 out" if tool else "120 in / 12 out")
+            assert terminal.screen.text().count("usage:") == count, terminal.screen.text()
         finish(terminal)
     finally:
         terminal.close()
@@ -93,6 +96,51 @@ def resume_tui(args, env, answer, count):
         terminal.see("Describe a task")
         terminal.see(answer)
         assert_answers(terminal, answer, count)
+        assert terminal.screen.text().count("usage:") == count
+        finish(terminal)
+    finally:
+        terminal.close()
+
+
+def tui_usage(args, env, store, fixture):
+    terminal = ScreenTerminal(args, env)
+    try:
+        terminal.see("Describe a task")
+        submit(terminal, "/usage")
+        terminal.see("No session yet.")
+        terminal.send(b"/us")
+        terminal.see("Token usage for this session")
+        terminal.send(b"\x1b")
+        for message, model, connection in [
+            ("first", "fixture-first", "buffered"),
+            ("second", "fixture-second", "streamed"),
+        ]:
+            submit(terminal, f"/model {connection}/{model}")
+            terminal.see(f"{connection}/{model}")
+            submit(terminal, message)
+            started = terminal.await_event(store, "runStarted", lambda row: row["message"] == message)
+            terminal.await_event(store, "runFinished", lambda row: row["runId"] == started["runId"])
+            see_row(terminal, "usage:", f"{connection}/{model}")
+        submit(terminal, "/usage")
+        see_row(terminal, "Current model", "streamed/fixture-second")
+        see_row(terminal, "Current context", "estimated")
+        see_row(terminal, "Reported totals", "240 in / 24 out")
+        settle(terminal, 0.3)
+        print("TUI /usage after switching models:\n" + terminal.screen.text().rstrip(), flush=True)
+        finish(terminal)
+    finally:
+        terminal.close()
+
+    chats = fixture.chats()
+    terminal = ScreenTerminal([*args, "--continue"], env)
+    try:
+        terminal.see("Describe a task")
+        see_row(terminal, "usage:", "buffered/fixture-first")
+        see_row(terminal, "usage:", "streamed/fixture-second")
+        submit(terminal, "/usage")
+        see_row(terminal, "Current model", "buffered/fixture-model")
+        see_row(terminal, "Reported totals", "240 in / 24 out")
+        assert fixture.chats() == chats
         finish(terminal)
     finally:
         terminal.close()
@@ -140,6 +188,10 @@ def main(executable):
                     requests = fixture.chats()
                     resume_tui(tui_args, env, answer, len(messages))
                     assert fixture.chats() == requests
+            store = root / "tui-usage"
+            tui_usage([executable, "--workspace", str(work), "--config", str(config),
+                       "--store", str(store), "--model", "buffered/fixture-model"],
+                      env, store, fixture)
         finally:
             fixture.stop()
 

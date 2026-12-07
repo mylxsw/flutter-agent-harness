@@ -157,8 +157,9 @@ extension AgentCommands on AgentController {
         );
       case '/config':
         line(config.show(active: {...description, 'tier': tier}));
+      case '/usage':
+        await showSessionUsage();
       case '/status':
-        final (a, b) = usage();
         final compaction =
             rows
                 .where((e) => e['type'] == 'compactionCommitted')
@@ -166,11 +167,21 @@ extension AgentCommands on AgentController {
             'none';
         final endpoint = description['endpointOrigin'] ?? 'offline';
         final prices = profile['prices'];
+        final evidence = modelUsage(rows);
+        final totals = UsageTotals(evidence);
+        final a = totals[UsageCounter.input] ?? 0;
+        final b = totals[UsageCounter.output] ?? 0;
+        final tokens = totals.tokens == null
+            ? 'n/a'
+            : '${totals.tokens}${totals.complete ? '' : ' (reported; incomplete)'}';
         final cost = prices == null
             ? 'n/a (no prices in profile)'
+            : !totals.complete ||
+                  evidence.any((a) => a.model != selectedUsageModel)
+            ? 'n/a (mixed models or missing usage)'
             : '${prices['currency']} ${((a * prices['inputPerMillion'] + b * prices['outputPerMillion']) / 1000000).toStringAsFixed(4)} (estimate)';
         line(
-          "workspace: ${workspace.path}\nstore: ${store.directory.path}\nsession: ${session == null ? 'none yet' : p.basename(session!.directory.path)}\nprofile: ${profile['profile'] ?? 'ad hoc'}\nmodel: $modelName\nconnection: ${using ?? 'none'} (${protocolNames[profile['provider']] ?? profile['provider']})\nendpoint: $endpoint ${description['endpointKind'] ?? ''}\ncompaction: $compaction\ncost: $cost\nstreaming: ${profile['stream']}\ntier: $tier\nrules: ${rules.file.path} (${rules.list().length})\ngrants: ${sessionGrants(rows).length}\ntokens: ${a + b}\n$isolationWarning",
+          "workspace: ${workspace.path}\nstore: ${store.directory.path}\nsession: ${session == null ? 'none yet' : p.basename(session!.directory.path)}\nprofile: ${profile['profile'] ?? 'ad hoc'}\nmodel: $modelName\nconnection: ${using ?? 'none'} (${protocolNames[profile['provider']] ?? profile['provider']})\nendpoint: $endpoint ${description['endpointKind'] ?? ''}\ncompaction: $compaction\ncost: $cost\nstreaming: ${profile['stream']}\ntier: $tier\nrules: ${rules.file.path} (${rules.list().length})\ngrants: ${sessionGrants(rows).length}\ntokens: $tokens\n$isolationWarning",
         );
       case '/rules':
         final grants = sessionGrants(rows), saved = rules.list();
@@ -198,16 +209,27 @@ extension AgentCommands on AgentController {
           line('No session yet.');
           return;
         }
-        view.info(
-          'Context',
-          await ensure().inspectContext(
-            profile['contextWindow'] ?? 128000,
-            profile['maxOutputTokens'] ?? 8192,
-            policy,
-            compact: arg == 'now',
-            summarizer: client,
-          ),
-        );
+        final s = ensure(), firstEvent = rows.length;
+        try {
+          view.info(
+            'Context',
+            await s.inspectContext(
+              profile['contextWindow'] ?? 128000,
+              profile['maxOutputTokens'] ?? 8192,
+              policy,
+              compact: arg == 'now',
+              summarizer: client,
+            ),
+          );
+        } finally {
+          if (arg == 'now') {
+            showUsageFooter(
+              s.transcript.events
+                  .skip(firstEvent)
+                  .where((e) => e['standalone'] == true),
+            );
+          }
+        }
       case '/resolve':
         if (session == null || arg == null)
           throw const FormatException(

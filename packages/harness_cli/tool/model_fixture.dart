@@ -129,6 +129,12 @@ class ModelFixture {
     final answer = last['role'] == 'tool'
         ? 'Fixture read complete'
         : 'Fixture reply';
+    final usage = {
+      'prompt_tokens': last['role'] == 'tool' ? 180 : 120,
+      'completion_tokens': 12,
+      'prompt_tokens_details': {'cached_tokens': 0, 'cache_write_tokens': 9},
+      'completion_tokens_details': {'reasoning_tokens': 3},
+    };
     if (body['stream'] == true) {
       response.headers.contentType = ContentType('text', 'event-stream');
       for (final (delta, reason) in [
@@ -144,6 +150,9 @@ class ModelFixture {
           })}\n\n',
         );
       }
+      response.write(
+        'data: ${jsonEncode({'choices': [], 'usage': usage})}\n\n',
+      );
       response.write('data: [DONE]\n\n');
       return;
     }
@@ -152,6 +161,8 @@ class ModelFixture {
     response.headers.contentType = ContentType.json;
     response.write(
       jsonEncode({
+        'model': '${body['model']}-resolved',
+        'usage': usage,
         'choices': [
           {
             'message': {

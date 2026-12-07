@@ -176,6 +176,7 @@ class ContextPlanner {
   final List<Json> Function() rows;
   final Emit emit;
   final ModelClient? client;
+  final Json modelIdentity;
   final BudgetLedger? ledger;
   ContextPlanner(
     this.window,
@@ -184,11 +185,17 @@ class ContextPlanner {
     this.emit,
     this.client, {
     this.ledger,
+    this.modelIdentity = const {},
   });
   late double calibration = () {
     for (final event in rows().reversed) {
       if (client != null && event['provider']?['adapter'] != client!.adapter)
         continue;
+      if (event['model'] case final Json model
+          when modelIdentity.isNotEmpty &&
+              modelIdentity.entries.any((e) => model[e.key] != e.value)) {
+        continue;
+      }
       final value =
           event['nextCalibration'] ?? event['estimate']?['calibration'];
       if (value is num) return value.toDouble();
@@ -434,13 +441,22 @@ class ContextPlanner {
         if (summarizer == null) {
           summary = mechanicalSummary();
         } else {
-          emit('modelRequested', {
+          final metadata = {
             'attemptId': attempt,
             'purpose': 'compaction',
             'provider': {'adapter': summarizer.adapter},
+          };
+          emit('modelRequested', {
+            ...metadata,
+            if (modelIdentity.isNotEmpty) 'model': modelIdentity,
           });
           method = 'model';
-          final assembler = ResponseAssembler();
+          final assembler = ResponseAssembler(
+            onAccounting: (data) => emit('modelUsageReported', {
+              'attemptId': attempt,
+              ...(protectEvidence?.call(data) ?? data),
+            }),
+          );
           try {
             await for (final delta in summarizer.stream(
               summaryRequest,
@@ -467,19 +483,21 @@ class ContextPlanner {
                 ].any((k) => summary[k] is! List))
               throw FormatException('Invalid summary fields');
             emit('modelResponded', {
-              'attemptId': attempt,
-              'purpose': 'compaction',
+              ...metadata,
               'kind': 'answer',
-              'usage': assembler.usage,
+              ...(protectEvidence?.call(assembler.accounting()) ??
+                  assembler.accounting()),
             });
           } catch (e) {
             emit(
               cancel.cancelled ? 'modelAttemptAborted' : 'modelAttemptFailed',
               {
-                'attemptId': attempt,
-                'purpose': 'compaction',
+                ...metadata,
                 'reason': cancel.cancelled ? 'cancelled' : 'invalidSummary',
-                'usage': assembler.usage,
+                ...(protectEvidence?.call(
+                      assembler.accounting(partial: true),
+                    ) ??
+                    assembler.accounting(partial: true)),
               },
             );
             emit('compactionFailed', {

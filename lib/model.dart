@@ -1,5 +1,4 @@
 import 'dart:convert';
-
 import 'runtime.dart';
 
 typedef Emit = void Function(String type, Json data);
@@ -97,11 +96,19 @@ class _Call {
 }
 
 class ResponseAssembler {
+  final void Function(Json)? onAccounting;
+  ResponseAssembler({this.onAccounting});
+
   final text = StringBuffer();
   final _calls = <int, _Call>{};
   final usage = <String, dynamic>{};
   String? responseModel;
   AttemptCompleted? terminal;
+  Json accounting({bool partial = false}) => {
+    if (responseModel != null) 'responseModel': responseModel,
+    if (usage.isNotEmpty)
+      'usage': {...usage, 'source': 'provider', if (partial) 'partial': true},
+  };
   void add(ModelDelta event) {
     if (terminal != null)
       throw FormatException('Unexpected data after terminal event');
@@ -119,13 +126,19 @@ class ResponseAssembler {
       case UsageReported():
         // Streaming usage frames carry cumulative values. An omitted field
         // cannot erase a value reported earlier by the same attempt.
+        var changed = false;
         for (final entry in event.usage.entries) {
           if (entry.value case final int count when count >= 0) {
+            changed |= usage[entry.key] != count;
             usage[entry.key] = count;
           }
         }
+        if (changed) onAccounting?.call(accounting());
       case ResponseModelReported():
-        if (event.model.trim().isNotEmpty) responseModel = event.model;
+        if (event.model.trim().isNotEmpty && event.model != responseModel) {
+          responseModel = event.model;
+          onAccounting?.call(accounting());
+        }
       case AttemptCompleted():
         terminal = event;
     }

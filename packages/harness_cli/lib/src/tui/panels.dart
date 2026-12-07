@@ -287,8 +287,14 @@ extension _Panels on _HarnessState {
         ),
       span(' ⇧Tab', color: palette.faint),
     ];
-    final window = (agent.profile['contextWindow'] as int?) ?? 128000;
-    final percent = (contextTokens * 100 / window).round().clamp(0, 999);
+    final context = contextAttempt?.model == agent.selectedUsageModel
+        ? contextAttempt?.context
+        : null;
+    final percent = context?.percent;
+    final contextLabel = percent == null
+        ? null
+        : 'ctx ${context!.method == 'heuristic' ? '~' : ''}${percent == 0 && context.tokens > 0 ? '<1' : percent}%';
+    final tokens = totals.tokens;
     final right = <TextSpan>[];
     if (picker?.kind == PickerKind.approval) {
       right.add(
@@ -305,10 +311,10 @@ extension _Panels on _HarnessState {
           color: palette.dim,
         ),
       );
-    } else if (percent >= 80) {
+    } else if (percent != null && percent >= 80) {
       final filled = (percent / 10).floor().clamp(0, 10);
       right
-        ..add(span('ctx $percent% ', color: palette.amber))
+        ..add(span('$contextLabel ', color: palette.amber))
         ..add(
           span(
             monochrome
@@ -324,14 +330,16 @@ extension _Panels on _HarnessState {
           ),
         );
     } else {
-      final prices = agent.profile['prices'];
-      final (a, b) = agent.usage();
-      final cost = prices is Map
-          ? ' · ${prices['currency'] == 'USD' ? '\$' : '${prices['currency']} '}${((a * prices['inputPerMillion'] + b * prices['outputPerMillion']) / 1000000).toStringAsFixed(2)}'
-          : '';
       right.add(
         span(
-          'ctx $percent% · ${compactCount(tokens)} tok$cost · ${tokens == 0 ? l('? for keys', '? 快捷键') : '${agent.profile['model']}'}',
+          [
+            if (contextLabel != null) contextLabel,
+            if (tokens case final int count)
+              '${totals.complete ? '' : '≥'}${compactCount(count)} tok',
+            tokens == null
+                ? l('? for keys', '? 快捷键')
+                : '${agent.profile['model']}',
+          ].join(' · '),
           color: palette.dim,
         ),
       );
