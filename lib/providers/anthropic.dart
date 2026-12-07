@@ -77,7 +77,18 @@ class AnthropicClient extends WireClient {
       if (m['continuation']?['adapter'] == adapter)
         blocks.addAll(m['continuation']['data']);
       final text = m['preamble'] ?? m['text'];
-      if (text != null) blocks.add({'type': 'text', 'text': text});
+      if (text != null && (text != '' || imageBlocks(m).isEmpty))
+        blocks.add({'type': 'text', 'text': text});
+      for (final image in imageBlocks(m)) {
+        blocks.add({
+          'type': 'image',
+          'source': {
+            'type': 'base64',
+            'media_type': image['mimeType'],
+            'data': image['data'],
+          },
+        });
+      }
       for (final c in calls(m)) {
         blocks.add({
           'type': 'tool_use',

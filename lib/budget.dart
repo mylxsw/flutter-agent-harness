@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'runtime.dart';
+import 'model.dart';
 
 int tokens(Object? value) =>
     (utf8.encode(value is String ? value : jsonEncode(value)).length + 2) ~/ 3;
@@ -16,7 +17,9 @@ Map<String, int> estimateParts(
       messages +=
           8 +
           tokens(m['text'] ?? m['calls'] ?? '') +
-          tokens(m['preamble'] ?? '');
+          tokens(m['preamble'] ?? '') +
+          // The provider meters pixels, so avoid treating base64 as text.
+          1024 * imageBlocks(m).length;
     }
   }
   for (final entry in schemas.entries) {

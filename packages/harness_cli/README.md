@@ -47,7 +47,21 @@ Type a task in plain language and press Enter. Each tool call appears as one row
 - `3` denies and lets you tell the model what to do instead
 - `e` opens the proposed change in `$VISUAL`/`$EDITOR` to read it in full
 
+To attach a local image to the first new prompt, start Harness with
+`harness --image screenshot.png`. Repeat `--image FILE` to attach more than one
+image. Paths are relative to the directory where you start Harness. The
+attachment is sent with the prompt to the configured model and stored in the
+session for replay. Use a vision-capable model and PNG, JPEG, GIF, or WebP files
+up to 5 MiB each.
+
 The approval applies to the displayed call. When the same model response proposes edits to other files, the panel lists their paths as a preview of upcoming reviews. Each file gets its own diff and approval. Sequential edits to the same file are checked against the current version when their turn comes. If a file changes after approval, Harness rejects the stale proposal. On crash recovery, Harness reviews the interrupted call again and the model can propose any remaining edits.
+
+The agent can search by literal text or regex and narrow results by path or a
+file glob. Workspace search respects .gitignore and skips generated directories,
+binary files, and files over 4 MiB. File glob results can be sorted by path or
+newest modification time. An edit or deletion can reuse the last version read
+in the same session. If the file has since changed, the agent must read it again
+before proposing the new change.
 
 Esc denies, or returns to the approval choices from an expanded diff. With option `3`, Enter sends the optional reason and Esc denies without it. A denial sends the remaining calls from that response back to the model as skipped so it can revise. The approval and reason prompts briefly ignore type-ahead. In line mode, use `r` to deny with a reason or `n` to deny immediately.
 

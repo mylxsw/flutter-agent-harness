@@ -132,7 +132,13 @@ class GeminiClient extends WireClient {
         continue;
       }
       final text = m['preamble'] ?? m['text'];
-      if (text != null) parts.add({'text': text});
+      if (text != null && (text != '' || imageBlocks(m).isEmpty))
+        parts.add({'text': text});
+      for (final image in imageBlocks(m)) {
+        parts.add({
+          'inlineData': {'mimeType': image['mimeType'], 'data': image['data']},
+        });
+      }
       for (final c in calls(m)) {
         parts.add({
           'functionCall': {

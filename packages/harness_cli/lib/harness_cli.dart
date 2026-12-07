@@ -30,14 +30,15 @@ class Harness {
     Input? input;
     Settings? config;
     try {
-      final (:flags, :positional) = parseArgs(args);
+      final images = <String>[];
+      final (:flags, :positional) = parseArgs(args, imagePaths: images);
       if (flags.containsKey('--version')) {
         host.terminal.write('harness $harnessVersion\n');
         return 0;
       }
       if (flags.containsKey('--help') || flags.containsKey('-h')) {
         host.terminal.write(
-          'harness [--plain] [--workspace DIR] [--store DIR] [--config FILE] [--model CONNECTION/MODEL | --model ALIAS | --profile ALIAS] [--tier TIER] [-c | --resume | --session ID]\n'
+          'harness [--plain] [--workspace DIR] [--store DIR] [--config FILE] [--model CONNECTION/MODEL | --model ALIAS | --profile ALIAS] [--tier TIER] [--image FILE] [-c | --resume | --session ID]\n'
           'harness init [--provider NAME --model MODEL --name ALIAS --api-key-env VAR --base-url URL --stream on|off --tier TIER --default --force --non-interactive]\n'
           'harness connect list [--json] | connect add NAME --base-url URL [--protocol P] [--key-env VAR] [--models A,B] [--no-discovery] | connect remove NAME\n'
           'harness mcp list | add NAME URL|COMMAND [ARGS] [--key-env VAR] | test NAME | remove NAME | trust NAME FINGERPRINT\n'
@@ -47,6 +48,12 @@ class Harness {
           'harness config set default CONNECTION/MODEL|ALIAS | providers | config path | config show\n',
         );
         return 0;
+      }
+      if (images.isNotEmpty &&
+          (positional.isNotEmpty || flags.containsKey('--resume'))) {
+        throw const FormatException(
+          'Use --image with a new prompt in an interactive session',
+        );
       }
       if (positional.firstOrNull == 'graph') {
         return await runGraphCommand(host, flags, positional);
@@ -139,6 +146,7 @@ class Harness {
           if (firstRun) flags['--model'] = 'scripted';
           if (tui) {
             final controller = AgentController(config, workspace)
+              ..pendingImagePaths = images
               ..setupPending = firstRun
               ..startupNote = firstRun
                   ? config.lang(
@@ -165,7 +173,8 @@ class Harness {
             );
             if (spec == 'scripted') flags['--model'] = spec!;
           }
-          final repl = Repl(config, input, workspace);
+          final repl = Repl(config, input, workspace)
+            ..pendingImagePaths = images;
           try {
             return await repl.run();
           } finally {
