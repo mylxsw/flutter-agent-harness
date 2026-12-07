@@ -82,13 +82,7 @@ void main() {
               )['result']
               as Json;
       expect(result['total'], 5, reason: '$result');
-      expect(result['searched'], contains('a.txt'));
-      if (useRg &&
-          Platform.isMacOS &&
-          (await Process.run('which', ['rg'])).exitCode == 0) {
-        // rg emits begin/end records only for matching files.
-        expect(result['searched'], isNot(contains('no-match.txt')));
-      }
+      expect(result['searched'], containsAll(['a.txt', 'no-match.txt']));
       List<String> paths(Json page) => (page['matches'] as List)
           .map((row) => row['path'] as String)
           .toList();
@@ -138,6 +132,84 @@ void main() {
       );
     });
   }
+
+  test('Git POSIX classes apply to both search paths and file globbing', () {
+    file('.gitignore', 'part[[:digit:]].txt\nmixed[!x[:alpha:]].txt\n');
+    file('part1.txt');
+    file('partx.txt');
+    file('mixed7.txt');
+    file('mixedQ.txt');
+
+    final expected = ['mixedQ.txt', 'partx.txt'];
+    for (final rg in ['rg', 'missing-harness-rg']) {
+      final tools = Workspace(root, ripgrep: rg).tools();
+      for (final include in ['part*.txt', 'mixed*.txt']) {
+        final result = tools['search_text']!.execute({
+          'query': 'Hit 42',
+          'include': include,
+        });
+        final relative = expected.where(
+          (path) => path.startsWith(include.split('*').first),
+        );
+        expect(result['searched'], relative);
+        expect((result['matches'] as List).map((row) => row['path']), relative);
+        expect(
+          (tools['glob_files']!.execute({'include': include})['files'] as List)
+              .map((row) => row['path']),
+          relative,
+        );
+      }
+    }
+  });
+
+  test('literal search reports identical searched, skipped and matches', () {
+    file('parity/visible.txt', 'FIND\nother\nFIND');
+    file('parity/quiet.txt', 'quiet');
+    file('parity/binary.txt').writeAsBytesSync([70, 73, 78, 68, 0]);
+    file('parity/invalid.txt').writeAsBytesSync([70, 73, 78, 68, 10, 255]);
+    file('parity/large.txt').openSync(mode: FileMode.append)
+      ..truncateSync(4 * 1024 * 1024 + 1)
+      ..closeSync();
+    final args = {'query': 'FIND', 'path': 'parity'};
+    final fast = Workspace(root).search(args);
+    final fallback = Workspace(
+      root,
+      ripgrep: 'missing-harness-rg',
+    ).search(args);
+    expect(fast, fallback);
+    expect(fast['searched'], ['parity/quiet.txt', 'parity/visible.txt']);
+    expect(fast['skipped'], [
+      'parity/binary.txt',
+      'parity/invalid.txt',
+      'parity/large.txt',
+    ]);
+    expect(fast['matches'], [
+      {'path': 'parity/visible.txt', 'line': 1, 'text': 'FIND'},
+      {'path': 'parity/visible.txt', 'line': 3, 'text': 'FIND'},
+    ]);
+  });
+
+  test('regex uses Dart Unicode semantics with and without ripgrep', () {
+    file('regex.txt', 'é\nascii\nkelvin K\n');
+    for (final pattern in [r'^\w+$', r'(?<=kelvin )k$']) {
+      final args = {
+        'query': pattern,
+        'regex': true,
+        'caseSensitive': pattern == r'^\w+$',
+        'path': 'regex.txt',
+      };
+      final fast = Workspace(root).search(args);
+      final fallback = Workspace(root, ripgrep: null).search(args);
+      expect(fast, fallback);
+      expect(fast['matches'], [
+        {
+          'path': 'regex.txt',
+          'line': pattern == r'^\w+$' ? 2 : 3,
+          'text': pattern == r'^\w+$' ? 'ascii' : 'kelvin K',
+        },
+      ]);
+    }
+  });
 
   test('glob orders by path or newest modification time with stable ties', () {
     final previous = DateTime.utc(2024);

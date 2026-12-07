@@ -52,6 +52,38 @@ class _Ignore {
   }
 }
 
+// Git wildmatch defines POSIX classes over ASCII, regardless of the locale.
+const _posixRanges = {
+  'alnum': '0-9A-Za-z',
+  'alpha': 'A-Za-z',
+  'blank': ' \t',
+  'cntrl': '\x00-\x1f\x7f',
+  'digit': '0-9',
+  'graph': '!-~',
+  'lower': 'a-z',
+  'print': ' -~',
+  'punct': r'!-.:-@\[-`{-~',
+  'space': ' \t-\r',
+  'upper': 'A-Z',
+  'xdigit': '0-9A-Fa-f',
+};
+
+String _expandPosixClasses(String pattern) {
+  var inRange = false;
+  return pattern.replaceAllMapped(RegExp(r'\\.|\[:([a-z]+):\]|[\[\]]'), (
+    match,
+  ) {
+    final token = match[0]!;
+    if (token == '[') inRange = true;
+    if (token == ']') inRange = false;
+    final name = match[1];
+    return inRange && name != null
+        ? _posixRanges[name] ??
+              (throw const FormatException('Unknown POSIX class'))
+        : token;
+  });
+}
+
 Iterable<_Ignore> _ignores(Directory dir, String base) sync* {
   final file = File(p.join(dir.path, '.gitignore'));
   if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
@@ -103,13 +135,16 @@ Iterable<_Ignore> _ignores(Directory dir, String base) sync* {
       try {
         yield _Ignore(
           base,
-          _includeGlob(line)!,
+          _includeGlob(_expandPosixClasses(line))!,
           anchored,
           directoryOnly,
           negate,
         );
       } on ToolFailure {
+        continue;
+      } on FormatException {
         // An invalid pattern has no effect on other rules.
+        continue;
       }
     }
   } on FileSystemException {
@@ -196,13 +231,30 @@ Json searchFiles(String root, String scope, Json args, String? executable) {
   } on FormatException {
     throw ToolFailure('invalidRegex');
   }
-  final fast = executable == null
-      ? null
-      : _ripgrep(root, scope, include, query, regex, caseSensitive, executable);
-  if (fast != null) return fast;
+  final files = [
+    for (final (path, file) in _files(root, scope))
+      if (_included(include, path)) (path, file),
+  ];
+  // Dart owns the public regex and case-folding semantics. ripgrep can find
+  // candidates for single-line, case-sensitive literals without dialect drift.
+  final canPrefilter =
+      !regex &&
+      caseSensitive &&
+      query.isNotEmpty &&
+      !query.contains(RegExp(r'[\x00\r\n]'));
+  final candidates = executable != null && canPrefilter
+      ? _ripgrepCandidates(
+          root,
+          [
+            for (final (path, file) in files)
+              if (file.statSync().size <= _maxBytes) path,
+          ],
+          query,
+          executable,
+        )
+      : null;
   final matches = <Json>[], searched = <String>[], skipped = <String>[];
-  for (final (path, file) in _files(root, scope)) {
-    if (!_included(include, path)) continue;
+  for (final (path, file) in files) {
     try {
       // Bound the read independently of the file length observed by stat.
       final handle = file.openSync();
@@ -221,10 +273,15 @@ Json searchFiles(String root, String scope, Json args, String? executable) {
         skipped.add(path);
         continue;
       }
-      final lines = RegExp(r'[^\n]*\n|[^\n]+$').allMatches(utf8.decode(bytes));
+      final text = utf8.decode(bytes);
       searched.add(path);
-      for (final (i, found) in lines.indexed) {
-        final line = _stripTerminator(found[0]!);
+      // Confirm non-candidates against the decoded snapshot too. A file could
+      // have changed between ripgrep's read and this read.
+      if (canPrefilter &&
+          !(candidates?.contains(path) ?? false) &&
+          !text.contains(query))
+        continue;
+      for (final (i, line) in const LineSplitter().convert(text).indexed) {
         if (matcher.hasMatch(line)) matches.add(_match(path, i + 1, line));
       }
     } on FormatException {
@@ -236,9 +293,6 @@ Json searchFiles(String root, String scope, Json args, String? executable) {
   return {'matches': matches, 'searched': searched, 'skipped': skipped};
 }
 
-String _stripTerminator(String line) =>
-    line.replaceFirst(RegExp(r'\r?\n$'), '');
-
 Json _match(String path, int number, String line) {
   final prefix = String.fromCharCodes(line.runes.take(500));
   return {
@@ -249,95 +303,51 @@ Json _match(String path, int number, String line) {
   };
 }
 
-Json? _ripgrep(
+Set<String>? _ripgrepCandidates(
   String root,
-  String scope,
-  Glob? include,
+  List<String> paths,
   String query,
-  bool regex,
-  bool caseSensitive,
   String executable,
 ) {
-  // Walk from the workspace root so explicitly scoped files and directories
-  // remain subject to the root's ignore rules.
-  final outsideScope = <String>[];
-  if (scope != '.') {
-    var base = '';
-    for (final part in scope.split('/')) {
-      final dir = Directory(p.join(root, base));
-      if (!dir.existsSync()) return null;
-      for (final entry in dir.listSync(followLinks: false)) {
-        final name = p.basename(entry.path);
-        if (name != part) {
-          final relative = base.isEmpty ? name : '$base/$name';
-          final literal = relative.replaceAllMapped(
-            RegExp(r'[\\*?{}\[\]]'),
-            (match) => '\\' + match[0]!,
+  final candidates = <String>{};
+  // Pass explicit, already-filtered files so ripgrep cannot apply a different
+  // ignore dialect or visit an ignored directory. Bound the argument list.
+  const batchSize = 128;
+  try {
+    for (var start = 0; start < paths.length; start += batchSize) {
+      final result = Process.runSync(executable, [
+        '--json',
+        '--no-config',
+        '--fixed-strings',
+        '--max-count',
+        '1',
+        '--encoding',
+        'none',
+        '--regexp',
+        query,
+        '--',
+        for (final path in paths.skip(start).take(batchSize)) './$path',
+      ], workingDirectory: root);
+      if (result.exitCode != 0 && result.exitCode != 1) return null;
+      for (final line in const LineSplitter().convert(
+        result.stdout as String,
+      )) {
+        final event = jsonDecode(line) as Json;
+        if (event['type'] != 'match') continue;
+        final path = event['data']['path']['text'];
+        if (path is String) {
+          candidates.add(
+            p.posix.normalize(
+              Platform.isWindows ? path.replaceAll('\\', '/') : path,
+            ),
           );
-          outsideScope.add('!/$literal');
         }
       }
-      base = base.isEmpty ? part : '$base/$part';
     }
-  }
-  final ProcessResult result;
-  try {
-    result = Process.runSync(executable, [
-      '--json',
-      '--no-config',
-      '--hidden',
-      '--no-require-git',
-      '--no-ignore-parent',
-      '--no-ignore-global',
-      '--max-filesize',
-      '4M',
-      '--crlf',
-      '--encoding',
-      'none',
-      if (!regex) '--fixed-strings',
-      if (!caseSensitive) '--ignore-case',
-      for (final name in _excluded) ...['--glob', '!$name'],
-      for (final path in outsideScope) ...['--glob', path],
-      '--regexp',
-      query,
-      '--',
-      '.',
-    ], workingDirectory: root);
+    return candidates;
   } on ProcessException {
     return null;
   } on FormatException {
     return null;
   }
-  if (result.exitCode != 0 && result.exitCode != 1) return null;
-  final matches = <Json>[], searched = <String>{}, skipped = <String>{};
-  for (final line in const LineSplitter().convert(result.stdout as String)) {
-    final event = jsonDecode(line) as Json;
-    final data = event['data'] as Json;
-    final rawPath = data['path']?['text'];
-    if (rawPath is! String) continue;
-    final path = p.posix.normalize(
-      Platform.isWindows ? rawPath.replaceAll('\\', '/') : rawPath,
-    );
-    if ((scope != '.' && path != scope && !p.posix.isWithin(scope, path)) ||
-        !_included(include, path))
-      continue;
-    if (event['type'] == 'begin') searched.add(path);
-    if (event['type'] == 'end' && data['binary_offset'] != null) {
-      skipped.add(path);
-    }
-    if (event['type'] != 'match') continue;
-    final text = data['lines']['text'];
-    if (text is! String) {
-      skipped.add(path);
-      continue;
-    }
-    matches.add(
-      _match(path, data['line_number'] as int, _stripTerminator(text)),
-    );
-  }
-  return {
-    'matches': matches.where((m) => !skipped.contains(m['path'])).toList(),
-    'searched': searched.difference(skipped).toList(),
-    'skipped': skipped.toList(),
-  };
 }

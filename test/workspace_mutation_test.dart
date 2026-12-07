@@ -163,6 +163,32 @@ void main() {
     },
   );
 
+  test('overlapping exact or fuzzy candidates leave file bytes unchanged', () {
+    final tools = Workspace(work).tools(writable: true);
+    final mutate = tools['edit_file']!;
+    for (final (text, replaceAll) in [
+      ('a\na\na\n', false),
+      ('a \na \na\n', false),
+      ('a \na \na\n', true),
+    ]) {
+      file.writeAsStringSync(text);
+      final before = file.readAsBytesSync();
+      tools['read_file']!.execute({'path': 'note.txt'});
+      final args = {
+        'path': 'note.txt',
+        'oldText': 'a\na',
+        'newText': 'X',
+        'replaceAll': replaceAll,
+      };
+      final ambiguous = throwsA(
+        isA<ToolFailure>().having((e) => e.reason, 'reason', 'ambiguousMatch'),
+      );
+      expect(() => mutate.diff!(args), ambiguous);
+      expect(() => mutate.execute(args), ambiguous);
+      expect(file.readAsBytesSync(), before);
+    }
+  });
+
   test('an interrupted delete reconciles as applied', () async {
     final expectedVersion = Workspace(work).observe('note.txt');
     final durable = DurableSession(session);

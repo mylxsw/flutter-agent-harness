@@ -303,7 +303,11 @@ class Workspace {
         throw ToolFailure('invalidArguments');
       if (old == updated) throw ToolFailure('noChange');
       final original = File(resolve(args['path'])).readAsStringSync();
-      final exact = old.allMatches(original).length;
+      // An unqualified edit needs a unique starting position. Preserve
+      // replaceAll's non-overlapping exact replacements when explicitly asked.
+      final exact = args['replaceAll'] == true
+          ? old.allMatches(original).length
+          : _matchStarts(original, old).length;
       final fuzzy = exact == 0
           ? _whitespaceMatches(original, old)
           : <(int, int)>[];
@@ -452,7 +456,7 @@ class Workspace {
         resourceKind: 'path',
       ),
       schema: schema(
-        'Search workspace text. Literal and case-sensitive by default. Include can be a file glob.',
+        'Search workspace text. Literal and case-sensitive by default. Regex uses Dart Unicode syntax. Include can be a file glob.',
         [
           'path',
           'query',
@@ -547,6 +551,16 @@ class Workspace {
   }
 }
 
+Iterable<int> _matchStarts(String text, String needle) sync* {
+  for (
+    var index = text.indexOf(needle);
+    index != -1;
+    index = text.indexOf(needle, index + 1)
+  ) {
+    yield index;
+  }
+}
+
 // Store offsets only for whitespace removed during normalization.
 List<(int, int)> _whitespaceMatches(String original, String old) {
   final trailing = RegExp(r'(?<![ \t])[ \t]+(?=\r?\n|$)');
@@ -576,17 +590,18 @@ List<(int, int)> _whitespaceMatches(String original, String old) {
   final needsLineEnd =
       old.length != old.trimRight().length &&
       (old.endsWith(' ') || old.endsWith('\t'));
-  return [
-    for (final match in needle.allMatches(normalized))
-      if (!needsLineEnd ||
-          match.end == normalized.length ||
-          normalized.startsWith('\n', match.end) ||
-          normalized.startsWith('\r\n', match.end))
-        (
-          offset(match.start, end: false),
-          offset(match.end, end: !needsLineEnd),
-        ),
-  ];
+  final matches = <(int, int)>[];
+  for (final start in _matchStarts(normalized, needle)) {
+    final end = start + needle.length;
+    if (needsLineEnd &&
+        end != normalized.length &&
+        !normalized.startsWith('\n', end) &&
+        !normalized.startsWith('\r\n', end))
+      continue;
+    matches.add((offset(start, end: false), offset(end, end: !needsLineEnd)));
+    if (matches.length == 2) break;
+  }
+  return matches;
 }
 
 List<Json> _nearby(String original, String old, List<(int, int)> fuzzy) {
