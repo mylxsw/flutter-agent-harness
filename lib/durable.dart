@@ -6,6 +6,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
 import 'model.dart';
+import 'mcp_evidence.dart';
 import 'questions.dart';
 import 'inputs.dart';
 import 'budget.dart';
@@ -73,7 +74,10 @@ class DurableSession {
   }) {
     final run = state.requests[request];
     if (run == null) return null;
-    if (run['message'] != task)
+    final identity = run['requestInputSha256'];
+    if (identity is String
+        ? identity != sha256.convert(utf8.encode(task)).toString()
+        : run['message'] != task)
       throw FormatException('Request id $request was used for different input');
     final id = run['runId'] as String;
     final finish = state.finishes[id];
@@ -260,6 +264,11 @@ class DurableSession {
         Cancellation(),
         force: compact,
         inspect: !compact,
+        protectEvidence: (document) => protectMcpCompaction(
+          document,
+          gate.tools['mcp_invoke']?.credentialValues?.call() ?? const [],
+          redact: redactJournal,
+        ),
       );
       final total = planner.calibratedSize(history, schemas),
           usable = window - (window / 10).ceil() - reserve;
@@ -524,6 +533,7 @@ class DurableSession {
     DateTime? deadline,
     Json? prices,
     Set<String> disabled = const {},
+    String Function(String, void Function(String))? redactInputEvidence,
     Duration? questionTimeout,
     Future<Json?> Function(Json)? promptQuestion,
     int? contextWindow,
@@ -875,6 +885,8 @@ class DurableSession {
             );
       final continuations = FileContinuations(directory, redact: redactJournal);
       final status = await Run(
+        redactInputEvidence: redactInputEvidence,
+        redactCredentialEvidence: redactJournal,
         steering: steering,
         questionTimeout: questionTimeout,
         inputReceipt: state.events

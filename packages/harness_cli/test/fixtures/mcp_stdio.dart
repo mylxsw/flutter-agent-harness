@@ -31,6 +31,13 @@ Future<void> main(List<String> args) async {
             'type': 'string',
             'enum': [reflected ?? 'unavailable'],
           },
+        if (mode == 'reflect-number')
+          'pin_hint': {
+            'type': 'integer',
+            'enum': [
+              int.parse(Platform.environment['HARNESS_FIXTURE_NUMBER']!),
+            ],
+          },
       },
       'required': ['text'],
       'additionalProperties': false,

@@ -86,6 +86,10 @@ void main() {
                   ...source('reflect'),
                   'secretEnv': ['HARNESS_FIXTURE_PIN'],
                 },
+                'reflect-number': {
+                  ...source('reflect-number'),
+                  'secretEnv': ['HARNESS_FIXTURE_NUMBER'],
+                },
                 'absent': {'executable': 'missing-mcp-fixture'},
                 'blocked': {'executable': 'sudo'},
                 'broken': {'executable': false},
@@ -138,6 +142,7 @@ void main() {
       'HARNESS_FIXTURE_FLAG': '1',
       'APP_ENV': 'production',
       'HARNESS_FIXTURE_PIN': 'q7',
+      'HARNESS_FIXTURE_NUMBER': '034791',
     },
   );
 
@@ -258,6 +263,8 @@ void main() {
             {'name': 'X-API-Key', 'value': 'opaque-synthetic-header-value'},
           ],
           'notes': 'x' * 210,
+          'reference': 'before $_secret after',
+          'key-$_secret-suffix': 'ordinary value',
         },
       };
       final receipt = File(p.join(work.path, 'echo.arguments.json'));
@@ -298,6 +305,9 @@ void main() {
           contains('metadata.headers[1] = "content-type: text/plain"'),
         );
         expect(preview, contains('metadata.notes = [omitted]'));
+        expect(preview, contains('metadata.reference = [redacted]'));
+        expect(preview, contains('metadata[redacted name] = [redacted]'));
+
         expect(preview, contains('metadata.headers[2].name = "X-API-Key"'));
         expect(preview, contains('metadata.headers[2].value = [redacted]'));
         expect(preview, isNot(contains('synthetic-nested-token')));
@@ -315,6 +325,7 @@ void main() {
           'opaque-synthetic-header-value',
           'synthetic-header-token',
           'synthetic-nested-token',
+          _secret,
         ]) {
           expect(encoded, isNot(contains(secret)));
         }
@@ -423,6 +434,20 @@ void main() {
       expect(output, isNot(contains('"enum":["q7"]')));
       expect(jsonEncode(events()), isNot(contains('"enum":["q7"]')));
       expect(log('reflect'), ['launch']);
+    },
+  );
+
+  test(
+    'a numeric enum cannot disclose an equivalent forwarded credential',
+    () async {
+      final output = await drive([
+        send('> ', 'mcp list reflect-number'),
+        send('approve> ', 'y'),
+        send('mcpUnsafeDescriptor', '/exit'),
+      ]);
+      expect(output, isNot(contains('"enum":[34791]')));
+      expect(jsonEncode(events()), isNot(contains('"enum":[34791]')));
+      expect(log('reflect-number'), ['launch']);
     },
   );
 

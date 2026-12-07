@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:convert';
 
 import 'package:flutter_agent_harness/capability.dart';
 import 'package:flutter_agent_harness/durable.dart';
@@ -352,6 +353,77 @@ void main() {
     },
   );
 
+  test(
+    'rejected MCP input has only masked payload and diagnostic code in the journal',
+    () async {
+      final log = MemoryLog();
+      final client = _MalformedMcpClient();
+      await Run(
+        log: log,
+        client: client,
+        tools: {
+          'mcp_invoke': Tool(
+            (_) => fail('invalid arguments must never dispatch'),
+            schema: {
+              'type': 'object',
+              'properties': {
+                'arguments': {'type': 'object'},
+              },
+            },
+          ),
+        },
+      ).execute('Test malformed tool input.');
+      final proposals = log.events
+          .where((row) => row['type'] == 'toolProposed')
+          .toList();
+      expect(proposals, hasLength(2));
+      expect(
+        proposals[0]['arguments']['arguments'][0]['password'],
+        '[redacted]',
+      );
+      expect(proposals[1]['argumentsError'], {'code': 'invalidJson'});
+      expect(
+        jsonEncode(log.events),
+        isNot(contains('synthetic-invalid-secret')),
+      );
+      expect(log.events.where((row) => row['type'] == 'toolStarted'), isEmpty);
+    },
+  );
+
+  test(
+    'ordinary prose and masked request evidence keep their original retry identity',
+    () async {
+      const prose = 'mcp call is a documentation example with no MCP source';
+      const privateText = 'plain prose containing a synthetic-evidence-secret';
+      final store = SessionStore(state);
+      final session = DurableSession(
+        store.create(work),
+        store: store,
+        redactJournal: (text) =>
+            text.replaceAll('synthetic-evidence-secret', '[redacted]'),
+      );
+      Future<TurnOutcome> submit(String request, String text) => session.submit(
+        request,
+        text,
+        (_, _) async => Reply.answer('done'),
+        (_) async => false,
+      );
+      expect((await submit('prose', prose)).duplicate, isFalse);
+      expect((await submit('prose', prose)).duplicate, isTrue);
+      expect((await submit('masked', privateText)).duplicate, isFalse);
+      expect((await submit('masked', privateText)).duplicate, isTrue);
+      await expectLater(
+        submit('masked', 'different input'),
+        throwsFormatException,
+      );
+      final starts = session.transcript.starts.values.toList();
+      expect(starts, hasLength(2));
+      expect(starts.first['message'], prose);
+      expect(starts.last['message'], contains('[redacted]'));
+      expect(jsonEncode(starts), isNot(contains('synthetic-evidence-secret')));
+    },
+  );
+
   test('unknown policy resource kinds and collisions fail closed', () async {
     final tool = Tool((_) => fail('untyped extension ran'));
     final gate = makePolicy(tier: 'yolo');
@@ -386,5 +458,36 @@ class _CatalogClient implements ModelClient {
         .toList();
     yield TextDelta('done');
     yield AttemptCompleted('endTurn', 'answer');
+  }
+}
+
+class _MalformedMcpClient implements ModelClient {
+  @override
+  String get adapter => 'fixture';
+
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    if (history.last['role'] == 'tool') {
+      yield TextDelta('done');
+      yield AttemptCompleted('endTurn', 'answer');
+      return;
+    }
+    yield CallFragment(
+      0,
+      '{"arguments":[{"password":"synthetic-invalid-secret"}]}',
+      name: 'mcp_invoke',
+      id: 'wrong-shape',
+    );
+    yield CallFragment(
+      1,
+      '{"arguments":{"password":"synthetic-invalid-secret"',
+      name: 'mcp_invoke',
+      id: 'invalid-json',
+    );
+    yield AttemptCompleted('toolUse', 'call');
   }
 }

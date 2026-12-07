@@ -1,6 +1,32 @@
 import 'dart:convert';
+import 'package:flutter_agent_harness/credential_redaction.dart';
 import 'package:flutter_agent_harness/model.dart';
 import 'package:flutter_agent_harness/runtime.dart';
+
+final _mcpCall = RegExp(r'^mcp\s+call\s+\S+\s+\S+\s+');
+
+/// Redact valid scripted tool input, which is otherwise stored as user text.
+/// A prose message or a malformed command does not become a tool payload.
+String redactScriptedMcpInput(
+  String message,
+  void Function(String) found,
+  bool Function(String) known,
+) {
+  final call = _mcpCall.firstMatch(message);
+  if (call == null) return message;
+  final Object? payload;
+  try {
+    payload = jsonDecode(message.substring(call.end));
+  } on FormatException {
+    return message;
+  }
+  if (payload is! Json) return message;
+  final masked = redactCredentialPayload(payload, known: known, found: found);
+  final serialized = jsonEncode(masked);
+  return serialized == jsonEncode(payload)
+      ? message
+      : message.substring(0, call.end) + serialized;
+}
 
 class ScriptedClient implements ModelClient, StreamingMode {
   final Future<void> Function()? gate;
@@ -175,10 +201,7 @@ class ScriptedClient implements ModelClient, StreamingMode {
             } else {
               try {
                 final arguments = jsonDecode(
-                  message.replaceFirst(
-                    RegExp(r'^\S+\s+\S+\s+\S+\s+\S+\s+'),
-                    '',
-                  ),
+                  message.substring(_mcpCall.firstMatch(message)!.end),
                 );
                 if (arguments is! Json) throw const FormatException();
                 tool = 'mcp_invoke';

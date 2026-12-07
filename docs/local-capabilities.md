@@ -50,7 +50,7 @@ object. The invocation approval covers starting a fresh process and making that
 call. Both CLI approval prompts show a bounded preview of the pending arguments.
 The preview labels sensitive values as `[redacted]` and fields cut by display
 limits as `[omitted]`. The durable journal masks recognizable credential
-arguments in approval and replay evidence. If a resumed call needs an argument
+arguments in approval, replay and compaction evidence. If a resumed call needs an argument
 that was masked, make a fresh request through the normal approval flow.
 
 Harness checks the live descriptor and launch identity before sending any tool

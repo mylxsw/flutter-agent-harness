@@ -1,3 +1,4 @@
+import 'scripted_client.dart';
 import 'interactions.dart';
 import 'slash.dart';
 import 'redaction.dart';
@@ -110,7 +111,7 @@ class AgentController {
     }
   }
   String redactApprovalValue(String value) =>
-      capabilities.secrets.contains(value)
+      capabilities.secrets.any(value.contains)
       ? '[redacted]'
       : config.redact(value);
 
@@ -457,6 +458,13 @@ class AgentController {
         null,
         (_) async => false,
         client: client,
+        redactInputEvidence: client is ScriptedClient
+            ? (text, found) => redactScriptedMcpInput(
+                text,
+                found,
+                (value) => redactApprovalValue(value) != value,
+              )
+            : null,
         logDeltas: config.secrets.isEmpty,
         cancel: active,
         policy: policy,

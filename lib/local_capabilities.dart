@@ -498,6 +498,18 @@ final class LocalCapabilities {
               ? _cleanText(entry.value as String, secrets)
               : entry.key == 'type'
               ? entry.value
+              : entry.key == 'enum'
+              ? [
+                  for (final scalar in entry.value as List)
+                    if (scalar is num &&
+                            secrets.any(
+                              (secret) => num.tryParse(secret) == scalar,
+                            ) ||
+                        scalar is bool && secrets.contains(scalar.toString()))
+                      throw ToolFailure('mcpUnsafeDescriptor')
+                    else
+                      schema(scalar),
+                ]
               : schema(entry.value)),
       },
       List list => list.map(schema).toList(),

@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:math';
 import 'dart:convert';
 import 'capability.dart';
+import 'credential_redaction.dart';
+import 'package:crypto/crypto.dart';
 import 'mcp_evidence.dart';
 import 'model.dart';
 import 'budget.dart';
@@ -223,6 +225,8 @@ class ApprovalDecision {
 }
 
 class Run {
+  final String Function(String, void Function(String))? redactInputEvidence;
+  final String Function(String)? redactCredentialEvidence;
   final List<Json> history;
   final String? requestId;
   final void Function(Json)? beforeEffect, afterEffect;
@@ -306,6 +310,8 @@ class Run {
     this.outputReserve = 8192,
     DateTime Function()? clock,
     this.maxTurns,
+    this.redactInputEvidence,
+    this.redactCredentialEvidence,
     this.parentRunId,
     this.observe,
   }) : now = clock ?? DateTime.now,
@@ -327,25 +333,35 @@ class Run {
     final evidenceSecrets = <String>{};
     final mcp = _tools['mcp_invoke'];
     var protectedTurn = false;
-    bool known(String value) => evidenceSecrets.contains(value);
+    bool known(String value) =>
+        evidenceSecrets.any(value.contains) ||
+        (redactCredentialEvidence?.call(value) ?? value) != value;
+    void rememberSecret(String secret) {
+      evidenceSecrets.add(secret);
+      protectedTurn = true;
+    }
+
     Json evidence(Json event) {
       evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
       final sanitized = redactMcpEvidence(
         event,
         known: known,
-        found: (secret) {
-          evidenceSecrets.add(secret);
-          protectedTurn = true;
-        },
+        found: rememberSecret,
       );
-      for (final field in ['text', 'content', 'answer']) {
+      for (final field in ['message', 'text', 'content', 'answer']) {
         final value = sanitized[field];
         if (value is! String) continue;
-        var safe = value;
-        for (final secret in evidenceSecrets) {
-          safe = safe.replaceAll(secret, '[redacted]');
-        }
-        sanitized[field] = safe;
+        sanitized[field] = maskKnownCredentials(value, evidenceSecrets);
+      }
+      final result = sanitized['result'];
+      if (event['name'] == 'mcp_invoke' &&
+          result is Json &&
+          result['status'] == 'rejected') {
+        sanitized['result'] = protectMcpCompaction(
+          result,
+          evidenceSecrets,
+          redact: redactCredentialEvidence,
+        );
       }
       return sanitized;
     }
@@ -402,7 +418,11 @@ class Run {
       emit('runResumed', {'requestId': requestId});
     } else
       emit('runStarted', {
-        'message': message,
+        'message': mcp == null
+            ? message
+            : redactInputEvidence?.call(message, rememberSecret) ?? message,
+        if (requestId != null)
+          'requestInputSha256': sha256.convert(utf8.encode(message)).toString(),
         if (inputReceipt != null) ...{
           for (final k in ['inputId', 'kind', 'origin']) k: inputReceipt![k],
         },
@@ -774,6 +794,12 @@ class Run {
             _schemas,
             cancellation,
             force: forceReduce,
+            protectEvidence: (document) => protectMcpCompaction(
+              document,
+              evidenceSecrets,
+              redact: redactCredentialEvidence,
+              found: rememberSecret,
+            ),
           );
       } on CompactionBudget catch (e) {
         return pause(e.reason);

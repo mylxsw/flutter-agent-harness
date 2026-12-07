@@ -155,9 +155,13 @@ class SessionWriter implements EventLog {
       event,
       known: (value) => redact != null && redact!(value) != value,
     );
-    journal.writeStringSync(
-      '${jsonEncode(redact == null ? evidence : sanitized(evidence))}\n',
-    );
+    final row = redact == null ? evidence : sanitized(evidence) as Json;
+    if (event['requestInputSha256'] case final String identity
+        when event['type'] == 'runStarted' &&
+            RegExp(r'^[0-9a-f]{64}$').hasMatch(identity)) {
+      row['requestInputSha256'] = identity;
+    }
+    journal.writeStringSync('${jsonEncode(row)}\n');
     journal.flushSync();
     length++;
   }

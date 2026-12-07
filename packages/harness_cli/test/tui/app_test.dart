@@ -82,7 +82,24 @@ void main() {
     () async {
       await testNocterm('MCP approval arguments', (t) async {
         agent.config.data['ui'] = {'approvalArmMs': 0};
-        agent.config.secrets.add('known-test-secret');
+        const credential = 'synthetic-mcp-only-secret';
+        agent.config.host.environment['LOCAL_NOTE_CREDENTIAL'] = credential;
+        File('${root.path}/config.json').writeAsStringSync(
+          jsonEncode({
+            'schemaVersion': 2,
+            'capabilities': {
+              project.resolveSymbolicLinksSync(): {
+                'mcp': {
+                  'echo': {
+                    'executable': 'fixture',
+                    'secretEnv': ['LOCAL_NOTE_CREDENTIAL'],
+                  },
+                },
+              },
+            },
+          }),
+        );
+
         await t.pumpComponent(HarnessApp(screen, (_) {}));
         final discussion = screen.approve({
           'offers': ['once'],
@@ -93,7 +110,7 @@ void main() {
             'arguments': {
               'text': 'visible message',
               'meta': {'format': 'plain', 'apiKey': 'synthetic-nested-key'},
-              'reference': 'known-test-secret',
+              'reference': 'prefix $credential suffix',
               'headers': [
                 {'name': 'X-Api-Key', 'value': 'opaque-test-header'},
               ],
@@ -111,7 +128,7 @@ void main() {
         expect(t.terminalState, containsText('notes = [omitted]'));
         expect(t.terminalState, containsText('headers[0].value = [redacted]'));
         expect(t.terminalState, isNot(containsText('synthetic-nested-key')));
-        expect(t.terminalState, isNot(containsText('known-test-secret')));
+        expect(t.terminalState, isNot(containsText(credential)));
         expect(t.terminalState, isNot(containsText('opaque-test-header')));
         await t.sendKey(LogicalKey.escape);
         expect((await discussion).grant, 'deny');
