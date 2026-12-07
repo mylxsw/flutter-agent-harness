@@ -5,20 +5,32 @@
 import json
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 from pty_models import (  # noqa: E402
     Fixture, LineTerminal, ScreenTerminal, environment, finish, see_row,
-    submit,
+    settle, submit,
 )
 
 
-def assert_answers(terminal, answer, expected):
+def answer_counts(terminal, answer):
     rows = [row.strip() for row in terminal.screen.text().splitlines()]
     matches = [row for row in rows if answer in row]
     assistant = matches.count(f"● {answer}")
-    notices = len(matches) - assistant
+    return assistant, len(matches) - assistant
+
+
+def assert_answers(terminal, answer, expected):
+    # The journal can finish before the emulator receives the final frame.
+    deadline = time.monotonic() + 20
+    while answer_counts(terminal, answer)[0] < expected:
+        assert time.monotonic() < deadline, terminal.screen.text()
+        terminal.drain(0.1)
+    terminal.see("Describe a task")
+    settle(terminal, 0.2)
+    assistant, notices = answer_counts(terminal, answer)
     print(f"TUI {answer!r}: {assistant} assistant, {notices} notices", flush=True)
     assert (assistant, notices) == (expected, 0), terminal.screen.text()
 
