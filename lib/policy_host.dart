@@ -89,8 +89,10 @@ class HarnessPolicy implements PolicyGate {
       'read_file',
       'list_dir',
       'search_text',
+      'glob_files',
       'edit_file',
       'write_file',
+      'delete_file',
     }.contains(name)) {
       throw ToolFailure('unknownResource');
     }
@@ -99,7 +101,7 @@ class HarnessPolicy implements PolicyGate {
         'kind': 'path',
         'path': workspace.relative(
           workspace.resolve(
-            name == 'list_dir' || name == 'search_text'
+            ['list_dir', 'search_text', 'glob_files'].contains(name)
                 ? observationPath(args)
                 : args['path'] ?? '.',
           ),

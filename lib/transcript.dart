@@ -2,7 +2,8 @@ import 'runtime.dart';
 import 'workspace.dart' show observationPath;
 import 'inputs.dart' show renderInput;
 
-bool isWrite(Json event) => ['write_file', 'edit_file'].contains(event['name']);
+bool isWrite(Json event) =>
+    ['write_file', 'edit_file', 'delete_file'].contains(event['name']);
 
 bool isEffect(Json event) =>
     isWrite(event) || ['exec', 'write'].contains(event['sideEffect']);
@@ -307,7 +308,11 @@ class Transcript {
       switch (event['type']) {
         case 'runStarted':
           flush();
-          history.add({'role': 'user', 'text': event['message']});
+          history.add({
+            'role': 'user',
+            'text': event['message'],
+            if (event['images'] is List) 'images': event['images'],
+          });
         case 'inputApplied':
           flush();
           history.add(renderInput(event));

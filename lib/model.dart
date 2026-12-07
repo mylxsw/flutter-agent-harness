@@ -1,7 +1,72 @@
 import 'dart:convert';
+import 'dart:io';
 import 'runtime.dart';
 
 typedef Emit = void Function(String type, Json data);
+
+/// A provider-neutral image attached to a user message.
+final class ImageContent {
+  static const maxBytes = 5 * 1024 * 1024;
+  static const _mimeTypes = {
+    'image/png',
+    'image/jpeg',
+    'image/gif',
+    'image/webp',
+  };
+  final String mimeType, data;
+
+  ImageContent._(this.mimeType, this.data);
+
+  factory ImageContent(String mimeType, List<int> bytes) {
+    if (!_mimeTypes.contains(mimeType) ||
+        bytes.isEmpty ||
+        bytes.length > maxBytes) {
+      throw const FormatException('Invalid image attachment');
+    }
+    return ImageContent._(mimeType, base64Encode(bytes));
+  }
+
+  static Future<ImageContent> fromFile(File file) async {
+    if (await FileSystemEntity.type(file.path) != FileSystemEntityType.file) {
+      throw const FormatException('Expected a local image file');
+    }
+    final handle = await file.open();
+    try {
+      final bytes = await handle.read(maxBytes + 1);
+      bool starts(List<int> signature, [int offset = 0]) =>
+          bytes.length >= offset + signature.length &&
+          signature.indexed.every((part) => bytes[offset + part.$1] == part.$2);
+      final mimeType = switch (bytes) {
+        _ when starts([137, 80, 78, 71, 13, 10, 26, 10]) => 'image/png',
+        _ when starts([255, 216, 255]) => 'image/jpeg',
+        _
+            when starts(ascii.encode('GIF87a')) ||
+                starts(ascii.encode('GIF89a')) =>
+          'image/gif',
+        _
+            when starts(ascii.encode('RIFF')) &&
+                starts(ascii.encode('WEBP'), 8) =>
+          'image/webp',
+        _ => throw const FormatException('Unsupported image format'),
+      };
+      return ImageContent(mimeType, bytes);
+    } finally {
+      await handle.close();
+    }
+  }
+
+  Json toJson() => {'type': 'image', 'mimeType': mimeType, 'data': data};
+}
+
+Iterable<Json> imageBlocks(Json message) sync* {
+  if (message['role'] != 'user' || message['images'] is! List) return;
+  for (final block in message['images']) {
+    if (block is Json && block['type'] == 'image') yield block;
+  }
+}
+
+String imageDataUrl(Json block) =>
+    'data:${block['mimeType']};base64,${block['data']}';
 
 class ModelError implements Exception {
   final String kind;

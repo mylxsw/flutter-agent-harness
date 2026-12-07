@@ -53,7 +53,20 @@ class OpenAiChatClient extends WireClient {
             ],
           }
         else
-          {'role': m['role'], 'content': m['text']},
+          {
+            'role': m['role'],
+            'content': imageBlocks(m).isEmpty
+                ? m['text']
+                : [
+                    if (m['text'] != null && m['text'] != '')
+                      {'type': 'text', 'text': m['text']},
+                    for (final image in imageBlocks(m))
+                      {
+                        'type': 'image_url',
+                        'image_url': {'url': imageDataUrl(image)},
+                      },
+                  ],
+          },
     ],
     'parallel_tool_calls': false,
     'tools': [

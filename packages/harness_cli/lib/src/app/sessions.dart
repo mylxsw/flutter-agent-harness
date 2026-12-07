@@ -82,7 +82,7 @@ class SessionSummary {
               .lastOrNull;
           final outcome = describeTool(name, args, result, l, diff: diff);
           if (outcome.ok &&
-              (name == 'edit_file' || name == 'write_file') &&
+              ['edit_file', 'write_file', 'delete_file'].contains(name) &&
               args['path'] is String) {
             changed.add(args['path']);
           }

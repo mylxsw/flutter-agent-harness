@@ -1,6 +1,7 @@
 ({Map<String, String> flags, List<String> positional}) parseArgs(
-  List<String> args,
-) {
+  List<String> args, {
+  List<String>? imagePaths,
+}) {
   final flags = <String, String>{}, positional = <String>[];
   const switches = {
     '--plain',
@@ -54,6 +55,14 @@
     } else if (switches.contains(original) ||
         original == '--memory' && positional.firstOrNull == 'graph') {
       flags[original] = 'true';
+    } else if (key == '--image' && imagePaths != null) {
+      if (original.contains('=')) {
+        imagePaths.add(original.substring(key.length + 1));
+      } else if (i + 1 < args.length && !args[i + 1].startsWith('--')) {
+        imagePaths.add(args[++i]);
+      } else {
+        throw const FormatException('Missing value for --image');
+      }
     } else if (values.contains(key) ||
         positional.firstOrNull == 'graph' && graphValues.contains(key) ||
         positional.firstOrNull == 'memory' && memoryValues.contains(key)) {

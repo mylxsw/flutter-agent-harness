@@ -752,6 +752,7 @@ extension _Panels on _HarnessState {
     final question = switch (e['name']) {
       'edit_file' ||
       'write_file' => l('Allow changing $resource?', '允许修改 $resource？'),
+      'delete_file' => l('Allow deleting $resource?', '允许删除 $resource？'),
       'run_command' => l('Allow running this command?', '允许运行这个命令？'),
       _ => l('Allow $name on $resource?', '允许 $name 访问 $resource？'),
     };

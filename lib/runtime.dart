@@ -24,6 +24,16 @@ dynamic _freeze(dynamic value) {
   throw ArgumentError('Expected a JSON value');
 }
 
+String requestInputDigest(String message, List<ImageContent> images) => sha256
+    .convert(
+      utf8.encode(
+        images.isEmpty
+            ? message
+            : jsonEncode([message, for (final image in images) image.toJson()]),
+      ),
+    )
+    .toString();
+
 String newId() {
   final random = Random.secure();
   return List.generate(
@@ -177,6 +187,9 @@ class Tool {
         idempotent: diff == null,
       );
   final String Function(Json)? diff, proposedVersion;
+
+  /// Pins an omitted version before preview, approval and effect journaling.
+  final String Function(Json)? resolveExpectedVersion;
   final void Function(Json)? validate;
   final CapabilityResource Function(Json)? resolveCapability;
 
@@ -194,6 +207,7 @@ class Tool {
     this.start,
     this.diff,
     this.proposedVersion,
+    this.resolveExpectedVersion,
     this.validate,
     this.resolveCapability,
     this.discoveryRoles,
@@ -332,7 +346,12 @@ class Run {
     if (maxTurns != null && maxTurns! < 1)
       throw ArgumentError.value(maxTurns, 'maxTurns', 'Must be positive');
   }
-  Future<String> execute(String message, {String? runId}) async {
+  Future<String> execute(
+    String message, {
+    String? runId,
+    List<ImageContent> images = const [],
+  }) async {
+    final blocks = [for (final image in images) image.toJson()];
     runId ??= newId();
     final evidenceSecrets = evidenceCredentials ?? <String>{};
     final mcp = _tools['mcp_invoke'];
@@ -471,7 +490,12 @@ class Run {
     ContinuationRecovery? recovery;
     final history = <Json>[
       ...this.history,
-      if (!resumed) {'role': 'user', 'text': message},
+      if (!resumed)
+        {
+          'role': 'user',
+          'text': message,
+          if (blocks.isNotEmpty) 'images': blocks,
+        },
     ];
     if (resumed) {
       emit('runResumed', {'requestId': requestId});
@@ -483,8 +507,9 @@ class Run {
         'message': inputReceipt?['inputTextSha256'] == null
             ? messageEvidence
             : inputReceipt!['text'],
+        if (blocks.isNotEmpty) 'images': blocks,
         if (requestId != null)
-          'requestInputSha256': sha256.convert(utf8.encode(message)).toString(),
+          'requestInputSha256': requestInputDigest(message, images),
         if (inputReceipt != null) ...{
           for (final k in ['inputId', 'kind', 'origin']) k: inputReceipt![k],
         },
@@ -494,7 +519,8 @@ class Run {
     if (!resumed && policy != null) emit('configSnapshot', policy!.snapshot());
     Future<String?> dispatch(List<Json> calls) async {
       var revise = false;
-      for (final (index, call) in calls.indexed) {
+      for (final (index, proposedCall) in calls.indexed) {
+        var call = proposedCall;
         if (revise || steering?.inputId != null) {
           final result = {
             'status': 'skipped',
@@ -525,7 +551,7 @@ class Run {
         if (deadline != null && !now().isBefore(deadline!))
           return await pauseCalls('deadline');
         if (exhausted != null) return pauseCalls(exhausted);
-        final arguments = call['arguments'] as Json;
+        var arguments = call['arguments'] as Json;
         emit('toolProposed', {
           ...call,
           if (policy != null && _tools[call['name']] != null)
@@ -550,6 +576,15 @@ class Run {
               final errors = schemaErrors(tool.schema, arguments);
               if (errors.isNotEmpty)
                 throw ToolFailure('invalidArguments', {'errors': errors});
+            }
+            final resolveVersion = tool.resolveExpectedVersion;
+            if (resolveVersion != null &&
+                !arguments.containsKey('expectedVersion')) {
+              arguments = {
+                ...arguments,
+                'expectedVersion': resolveVersion(arguments),
+              };
+              call = {...call, 'arguments': arguments};
             }
             final gate = policy;
             final name = call['name'] as String;
@@ -611,7 +646,11 @@ class Run {
               final remainingEditPaths = <String>{
                 if (diff != null && arguments['path'] is String)
                   for (final pending in calls.skip(index + 1))
-                    if (['edit_file', 'write_file'].contains(pending['name']) &&
+                    if ([
+                          'edit_file',
+                          'write_file',
+                          'delete_file',
+                        ].contains(pending['name']) &&
                         pending['arguments']['path'] is String &&
                         pending['arguments']['path'] != arguments['path'])
                       pending['arguments']['path'] as String,
@@ -762,7 +801,8 @@ class Run {
                   if (policy != null &&
                       tool.metaFor(name).sideEffect == SideEffect.write)
                     'expectedVersion': arguments['expectedVersion'] ?? 'absent',
-                  if (policy != null && tool.proposedVersion != null)
+                  if ((policy != null || resolveVersion != null) &&
+                      tool.proposedVersion != null)
                     'proposedVersion': tool.proposedVersion!(arguments),
                   if (policy != null && name == 'run_command')
                     'isolation': 'none',

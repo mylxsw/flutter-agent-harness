@@ -74,6 +74,10 @@ String failureLabel(String reason, Lang l) => switch (reason) {
   'blocklisted' => l('blocked by policy', '被策略禁止'),
   'blockedEnv' => l('blocked environment variable', '环境变量被策略禁止'),
   'invalidArguments' => l('invalid arguments', '参数无效'),
+  'readFileFirst' => l('read the file before changing it', '请先读取文件再修改'),
+  'invalidGlob' => l('invalid file glob', '文件通配模式无效'),
+  'invalidRegex' => l('invalid regular expression', '正则表达式无效'),
+  'pathNotFound' => l('path not found', '路径不存在'),
   'noChange' => l('nothing to change', '内容没有变化'),
   'notFound' => l('file not found', '文件不存在'),
   'timeout' || 'deadline' => l('timed out', '超时'),
@@ -141,6 +145,11 @@ ToolOutcome describeTool(
   if (status != 'ok') {
     final reason = (result['reason'] ?? status).toString();
     return ToolOutcome(false, failureLabel(reason, l));
+  }
+  if (name == 'delete_file') return ToolOutcome(true, l('deleted', '已删除'));
+  if (result['files'] is List) {
+    final count = result['files'].length;
+    return ToolOutcome(true, l('$count files', '$count 个文件'));
   }
   if (diff != null) {
     final (a, r, _) = diffStats(diff);
