@@ -11,6 +11,7 @@ import 'package:flutter_agent_harness/credential_redaction.dart';
 import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/model.dart';
 import 'package:flutter_agent_harness/local_capabilities.dart';
+import 'package:flutter_agent_harness/input_policy.dart';
 import 'package:flutter_agent_harness/policy.dart';
 import 'package:flutter_agent_harness/policy_host.dart';
 import 'package:flutter_agent_harness/rules.dart';
@@ -181,22 +182,63 @@ class AgentController {
     try {
       // A settings link can change after startup. Resolve it again before
       // admitting any source or reopening an approval.
-      final settings = jsonDecode(_trustedCapabilityFile().readAsStringSync());
-      if (settings is! Json) throw const FormatException();
-      final workspaces = settings['capabilities'];
-      if (workspaces == null) return const {};
-      if (settings['schemaVersion'] != 2 || workspaces is! Json) {
-        throw const FormatException();
-      }
-      final source = workspaces[workspace.path];
-      if (source == null) return const {};
-      if (source is! Json) throw const FormatException();
-      return source;
+      return _workspaceCapabilities(
+        jsonDecode(_trustedCapabilityFile().readAsStringSync()),
+      );
     } on FormatException {
       throw ToolFailure('capabilityConfigurationUnavailable');
     } on FileSystemException {
       throw ToolFailure('capabilityConfigurationUnavailable');
     }
+  }
+
+  Json _workspaceCapabilities(Object? settings) {
+    if (settings is! Json) throw const FormatException();
+    final workspaces = settings['capabilities'];
+    if (workspaces == null) return const {};
+    if (settings['schemaVersion'] != 2 || workspaces is! Json) {
+      throw const FormatException();
+    }
+    final source = workspaces[workspace.path];
+    if (source == null) return const {};
+    if (source is! Json) throw const FormatException();
+    return source;
+  }
+
+  InputPolicySource _offlineInputPolicy() {
+    final settings = InputSettingsSnapshot.read(config.file, workspace.path);
+    final document = settings.document;
+    final environment = Map<String, String>.unmodifiable(env);
+    final current = LocalCapabilities(
+      _workspaceCapabilities(document),
+      environment: environment,
+    );
+    // Startup sources and connection keys can still be in use after edits to
+    // the file. Include their declarations without rereading the settings.
+    final startup = LocalCapabilities(
+      capabilities.configuration,
+      environment: environment,
+    );
+    final savedConnections = document['schemaVersion'] == 1
+        ? document['profiles']
+        : document['connections'];
+    if (savedConnections != null && savedConnections is! Json) {
+      throw const FormatException();
+    }
+    return (
+      settings: settings,
+      environmentNames: {
+        ...startup.credentialEnvironment,
+        ...current.credentialEnvironment,
+        for (final connection in [
+          ...config.connections.values,
+          ...(savedConnections as Json? ?? const {}).values,
+        ])
+          if (connection case {'apiKeyEnv': final String name}) name,
+      },
+      environment: environment,
+      credentials: {...config.secrets, ...startup.secrets},
+    );
   }
 
   Map<String, String> get env => config.host.environment;
@@ -216,16 +258,7 @@ class AgentController {
       store: store,
       suppliedWorkspace: workspace,
       redactJournal: config.redact,
-      offlineInputPolicy: () => (
-        configuration: config.file,
-        environmentNames: {
-          ...capabilities.credentialEnvironment,
-          for (final connection in config.connections.values)
-            if (connection['apiKeyEnv'] case final String name) name,
-        },
-        environment: env,
-        credentials: {...config.secrets, ...capabilities.secrets},
-      ),
+      offlineInputPolicy: _offlineInputPolicy,
     );
   }
 

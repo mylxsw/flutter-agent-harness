@@ -122,17 +122,19 @@ class InputInbox {
             'Protected input requires an active session receiver',
           );
         }
-        final credentials = InputPolicy.load(
+        return InputPolicy.admitOffline<Json>(
           session,
           rows,
           Platform.environment,
+          (credentials) {
+            if (credentials.any((input['text'] as String).contains)) {
+              throw const FormatException(
+                'Protected input requires an active session receiver',
+              );
+            }
+            return record(writer, input, null);
+          },
         );
-        if (credentials.any((input['text'] as String).contains)) {
-          throw const FormatException(
-            'Protected input requires an active session receiver',
-          );
-        }
-        return record(writer, input, null);
       } finally {
         writer.close();
       }

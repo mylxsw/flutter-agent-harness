@@ -716,6 +716,23 @@ void main() {
       } finally {
         backup.renameSync(sidecar.path);
       }
+      final original = config.readAsStringSync();
+      config.writeAsStringSync('$original\n');
+      try {
+        final stale = await deliver(
+          'queue',
+          'paused-unavailable',
+          'An ordinary note',
+        );
+        expect(stale.exitCode, 1);
+        expect(
+          stale.stderr,
+          contains('Offline input credential policy is unavailable'),
+        );
+        expect(stale.stdout, isNot(contains('Queued request')));
+      } finally {
+        config.writeAsStringSync(original);
+      }
       final settings = config.renameSync('${config.path}.bak');
       try {
         final rejected = await deliver(

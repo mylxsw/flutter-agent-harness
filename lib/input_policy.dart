@@ -12,11 +12,87 @@ const _unavailable = FormatException(
   'Offline input credential policy is unavailable. Resume the session in its receiving CLI and retry.',
 );
 
+/// An immutable read of the trusted settings file. Its contents and resolved
+/// location travel with the credential declarations derived from this revision.
+final class InputSettingsSnapshot {
+  final String path;
+  final String? _resolved;
+  final String? _contents;
+
+  InputSettingsSnapshot._(this.path, this._resolved, this._contents);
+
+  factory InputSettingsSnapshot.read(File file, String workspace) {
+    final path = p.normalize(p.absolute(file.path));
+    _outsideWorkspace(path, workspace);
+    if (FileSystemEntity.typeSync(path, followLinks: false) ==
+        FileSystemEntityType.notFound) {
+      return InputSettingsSnapshot._(path, null, null);
+    }
+    final resolved = File(path).resolveSymbolicLinksSync();
+    _outsideWorkspace(resolved, workspace);
+    return InputSettingsSnapshot._(
+      path,
+      resolved,
+      File(resolved).readAsStringSync(),
+    );
+  }
+
+  Json get document {
+    if (_contents == null) return const {};
+    final decoded = jsonDecode(_contents);
+    if (decoded is! Json) throw _unavailable;
+    return decoded;
+  }
+
+  void requireCurrent(String workspace) {
+    final current = InputSettingsSnapshot.read(File(path), workspace);
+    if (current._resolved != _resolved || current._contents != _contents) {
+      throw _unavailable;
+    }
+  }
+}
+
+void _outsideWorkspace(String path, String workspace) {
+  if (!p.isAbsolute(path) ||
+      p.equals(path, workspace) ||
+      p.isWithin(workspace, path)) {
+    throw _unavailable;
+  }
+}
+
+/// Share the lock used by the settings writer. Rechecking file identity also
+/// detects edits made without taking that lock.
+T _withSettingsLock<T>(String path, String workspace, T Function() action) {
+  _outsideWorkspace(path, workspace);
+  RandomAccessFile? lock;
+  try {
+    final parent = File(path).parent;
+    if (parent.existsSync()) {
+      _outsideWorkspace(parent.resolveSymbolicLinksSync(), workspace);
+      final lockPath = '$path.lock';
+      final kind = FileSystemEntity.typeSync(lockPath, followLinks: false);
+      if (kind != FileSystemEntityType.notFound &&
+          kind != FileSystemEntityType.file)
+        throw _unavailable;
+      lock = File(lockPath).openSync(mode: FileMode.append);
+      lock.lockSync(FileLock.blockingShared);
+    }
+  } on FileSystemException {
+    lock?.closeSync();
+    throw _unavailable;
+  }
+  try {
+    return action();
+  } finally {
+    lock?.closeSync();
+  }
+}
+
 /// Non-secret references supplied by the receiving CLI. The policy seal also
 /// checks the effective values so a missing or different sender environment
 /// cannot silently weaken the policy.
 typedef InputPolicySource = ({
-  File configuration,
+  InputSettingsSnapshot settings,
   Iterable<String> environmentNames,
   Map<String, String> environment,
   Iterable<String> credentials,
@@ -25,6 +101,7 @@ typedef InputPolicySource = ({
 class InputPolicy {
   static const event = 'inputPolicyBound';
   static const _filename = 'input-policy.json';
+  static const _version = 2;
 
   static void bind(
     Directory session,
@@ -46,54 +123,57 @@ class InputPolicy {
     }
 
     try {
-      final settings = source();
+      final policy = source();
+      final settings = policy.settings;
       final target = _file(session, workspace);
-      final config = p.normalize(p.absolute(settings.configuration.path));
-      final names = settings.environmentNames.toSet().toList()..sort();
-      final snapshot = _snapshot(
-        config,
-        workspace,
-        names,
-        settings.environment,
-      );
-      final expected = settings.credentials
+      final names = policy.environmentNames.toSet().toList()..sort();
+      final snapshot = _snapshot(settings, names, policy.environment);
+      final expected = policy.credentials
           .where((value) => value.isNotEmpty)
           .toSet();
-      if (expected.length != snapshot.values.length ||
-          !expected.containsAll(snapshot.values))
-        throw _unavailable;
-      if (prior?['mode'] == 'bound') {
-        try {
-          final data = _readMetadata(target, prior!['sequence'] as int);
-          if (data['config'] == config &&
-              jsonEncode(data['environment']) == jsonEncode(names) &&
-              data['seal'] ==
-                  _seal(data['key'], data['revision'], config, snapshot)) {
-            return;
+      if (!snapshot.values.containsAll(expected)) throw _unavailable;
+      _withSettingsLock(settings.path, workspace, () {
+        settings.requireCurrent(workspace);
+        if (prior?['mode'] == 'bound') {
+          try {
+            final data = _readMetadata(target, prior!['sequence'] as int);
+            if (data['config'] == settings.path &&
+                jsonEncode(data['environment']) == jsonEncode(names) &&
+                data['seal'] ==
+                    _seal(
+                      data['key'],
+                      data['revision'],
+                      settings,
+                      snapshot.env,
+                    )) {
+              return;
+            }
+          } on Exception {
+            // A live receiver can replace expired or missing metadata.
           }
-        } on Exception {
-          // A live receiver can replace expired or missing metadata.
         }
-      }
-      final revision = writer.length + 1;
-      writer.record({'type': event, 'mode': 'bound'});
-      final key = newId() + newId();
-      final metadata = {
-        'revision': revision,
-        'config': config,
-        'environment': names,
-        'key': key,
-        'seal': _seal(key, revision, config, snapshot),
-      };
-      final temp = File('${target.path}.${newId()}');
-      try {
-        temp.createSync(exclusive: true);
-        restrictPrivateFile(temp);
-        temp.writeAsStringSync(jsonEncode(metadata), flush: true);
-        temp.renameSync(target.path);
-      } finally {
-        if (temp.existsSync()) temp.deleteSync();
-      }
+        final revision = writer.length + 1;
+        final key = newId() + newId();
+        final metadata = {
+          'version': _version,
+          'revision': revision,
+          'config': settings.path,
+          'environment': names,
+          'key': key,
+          'seal': _seal(key, revision, settings, snapshot.env),
+        };
+        final temp = File('${target.path}.${newId()}');
+        try {
+          temp.createSync(exclusive: true);
+          restrictPrivateFile(temp);
+          temp.writeAsStringSync(jsonEncode(metadata), flush: true);
+          settings.requireCurrent(workspace);
+          temp.renameSync(target.path);
+          writer.record({'type': event, 'mode': 'bound'});
+        } finally {
+          if (temp.existsSync()) temp.deleteSync();
+        }
+      });
     } on Exception {
       // Preserve live input and prevent use of a stale offline policy.
       if (prior?['mode'] != 'unavailable') {
@@ -102,18 +182,19 @@ class InputPolicy {
     }
   }
 
-  static Set<String> load(
+  static T admitOffline<T>(
     Directory session,
     List<Json> rows,
     Map<String, String> environment,
+    T Function(Set<String>) accept,
   ) {
     final binding = rows.where((row) => row['type'] == event).lastOrNull;
     if (binding?['mode'] == 'unconfigured' ||
         binding == null && !rows.any((row) => row['type'] == 'runStarted')) {
-      return {};
+      return accept({});
     }
     if (binding?['mode'] != 'bound') throw _unavailable;
-    try {
+    final (workspace, data) = _requirePolicy(() {
       final workspace =
           rows
                   .where(
@@ -124,20 +205,34 @@ class InputPolicy {
                   )
                   .last['workspace']
               as String;
-      final file = _file(session, workspace);
-      final data = _readMetadata(file, binding!['sequence'] as int);
-      final String config = data['config'];
-      final snapshot = _snapshot(
-        config,
+      return (
         workspace,
-        (data['environment'] as List).cast<String>(),
-        environment,
+        _readMetadata(_file(session, workspace), binding!['sequence'] as int),
       );
-      if (data['seal'] !=
-          _seal(data['key'], data['revision'], config, snapshot)) {
-        throw _unavailable;
-      }
-      return snapshot.values;
+    });
+    final String config = data['config'];
+    return _withSettingsLock(config, workspace, () {
+      final credentials = _requirePolicy(() {
+        final settings = InputSettingsSnapshot.read(File(config), workspace);
+        final snapshot = _snapshot(
+          settings,
+          (data['environment'] as List).cast<String>(),
+          environment,
+        );
+        if (data['seal'] !=
+            _seal(data['key'], data['revision'], settings, snapshot.env)) {
+          throw _unavailable;
+        }
+        settings.requireCurrent(workspace);
+        return snapshot.values;
+      });
+      return accept(credentials);
+    });
+  }
+
+  static T _requirePolicy<T>(T Function() check) {
+    try {
+      return check();
     } on FormatException {
       throw _unavailable;
     } on FileSystemException {
@@ -157,6 +252,7 @@ class InputPolicy {
     }
     final data = jsonDecode(file.readAsStringSync());
     if (data is! Json ||
+        data['version'] != _version ||
         data['revision'] != revision ||
         data['config'] is! String ||
         data['environment'] is! List ||
@@ -176,73 +272,45 @@ class InputPolicy {
     return File(p.join(root, _filename));
   }
 
-  static ({
-    String? contents,
-    String? resolved,
-    Set<String> values,
-    Map<String, String?> env,
-  })
-  _snapshot(
-    String config,
-    String workspace,
+  static ({Set<String> values, Map<String, String?> env}) _snapshot(
+    InputSettingsSnapshot settings,
     List<String> names,
     Map<String, String> environment,
   ) {
-    if (!p.isAbsolute(config) ||
-        p.equals(config, workspace) ||
-        p.isWithin(workspace, config)) {
-      throw _unavailable;
-    }
-    final source = File(config);
-    String? contents, resolved;
     final values = <String>{};
-    if (FileSystemEntity.typeSync(config, followLinks: false) !=
-        FileSystemEntityType.notFound) {
-      resolved = source.resolveSymbolicLinksSync();
-      if (p.equals(resolved, workspace) || p.isWithin(workspace, resolved))
+    final connections = settings.document['connections'];
+    if (connections != null && connections is! Json) throw _unavailable;
+    for (final connection in (connections as Json? ?? const {}).values) {
+      if (connection is! Json) throw _unavailable;
+      final credential = connection['credential'];
+      if (credential == null) continue;
+      if (credential is! Json || credential['key'] is! String)
         throw _unavailable;
-      contents = source.readAsStringSync();
-      final document = jsonDecode(contents);
-      if (document is! Json) throw _unavailable;
-      final connections = document['connections'];
-      if (connections != null && connections is! Json) throw _unavailable;
-      for (final connection in (connections as Json? ?? const {}).values) {
-        if (connection is! Json) throw _unavailable;
-        final credential = connection['credential'];
-        if (credential == null) continue;
-        if (credential is! Json || credential['key'] is! String)
-          throw _unavailable;
-        final String key = credential['key'];
-        if (key.isNotEmpty) values.add(key);
-      }
+      final String key = credential['key'];
+      if (key.isNotEmpty) values.add(key);
     }
     final env = {for (final name in names) name: environment[name]};
     values.addAll(
       env.values.whereType<String>().where((value) => value.isNotEmpty),
     );
-    return (contents: contents, resolved: resolved, values: values, env: env);
+    return (values: values, env: env);
   }
 
   static String _seal(
     String key,
     int revision,
-    String config,
-    ({
-      String? contents,
-      String? resolved,
-      Set<String> values,
-      Map<String, String?> env,
-    })
-    snapshot,
+    InputSettingsSnapshot settings,
+    Map<String, String?> env,
   ) => Hmac(sha256, utf8.encode(key))
       .convert(
         utf8.encode(
           jsonEncode([
+            _version,
             revision,
-            config,
-            snapshot.resolved,
-            snapshot.contents,
-            snapshot.env,
+            settings.path,
+            settings._resolved,
+            settings._contents,
+            env,
           ]),
         ),
       )
