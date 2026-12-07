@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/credential_redaction.dart';
 
+import 'package:flutter_agent_harness/mcp_evidence.dart';
 import 'text_width.dart';
 
 const _redacted = '[redacted]';
@@ -30,9 +31,10 @@ List<String>? mcpApprovalPreview(
   final payload = switch (request['name']) {
     'mcp_discover' => request['launchPreview'],
     'mcp_invoke' when arguments is Json => arguments['arguments'],
+    final name when isMcpInvocation(name) => arguments,
     _ => null,
   };
-  if (!launch && request['name'] != 'mcp_invoke') return null;
+  if (!launch && !isMcpInvocation(request['name'])) return null;
   if (payload is! Json)
     return [fitCells('[omitted: unavailable details]', width)];
   if (payload.isEmpty) return [fitCells('{}', width)];

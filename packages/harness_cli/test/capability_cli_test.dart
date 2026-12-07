@@ -78,6 +78,7 @@ void main() {
                   'unknown',
                   'drift',
                   'invalid-result',
+                  'rpc-rejected',
                 ])
                   mode: source(mode),
                 'preview': {
@@ -196,6 +197,110 @@ void main() {
   List<Json> events() =>
       SessionStore(store).list().expand(Session.history).toList();
 
+  Future<ProcessResult> manageMcp(
+    List<String> words, {
+    String language = 'en',
+  }) => Process.run(
+    cli,
+    [
+      '--workspace',
+      work.path,
+      '--config',
+      config.path,
+      '--store',
+      store.path,
+      'mcp',
+      ...words,
+    ],
+    environment: {...getFixtureEnvironment(), 'HARNESS_LANG': language},
+    stdoutEncoding: utf8,
+    stderrEncoding: utf8,
+  );
+
+  test(
+    'project trust pins the reviewed source before either CLI entry point can start it',
+    () async {
+      final project = File(p.join(work.path, '.mcp.json'));
+      void writeProject(String mode) => project.writeAsStringSync(
+        jsonEncode({
+          'mcpServers': {'project': source(mode)},
+        }),
+      );
+      writeProject('project');
+      final listed = await manageMcp(['list']);
+      expect(listed.exitCode, 0);
+      final pin = RegExp(
+        r'project requires trust  ([a-f0-9]{64})',
+      ).firstMatch(listed.stdout)![1]!;
+      expect((await manageMcp(['test', 'project'])).exitCode, 1);
+      await drive(
+        [send('> ', '/mcp'), send(pin, '/exit')],
+        extra: ['--tier', 'yolo'],
+      );
+      expect(log('project'), isEmpty);
+      expect((await manageMcp(['trust', 'project', pin])).exitCode, 0);
+      await drive([
+        send('> ', '/mcp test project'),
+        send('project connected (1 tools).', '/exit'),
+      ]);
+      expect(log('project'), ['launch']);
+      writeProject('changed');
+      expect((await manageMcp(['trust', 'project', pin])).exitCode, 1);
+      expect((await manageMcp(['test', 'project'])).exitCode, 1);
+      expect(log('changed'), isEmpty);
+    },
+  );
+
+  test(
+    'user servers support add/test/remove, overrides and env-only credentials',
+    () async {
+      final add = await manageMcp([
+        'add',
+        'new',
+        fixture,
+        'new',
+        '--key-env',
+        'HARNESS_FIXTURE_SECRET',
+        '--',
+        '--stdio',
+      ], language: 'zh');
+      expect(add.exitCode, 0, reason: add.stderr.toString());
+      expect(add.stdout, contains('已添加 new'));
+      expect((await manageMcp(['test', 'new'])).exitCode, 0);
+      expect(log('new'), ['launch']);
+      final settings = jsonDecode(config.readAsStringSync());
+      expect(settings['mcpServers']['new']['args'], ['new', '--stdio']);
+      settings['capabilities'][work.resolveSymbolicLinksSync()]['mcpServers'] =
+          {'new': source('overridden')};
+      config.writeAsStringSync(jsonEncode(settings));
+      expect((await manageMcp(['test', 'new'])).exitCode, 0);
+      expect(log('overridden'), ['launch']);
+      final http = await manageMcp([
+        'add',
+        'remote',
+        'http://127.0.0.1/mcp',
+        '--key-env',
+        'HARNESS_FIXTURE_SECRET',
+      ]);
+      expect(http.exitCode, 0, reason: http.stderr.toString());
+      expect(
+        jsonDecode(
+          config.readAsStringSync(),
+        )['mcpServers']['remote']['headers']['Authorization'],
+        r'Bearer ${HARNESS_FIXTURE_SECRET}',
+      );
+      expect((await manageMcp(['remove', 'remote'])).exitCode, 0);
+      expect((await manageMcp(['test', 'remote'])).exitCode, 1);
+      for (final file in root.listSync(recursive: true).whereType<File>()) {
+        expect(
+          file.readAsStringSync(),
+          isNot(contains(_secret)),
+          reason: p.basename(file.path),
+        );
+      }
+    },
+  );
+
   test(
     'pure discovery, independent one-time approvals and built-in compatibility',
     () async {
@@ -239,7 +344,7 @@ void main() {
       expect(output, contains('Inspect a note'));
       expect(output, isNot(contains('Untrusted instructions')));
       expect(output, isNot(contains('PRIVATE')));
-      expect(log('echo'), ['launch', 'launch', 'call']);
+      expect(log('echo'), ['launch', 'call']);
       final approvals = events().where(
         (row) => row['type'] == 'approvalRequested',
       );
@@ -319,7 +424,7 @@ void main() {
         expect(preview, isNot(contains('synthetic-header-token')));
         expect(preview, isNot(contains('opaque-synthetic-header-value')));
       }
-      expect(log('echo'), ['launch', 'launch', 'call']);
+      expect(log('echo'), ['launch', 'call']);
       expect(jsonDecode(receipt.readAsStringSync()), intended);
       final rows = events();
       final replay = Transcript.fold(rows).modelHistory();
@@ -418,7 +523,7 @@ void main() {
         contains(RegExp(r'"revision":"[a-f0-9]{64}\.[a-f0-9]{64}"')),
       );
       expect(output, contains('"version1":{"type":"string"}'));
-      expect(log('flag'), ['launch', 'launch', 'call']);
+      expect(log('flag'), ['launch', 'call']);
       expect(
         jsonDecode(
           File(p.join(work.path, 'flag.arguments.json')).readAsStringSync(),
@@ -578,7 +683,7 @@ void main() {
         File(p.join(work.path, 'echo.arguments.json')).readAsStringSync(),
       );
       expect(delivery['metadata']['quantity'], 34791);
-      expect(log('echo'), ['launch', 'launch', 'call']);
+      expect(log('echo'), ['launch', 'call']);
     },
   );
 
@@ -636,7 +741,7 @@ void main() {
           ),
           intended,
         );
-        expect(log('echo'), ['launch', 'launch', 'call']);
+        expect(log('echo'), ['launch', 'call']);
       },
     );
   }
@@ -883,7 +988,7 @@ void main() {
           ),
           {'text': text},
         );
-        expect(log('echo'), ['launch', 'launch', 'call', 'launch', 'call']);
+        expect(log('echo'), ['launch', 'call', 'call']);
         expect(rows.where((row) => row['type'] == 'inputDiscarded'), isEmpty);
       },
     );
@@ -984,7 +1089,7 @@ void main() {
         (row) => row['type'] == 'toolFinished' && row['name'] == 'mcp_invoke',
       )['result'];
       expect(result, {'status': 'unknown', 'reason': 'mcpOutcomeUnknown'});
-      expect(log('invalid-result'), ['launch', 'launch', 'call']);
+      expect(log('invalid-result'), ['launch', 'call']);
     },
   );
 
@@ -1092,7 +1197,34 @@ void main() {
         ),
         send('mcpRediscoveryRequired', '/exit'),
       ]);
-      expect(log('drift'), ['launch', 'launch', 'launch']);
+      expect(log('drift'), ['launch']);
+    },
+  );
+
+  test(
+    'a definitive RPC rejection keeps the session usable after one dispatch',
+    () async {
+      await drive([
+        send('> ', 'mcp list rpc-rejected'),
+        send('approve> ', 'y'),
+        send(
+          '"id":"mcp:rpc-rejected:echo"',
+          'mcp call rpc-rejected echo {"text":"once"}',
+        ),
+        send('approve> ', 'y'),
+        send('mcpRemoteError', 'mcp list rpc-rejected'),
+        send('approve> ', 'y'),
+        send('"id":"mcp:rpc-rejected:echo"', '/exit'),
+      ]);
+      final result = events().singleWhere(
+        (row) => row['type'] == 'toolFinished' && row['name'] == 'mcp_invoke',
+      )['result'];
+      expect(result, {
+        'status': 'rejected',
+        'reason': 'mcpRemoteError',
+        'rpcCode': -32601,
+      });
+      expect(log('rpc-rejected'), ['launch', 'call']);
     },
   );
 
@@ -1109,12 +1241,12 @@ void main() {
         send('approve> ', 'y'),
         send('mcpOutcomeUnknown', '/exit'),
       ]);
-      expect(log('unknown'), ['launch', 'launch', 'call']);
+      expect(log('unknown'), ['launch', 'call']);
       await drive(
         [send('> ', 'read note.txt'), send('original', '/exit')],
         extra: ['--resume'],
       );
-      expect(log('unknown'), ['launch', 'launch', 'call']);
+      expect(log('unknown'), ['launch', 'call']);
     },
   );
 

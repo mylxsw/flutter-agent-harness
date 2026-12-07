@@ -264,6 +264,7 @@ def exercise(exe, base, fixture, plain, *, permissions_only=False):
                 help_rows.update(cli.terminal.screen.text().splitlines())
                 cli.keys(b"\x1b[6~")
             assert any("/permissions" in row for row in help_rows), help_rows
+            assert any("/mcp " in row and "Manage MCP servers" in row for row in help_rows), help_rows
             assert any("/exit " in row for row in help_rows), help_rows
             assert not any("/tier " in row for row in help_rows), help_rows
             cli.keys(ESC)

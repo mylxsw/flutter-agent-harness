@@ -49,7 +49,17 @@ class PolicyOptions {
   }) : tier = parseTier(tier);
 }
 
-class HarnessPolicy implements PolicyGate {
+class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
+  Future<Map<String, Tool>> Function()? refreshConnectedTools;
+  @override
+  Future<Map<String, Tool>> connectedTools() async {
+    final connected = await refreshConnectedTools?.call() ?? {};
+    tools.removeWhere((_, tool) => tool is ConnectedTool);
+    connected.removeWhere((name, _) => tools.containsKey(name));
+    tools.addAll(connected);
+    return connected;
+  }
+
   final PolicyOptions options;
   final Workspace workspace;
   final CommandTools commands;

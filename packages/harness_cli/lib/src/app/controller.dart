@@ -31,6 +31,7 @@ import 'project_memory.dart';
 import 'usage.dart';
 import 'workspace_info.dart';
 import 'workspace_capabilities.dart';
+import 'mcp_command.dart';
 
 part 'commands.dart';
 
@@ -46,6 +47,7 @@ const commands = '''/help                         Show commands.
 /provider [NAME]              List connections or switch to one.
 /connect [NAME]               Add a connection or replace its API key.
 /permissions [TIER]           Choose a tier or review saved permissions.
+/mcp                          Manage MCP servers.
 /skills                       List available skills and sources.
 /memory [show|refresh]        Edit, show or refresh project memory.
 /rules [list|revoke ID]       Inspect or revoke permissions.
@@ -164,6 +166,10 @@ class AgentController {
       ]);
 
   bool canRecallPrompt(String text) =>
+      !RegExp(
+        r'^/mcp\s+"?add(?:["\s]|$)',
+        caseSensitive: false,
+      ).hasMatch(text.trimLeft()) &&
       !isCredentialText(text) &&
       redactApprovalValue(text) == text &&
       (profile['provider'] != 'scripted' ||
@@ -240,6 +246,14 @@ class AgentController {
   Future<void> closeSession() async {
     await session?.close();
     session = null;
+  }
+
+  Future<void> close() async {
+    try {
+      await closeSession();
+    } finally {
+      await capabilities.close();
+    }
   }
 
   Future<void> switchSession(Directory directory) async {

@@ -70,8 +70,9 @@ and applies tool policy independently to each action the Skill suggests.
 `mcp_discover` shows the executable, arguments and working directory before it
 starts an approved stdio process. It returns qualified IDs, input schemas and
 revision tokens. `mcp_invoke` uses one ID, its revision token and an argument
-object. The invocation approval covers starting a fresh process and making that
-call. Both CLI approval prompts show a bounded preview of the pending arguments.
+object. The CLI reuses the connection while its configuration fingerprint matches.
+Connected tools also appear directly as `mcp__SERVER__TOOL` in the next model request.
+Both invocation forms resolve the same resource and apply the tool approval policy. Both CLI approval prompts show a bounded preview of the pending arguments.
 The preview labels sensitive values as `[redacted]` and fields cut by display
 limits as `[omitted]`. The durable journal masks recognizable credential
 arguments in approval, replay and compaction evidence. If a resumed call needs an argument
@@ -87,10 +88,49 @@ MCP processes run with the host OS privileges and configured environment.
 Opaque MCP sources and Skill activation are available to the standalone coding
 role. Restricted graph roles use their own host-admitted capabilities.
 
-The supported transport is MCP [stdio](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
-using the 2025-06-18 protocol. Harness supports bounded tool listing,
-a subset of object JSON Schemas and text tool results. The client does not grant
-server-initiated requests for roots, sampling or other host capabilities.
+Harness negotiates MCP 2025-06-18, 2025-03-26 or 2024-11-05 over
+stdio, Streamable HTTP (JSON or SSE responses), or legacy HTTP+SSE.
+A list-changed notification refreshes connected tool schemas before the next
+model request. The host also validates the live descriptor before each call.
+Local schema definitions are expanded within depth and byte limits. The host
+validates unions and constants and omits default and format annotations from
+model schemas. Tool results expose text. Server-initiated requests for host
+capabilities receive a method-not-supported response.
+
+Use `harness mcp list` or `/mcp` to inspect configured sources. Add a user
+server with `harness mcp add notes notes-server -- --stdio`, or use HTTP:
+
+```sh
+harness mcp add notes https://notes.example/mcp --key-env NOTES_TOKEN
+harness mcp test notes
+harness mcp remove notes
+```
+
+The HTTP example saves an Authorization header template and the environment
+variable name. To set other headers, edit the user settings:
+
+```json
+{
+  "mcpServers": {
+    "notes": {
+      "url": "https://notes.example/mcp",
+      "headers": {"X-API-Key": "${NOTES_TOKEN}"},
+      "secretEnv": ["NOTES_TOKEN"]
+    }
+  }
+}
+```
+
+Project configurations use the same `mcpServers` object in `.mcp.json` at
+the Git worktree root (or the workspace directory outside Git). Inspect the
+entry, run `harness mcp list`, and authorize its displayed hash with
+`harness mcp trust NAME FINGERPRINT`. Trust applies to that server definition
+in the current workspace. Editing the definition requires a new authorization.
+Workspace `capabilities[workspace].mcpServers` entries override the older
+workspace `mcp` entries, followed by trusted project entries and global
+`mcpServers`. Listing never starts a server. `/mcp test NAME` connects the
+current session. The standalone test command closes its connection on exit.
+
 After an interrupted external call, use the CLI's `/resolve CALL` to record
 the unknown outcome. Verify the server-side effect independently before
 requesting another invocation.
