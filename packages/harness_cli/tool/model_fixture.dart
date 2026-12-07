@@ -18,6 +18,7 @@
 //              (synthetic key [echoKey])
 //   /terminal  fixed chat replies, SSE, and a read-only tool call for PTY tests
 //   /terminal-gemini  streamed Gemini usage split across frames
+//   /project-controls  deterministic Skill and write requests for PTY tests
 //
 // Chat (`POST …/chat/completions`) answers "Hello from MODEL via PREFIX"
 // when the prefix's key is right, else 401. A model named with "typo" is
@@ -149,6 +150,44 @@ class ModelFixture {
     };
   }
 
+  Map<String, Object> _projectControlsReply(List messages) {
+    final last = messages.last as Map;
+    final text = last['content'];
+    final (name, args) = switch (text) {
+      'list fixture skills' when last['role'] == 'user' => (
+        'capability_discover',
+        <String, String>{},
+      ),
+      String text when last['role'] == 'user' && text.startsWith('activate ') =>
+        ('skill_activate', {'id': 'skills:${text.substring(9)}'}),
+      'write permission fixture' when last['role'] == 'user' => (
+        'write_file',
+        {'path': 'allowed.txt', 'content': 'synthetic edit'},
+      ),
+      _ => ('', <String, String>{}),
+    };
+    return {
+      'choices': [
+        {
+          'message': {
+            'role': 'assistant',
+            if (name.isEmpty)
+              'content': 'Fixture reply'
+            else
+              'tool_calls': [
+                {
+                  'id': 'fixture-${messages.length}',
+                  'type': 'function',
+                  'function': {'name': name, 'arguments': jsonEncode(args)},
+                },
+              ],
+          },
+          'finish_reason': name.isEmpty ? 'stop' : 'tool_calls',
+        },
+      ],
+    };
+  }
+
   void _terminalReply(HttpResponse response, Map body) {
     final messages = body['messages'] as List;
     final last = messages.last as Map;
@@ -270,6 +309,12 @@ class ModelFixture {
         }
         if (prefix == 'edits') {
           json(_editReply((record['body'] as Map)['messages'] as List));
+          return;
+        }
+        if (prefix == 'project-controls') {
+          json(
+            _projectControlsReply((record['body'] as Map)['messages'] as List),
+          );
           return;
         }
         if (prefix == 'terminal') {

@@ -50,10 +50,34 @@ class _Backend extends StdioBackend {
 
   @override
   Stream<List<int>>? get inputStream => _input;
-  bool restored = false;
+  final _redraw = StreamController<Size>.broadcast(sync: true);
+
+  @override
+  Stream<Size> get resizeStream => Stream.multi((out) {
+    final system = super.resizeStream?.listen(out.addSync);
+    final redraw = _redraw.stream.listen(out.addSync);
+    out.onCancel = () async {
+      await system?.cancel();
+      await redraw.cancel();
+    };
+  });
+
+  void redraw(Size size) {
+    // Nocterm invalidates its differential frame buffer on a size change.
+    _redraw.add(Size(size.width + 1, size.height));
+    _redraw.add(size);
+  }
+
+  @override
+  void dispose() {
+    unawaited(_redraw.close());
+    super.dispose();
+  }
+
+  bool restored = false, editorOpen = false;
   @override
   void writeRaw(String data) {
-    if (!restored) super.writeRaw(data);
+    if (!restored && !editorOpen) super.writeRaw(data);
   }
 }
 
@@ -63,6 +87,12 @@ class _HarnessTerminal extends Terminal {
   @override
   void writeClipboardCopy(String text) {}
   bool left = false;
+  @override
+  void enterAlternateScreen() {
+    left = false;
+    super.enterAlternateScreen();
+  }
+
   @override
   void leaveAlternateScreen() {
     super.leaveAlternateScreen();
@@ -96,9 +126,30 @@ Future<int> runTui(AgentController agent) async {
     echo = stdin.echoMode;
     lines = stdin.lineMode;
     await quietly(() async {
-      final terminal = TerminalBinding(_HarnessTerminal(backend));
+      final screen = _HarnessTerminal(backend);
+      final terminal = TerminalBinding(screen);
       binding = terminal;
       terminal.initialize();
+      agent.runEditor = (body) async {
+        backend.host?.pauseInput();
+        screen.showCursor();
+        screen.leaveAlternateScreen();
+        backend.writeRaw(EscapeCodes.disable.values.join() + '\x1b[0m');
+        backend.disableRawMode();
+        backend.editorOpen = true;
+        try {
+          return await body();
+        } finally {
+          backend.editorOpen = false;
+          backend.enableRawMode();
+          screen.enterAlternateScreen();
+          screen.hideCursor();
+          backend.writeRaw(EscapeCodes.enable.values.join());
+          screen.flush();
+          backend.redraw(screen.size);
+          backend.host?.resumeInput();
+        }
+      };
       // Save the window title, then name it after the workspace.
       backend.writeRaw('\x1b[22;0t\x1b]0;${ui.clean(title)} — harness\x07');
       terminal.addPostFrameCallback((_) {

@@ -5,6 +5,7 @@ import 'redaction.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'host.dart' show IoTerminal;
 import 'package:path/path.dart' as p;
 import 'package:flutter_agent_harness/command.dart';
 import 'package:flutter_agent_harness/credential_redaction.dart';
@@ -18,12 +19,15 @@ import 'package:flutter_agent_harness/rules.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/transcript.dart';
+import 'package:flutter_agent_harness/workspace.dart';
 import 'package:flutter_agent_harness/http_transport.dart';
 import 'catalog.dart';
+import 'approval_preview.dart' show resourceLabel;
 import 'config.dart';
 import 'init.dart';
 import 'l10n.dart';
 import 'providers.dart';
+import 'project_memory.dart';
 import 'usage.dart';
 import 'workspace_info.dart';
 import 'workspace_capabilities.dart';
@@ -41,6 +45,9 @@ const commands = '''/help                         Show commands.
 /model [MODEL|ALIAS]          List or switch models (words match by name).
 /provider [NAME]              List connections or switch to one.
 /connect [NAME]               Add a connection or replace its API key.
+/permissions                  Inspect and manage permissions.
+/skills                       List available skills and sources.
+/memory [show|refresh]        Edit, show or refresh project memory.
 /tier [safe|semi_auto|yolo]   Inspect or change permission tier.
 /rules [list|revoke ID]       Inspect or revoke permissions.
 /sessions                     List workspace sessions.
@@ -80,6 +87,7 @@ class AgentController {
 
   /// The screen setup flows such as `/connect` talk to.
   SetupUi Function()? setupUi;
+  Future<int> Function(Future<int> Function())? runEditor;
 
   /// Set by `--resume` in the TUI, which opens the session list at startup.
   bool resumePicker = false;
@@ -95,6 +103,12 @@ class AgentController {
   String? startupNote;
 
   late final catalog = Catalog(config);
+  late final projectMemory = ProjectMemory(
+    config.store,
+    projectRoot(workspace),
+  );
+  String? _memoryText;
+  String? _modelInstructions;
   late final ProjectNotes? notes = ProjectNotes.find(workspace);
   Lang get l => config.lang;
   bool get demo =>
@@ -103,7 +117,11 @@ class AgentController {
   late AgentView view;
   AgentController(this.config, Directory workspace)
     : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
-    capabilities = workspaceLocalCapabilities(config, this.workspace.path);
+    capabilities = workspaceLocalCapabilities(
+      config,
+      this.workspace.path,
+      discoverSkills: true,
+    );
     // Session identity requires the canonical path to be recorded verbatim.
     if (config.redact(this.workspace.path) != this.workspace.path) {
       throw const FormatException(
@@ -253,7 +271,9 @@ class AgentController {
     ModelClient? next;
     if (!startup || catalog.keyFor(chosen) != null)
       next = catalog.build(chosen);
-    if (next is WireClient) next.instructions = instructions(next.instructions);
+    _modelInstructions = next is WireClient ? next.instructions : null;
+    if (next is WireClient)
+      next.instructions = instructions(_modelInstructions);
     profile = chosen;
     client = next;
   }
@@ -281,8 +301,27 @@ class AgentController {
               'Markdown.',
       if (notes != null)
         'Project instructions from ${notes!.name}:\n\n${notes!.text}',
+      if (_memoryText case final text?)
+        'Project memory from MEMORY.md:\n\n$text',
     ];
     return parts.join('\n\n');
+  }
+
+  void loadProjectMemory() {
+    _memoryText = null;
+    try {
+      final text = projectMemory.read();
+      if (text != null) {
+        _memoryText = capabilities.secrets.fold<String>(
+          config.redact(text),
+          (value, secret) => value.replaceAll(secret, redactedCredential),
+        );
+      }
+    } finally {
+      if (client case final WireClient wire) {
+        wire.instructions = instructions(_modelInstructions);
+      }
+    }
   }
 
   void open(String id) {
@@ -329,6 +368,11 @@ class AgentController {
       spec = config.aliases.keys.single;
     spec ??= config.favorites.firstOrNull;
     if (spec == null) throw FormatException(noModelMessage(l));
+    try {
+      loadProjectMemory();
+    } on FormatException catch (e) {
+      line(e.message);
+    }
     select(spec, startup: true);
     tier = parseTier(flags['--tier'] ?? profile['tier']);
     if (flags['--session'] != null) {
@@ -489,7 +533,8 @@ class AgentController {
     if (client == null) {
       final built = catalog.build(profile);
       if (built is WireClient) {
-        built.instructions = instructions(built.instructions);
+        _modelInstructions = built.instructions;
+        built.instructions = instructions(_modelInstructions);
       }
       client = built;
     }

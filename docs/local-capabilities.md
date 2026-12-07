@@ -1,10 +1,19 @@
 # Local capabilities in Harness
 
-Ask the agent to list its capabilities. The catalog includes built-in tools,
-headers from configured Skills, and configured MCP source IDs. Catalog discovery
-does not start any server or return Skill instructions.
+Use `/skills` to list available Skill names, descriptions, and sources in either
+terminal mode. Ask the model to list its capabilities to get the same Skill
+metadata alongside built-in tools and configured MCP source IDs. Catalog
+discovery reads only Skill frontmatter and starts no processes.
 
-Configure sources in your private Harness settings file outside the workspace.
+Harness looks for a `SKILL.md` in each named directory directly below
+`.agents/skills`. Discovery starts at the active workspace (the current
+directory by default), visits each parent through the nearest Git worktree
+root, and then visits `~/.agents/skills`. Outside Git, the project scope is
+the active workspace alone. Explicit workspace entries take precedence, then
+the closest project entry, then its parents, then the user directory. Each
+name is exposed once.
+
+Configure additional sources in your private Harness settings file outside the workspace.
 The key under `capabilities` is the workspace's canonical absolute path. A Skill
 entry selects a workspace-relative directory containing `SKILL.md`. An MCP
 entry selects an executable on the host's PATH or a workspace-relative
@@ -38,10 +47,20 @@ as sensitive. Harness masks credentials in textual results and rejects catalog
 data that exposes a credential in a schema key or enum. Keep secrets out of command arguments and Skill
 files. MCP stderr and raw RPC errors are omitted from results and journals.
 
-The Skill header starts and ends with `---` and contains a `name` matching its
-configured source and a single-line `description`. Activation loads the
-bounded local file as untrusted guidance. Any tool action suggested by the
-Skill runs through the normal dispatcher with its own policy decision.
+In a standard Skill, YAML frontmatter between `---` delimiters provides
+a `name` matching the directory and a `description`. Quoted and block
+scalar descriptions work. Explicit entries keep their configured ID and their
+workspace-relative path. Discovery rejects symbolic links within a search
+scope. Workspace file deny rules apply to Skill reads in the active workspace.
+The host admits only the standard search directories for Skills outside it,
+and those paths remain unavailable to ordinary workspace file tools.
+
+For a discovered Skill, the `/skills` listing and capability discovery expose
+metadata only. Activation always asks for consent, including at the `yolo`
+tier. The existing approval fingerprint binds the selected file's bytes. The
+approved file is decoded and returned as untrusted guidance after the dispatcher
+revalidates the fingerprint. Any tool action suggested by the Skill runs
+through its own policy decision.
 
 `mcp_discover` shows the executable, arguments and working directory before it
 starts an approved stdio process. It returns qualified IDs, input schemas and
@@ -81,3 +100,9 @@ skill review
 mcp list notes
 mcp call notes echo {"text":"hello"}
 ```
+
+
+The Skill format follows the [Agent Skills specification](https://agentskills.io/specification).
+Search locations follow [Codex](https://developers.openai.com/codex/skills).
+Workspace precedence and activation consent follow [Gemini CLI](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/skills.md).
+Metadata listing and on-demand instructions follow [Pi](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/skills.md).

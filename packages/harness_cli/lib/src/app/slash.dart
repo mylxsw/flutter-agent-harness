@@ -3,6 +3,9 @@ import 'l10n.dart';
 const slashUsage = {
   '/model': '/model [MODEL|ALIAS]',
   '/connect': '/connect [NAME]',
+  '/permissions': '/permissions',
+  '/skills': '/skills',
+  '/memory': '/memory [show | refresh]',
   '/tier': '/tier [safe|semi_auto|yolo]',
   '/new': '/new',
   '/resume': '/resume [ID]',
@@ -24,6 +27,9 @@ const slashUsage = {
 String slashHelp(String command, Lang l) => switch (command) {
   '/model' => l('Switch model', '切换模型'),
   '/connect' => l('Add a connection or replace its API key', '添加连接或更换 API 密钥'),
+  '/permissions' => l('Manage permissions', '管理权限'),
+  '/skills' => l('List available skills', '查看可用 Skills'),
+  '/memory' => l('Edit or refresh project memory', '编辑或刷新项目记忆'),
   '/tier' => l('Permission tier', '权限档'),
   '/new' => l('New session', '新会话'),
   '/resume' => l('Open a past session', '打开历史会话'),
@@ -67,6 +73,10 @@ List<String> parseSlash(String input) {
   }
   final valid = switch (cmd) {
     '/model' || '/provider' || '/tier' || '/connect' => words.length <= 2,
+    '/memory' =>
+      words.length == 1 ||
+          words.length == 2 &&
+              const {'show', 'refresh', 'reload'}.contains(words[1]),
     '/compact' => words.length == 1 || words.length == 2 && words[1] == 'now',
     '/resume' => words.length <= 2,
     '/resolve' =>

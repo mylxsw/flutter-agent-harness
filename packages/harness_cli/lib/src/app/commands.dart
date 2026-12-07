@@ -1,5 +1,11 @@
 part of 'controller.dart';
 
+String tierSummary(String tier, Lang l) => switch (tier) {
+  'safe' => l('Ask before writes and commands', '写文件、执行命令前先问你'),
+  'semi_auto' => l('Allow writes, ask before commands', '写文件不再询问，执行命令前先问你'),
+  _ => l('Allow writes and commands', '写文件和执行命令都不再询问'),
+};
+
 extension AgentCommands on AgentController {
   /// Why a connection's list may be out of date, for listings.
   String connectionNote(Connection c) {
@@ -47,6 +53,139 @@ extension AgentCommands on AgentController {
     Directory(p.join(store.directory.path, 'policy')),
     workspace.path,
   );
+  List<Json> get activePermissions => [...rules.list(), ...sessionGrants(rows)];
+
+  Future<void> permissions(
+    SetupUi? ui, {
+    Future<bool> Function(bool yolo)? confirm,
+    Future<void> Function()? chooseTier,
+  }) async {
+    if (ui == null) {
+      await slash('/tier');
+      await slash('/rules list');
+      line('Manage permissions with /tier TIER or /rules revoke ID.');
+      return;
+    }
+    Future<bool> ask(String title) async =>
+        await ui.pick(title, [
+          Choice(l('Keep current setting', '保持不变'), 'no', key: 'n'),
+          Choice(l('Confirm', '确认'), 'yes', key: 'y'),
+        ]) ==
+        'yes';
+    await ui.session(() async {
+      final saved = activePermissions;
+      final selected = await ui.pick(
+        l('Permissions', '权限'),
+        [
+          Choice(l('Close', '关闭'), 'close', key: 'q'),
+          Choice(l('Change permission tier', '更改权限档'), 'tier'),
+          Choice(l('Saved permissions', '已保存的授权'), '', heading: true),
+          if (saved.isEmpty)
+            Choice(
+              l('No active rules or grants.', '没有有效的规则或授权。'),
+              '',
+              heading: true,
+            ),
+          for (final rule in saved)
+            Choice(
+              '${rule.containsKey('ruleId') ? 'workspace' : 'session'} ${rule['effect'] ?? 'allow'} ${rule['tool']}',
+              '/rules revoke ${rule['ruleId'] ?? rule['grantId']}',
+              detail:
+                  "${resourceLabel(rule['scope'] ?? {})}  ${(rule['ruleId'] ?? rule['grantId']).toString().split('-').first}",
+            ),
+        ],
+        subtitle: l('Current tier: $tier', '当前权限档：$tier'),
+        initial: 'close',
+      );
+      if (selected == null || selected == 'close') return;
+      if (selected == 'tier') {
+        if (chooseTier != null) {
+          await chooseTier();
+          return;
+        }
+        final next = await ui.pick(l('Permission tier', '权限档'), [
+          for (final value in ['safe', 'semi_auto', 'yolo'])
+            Choice(value, value, detail: tierSummary(value, l)),
+        ], initial: tier);
+        if (next == null || next == tier) return;
+        if (!await ask(l('Change permission tier to $next?', '将权限档改为 $next？')))
+          return;
+        await slash('/tier $next');
+        return;
+      }
+      if (await (confirm?.call(false) ??
+          ask(l('Revoke this permission?', '撤销这条授权？')))) {
+        await slash(selected);
+      }
+    });
+  }
+
+  void showSkills() {
+    final gate = createPolicy(
+      PolicyOptions(tier: tier),
+      Workspace(workspace),
+      config.store,
+      session?.directory ?? config.store,
+      rows,
+      (_) {},
+    );
+    final skills = this.capabilities.skillCatalog(gate);
+    if (skills.isEmpty) {
+      line(l('No available skills.', '没有可用的 Skills。'));
+      return;
+    }
+    line(
+      [
+        l('Available skills', '可用的 Skills'),
+        for (final skill in skills)
+          "${skill['name'] ?? skill['id']}  [${skill['source']}]\n  ${skill['description'] ?? skill['status']}",
+      ].join('\n'),
+    );
+  }
+
+  Future<void> memoryCommand(String? action) async {
+    if (action == 'show') {
+      line(
+        '${projectMemory.file.path}\n${_memoryText ?? l('No project memory loaded.', '没有已加载的项目记忆。')}',
+      );
+      return;
+    }
+    if (action == null) {
+      final terminal = config.host.terminal;
+      final target = projectMemory.forEditing();
+      line(target.path);
+      if (terminal is! IoTerminal || !terminal.inputIsTerminal) return;
+      final editor = editorArguments(env, config.host.os);
+      Future<int> launch() async {
+        try {
+          final process = await Process.start(
+            editor.first,
+            [...editor.skip(1), target.path],
+            mode: ProcessStartMode.inheritStdio,
+            workingDirectory: target.parent.path,
+          );
+          return await process.exitCode;
+        } on ProcessException {
+          throw const FormatException(
+            'Could not open the editor. Check VISUAL or EDITOR.',
+          );
+        }
+      }
+
+      final code = await (runEditor?.call(launch) ?? launch());
+      if (code != 0) {
+        line(l('Editor exited with status $code.', '编辑器退出状态为 $code。'));
+        return;
+      }
+    }
+    loadProjectMemory();
+    line(
+      _memoryText == null
+          ? l('No project memory loaded.', '没有已加载的项目记忆。')
+          : l('Project memory refreshed.', '项目记忆已刷新。'),
+    );
+  }
+
   Future<void> slash(String message) async {
     final words = parseSlash(message);
     final cmd = words.first.toLowerCase(), arg = words.skip(1).firstOrNull;
@@ -57,6 +196,11 @@ extension AgentCommands on AgentController {
         line(commands);
       case '/new':
         session = null;
+        try {
+          loadProjectMemory();
+        } on FormatException catch (e) {
+          line(e.message);
+        }
         line('New session on the next message.');
       case '/resume':
         if (arg == null) {
@@ -150,6 +294,12 @@ extension AgentCommands on AgentController {
         setup.remember(spec);
         select(spec);
         line('Active model: $modelName. Applies from the next message.');
+      case '/permissions':
+        await permissions(setupUi?.call());
+      case '/skills':
+        showSkills();
+      case '/memory':
+        await memoryCommand(arg);
       case '/tier':
         if (arg != null) tier = parseTier(arg);
         line(

@@ -159,6 +159,11 @@ class HarnessPolicy implements PolicyGate {
       major: tool.metaFor(name).major,
       blocklist: commands.blocklist,
     );
+    if (capability?.requiresApproval == true &&
+        decision['verdict'] == 'allow') {
+      decision['verdict'] = 'ask';
+      decision['deciding'] = {'code': 'capabilityConsent'};
+    }
     if (target['kind'] == 'job' && decision['verdict'] != 'deny') {
       decision['verdict'] = 'allow';
       decision['deciding'] = {'code': 'ownJob'};

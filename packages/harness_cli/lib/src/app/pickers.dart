@@ -6,6 +6,7 @@ import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:path/path.dart' as p;
 import 'conversation.dart';
+import 'approval_preview.dart' show resourceLabel;
 import 'l10n.dart';
 import 'catalog.dart';
 import 'config.dart';
@@ -26,12 +27,6 @@ String pauseLabel(String reason, [Lang l = Lang.en]) => switch (reason) {
   'contextOverflow' => l('context window is full', '上下文已满'),
   'deadline' => l('time limit reached', '已到时间上限'),
   _ => reason,
-};
-
-String tierSummary(String tier, Lang l) => switch (tier) {
-  'safe' => l('Ask before writes and commands', '写文件、执行命令前先问你'),
-  'semi_auto' => l('Allow writes, ask before commands', '写文件不再询问，执行命令前先问你'),
-  _ => l('Allow writes and commands', '写文件和执行命令都不再询问'),
 };
 
 String tierName(String tier) => tier == 'semi_auto' ? 'semi' : tier;
@@ -78,7 +73,7 @@ String keyHelp(Lang l) {
 }
 
 extension ConversationActions on ConversationScreen {
-  Future<void> command(String message) async {
+  Future<void> command(String message, {bool confirmTierChange = false}) async {
     if (agent.active != null) {
       final words = parseSlash(message);
       if (![
@@ -115,6 +110,13 @@ extension ConversationActions on ConversationScreen {
     var header = <String>[];
     List<(String, String, String)> Function(Option)? preview;
     switch (message) {
+      case '/permissions':
+        await agent.permissions(
+          TuiSetupUi(this),
+          confirm: (yolo) => confirm(yolo),
+          chooseTier: () => command('/tier', confirmTierChange: true),
+        );
+        return;
       case '/tier':
         title = l('Permission tier', '权限档');
         for (final t in ['safe', 'semi_auto', 'yolo']) {
@@ -297,11 +299,14 @@ extension ConversationActions on ConversationScreen {
       );
       return;
     }
-    if (selected == '/tier yolo' || selected.startsWith('/rules revoke ')) {
-      if (!await confirm(selected == '/tier yolo')) return;
-    }
+    if (selected.startsWith('/rules revoke ') && !await confirm(false)) return;
     if (selected.startsWith('/tier ')) {
-      agent.tier = selected.substring(6);
+      final next = selected.substring(6);
+      if (confirmTierChange && next == agent.tier) return;
+      if (next == 'yolo' || confirmTierChange) {
+        if (!await confirm(next == 'yolo', tier: next)) return;
+      }
+      agent.tier = next;
       notice(
         l(
           'Permission tier: ${tierName(agent.tier)} — ${tierSummary(agent.tier, l)}. Applies from the next message.',
@@ -384,11 +389,13 @@ extension ConversationActions on ConversationScreen {
     notice(l('Opened branch session $id.', '已打开分支会话 $id。'));
   }
 
-  Future<bool> confirm(bool yolo) async =>
+  Future<bool> confirm(bool yolo, {String? tier}) async =>
       await choose(
         Picker(
           yolo
               ? l('Allow writes and commands without asking?', '写文件和执行命令都不再询问？')
+              : tier != null
+              ? l('Change permission tier to $tier?', '将权限档改为 $tier？')
               : l('Revoke this permission?', '撤销这条授权？'),
           [
             Option(l('Keep current setting', '保持不变'), 'no', key: 'n'),

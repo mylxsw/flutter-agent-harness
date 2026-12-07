@@ -42,6 +42,7 @@ jobs:
           if [ "$RUNNER_OS" != Windows ]; then python3 tool/pty_smoke.py "$exe"; fi
           if [ "$RUNNER_OS" != Windows ]; then python3 packages/harness_cli/tool/pty_models.py "$exe"; fi
           if [ "$RUNNER_OS" != Windows ]; then python3 packages/harness_cli/tool/pty_answers.py "$exe"; fi
+          if [ "$RUNNER_OS" != Windows ]; then python3 packages/harness_cli/tool/pty_project_controls.py "$exe"; fi
       - name: Verify global activation
         shell: bash
         run: |

@@ -27,6 +27,34 @@ The [local capability guide](docs/local-capabilities.md) covers Skill activation
 
 The [local task graph guide](docs/task-graphs.md) shows how to run a graph, verify its artifact handoffs and recover after interruption.
 
+## Project controls
+
+Use `/permissions` to see the current tier and active rules or grants, select
+another tier, or revoke a permission. Changes made through this menu ask for
+confirmation. The entry combines the tier picker from
+[Codex](https://github.com/openai/codex/blob/main/codex-rs/tui/src/slash_command.rs)
+with the rule-management entry point of [Claude Code](https://code.claude.com/docs/en/commands).
+Use `/skills` to inspect standard and configured Skills before activation.
+See the [local capability guide](docs/local-capabilities.md) for precedence and consent.
+
+Use `/memory` to open the project's `MEMORY.md` in your editor. Harness uses
+`VISUAL`, then `EDITOR`, then `vi` on POSIX or Notepad on Windows. The command
+prints the exact file path and loads saved edits after the editor returns.
+`/memory show` displays the loaded snapshot. `/memory refresh` (also `reload`)
+reads the file again, including after an edit or deletion. This follows the
+editable project Markdown entry in [Claude Code](https://code.claude.com/docs/en/memory)
+and the show and reload commands in [Gemini CLI](https://github.com/google-gemini/gemini-cli/blob/main/packages/cli/src/ui/commands/memoryCommand.ts).
+
+Harness stores the file under `<store>/project-memory/<project-key>/MEMORY.md`.
+The key hashes the canonical path of the nearest Git worktree root (including
+submodules), or the workspace path outside Git. Subdirectories in a worktree
+share the file. Separate worktrees and projects have their own files. Harness
+requires a private store outside the project root and rejects symlinks under
+its project-memory directory. UTF-8 Markdown up to 64 KiB is loaded at CLI
+startup, on `/new` and after a refresh, alongside the existing workspace
+`AGENTS.md` or `CLAUDE.md`. Only the operator edits this file. The low-level
+`harness memory` commands continue to manage session-scoped records.
+
 ## Durable CLI sessions
 
 Run these commands from the repository root with Dart 3.14.2 and a POSIX shell. Fetch dependencies once with `dart pub get --enforce-lockfile`. The session commands below then run offline. Point `--workspace` at an existing project or use the small fixture below. Keep the store outside the workspace.

@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'src/app/host.dart';
 import 'src/app/graph_command.dart';
 import 'src/app/memory_command.dart';
+import 'src/app/workspace_info.dart';
 import 'src/app/init.dart';
 import 'src/app/config.dart';
 import 'src/app/manage.dart';
@@ -95,7 +96,7 @@ class Harness {
               config.paths.absolute(flags['--workspace'] ?? host.cwd.path),
             ).resolveSymbolicLinksSync(),
           );
-          final root = canonical(config.store);
+          final root = canonicalStorePath(config.store);
           if (p.equals(workspace.path, root) ||
               p.isWithin(workspace.path, root))
             throw FormatException(
@@ -177,18 +178,3 @@ bool hasModel(Settings config) =>
     config.defaultModel != null ||
     config.aliases.length == 1 ||
     config.favorites.isNotEmpty;
-
-String canonical(Directory directory) {
-  var ancestor = directory.absolute;
-  while (!ancestor.existsSync()) {
-    if (ancestor.parent.path == ancestor.path)
-      throw const FormatException('Invalid store path.');
-    ancestor = ancestor.parent;
-  }
-  return p.normalize(
-    p.join(
-      ancestor.resolveSymbolicLinksSync(),
-      p.relative(directory.absolute.path, from: ancestor.path),
-    ),
-  );
-}

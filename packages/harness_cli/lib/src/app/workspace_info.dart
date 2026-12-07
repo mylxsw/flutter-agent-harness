@@ -1,7 +1,43 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
+import 'package:crypto/crypto.dart';
 import 'l10n.dart';
+
+/// The nearest Git worktree root, including linked worktrees and submodules.
+Directory projectRoot(Directory workspace) {
+  var at = workspace;
+  while (true) {
+    final marker = FileSystemEntity.typeSync(
+      p.join(at.path, '.git'),
+      followLinks: false,
+    );
+    if (marker == FileSystemEntityType.directory ||
+        marker == FileSystemEntityType.file)
+      return at;
+    final parent = at.parent;
+    if (p.equals(parent.path, at.path)) return workspace;
+    at = parent;
+  }
+}
+
+String workspaceKey(String canonicalRoot) =>
+    sha256.convert(utf8.encode(canonicalRoot)).toString();
+
+String canonicalStorePath(Directory directory) {
+  var ancestor = directory.absolute;
+  while (!ancestor.existsSync()) {
+    if (p.equals(ancestor.parent.path, ancestor.path))
+      throw const FormatException('Invalid store path.');
+    ancestor = ancestor.parent;
+  }
+  return p.normalize(
+    p.join(
+      ancestor.resolveSymbolicLinksSync(),
+      p.relative(directory.absolute.path, from: ancestor.path),
+    ),
+  );
+}
 
 /// Project instructions read from the workspace root, in priority order.
 const instructionFiles = ['AGENTS.md', 'CLAUDE.md'];

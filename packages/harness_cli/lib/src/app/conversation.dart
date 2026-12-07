@@ -1,8 +1,8 @@
 import 'dart:async';
-import 'dart:convert';
 import 'package:flutter_agent_harness/inputs.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'interactions.dart';
+import 'approval_preview.dart' show resourceLabel;
 import 'l10n.dart';
 import 'render.dart';
 import 'controller.dart';
@@ -262,27 +262,6 @@ class Picker {
     selected = i < 0 ? 0 : i;
     settle();
   }
-}
-
-String resourceLabel(Map resource) {
-  if (resource['path'] is String) return resource['path'];
-  if (resource['kind'] == 'capability' && resource['id'] is String) {
-    return resource['id'];
-  }
-  final args = [
-    resource['resolved'] ?? resource['executable'],
-    ...(resource['argsPrefix'] ?? []),
-  ].whereType<String>();
-  final command = args
-      .map(
-        (arg) => RegExp(r'^[a-zA-Z0-9_./:=+-]+$').hasMatch(arg)
-            ? arg
-            : jsonEncode(arg),
-      )
-      .join(' ');
-  return resource['cwd'] == null || resource['cwd'] == '.'
-      ? command
-      : '$command (cwd ${resource['cwd']})';
 }
 
 class ConversationScreen implements AgentView {

@@ -119,3 +119,24 @@ List<String>? mcpApprovalPreview(
     lines[lines.length - 1] = fitCells('[omitted: more fields]', width);
   return lines;
 }
+
+String resourceLabel(Map resource) {
+  if (resource['path'] is String) return resource['path'];
+  if (resource['kind'] == 'capability' && resource['id'] is String) {
+    return resource['id'];
+  }
+  final args = [
+    resource['resolved'] ?? resource['executable'],
+    ...(resource['argsPrefix'] ?? []),
+  ].whereType<String>();
+  final command = args
+      .map(
+        (arg) => RegExp(r'^[a-zA-Z0-9_./:=+-]+$').hasMatch(arg)
+            ? arg
+            : jsonEncode(arg),
+      )
+      .join(' ');
+  return resource['cwd'] == null || resource['cwd'] == '.'
+      ? command
+      : '$command (cwd ${resource['cwd']})';
+}
