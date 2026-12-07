@@ -63,7 +63,7 @@ class AgentController {
 
   final Directory workspace;
   late final store = SessionStore(config.store);
-  late final LocalCapabilities capabilities = _localCapabilities();
+  late final LocalCapabilities capabilities;
   DurableSession? session;
   late Json profile;
   late String tier;
@@ -101,6 +101,7 @@ class AgentController {
   late AgentView view;
   AgentController(this.config, Directory workspace)
     : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
+    capabilities = _localCapabilities();
     // Session identity requires the canonical path to be recorded verbatim.
     if (config.redact(this.workspace.path) != this.workspace.path) {
       throw const FormatException(
