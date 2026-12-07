@@ -159,6 +159,9 @@ final class BubblewrapSandbox implements SandboxBackend {
     if (policy.mode == SandboxMode.dangerFullAccess) {
       return (executable: executable, arguments: arguments);
     }
+    final maskedDirectories = policy.maskedPaths
+        .where((path) => Directory(path).existsSync())
+        .toSet();
     return (
       executable: program,
       arguments: [
@@ -180,8 +183,12 @@ final class BubblewrapSandbox implements SandboxBackend {
           policy.workspace,
           policy.workspace,
         ],
-        for (final path in policy.maskedPaths)
-          if (Directory(path).existsSync()) ...[
+        // A parent mask already hides its descendants. Bubblewrap cannot
+        // create another mount point inside that empty, read-only directory.
+        for (final path in policy.maskedPaths.where(
+          (path) => !maskedDirectories.any((dir) => p.isWithin(dir, path)),
+        ))
+          if (maskedDirectories.contains(path)) ...[
             '--tmpfs',
             path,
             '--remount-ro',

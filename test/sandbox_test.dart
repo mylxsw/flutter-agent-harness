@@ -22,6 +22,57 @@ void main() {
   });
   tearDown(() => root.deleteSync(recursive: true));
 
+  test('Bubblewrap uses the same masks for a store and its sessions', () {
+    final base = root.resolveSymbolicLinksSync();
+    final store = Directory(p.join(base, 'store'))..createSync();
+    final policyHome = Directory(p.join(store.path, 'policy'))..createSync();
+    final session = Directory(p.join(store.path, 'session'))..createSync();
+    final jobs = Directory(p.join(session.path, 'jobs'))..createSync();
+    final journal = File(p.join(session.path, 'events.jsonl'))..createSync();
+    final config = File(p.join(base, 'store-config.json'))..createSync();
+
+    List<String> launch(Iterable<String> privatePaths) =>
+        const BubblewrapSandbox('/usr/bin/bwrap')
+            .wrap(
+              SandboxPolicy(workspace.root, privatePaths: privatePaths),
+              '/bin/sh',
+              const [],
+            )
+            .arguments;
+
+    final preview = launch([policyHome.path, store.path, config.path]);
+    final live = launch([
+      jobs.path,
+      policyHome.path,
+      store.path,
+      session.path,
+      journal.path,
+      config.path,
+    ]);
+    expect(live, preview);
+    expect(
+      live,
+      containsAllInOrder([
+        '--tmpfs',
+        store.path,
+        '--remount-ro',
+        store.path,
+        '--ro-bind',
+        '/dev/null',
+        config.path,
+      ]),
+    );
+    expect(
+      live.toSet().intersection({
+        policyHome.path,
+        session.path,
+        jobs.path,
+        journal.path,
+      }),
+      isEmpty,
+    );
+  });
+
   test(
     'a backend that fails the write probe cannot grant shell or write trust',
     () {

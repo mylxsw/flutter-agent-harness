@@ -84,19 +84,28 @@ void main() {
       expect(again.stdout, contains('exit 0: PASS'));
       expect(again.stdout, isNot(contains('approvalRequested')));
       final rule = jsonDecode((await cli(['rules', 'list', ...target])).stdout);
-      final simulation = await cli([
-        'policy',
-        'simulate',
-        ...target,
-        '--tool',
-        'run_command',
-        '--arguments',
-        '{"executable":"dart","args":["check.dart"]}',
-      ]);
-      expect(
-        jsonDecode(simulation.stdout)['deciding']['ruleId'],
-        rule['ruleId'],
-      );
+      expect(rule['scope']['isolation'], isolation['mechanism']);
+      if (isolation['available'] == true) {
+        expect(rule['scope']['sandboxMode'], isolation['mode']);
+      }
+      for (final context in [
+        target,
+        ['--id', id],
+      ]) {
+        final simulation = await cli([
+          'policy',
+          'simulate',
+          ...context,
+          '--tool',
+          'run_command',
+          '--arguments',
+          '{"executable":"dart","args":["check.dart"]}',
+        ]);
+        expect(simulation.exitCode, 0, reason: simulation.stderr.toString());
+        final decision = jsonDecode(simulation.stdout);
+        expect(decision['verdict'], 'allow', reason: simulation.stdout);
+        expect(decision['deciding']['ruleId'], rule['ruleId']);
+      }
       expect(
         (await cli([
           'rules',
