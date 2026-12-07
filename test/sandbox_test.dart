@@ -16,7 +16,8 @@ void main() {
 
   setUp(() {
     root = Directory.systemTemp.createTempSync('harness-sandbox-test-');
-    work = Directory(p.join(root.path, 'work "quoted"'))..createSync();
+    final workName = Platform.isWindows ? 'work quoted' : 'work "quoted"';
+    work = Directory(p.join(root.path, workName))..createSync();
     spool = Directory(p.join(root.path, 'spool'));
     workspace = Workspace(work);
   });
