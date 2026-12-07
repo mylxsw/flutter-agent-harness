@@ -4,14 +4,17 @@ import 'dart:io';
 
 import 'package:flutter_agent_harness/model.dart';
 import 'package:flutter_agent_harness/runtime.dart';
+import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/transcript.dart';
 import 'package:harness_cli/harness_cli.dart';
 import 'package:test/test.dart';
 
 import 'support/cli_terminal.dart';
 
 final class _Answer extends ClientFactory implements ModelClient {
-  final String text;
+  final String? text;
   const _Answer(this.text);
+  const _Answer.unavailable() : text = null;
 
   @override
   String get adapter => 'fixture';
@@ -29,8 +32,64 @@ final class _Answer extends ClientFactory implements ModelClient {
     Map<String, Json> schemas,
     Cancellation cancel,
   ) async* {
-    yield TextDelta(text);
+    if (text == null) {
+      throw const ModelError('transient', retryAfter: Duration(minutes: 2));
+    }
+    yield TextDelta(text!);
     yield AttemptCompleted('endTurn', 'answer');
+  }
+}
+
+final class _Recovery extends _Answer {
+  final bool repair;
+  const _Recovery({required this.repair}) : super('Recovered');
+
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    final results = history.where((row) => row['role'] == 'tool').toList();
+    final step = results.length;
+    final (name, arguments) = switch ((repair, step)) {
+      (true, 0) => ('read_file', {'path': 'note.txt'}),
+      (true, 1 || 3) => (
+        'run_command',
+        {
+          'executable': 'grep',
+          'args': ['repaired', 'note.txt'],
+        },
+      ),
+      (true, 2) => (
+        'edit_file',
+        {
+          'path': 'note.txt',
+          'oldText': 'readable',
+          'newText': 'repaired',
+          'expectedVersion': results.first['result']['version'],
+        },
+      ),
+      (false, 0 || 1) => (
+        'run_command',
+        {
+          'executable': 'grep',
+          'args': [step == 0 ? 'unmatched' : 'readable', 'note.txt'],
+        },
+      ),
+      _ => ('', <String, dynamic>{}),
+    };
+    if (name.isEmpty) {
+      yield* super.stream(history, schemas, cancel);
+    } else {
+      yield CallFragment(
+        0,
+        jsonEncode(arguments),
+        name: name,
+        id: 'recovery-$step',
+      );
+      yield AttemptCompleted('toolUse', 'call');
+    }
   }
 }
 
@@ -84,6 +143,42 @@ void main() {
       .convert(text)
       .map((line) => jsonDecode(line) as Json)
       .toList();
+
+  Transcript recorded(String sessionId) =>
+      SessionStore(Directory('${root.path}/store'))
+          .list()
+          .map((dir) => Transcript.fold(Session.history(dir)))
+          .singleWhere((state) => state.events.first['sessionId'] == sessionId);
+
+  test(
+    'a transient provider failure finishes the turn and allows -c',
+    () async {
+      final failed = await run([
+        'exec',
+        '--json',
+        'test',
+      ], clients: const _Answer.unavailable());
+      expect(failed.code, 1);
+      final rows = events(failed.out);
+      expect(rows.last, containsPair('status', 'failed'));
+      final session = recorded(rows.first['sessionId']);
+      expect(session.pause, isNull);
+      expect(
+        session.finishes[rows.last['turnId']],
+        containsPair('reason', 'providerUnavailable'),
+      );
+      final continued = await run(['-p', '-c', 'hello']);
+      expect(continued.code, 0, reason: continued.errors);
+      expect(continued.out, 'You said: hello\n');
+    },
+  );
+
+  test('global options before exec preserve the JSON error event', () async {
+    final result = await run(['exec', '--json', '--typo']);
+    expect(result.code, 1);
+    expect(events(result.out).single, containsPair('type', 'error'));
+    expect(result.errors, contains('Unknown option'));
+  });
 
   test('reads a multiline stdin prompt and streams only NDJSON', () async {
     final result = await run(['exec', '--json'], input: ['line 1', 'line 2']);
@@ -149,6 +244,12 @@ void main() {
         final rows = events(invalid.out);
         expect(rows.map((e) => e['type']), isNot(contains('assistant_delta')));
         expect(rows.last, containsPair('status', 'failed'));
+        final finish = recorded(
+          rows.first['sessionId'],
+        ).finishes[rows.last['turnId']]!;
+        expect(finish, containsPair('status', 'failed'));
+        expect(finish, containsPair('reason', 'answerValidation'));
+        expect(finish, isNot(contains('answer')));
       }
       schema.writeAsStringSync('not a schema');
       expect((await run(flags)).code, 1);
@@ -328,6 +429,132 @@ printf '%s\n' '{"decision":"deny","message":"Pre approval","reason":"test denial
       expect(target.existsSync(), isFalse);
     },
     skip: Platform.isWindows,
+  );
+
+  test(
+    'a rewritten tool path is visible to the model live and on replay',
+    () async {
+      config.writeAsStringSync(
+        jsonEncode({
+          'schemaVersion': 2,
+          'hooks': {
+            'PreToolUse': [
+              {
+                'matcher': 'write_file',
+                'command': '/bin/sh',
+                'args': [
+                  '-c',
+                  '''printf '%s\n' '{"decision":"modify","arguments":{"path":"actual.txt","content":"changed"}}' ''',
+                ],
+              },
+            ],
+            'PostToolUse': [
+              {
+                'command': '/bin/sh',
+                'args': ['-c', 'echo ordinary-command-output'],
+              },
+            ],
+          },
+        }),
+      );
+      final result = await run([
+        'exec',
+        '--json',
+        '--sandbox',
+        'danger_full_access',
+        '--tier',
+        'yolo',
+        'write requested.txt original',
+      ]);
+      expect(result.code, 0, reason: result.errors);
+      expect(result.errors, isEmpty);
+      expect(result.out, isNot(contains('ordinary-command-output')));
+      final rows = events(result.out);
+      expect(rows.last['answer'], 'Wrote actual.txt');
+      expect(File('${work.path}/requested.txt').existsSync(), isFalse);
+      expect(File('${work.path}/actual.txt').readAsStringSync(), 'changed');
+      final history = recorded(rows.first['sessionId']).modelHistory();
+      final tool = history.singleWhere((entry) => entry['role'] == 'tool');
+      expect(tool['arguments']['path'], 'requested.txt');
+      expect(tool['result']['hookModifiedArguments']['path'], 'actual.txt');
+    },
+    skip: Platform.isWindows,
+  );
+
+  for (final repair in [false, true]) {
+    test(
+      repair
+          ? 'passes after a failed check and repair'
+          : 'passes after a search with no matches',
+      () async {
+        final result = await run([
+          'exec',
+          '--json',
+          '--sandbox',
+          'danger_full_access',
+          '--tier',
+          'yolo',
+          'recover',
+        ], clients: _Recovery(repair: repair));
+        expect(result.code, 0, reason: result.errors);
+        final rows = events(result.out);
+        expect(
+          rows
+              .where(
+                (e) =>
+                    e['type'] == 'tool_finished' && e['name'] == 'run_command',
+              )
+              .map((e) => e['toolExitCode']),
+          [1, 0],
+        );
+        expect(rows.last, containsPair('status', 'completed'));
+        if (repair)
+          expect(File('${work.path}/note.txt').readAsStringSync(), 'repaired');
+      },
+      skip: Platform.isWindows,
+    );
+  }
+
+  test(
+    'read-only hook uses scratch and Stop receives schema failure',
+    () async {
+      config.writeAsStringSync(
+        jsonEncode({
+          'schemaVersion': 2,
+          'hooks': {
+            'Stop': [
+              {
+                'command': '/bin/sh',
+                'args': [
+                  '-c',
+                  r'''
+test "$HOME" != "$PWD" && cat > "$TMPDIR/event" &&
+grep -q '"status":"failed"' "$TMPDIR/event" &&
+printf '%s\n' '{"message":"Stop saw failure in scratch"}'
+''',
+                ],
+              },
+            ],
+          },
+        }),
+      );
+      final schema = File('${root.path}/schema.json')
+        ..writeAsStringSync('{"type":"object"}');
+      final result = await run([
+        'exec',
+        '--json',
+        '--schema',
+        schema.path,
+        '--sandbox',
+        'read_only',
+        'hello',
+      ]);
+      expect(result.code, 1);
+      expect(result.errors, contains('Stop saw failure in scratch'));
+      expect(result.errors, isNot(contains('Stop failed')));
+      expect(File('${work.path}/event').existsSync(), isFalse);
+    },
+    skip: !Platform.isMacOS,
   );
 
   test('interactive plain mode applies the same PreToolUse denial', () async {

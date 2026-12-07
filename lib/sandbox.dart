@@ -9,6 +9,7 @@ final class SandboxPolicy {
   final String workspace;
   final SandboxMode mode;
   final bool network;
+  final String? scratch;
   final Set<String> maskedPaths;
 
   SandboxPolicy(
@@ -16,17 +17,28 @@ final class SandboxPolicy {
     this.mode = SandboxMode.workspaceWrite,
     this.network = false,
     Iterable<String> privatePaths = const [],
-  }) : maskedPaths = Set.unmodifiable({
+  }) : scratch = null,
+       maskedPaths = Set.unmodifiable({
          for (final path in _privatePaths(privatePaths)) ...[
            p.normalize(p.absolute(path)),
            _canonical(path),
          ],
        });
 
-  SandboxPolicy._(this.workspace, this.mode, this.network, this.maskedPaths);
+  SandboxPolicy._(
+    this.workspace,
+    this.mode,
+    this.network,
+    this.maskedPaths,
+    this.scratch,
+  );
 
   SandboxPolicy withNetwork(bool network) =>
-      SandboxPolicy._(workspace, mode, network, maskedPaths);
+      SandboxPolicy._(workspace, mode, network, maskedPaths, scratch);
+
+  /// Allow a host-created temporary directory without changing workspace access.
+  SandboxPolicy withScratch(String path) =>
+      SandboxPolicy._(workspace, mode, network, maskedPaths, _canonical(path));
 
   static Iterable<String> _privatePaths(Iterable<String> extra) sync* {
     final env = Platform.environment;
@@ -118,6 +130,8 @@ final class SeatbeltSandbox implements SandboxBackend {
       '(allow file-write-data (literal "/dev/null"))',
       if (policy.mode == SandboxMode.workspaceWrite)
         '(allow file-write* (subpath ${jsonEncode(policy.workspace)}))',
+      if (policy.scratch case final scratch?)
+        '(allow file-write* (subpath ${jsonEncode(scratch)}))',
       for (final path in policy.maskedPaths)
         '(deny file-read* file-write* (subpath ${jsonEncode(path)}))',
       '(deny signal (target others))',
@@ -183,6 +197,7 @@ final class BubblewrapSandbox implements SandboxBackend {
           policy.workspace,
           policy.workspace,
         ],
+        if (policy.scratch case final scratch?) ...['--bind', scratch, scratch],
         // A parent mask already hides its descendants. Bubblewrap cannot
         // create another mount point inside that empty, read-only directory.
         for (final path in policy.maskedPaths.where(

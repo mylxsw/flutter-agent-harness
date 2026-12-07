@@ -42,7 +42,7 @@ void main() {
       policy: policy,
       tools: policy.tools,
       hooks: hooks,
-      stopOnDenied: true,
+      nonInteractive: true,
       decideWithReason: approval,
       model: (history, _) async => history.last['role'] == 'user'
           ? Reply.call(name, arguments)
@@ -130,6 +130,52 @@ void main() {
       expect(log.events.map((e) => e['type']), isNot(contains('toolStarted')));
     });
   }
+
+  test('a hook can omit the version observed by an earlier read', () async {
+    final log = MemoryLog();
+    final policy = createPolicy(
+      PolicyOptions(tier: 'yolo'),
+      Workspace(workspace),
+      null,
+      root,
+      [],
+      log.append,
+    );
+    final result = await Run(
+      log: log,
+      policy: policy,
+      tools: policy.tools,
+      hooks: SessionHooks(
+        beforeToolCall: (event, _) => event['name'] == 'edit_file'
+            ? const HookDecision.modify({
+                'path': 'source.txt',
+                'oldText': 'original',
+                'newText': 'rewritten',
+              })
+            : const HookDecision.allow(),
+      ),
+      model: (history, _) async {
+        final last = history.last;
+        if (last['role'] == 'user')
+          return Reply.call('read_file', {'path': 'source.txt'});
+        if (last['name'] == 'read_file') {
+          return Reply.call('edit_file', {
+            'path': 'source.txt',
+            'oldText': 'original',
+            'newText': 'model edit',
+            'expectedVersion': last['result']['version'],
+          });
+        }
+        expect(last['result']['hookModifiedArguments']['newText'], 'rewritten');
+        return Reply.answer('done');
+      },
+    ).execute('edit the source');
+    expect(result, 'completed');
+    expect(
+      File('${workspace.path}/source.txt').readAsStringSync(),
+      'rewritten',
+    );
+  });
 
   test('a hook cannot enable network or background execution', () async {
     final log = await run(

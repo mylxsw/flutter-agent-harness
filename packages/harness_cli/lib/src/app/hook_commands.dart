@@ -209,11 +209,6 @@ SessionHooks? configuredHooks({
           redact(entry.value) == entry.value)
         entry.key: entry.value,
     'DART_SUPPRESS_ANALYTICS': 'true',
-    if (!Platform.isWindows) ...{
-      'TMPDIR': workspace.path,
-      // Keep tools writing caches and preferences inside the workspace.
-      'HOME': workspace.path,
-    },
   };
 
   Future<HookDecision> invoke(
@@ -285,12 +280,21 @@ SessionHooks? configuredHooks({
         if (output['status'] != 'ok' || output['exitCode'] != 0) {
           throw const FormatException('Command failed.');
         }
+        final guard = kind == _HookEvent.PreToolUse;
         if (output['stdoutTruncated'] == true) {
+          if (!guard) return const HookDecision.allow();
           throw const FormatException('Response exceeds 16 KiB.');
         }
         final text = (output['stdout'] as String).trim();
         if (text.isEmpty) return const HookDecision.allow();
-        final reply = jsonDecode(text);
+        final Object? reply;
+        try {
+          reply = jsonDecode(text);
+        } on FormatException {
+          if (!guard) return const HookDecision.allow();
+          rethrow;
+        }
+        if (!guard && reply is! Json) return const HookDecision.allow();
         if (reply is! Json ||
             (reply['message'] != null && reply['message'] is! String) ||
             (reply['reason'] != null && reply['reason'] is! String)) {

@@ -277,8 +277,9 @@ class Run {
   final ModelClient? client;
   final Json? modelIdentity;
   final Steering? steering;
-  final bool logDeltas, stopOnDenied, strictLimits;
+  final bool logDeltas, nonInteractive, strictLimits;
   final SessionHooks? hooks;
+  final String Function(String)? validateAnswer;
   final void Function(Json)? onDelta;
   final List<Json> Function()? pendingInputs;
   final Json? inputReceipt;
@@ -334,7 +335,8 @@ class Run {
     this.onDelta,
     this.logDeltas = true,
     this.hooks,
-    this.stopOnDenied = false,
+    this.validateAnswer,
+    this.nonInteractive = false,
     this.strictLimits = false,
     Map<String, Tool> tools = const {},
     this.pendingInputs,
@@ -546,6 +548,8 @@ class Run {
       Json next = const {'kind': 'modelRequest'},
       Json details = const {},
     }) async {
+      if (nonInteractive)
+        return finish('failed', {'reason': reason, ...details});
       await (onPause ?? shutdown)?.call();
       if (hooks != null) await endHooks('paused', {'reason': reason});
       if (hooks != null && cancellation.cancelled) {
@@ -649,7 +653,7 @@ class Run {
         });
         final tool = _tools[call['name']];
         Json result = {'status': 'unavailable'};
-        var unknownEffect = false, started = false;
+        var unknownEffect = false, started = false, modifiedByHook = false;
         if (tool != null) {
           try {
             if (call['argumentsRedacted'] == true) {
@@ -701,7 +705,7 @@ class Run {
                     'code': e.reason,
                   });
                 }
-                if (stopOnDenied &&
+                if (nonInteractive &&
                     const {
                       'outsideWorkspace',
                       'argumentEscapesWorkspace',
@@ -733,15 +737,15 @@ class Run {
               }
               if (decision.action == HookAction.modify) {
                 final modified = _freeze(decision.arguments) as Json;
-                if (schemaErrors(tool.schema, modified).isNotEmpty) {
-                  throw PolicyDenied({'reason': 'invalidHookArguments'});
-                }
                 final original = arguments;
                 final baseline = proposal;
                 arguments = modified;
                 call = {...call, 'arguments': arguments};
                 try {
                   bindVersion();
+                  if (schemaErrors(tool.schema, arguments).isNotEmpty) {
+                    throw PolicyDenied({'reason': 'invalidHookArguments'});
+                  }
                   proposal = decidePhase('hookModification');
                   if (_elevatesHookCall(
                     original,
@@ -751,6 +755,8 @@ class Run {
                   )) {
                     throw PolicyDenied({'reason': 'hookPolicyElevation'});
                   }
+                  modifiedByHook =
+                      jsonEncode(original) != jsonEncode(arguments);
                 } on ToolFailure catch (failure) {
                   throw PolicyDenied({
                     'reason': 'hookPolicyRejected',
@@ -894,7 +900,7 @@ class Run {
               tool.validate?.call(arguments);
               Json? answer;
               if (name == 'ask_user' && client != null) {
-                if (stopOnDenied && respond == null) {
+                if (nonInteractive && respond == null) {
                   throw PolicyDenied({'reason': 'answerRequired'});
                 }
                 final id = newId(), hostLimit = questionTimeout?.inMilliseconds;
@@ -917,7 +923,7 @@ class Run {
                 emit('questionAsked', question);
                 answer = await respond?.call(question);
                 if (answer == null) {
-                  if (stopOnDenied) {
+                  if (nonInteractive) {
                     emit('questionClosed', {
                       'questionId': id,
                       'reason': 'unavailable',
@@ -1011,6 +1017,20 @@ class Run {
             result = {'status': 'rejected', 'reason': e.toString()};
           }
         }
+        if (started && modifiedByHook) {
+          // Providers retain the original assistant call and only send the
+          // result for the tool message. Bind the effective arguments there too.
+          result = {
+            ...result,
+            'hookModifiedArguments': redactCredentialPayload(
+              arguments,
+              known: known,
+              knownScalar: (value) =>
+                  matchesCredentialScalar(value, evidenceSecrets),
+              found: rememberSecret,
+            ),
+          };
+        }
         emit('toolFinished', {...call, 'result': result});
         if (started) {
           await notify(hooks?.afterToolCall, 'afterToolCall', {
@@ -1022,7 +1042,7 @@ class Run {
           return finish('failed', {'reason': result['reason']});
         }
         if (cancellation.cancelled) return finish('cancelled');
-        if (stopOnDenied && result['status'] == 'denied') {
+        if (nonInteractive && result['status'] == 'denied') {
           return finish('denied', {
             'reason': result['reason'] ?? 'approvalRequired',
             if (result['detail'] ?? result['code'] case final detail?)
@@ -1325,7 +1345,11 @@ class Run {
           emit('modelAttemptFailed', {
             ...metadata,
             'error': error.toJson(),
-            'disposition': retry ? 'retry' : 'pause',
+            'disposition': retry
+                ? 'retry'
+                : nonInteractive
+                ? 'fail'
+                : 'pause',
             if (planner != null) 'nextCalibration': planner!.calibration,
             ...interruptedEvidence(estimateMissing: true),
           });
@@ -1351,7 +1375,7 @@ class Run {
           'error': error.toJson(),
           'disposition': retry
               ? 'retry'
-              : error.retryable
+              : error.retryable && !nonInteractive
               ? 'pause'
               : 'fail',
           ...interruptedEvidence(estimateMissing: true),
@@ -1397,6 +1421,15 @@ class Run {
         planner!.calibration =
             (planner!.calibration + ratio.clamp(0.5, 2.0)) / 2;
       }
+      var checkedAnswer = reply.text;
+      String? validationError;
+      if (reply.kind == 'answer' && validateAnswer != null) {
+        try {
+          checkedAnswer = validateAnswer!(protectedText(reply.text));
+        } on FormatException catch (error) {
+          validationError = error.message;
+        }
+      }
       final responseCalls = [
         for (final c in reply.calls) {'name': c.name, 'arguments': c.arguments},
       ];
@@ -1413,10 +1446,13 @@ class Run {
             native!.adapter,
             continuation,
           ),
-        'kind': reply.kind,
-        'text': reply.text,
+        'kind': validationError == null ? reply.kind : 'incomplete',
+        if (validationError == null) 'text': checkedAnswer,
         if (native != null) ...{
-          'content': assembler.text.toString(),
+          if (validationError == null)
+            'content': reply.kind == 'answer' && validateAnswer != null
+                ? checkedAnswer
+                : assembler.text.toString(),
           'stopReason': assembler.terminal!.reason,
           'rawStopReason': assembler.terminal!.raw,
           ...assembler.accounting(),
@@ -1430,8 +1466,14 @@ class Run {
           'limit': 'costBudget',
         });
       }
+      if (validationError != null) {
+        return finish('failed', {
+          'reason': 'answerValidation',
+          'detail': validationError,
+        });
+      }
       if (reply.kind == 'answer')
-        return finish('completed', {'answer': reply.text});
+        return finish('completed', {'answer': checkedAnswer});
       if (reply.kind == 'incomplete')
         return finish('incomplete', {'reason': reply.text});
       final previousTools = history.reversed.takeWhile(

@@ -682,8 +682,9 @@ class DurableSession {
     List<ImageContent> images = const [],
     bool logDeltas = true,
     SessionHooks? hooks,
+    String Function(String)? validateAnswer,
     int? maxTurns,
-    bool stopOnDenied = false,
+    bool nonInteractive = false,
     bool strictLimits = false,
     void Function(Json)? onDelta,
     int? costLimit,
@@ -849,7 +850,7 @@ class DurableSession {
         }
         if (p.basename(f.path).startsWith('tier-$turn-') &&
             gate != null &&
-            !stopOnDenied) {
+            !nonInteractive) {
           final data = jsonDecode(f.readAsStringSync());
           writer.record({
             'type': 'tierChanged',
@@ -1127,8 +1128,9 @@ class DurableSession {
       final continuations = FileContinuations(directory, redact: redactJournal);
       final status = await Run(
         hooks: hooks,
+        validateAnswer: validateAnswer,
         maxTurns: maxTurns,
-        stopOnDenied: stopOnDenied,
+        nonInteractive: nonInteractive,
         strictLimits: strictLimits,
         redactInputEvidence: redactInputEvidence,
         redactCredentialEvidence: redactJournal,

@@ -202,9 +202,13 @@ class Harness {
           : e is TypeError
           ? 'Invalid configuration field type.'
           : e.toString();
-      final options = args.takeWhile((arg) => arg != '--');
-      if (options.contains('--json') &&
-          (options.contains('-p') || options.firstOrNull == 'exec')) {
+      final (:flags, :positional) = parseArgs(
+        args,
+        imagePaths: [],
+        rejectInvalid: false,
+      );
+      if (flags.containsKey('--json') &&
+          (flags.containsKey('-p') || positional.firstOrNull == 'exec')) {
         return execArgumentError(
           host.terminal,
           config?.redact(message) ?? message,

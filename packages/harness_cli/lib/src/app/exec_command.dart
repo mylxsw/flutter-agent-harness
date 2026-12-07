@@ -102,7 +102,13 @@ Future<int> runExec(
     final session = controller.ensure();
     view.sessionId = p.basename(session.directory.path);
     view.emit('session_started', {'model': controller.modelName});
-    final outcome = await controller.turn(prompt, cancellation: cancel);
+    final outcome = await controller.turn(
+      prompt,
+      cancellation: cancel,
+      validateAnswer: schema == null
+          ? null
+          : (answer) => _validatedOutput(schema, config, answer),
+    );
     await controller.close();
     controller = null;
     final transcript = session.transcript;
@@ -117,7 +123,7 @@ Future<int> runExec(
           when reason == 'awaitingApproval' || reason == 'awaitingAnswer' =>
         2,
       'paused' when reason == 'costBudget' || reason == 'tokenBudget' => 4,
-      'completed' when outcome.code == 0 && !view.toolFailed => 0,
+      'completed' when outcome.code == 0 => 0,
       _ => 1,
     };
     if (code != 0) {
@@ -129,23 +135,14 @@ Future<int> runExec(
       return view.fail(code, message);
     }
     final answer = outcome.answer ?? '';
-    final Object? result;
     if (schema == null) {
-      result = answer;
       if (!view.emittedDelta) view.delta(answer);
+      view.complete(answer);
     } else {
-      try {
-        result = jsonDecode(answer);
-      } on FormatException {
-        return view.fail(1, 'Schema validation requires a JSON answer.');
-      }
-      if (!schema.validate(result).isValid) {
-        return view.fail(1, 'Answer does not match the JSON Schema.');
-      }
       view.streamAnswer = true;
-      view.delta(jsonEncode(result));
+      view.delta(answer);
+      view.complete(jsonDecode(answer));
     }
-    view.complete(result);
     return 0;
   } catch (e) {
     if (cancel.cancelled) return view.fail(3, 'Interrupted.');
@@ -192,6 +189,28 @@ JsonSchema _schema(File file) {
   }
 }
 
+String _validatedOutput(JsonSchema schema, Settings config, String answer) {
+  final Object? value;
+  try {
+    value = jsonDecode(answer);
+  } on FormatException {
+    throw const FormatException('Schema validation requires a JSON answer.');
+  }
+  // Check the canonical form that can be written to stdout and the journal.
+  final output = config.redact(jsonEncode(value));
+  final bool valid;
+  try {
+    valid = schema.validate(jsonDecode(output)).isValid;
+  } catch (_) {
+    throw const FormatException(
+      'Could not validate the answer against the JSON Schema.',
+    );
+  }
+  if (!valid)
+    throw const FormatException('Answer does not match the JSON Schema.');
+  return output;
+}
+
 Future<String> _stdin(Terminal terminal, Cancellation cancel) async {
   final real = terminal is IoTerminal;
   final iterator = StreamIterator(real ? terminal.text : terminal.lines);
@@ -213,7 +232,7 @@ final class _ExecView implements AgentView {
   final bool json;
   String Function(String) redact = _unchanged;
   String? sessionId, turnId;
-  bool toolFailed = false, streamAnswer = true, emittedDelta = false;
+  bool streamAnswer = true, emittedDelta = false;
 
   _ExecView(this.terminal, {required this.json});
 
@@ -277,10 +296,6 @@ final class _ExecView implements AgentView {
         final result = event['result'] as Json?;
         final status = result?['status'];
         final exitCode = result?['exitCode'];
-        if (exitCode is int && exitCode != 0 ||
-            const {'timedOut', 'cancelled', 'unknown'}.contains(status)) {
-          toolFailed = true;
-        }
         emit(started ? 'tool_started' : 'tool_finished', {
           'toolCallId': event['toolCallId'],
           'name': redact(event['name'] as String),

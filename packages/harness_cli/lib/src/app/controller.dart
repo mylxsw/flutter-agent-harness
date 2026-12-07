@@ -601,6 +601,7 @@ class AgentController {
     String message, {
     String? requestId,
     Cancellation? cancellation,
+    String Function(String)? validateAnswer,
     bool resume = false,
     int? addTokens,
     int? addCost,
@@ -673,7 +674,7 @@ class AgentController {
                 knownScalar: isApprovalCredentialScalar,
               )
             : null,
-        logDeltas: config.secrets.isEmpty,
+        logDeltas: config.secrets.isEmpty && validateAnswer == null,
         cancel: active,
         policy: policy,
         resume: resume,
@@ -683,8 +684,9 @@ class AgentController {
         costLimit: cliBudget ?? micros(profile['limits']?['turnCost']),
         prices: prices == null ? null : {...prices, 'key': modelName},
         hooks: _hooks,
+        validateAnswer: validateAnswer,
         maxTurns: execution?.maxTurns,
-        stopOnDenied: execution != null,
+        nonInteractive: execution != null,
         strictLimits: execution != null,
         addTokens: addTokens,
         addCost: addCost,

@@ -582,15 +582,30 @@ Future<Json> runHookProcess(
   int timeoutMs,
   Cancellation cancellation,
 ) async {
-  final launch = sandbox.backend.wrap(sandbox.policy, executable, arguments);
-  final dir = await Directory.systemTemp.createTemp('harness-hook-');
+  final workspace = sandbox.policy.workspace;
+  final temp = await Directory.systemTemp.resolveSymbolicLinks();
+  if (p.equals(workspace, temp) || p.isWithin(workspace, temp)) {
+    throw ToolFailure('hookScratchInsideWorkspace');
+  }
+  final dir = await Directory(temp).createTemp('harness-hook-');
   try {
+    final scratch = await Directory(p.join(dir.path, 'scratch')).create();
+    final launch = sandbox.backend.wrap(
+      sandbox.policy.withScratch(scratch.path),
+      executable,
+      arguments,
+    );
     final job = _Job(newId(), dir, (_, _) {}, null);
     await job.launch(
       launch.executable,
       launch.arguments,
-      sandbox.policy.workspace,
-      environment,
+      workspace,
+      {
+        ...environment,
+        for (final name in ['HOME', 'TMPDIR', 'TMP', 'TEMP'])
+          name: scratch.path,
+        if (Platform.isWindows) 'USERPROFILE': scratch.path,
+      },
       timeoutMs,
       false,
       cancellation,

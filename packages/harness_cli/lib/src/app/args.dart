@@ -1,6 +1,7 @@
 ({Map<String, String> flags, List<String> positional}) parseArgs(
   List<String> args, {
   List<String>? imagePaths,
+  bool rejectInvalid = true,
 }) {
   final flags = <String, String>{}, positional = <String>[];
   const switches = {
@@ -72,7 +73,7 @@
         imagePaths.add(original.substring(key.length + 1));
       } else if (i + 1 < args.length && !args[i + 1].startsWith('--')) {
         imagePaths.add(args[++i]);
-      } else {
+      } else if (rejectInvalid) {
         throw const FormatException('Missing value for --image');
       }
     } else if (values.contains(key) ||
@@ -82,11 +83,13 @@
         flags[key] = original.substring(key.length + 1);
       } else if (i + 1 < args.length && !args[i + 1].startsWith('--')) {
         flags[key] = args[++i];
-      } else {
+      } else if (rejectInvalid) {
         throw FormatException('Missing value for $key');
       }
     } else if (original.startsWith('-')) {
-      throw const FormatException('Unknown option. See harness --help.');
+      if (rejectInvalid) {
+        throw const FormatException('Unknown option. See harness --help.');
+      }
     } else {
       positional.add(original);
     }
