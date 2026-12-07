@@ -506,8 +506,9 @@ class AgentController {
             ),
           );
         }
-      } else if (!streamed && outcome.answer != null)
-        line(outcome.answer!);
+      } else if (!streamed && outcome.answer != null) {
+        view.nonStreamedAnswer(outcome.answer!);
+      }
       if (outcome.code == 0) queued = s.queuedInput;
       final (a, b) = usage(outcome.turnId);
       final (x, y) = usage();

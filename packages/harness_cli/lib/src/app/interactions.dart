@@ -7,6 +7,7 @@ abstract interface class AgentView {
   void turnEnded();
   void cancelled(int completedSteps);
   void delta(String text);
+  void nonStreamedAnswer(String text);
   void event(Json event);
   Future<ApprovalDecision> approve(Json event);
   Future<Json?> ask(Json question);

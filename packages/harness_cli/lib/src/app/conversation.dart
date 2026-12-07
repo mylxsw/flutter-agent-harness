@@ -444,6 +444,12 @@ class ConversationScreen implements AgentView {
 
   @override
   void notice(String message) => add(BlockKind.notice, message.trimRight());
+
+  @override
+  void nonStreamedAnswer(String text) {
+    // The modelResponded event already adds the assistant block.
+  }
+
   @override
   void delta(String text) {
     if (partial == null) {
