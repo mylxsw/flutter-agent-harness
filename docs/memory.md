@@ -24,8 +24,9 @@ interactive text input, discards interactive type-ahead before approval, prints
 approvals to stderr and returns JSON on stdout.
 An intentional recall or replay exposes the live text to the operator. Keep
 credentials out of memory and keep recall output out of logs and shared evidence.
-The CLI rejects input containing a configured secret recognized by its local
-redactor.
+The CLI rejects recognizable credentials, configured connection secrets and
+credentials from workspace MCP sources. Prompts and interactive echoes use
+stderr so a successful command emits a single JSON document on stdout.
 
 A successful mutation returns a record ID and revision. Supply the expected
 revision for correction, derivation and forgetting. To retry a mutation after

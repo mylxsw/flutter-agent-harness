@@ -16,6 +16,29 @@ import 'package:test/test.dart';
 Matcher failure(String code) =>
     throwsA(isA<ToolFailure>().having((e) => e.reason, 'reason', code));
 
+class _GraphRecallPolicy extends HarnessPolicy {
+  final bool Function() denyRecall;
+
+  _GraphRecallPolicy(HarnessPolicy base, this.denyRecall)
+    : super(
+        base.options,
+        base.workspace,
+        base.commands,
+        base.rules,
+        base.tools,
+        base.grants,
+        base.record,
+      );
+
+  @override
+  Json decision(String name, Tool tool, Json args) {
+    final bound = super.decision(name, tool, args);
+    return name == 'memory_recall' && denyRecall()
+        ? {...bound, 'verdict': 'deny'}
+        : bound;
+  }
+}
+
 void main() {
   late Directory root, work, sessionDir;
   late SessionStore sessions;
@@ -53,13 +76,13 @@ void main() {
   }) => host.invoke(
     'memory_$name',
     args,
-    policy: MemoryPolicy(host, policy ?? base(host.role)),
+    policy: policy ?? base(host.role),
     operation: operation ?? newId(),
     approve: approve ?? (_) async => true,
   );
 
   MemoryMaintenance maintenance(MemoryHost host, [HarnessPolicy? policy]) =>
-      host.maintenance(policy: MemoryPolicy(host, policy ?? base(host.role)));
+      host.maintenance(policy: policy ?? base(host.role));
 
   group('host memory', () {
     test(
@@ -359,6 +382,8 @@ void main() {
         final importOperation = newId();
         final editOperation = newId();
         var denyImport = true;
+        var denyRecall = false;
+        var recallChecks = 0;
         late String importedId;
         late Json source;
         final workers = <String, GraphWorker>{
@@ -426,6 +451,35 @@ void main() {
                         'revision': 1,
                       }))['record']['provenance']
                       as Json;
+              final partition = store.directory
+                  .listSync()
+                  .whereType<Directory>()
+                  .singleWhere(
+                    (dir) => File(
+                      p.join(dir.path, 'snapshot.json'),
+                    ).readAsStringSync().contains(importedId),
+                  );
+              final lock = lockGraphDirectory(partition.path)!;
+              recallChecks = 0;
+              late Future<void> rejected;
+              try {
+                rejected = expectLater(
+                  host.invoke('memory_recall', {'query': 'published'}),
+                  failure('memoryDenied'),
+                );
+                await Future<void>.delayed(Duration.zero);
+                expect(recallChecks, 2);
+                denyRecall = true;
+              } finally {
+                closeGraphLock(lock);
+              }
+              await rejected;
+              expect(recallChecks, 3);
+              await expectLater(
+                host.invoke('memory_recall', {'query': 'published'}),
+                failure('memoryDenied'),
+              );
+              denyRecall = false;
               expect(source['artifact']['task'], 'left');
               await host.invoke('memory_correct', {
                 'id': importedId,
@@ -463,7 +517,10 @@ void main() {
           store,
           work,
           {'producer', 'reader'},
-          policyFor: (role, session) => base(role),
+          policyFor: (role, session) => _GraphRecallPolicy(base(role), () {
+            recallChecks++;
+            return denyRecall;
+          }),
           approve: (_, approval) async {
             if (approval.arguments['text'] == 'deny this') return false;
             if (approval.metadata['name'] == 'memory_import' && denyImport) {

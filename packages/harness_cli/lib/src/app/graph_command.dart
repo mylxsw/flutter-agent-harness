@@ -293,7 +293,7 @@ Future<int> runGraphCommand(
       : null;
   final input = workspace == null || command == 'status' || command == 'resolve'
       ? null
-      : Input.of(host.terminal);
+      : Input.of(host.terminal, echoToError: true);
   Future<void> approvalQueue = Future.value();
   final graph = GraphStore(
     Directory(p.join(root.path, 'graphs')),

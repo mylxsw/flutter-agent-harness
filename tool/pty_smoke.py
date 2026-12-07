@@ -57,7 +57,7 @@ def verify_cleanup(job, sleep_pid):
 
 
 class Terminal:
-    def __init__(self, args, env=None):
+    def __init__(self, args, env=None, stdout_path=None):
         self.master, self.slave = pty.openpty()
         self.resize(80)
         self.before = termios.tcgetattr(self.slave)
@@ -71,9 +71,14 @@ class Terminal:
             'printf "\\nHARNESS_SMOKE_EXIT_%s\\n" "$result"; '
             'IFS= read -r reply < "$ack"; exit "$result"'
         )
+        shell_args = [f"/dev/fd/{read_fd}"]
+        if stdout_path is not None:
+            command = command.replace('"$@";', '"$@" > "$output";', 1)
+            command = 'output="$1"; shift; ' + command
+            shell_args.insert(0, str(stdout_path))
         try:
             self.process = subprocess.Popen(
-                ["/bin/sh", "-c", command, "pty-smoke", f"/dev/fd/{read_fd}", *args],
+                ["/bin/sh", "-c", command, "pty-smoke", *shell_args, *args],
                 stdin=self.slave, stdout=self.slave, stderr=self.slave,
                 preexec_fn=controlling_terminal, pass_fds=(read_fd,),
                 env=dict(env or os.environ, TERM="xterm-256color"),
@@ -536,17 +541,19 @@ def memory_approval(executable, directory):
     finally:
         terminal.close()
     assert not list(store.glob("memory-v1/*/snapshot.json"))
-    terminal = Terminal(args, setup_env())
+    stdout_path = Path(directory, "memory-receipt.json")
+    terminal = Terminal(args, setup_env(), stdout_path=stdout_path)
     try:
         terminal.expect(b"Enter memory text")
         terminal.send(b"fresh approval canary\r")
         terminal.expect(b"Approve memory remember")
         terminal.send(b"y\r")
-        terminal.expect(b'"status":"ok"')
         terminal.expect(b"HARNESS_SMOKE_EXIT_0")
         assert termios.tcgetattr(terminal.slave) == terminal.before
     finally:
         terminal.close()
+    receipt = json.loads(stdout_path.read_text())
+    assert receipt["status"] == "ok" and receipt["revision"] == 1
     snapshots = list(store.glob("memory-v1/*/snapshot.json"))
     assert len(snapshots) == 1
     assert "fresh approval canary" in snapshots[0].read_text()

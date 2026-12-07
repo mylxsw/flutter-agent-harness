@@ -8,6 +8,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
+import 'capability.dart';
 import 'graph.dart';
 import 'policy_host.dart';
 import 'runtime.dart';
@@ -115,7 +116,7 @@ class MemoryApproval {
 /// policy, approver, workspace and maintenance capability.
 final class WorkerMemory {
   final MemoryHost _host;
-  final MemoryPolicy _policy;
+  final HarnessPolicy _policy;
   final Future<bool> Function(MemoryApproval)? _approve;
 
   WorkerMemory(
@@ -123,8 +124,12 @@ final class WorkerMemory {
     HarnessPolicy policy, {
     Future<bool> Function(MemoryApproval)? approve,
   }) : _host = host,
-       _policy = MemoryPolicy(host, policy),
-       _approve = approve;
+       _policy = policy,
+       _approve = approve {
+    if (policy.workspace.root != host.workspace || policy.role != host.role) {
+      throw ToolFailure('memoryDenied');
+    }
+  }
 
   Future<Json> invoke(String name, Json args, {String? operation}) =>
       _host.invoke(
@@ -157,10 +162,12 @@ class MemoryHost {
   }) : _location = store.location;
 
   late final String _partition = digest({'workspace': workspace, ..._identity});
-  late final Json resource = Map.unmodifiable({
-    'kind': 'memory',
-    'partition': _partition,
-  });
+  late final _target = CapabilityResource(
+    'memory:$_partition',
+    roleRevision,
+    roles: {role},
+  );
+  late final Json resource = Map.unmodifiable(_target.toJson());
 
   static const _fields = <String, Map<String, String>>{
     'memory_remember': {'text': 'string'},
@@ -191,6 +198,7 @@ class MemoryHost {
             authorize: context.revalidate,
           );
         },
+        resolveCapability: (_) => _target,
         meta: ToolMeta(
           entry.key,
           '1.0.0',
@@ -268,8 +276,15 @@ class MemoryHost {
     );
   }
 
-  void _checkAuthority(PolicyGate policy, String name) {
-    if (!_active() || policy.role != role || _write(name) && !_writable) {
+  void _checkAuthority(
+    PolicyGate policy,
+    String name, {
+    bool checkLease = true,
+  }) {
+    if (checkLease && !_active() ||
+        policy.role != role ||
+        policy is HarnessPolicy && policy.workspace.root != workspace ||
+        _write(name) && !_writable) {
       throw ToolFailure('memoryDenied');
     }
   }
@@ -294,6 +309,7 @@ class MemoryHost {
     const name = 'memory_maintain';
     final tool = Tool(
       (_) => throw ToolFailure('memoryHostRequired'),
+      resolveCapability: (_) => _target,
       meta: const ToolMeta(
         name,
         '1.0.0',
@@ -303,7 +319,7 @@ class MemoryHost {
       ),
     );
     void authorize() {
-      if (!_writable || policy.role != role) throw ToolFailure('memoryDenied');
+      _checkAuthority(policy, name, checkLease: false);
       // The trusted scheduler requesting this handle supplies the authorization
       // for compaction. A policy deny always overrides its mandate.
       _decision(policy, name, tool, const {});
@@ -347,44 +363,4 @@ void _validate(String name, Json args) {
       })) {
     throw ToolFailure('invalidMemoryArguments');
   }
-}
-
-/// Reuses the harness tier, role, deny rules and rule revisions with an
-/// explicit memory resource. Memory approvals are operation-local.
-class MemoryPolicy extends HarnessPolicy {
-  MemoryPolicy(MemoryHost host, HarnessPolicy base)
-    : _host = host,
-      _base = base,
-      super(
-        base.options,
-        base.workspace,
-        base.commands,
-        base.rules,
-        host.tools,
-        base.grants,
-        base.record,
-        check: base.beforeExecution,
-      ) {
-    if (base.workspace.root != host.workspace || base.role != host.role) {
-      throw ToolFailure('memoryDenied');
-    }
-  }
-
-  final MemoryHost _host;
-  final HarnessPolicy _base;
-
-  @override
-  String get tier => _base.tier;
-
-  @override
-  set tier(String value) => _base.tier = value;
-
-  @override
-  int get tighteningRevision => _base.tighteningRevision;
-
-  @override
-  Json resource(String name, Json args) => _host.resource;
-
-  @override
-  List<String> offers(Json decision) => ['once'];
 }

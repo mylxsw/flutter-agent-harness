@@ -21,6 +21,8 @@ void main() {
     final store = SessionStore(Directory(p.join(root.path, 'store')));
     final config = p.join(root.path, 'config.json');
     final executable = p.join(root.path, 'harness');
+    const declaredSecret = 'synthetic-mcp-hidden-setting';
+    const namedSecret = 'synthetic-mcp-forwarded-setting';
     final compiled = await Process.run(Platform.resolvedExecutable, [
       'compile',
       'exe',
@@ -39,15 +41,22 @@ void main() {
       String input = '',
       Directory? cwd,
     }) async {
-      final process = await Process.start(executable, [
-        ...args,
-        '--config',
-        config,
-        '--store',
-        store.directory.path,
-        '--workspace',
-        (cwd ?? workspace).path,
-      ]);
+      final process = await Process.start(
+        executable,
+        [
+          ...args,
+          '--config',
+          config,
+          '--store',
+          store.directory.path,
+          '--workspace',
+          (cwd ?? workspace).path,
+        ],
+        environment: {
+          'HARNESS_FIXTURE_VALUE': declaredSecret,
+          'HARNESS_FIXTURE_TOKEN': namedSecret,
+        },
+      );
       final output = process.stdout.transform(utf8.decoder).join();
       final diagnostics = process.stderr.transform(utf8.decoder).join();
       process.stdin.write(input);
@@ -92,6 +101,37 @@ void main() {
       expect(result.code, 0, reason: result.diagnostics);
       return jsonDecode(result.output) as Json;
     }
+
+    File(config).writeAsStringSync(
+      jsonEncode({
+        'schemaVersion': 2,
+        'capabilities': {
+          workspace.resolveSymbolicLinksSync(): {
+            'mcp': {
+              'fixture': {
+                'executable': executable,
+                'secretEnv': ['HARNESS_FIXTURE_VALUE'],
+                'passEnv': ['HARNESS_FIXTURE_TOKEN'],
+              },
+            },
+          },
+        },
+      }),
+    );
+    for (final secret in [declaredSecret, namedSecret]) {
+      final rejected = await invoke(
+        'remember',
+        input: 'prefix $secret suffix\ny\n',
+      );
+      expect(rejected.code, 1);
+      expect(rejected.output, isEmpty);
+      expect(rejected.diagnostics, contains('invalidMemoryArguments'));
+      expect(rejected.diagnostics, isNot(contains(secret)));
+    }
+    expect(
+      Directory(p.join(store.directory.path, 'memory-v1')).existsSync(),
+      isFalse,
+    );
 
     final denied = await invoke('remember', input: 'denied canary\nn\n');
     expect(denied.code, 1);
@@ -212,7 +252,7 @@ void main() {
     for (final file in files) {
       expect(
         file.readAsStringSync(),
-        isNot(contains('canary')),
+        isNot(contains(RegExp('canary|$declaredSecret|$namedSecret'))),
         reason: p.basename(file.path),
       );
     }

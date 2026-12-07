@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter_agent_harness/credential_redaction.dart';
 import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/memory.dart';
 import 'package:flutter_agent_harness/policy_host.dart';
@@ -10,6 +11,7 @@ import 'package:path/path.dart' as p;
 
 import 'config.dart';
 import 'host.dart';
+import 'workspace_capabilities.dart';
 
 Future<int> runMemoryCommand(Settings config, List<String> positional) async {
   final command = positional.length == 2 ? positional[1] : '';
@@ -64,7 +66,7 @@ Future<int> runMemoryCommand(Settings config, List<String> positional) async {
     final memory = MemoryStore(
       Directory(p.join(config.store.path, 'memory-v1')),
     ).session(sessions, workspace, sessionId);
-    final base = createPolicy(
+    final policy = createPolicy(
       PolicyOptions(tier: flags['--tier'] ?? config.defaultTier),
       files,
       config.store,
@@ -72,19 +74,23 @@ Future<int> runMemoryCommand(Settings config, List<String> positional) async {
       state.events,
       (_) {},
     );
-    final policy = MemoryPolicy(memory, base);
     if (command == 'maintain') {
       await memory.maintenance(policy: policy).compact();
       host.terminal.write('{"status":"ok"}\n');
       return 0;
     }
-    final reader = input = Input.of(host.terminal);
+    final capabilities = workspaceLocalCapabilities(config, files.root);
+    bool containsCredential(String text) =>
+        isCredentialText(text) ||
+        capabilities.secrets.any(text.contains) ||
+        config.redact(text) != text;
+    final reader = input = Input.of(host.terminal, echoToError: true);
     return await reader.session(() async {
       if (['remember', 'recall', 'correct', 'derive'].contains(command)) {
         final field = command == 'recall' ? 'query' : 'text';
         host.terminal.writeError('Enter memory $field on one line.\n');
         final value = await reader.read(mask: true);
-        if (value == null || value != config.redact(value)) {
+        if (value == null || containsCredential(value)) {
           throw ToolFailure('invalidMemoryArguments');
         }
         args[field] = value;
@@ -94,11 +100,26 @@ Future<int> runMemoryCommand(Settings config, List<String> positional) async {
         args,
         policy: policy,
         operation: flags['--request'] ?? newId(),
-        approve: (_) => reader.approveOnce(
-          host.terminal,
-          'Approve memory $command once? [y/N]\n',
-        ),
+        approve: (_) async {
+          final approved = await reader.approveOnce(
+            host.terminal,
+            'Approve memory $command once? [y/N]\n',
+          );
+          final value = args['text'];
+          return approved && (value is! String || !containsCredential(value));
+        },
       );
+      Json safeRecord(Json record) => {
+        ...record,
+        if (record['text'] case final String value
+            when containsCredential(value))
+          'text': redactedCredential,
+      };
+      if (result['record'] case final Json record)
+        result['record'] = safeRecord(record);
+      if (result['matches'] case final List matches) {
+        result['matches'] = matches.cast<Json>().map(safeRecord).toList();
+      }
       host.terminal.write('${jsonEncode(result)}\n');
       return 0;
     });
