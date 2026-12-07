@@ -1,4 +1,5 @@
 import 'dart:convert';
+
 import '../runtime.dart';
 import '../model.dart';
 import '../http_transport.dart';
@@ -81,6 +82,24 @@ class OpenAiResponsesClient extends WireClient {
     bool refusal = false;
     final finished = <int>{};
     await for (final frame in frames) {
+      final response = streaming ? frame['response'] : frame;
+      if (response?['model'] case final String model) {
+        yield ResponseModelReported(model);
+      }
+      if (response?['usage'] case final Json usage) {
+        yield UsageReported({
+          'inputTokens': usage['input_tokens'],
+          'outputTokens': usage['output_tokens'],
+          if (usage['input_tokens_details']?['cached_tokens'] != null)
+            'cachedInputTokens': usage['input_tokens_details']['cached_tokens'],
+          if (usage['output_tokens_details']?['reasoning_tokens'] != null)
+            'reasoningTokens':
+                usage['output_tokens_details']['reasoning_tokens'],
+        });
+      }
+      if (!streaming && frame['status'] == 'failed') {
+        throw mappedError(frame['error']);
+      }
       if (!streaming && frame['output'] is List) {
         for (final (i, item) in (frame['output'] as List).indexed) {
           switch (item['type']) {
@@ -105,18 +124,6 @@ class OpenAiResponsesClient extends WireClient {
               }
           }
         }
-        final usage = frame['usage'];
-        if (usage != null)
-          yield UsageReported({
-            'inputTokens': usage['input_tokens'],
-            'outputTokens': usage['output_tokens'],
-            if (usage['input_tokens_details']?['cached_tokens'] != null)
-              'cachedInputTokens':
-                  usage['input_tokens_details']['cached_tokens'],
-            if (usage['output_tokens_details']?['reasoning_tokens'] != null)
-              'reasoningTokens':
-                  usage['output_tokens_details']['reasoning_tokens'],
-          });
         final raw = frame['incomplete_details']?['reason'] ?? frame['status'];
         yield AttemptCompleted(
           refusal
@@ -165,19 +172,7 @@ class OpenAiResponsesClient extends WireClient {
           if (frame['type'] == 'response.completed' &&
               fragments.keys.any((i) => !finished.contains(i)))
             throw const ModelError('protocol');
-          final res = frame['response'], usage = res['usage'];
-          if (usage != null)
-            yield UsageReported({
-              'inputTokens': usage['input_tokens'],
-              'outputTokens': usage['output_tokens'],
-              if (usage['input_tokens_details']?['cached_tokens'] != null)
-                'cachedInputTokens':
-                    usage['input_tokens_details']['cached_tokens'],
-              if (usage['output_tokens_details']?['reasoning_tokens'] != null)
-                'reasoningTokens':
-                    usage['output_tokens_details']['reasoning_tokens'],
-            });
-          final raw = res['incomplete_details']?['reason'] ?? 'completed';
+          final raw = response['incomplete_details']?['reason'] ?? 'completed';
           yield AttemptCompleted(
             refusal
                 ? 'refusal'

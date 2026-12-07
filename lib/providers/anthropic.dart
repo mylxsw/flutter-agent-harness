@@ -1,4 +1,5 @@
 import 'dart:convert';
+
 import '../runtime.dart';
 import '../model.dart';
 import '../http_transport.dart';
@@ -111,10 +112,17 @@ class AnthropicClient extends WireClient {
   @override
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
     String? reason;
+    final cumulativeUsage = <String, dynamic>{};
     final thinking = <Json>[];
     final openCalls = <int>{};
     await for (final frame in frames) {
       if (!streaming && frame['type'] == 'message') {
+        if (frame['model'] case final String model) {
+          yield ResponseModelReported(model);
+        }
+        if (frame['usage'] case final Json usage) {
+          yield UsageReported(normalizeUsage(usage));
+        }
         for (final (index, block) in (frame['content'] as List).indexed) {
           switch (block['type']) {
             case 'text':
@@ -130,8 +138,6 @@ class AnthropicClient extends WireClient {
               );
           }
         }
-        final usage = frame['usage'];
-        if (usage != null) yield UsageReported(normalizeUsage(usage));
         reason = frame['stop_reason'];
         yield terminal(reason, thinking);
         continue;
@@ -139,7 +145,13 @@ class AnthropicClient extends WireClient {
       final delta = frame['delta'], block = frame['content_block'];
       switch (frame['type']) {
         case 'message_start':
-          yield UsageReported(normalizeUsage(frame['message']['usage']));
+          if (frame['message']['model'] case final String model) {
+            yield ResponseModelReported(model);
+          }
+          if (frame['message']['usage'] case final Json usage) {
+            cumulativeUsage.addAll(usage);
+            yield UsageReported(normalizeUsage(cumulativeUsage));
+          }
         case 'content_block_start':
           if (block['type'] == 'tool_use') {
             openCalls.add(frame['index']);
@@ -168,9 +180,12 @@ class AnthropicClient extends WireClient {
           openCalls.remove(frame['index']);
         case 'message_delta':
           reason = delta['stop_reason'];
-          yield UsageReported({
-            'outputTokens': frame['usage']['output_tokens'],
-          });
+          if (frame['usage'] case final Json usage) {
+            cumulativeUsage.addEntries(
+              usage.entries.where((e) => e.value is int),
+            );
+            yield UsageReported(normalizeUsage(cumulativeUsage));
+          }
         case 'message_stop':
           if (openCalls.isNotEmpty && reason == 'tool_use')
             throw const ModelError('protocol');

@@ -1,4 +1,5 @@
 import 'dart:convert';
+
 import '../runtime.dart';
 import '../model.dart';
 import '../http_transport.dart';
@@ -80,7 +81,9 @@ class OpenAiChatClient extends WireClient {
     var refusal = false;
     final started = <int, (String?, String?)>{};
     await for (final frame in frames) {
-      if (frame['error'] != null) throw mappedError(frame['error']);
+      if (frame['model'] case final String model) {
+        yield ResponseModelReported(model);
+      }
       final usage = frame['usage'];
       if (usage != null)
         yield UsageReported({
@@ -89,10 +92,14 @@ class OpenAiChatClient extends WireClient {
           if (usage['prompt_tokens_details']?['cached_tokens'] != null)
             'cachedInputTokens':
                 usage['prompt_tokens_details']['cached_tokens'],
+          if (usage['prompt_tokens_details']?['cache_write_tokens'] != null)
+            'cacheWriteTokens':
+                usage['prompt_tokens_details']['cache_write_tokens'],
           if (usage['completion_tokens_details']?['reasoning_tokens'] != null)
             'reasoningTokens':
                 usage['completion_tokens_details']['reasoning_tokens'],
         });
+      if (frame['error'] != null) throw mappedError(frame['error']);
       for (final c
           in (frame['choices'] as List)
               .where((c) => (c['index'] ?? 0) == 0)

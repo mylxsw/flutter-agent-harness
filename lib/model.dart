@@ -1,4 +1,5 @@
 import 'dart:convert';
+
 import 'runtime.dart';
 
 typedef Emit = void Function(String type, Json data);
@@ -77,6 +78,11 @@ class UsageReported extends ModelDelta {
   UsageReported(this.usage);
 }
 
+class ResponseModelReported extends ModelDelta {
+  final String model;
+  ResponseModelReported(this.model);
+}
+
 class AttemptCompleted extends ModelDelta {
   final String reason, raw;
   final Object? continuation;
@@ -94,6 +100,7 @@ class ResponseAssembler {
   final text = StringBuffer();
   final _calls = <int, _Call>{};
   final usage = <String, dynamic>{};
+  String? responseModel;
   AttemptCompleted? terminal;
   void add(ModelDelta event) {
     if (terminal != null)
@@ -110,7 +117,15 @@ class ResponseAssembler {
         );
         call.arguments.write(event.arguments);
       case UsageReported():
-        usage.addAll(event.usage);
+        // Streaming usage frames carry cumulative values. An omitted field
+        // cannot erase a value reported earlier by the same attempt.
+        for (final entry in event.usage.entries) {
+          if (entry.value case final int count when count >= 0) {
+            usage[entry.key] = count;
+          }
+        }
+      case ResponseModelReported():
+        if (event.model.trim().isNotEmpty) responseModel = event.model;
       case AttemptCompleted():
         terminal = event;
     }

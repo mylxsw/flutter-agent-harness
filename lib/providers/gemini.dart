@@ -1,4 +1,5 @@
 import 'dart:convert';
+
 import '../runtime.dart';
 import '../model.dart';
 import '../http_transport.dart';
@@ -175,7 +176,9 @@ class GeminiClient extends WireClient {
     final parts = <Json>[];
     String? reason;
     await for (final frame in frames) {
-      if (frame['error'] != null) throw mappedError(frame['error']);
+      if (frame['modelVersion'] case final String model) {
+        yield ResponseModelReported(model);
+      }
       final usage = frame['usageMetadata'];
       if (usage != null)
         yield UsageReported({
@@ -190,6 +193,7 @@ class GeminiClient extends WireClient {
                 (usage['candidatesTokenCount'] ?? 0) +
                 (usage['thoughtsTokenCount'] ?? 0),
         });
+      if (frame['error'] != null) throw mappedError(frame['error']);
       for (final c in (frame['candidates'] as List? ?? []).where(
         (c) => (c['index'] ?? 0) == 0,
       )) {
