@@ -6,7 +6,6 @@ const slashUsage = {
   '/permissions': '/permissions [TIER]',
   '/skills': '/skills',
   '/memory': '/memory [show | refresh]',
-  '/tier': '/tier [safe|semi_auto|yolo]',
   '/new': '/new',
   '/resume': '/resume [ID]',
   '/branch': '/branch',
@@ -33,7 +32,6 @@ String slashHelp(String command, Lang l) => switch (command) {
   ),
   '/skills' => l('List available skills', '查看可用 Skills'),
   '/memory' => l('Edit or refresh project memory', '编辑或刷新项目记忆'),
-  '/tier' => l('Permission tier', '权限档'),
   '/new' => l('New session', '新会话'),
   '/resume' => l('Open a past session', '打开历史会话'),
   '/branch' => l('Branch from a past message', '从历史消息创建分支'),
@@ -50,7 +48,10 @@ String slashHelp(String command, Lang l) => switch (command) {
   _ => '',
 };
 
-List<String> parseSlash(String input) {
+String canonicalSlash(String command) =>
+    command == '/tier' ? '/permissions' : command;
+
+List<String> parseSlash(String input, {bool piped = false}) {
   final words = <String>[];
   final tokens = RegExp(r'\s*(?:"((?:\\"|[^"])*)"|([^"\s]+))(?=\s|$)');
   final text = input.trim();
@@ -61,9 +62,13 @@ List<String> parseSlash(String input) {
     words.add(m[1]?.replaceAll(r'\"', '"') ?? m[2]!);
     offset = m.end;
   }
-  final cmd = words.first.toLowerCase();
+  final typed = words.first.toLowerCase();
+  final cmd = piped ? typed : canonicalSlash(typed);
+  final usage = piped && cmd == '/tier'
+      ? '/tier [safe|semi_auto|yolo]'
+      : slashUsage[cmd];
   words[0] = cmd;
-  if (!slashUsage.containsKey(cmd)) {
+  if (usage == null) {
     final close =
         slashUsage.keys
             .map((k) => (k, distance(cmd, k)))
@@ -94,7 +99,7 @@ List<String> parseSlash(String input) {
           words.length == 3 && words[1] == 'revoke',
     _ => words.length == 1,
   };
-  if (!valid) throw FormatException('Usage: ${slashUsage[cmd]}');
+  if (!valid) throw FormatException('Usage: $usage');
   return words;
 }
 

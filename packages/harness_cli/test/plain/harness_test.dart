@@ -208,7 +208,7 @@ void main() {
           ('you> ', '<interrupt>'),
         ],
       );
-      expect(t.writes.join(), contains('Usage: /tier'));
+      expect(t.writes.join(), contains('Usage: /permissions [TIER]'));
       expect(t.writes.join(), contains('Did you mean /help?'));
       expect(store.list(), isEmpty);
     },

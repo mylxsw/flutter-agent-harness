@@ -60,48 +60,55 @@ extension AgentCommands on AgentController {
       Choice(value, value, detail: tierSummary(value, l)),
   ];
 
-  void applyPermissionTier(String value, {bool fromTierPicker = false}) {
+  void applyPermissionTier(String value) {
     final next = parseTier(value);
-    if (!fromTierPicker && next == tier) return;
+    if (next == tier) return;
     tier = next;
-    final label = fromTierPicker && tier == 'semi_auto' ? 'semi' : tier;
     line(
       l(
-        'Permission tier: $label — ${tierSummary(tier, l)}. Applies from the next message.',
-        '权限档：$label，${tierSummary(tier, l)}。从下一条消息起生效。',
+        'Permission tier: $tier — ${tierSummary(tier, l)}. Applies from the next message.',
+        '权限档：$tier，${tierSummary(tier, l)}。从下一条消息起生效。',
       ),
     );
   }
 
   Future<void> permissions(
-    SetupUi ui, {
+    SetupUi? ui, {
+    String? mode,
     Future<void> Function()? showRules,
-  }) => ui.session(() async {
-    final ask = l('Ask', '需审批');
-    final allow = l('Allow', '免审批');
-    final next = await ui.pick(
-      l('Permission tier', '权限档'),
-      [
-        for (final choice in permissionTiers)
-          Choice(
-            '${tier == choice.value ? '● ' : '  '}${choice.value == 'yolo' ? 'YOLO' : choice.value}',
-            choice.value,
-            detail:
-                "${choice.value == 'safe' ? ask : allow} / ${choice.value == 'yolo' ? allow : ask}",
-          ),
-        if (activePermissions.isNotEmpty)
-          Choice(l('Saved permissions', '已保存的授权'), 'rules', key: 'r'),
-      ],
-      initial: tier,
-      subtitle: l('Writes / commands', '写文件 / 执行命令'),
-      arrowKeys: true,
-    );
-    if (next == 'rules') {
-      await (showRules?.call() ?? pickSavedPermission(ui));
-    } else if (next != null) {
-      applyPermissionTier(next);
+  }) async {
+    if (mode != null) {
+      applyPermissionTier(mode);
+      return;
     }
-  });
+    if (ui == null) return;
+    await ui.session(() async {
+      final ask = l('Ask', '需审批');
+      final allow = l('Allow', '免审批');
+      final next = await ui.pick(
+        l('Permission tier', '权限档'),
+        [
+          for (final choice in permissionTiers)
+            Choice(
+              '${tier == choice.value ? '● ' : '  '}${choice.value == 'yolo' ? 'YOLO' : choice.value}',
+              choice.value,
+              detail:
+                  "${choice.value == 'safe' ? ask : allow} / ${choice.value == 'yolo' ? allow : ask}",
+            ),
+          if (activePermissions.isNotEmpty)
+            Choice(l('Saved permissions', '已保存的授权'), 'rules', key: 'r'),
+        ],
+        initial: tier,
+        subtitle: l('Writes / commands', '写文件 / 执行命令'),
+        arrowKeys: true,
+      );
+      if (next == 'rules') {
+        await (showRules?.call() ?? pickSavedPermission(ui));
+      } else if (next != null) {
+        applyPermissionTier(next);
+      }
+    });
+  }
 
   List<Choice> savedPermissionChoices(List<Json> saved) => [
     for (final rule in saved)
@@ -144,9 +151,9 @@ extension AgentCommands on AgentController {
   // Preserve the prompts that callers can answer via piped input.
   Future<void> pipedPermissions(SetupUi? ui) async {
     if (ui == null) {
-      await slash('/tier');
+      pipedTier(null);
       await slash('/rules list');
-      line('Manage permissions with /tier TIER or /rules revoke ID.');
+      line('Manage saved permissions with /rules revoke ID.');
       return;
     }
     await ui.session(() async {
@@ -180,12 +187,19 @@ extension AgentCommands on AgentController {
           ui,
           l('Change permission tier to $next?', '将权限档改为 $next？'),
         )) {
-          await slash('/tier $next');
+          pipedTier(next);
         }
       } else {
         await revokePickedPermission(ui, selected);
       }
     });
+  }
+
+  void pipedTier(String? mode) {
+    if (mode != null) tier = parseTier(mode);
+    line(
+      "Tier: $tier (write: ${tier == 'safe' ? 'ask' : 'allow'}, exec: ${tier == 'yolo' ? 'allow' : 'ask'})${mode == null ? '' : '. Applies from the next message.'}",
+    );
   }
 
   void showSkills() {
@@ -255,8 +269,9 @@ extension AgentCommands on AgentController {
   }
 
   Future<void> slash(String message) async {
-    final words = parseSlash(message);
-    final cmd = words.first.toLowerCase(), arg = words.skip(1).firstOrNull;
+    final interactive = config.host.terminal.inputIsTerminal;
+    final words = parseSlash(message, piped: !interactive);
+    final cmd = words.first, arg = words.skip(1).firstOrNull;
     switch (cmd) {
       case '/exit' || '/quit':
         exiting = true;
@@ -363,13 +378,12 @@ extension AgentCommands on AgentController {
         select(spec);
         line('Active model: $modelName. Applies from the next message.');
       case '/permissions':
-        final interactive = config.host.terminal.inputIsTerminal;
+        if (arg != null && !interactive) {
+          throw const FormatException('Usage: /permissions');
+        }
         final ui = setupUi?.call();
-        if (arg != null) {
-          if (!interactive) throw const FormatException('Usage: /permissions');
-          applyPermissionTier(arg);
-        } else if (ui != null && interactive) {
-          await permissions(ui);
+        if (interactive && (ui != null || arg != null)) {
+          await permissions(ui, mode: arg);
         } else {
           await pipedPermissions(ui);
         }
@@ -378,10 +392,7 @@ extension AgentCommands on AgentController {
       case '/memory':
         await memoryCommand(arg);
       case '/tier':
-        if (arg != null) tier = parseTier(arg);
-        line(
-          "Tier: $tier (write: ${tier == 'safe' ? 'ask' : 'allow'}, exec: ${tier == 'yolo' ? 'allow' : 'ask'})${arg == null ? '' : '. Applies from the next message.'}",
-        );
+        pipedTier(arg);
       case '/config':
         line(config.show(active: {...description, 'tier': tier}));
       case '/usage':
