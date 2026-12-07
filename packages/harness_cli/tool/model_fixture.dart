@@ -17,6 +17,7 @@
 //   /echo      a list that echoes the presented key in names and IDs
 //              (synthetic key [echoKey])
 //   /terminal  fixed chat replies, SSE, and a read-only tool call for PTY tests
+//   /terminal-gemini  streamed Gemini usage split across frames
 //
 // Chat (`POST …/chat/completions`) answers "Hello from MODEL via PREFIX"
 // when the prefix's key is right, else 401. A model named with "typo" is
@@ -27,6 +28,30 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
+List<Map<String, Object>> geminiUsageFrames(String model, String answer) => [
+  {
+    'modelVersion': '$model-resolved',
+    'candidates': [
+      {
+        'content': {
+          'parts': [
+            {'text': answer},
+          ],
+        },
+        'finishReason': 'STOP',
+      },
+    ],
+    'usageMetadata': {
+      'promptTokenCount': 200,
+      'candidatesTokenCount': 10,
+      'cachedContentTokenCount': 0,
+    },
+  },
+  {
+    'usageMetadata': {'thoughtsTokenCount': 5},
+  },
+];
 
 class ModelFixture {
   final HttpServer server;
@@ -218,6 +243,16 @@ class ModelFixture {
         req.headers.value('authorization')?.replaceFirst('Bearer ', '');
     final authorized = expected == null || presented == expected;
     try {
+      if (req.method == 'POST' &&
+          prefix == 'terminal-gemini' &&
+          rest.endsWith(':streamGenerateContent')) {
+        final model = rest.split('/').last.split(':').first;
+        res.headers.contentType = ContentType('text', 'event-stream');
+        for (final frame in geminiUsageFrames(model, 'Gemini fixture reply')) {
+          res.write('data: ${jsonEncode(frame)}\n\n');
+        }
+        return;
+      }
       if (req.method == 'POST' && rest.endsWith('chat/completions')) {
         if (!authorized) {
           json({

@@ -35,7 +35,7 @@ def assert_answers(terminal, answer, expected):
     assert (assistant, notices) == (expected, 0), terminal.screen.text()
 
 
-def plain_turns(args, env, messages, answer, tool=False):
+def plain_turns(args, env, messages, answer, tool=False, usage=None):
     terminal = LineTerminal([*args, "--plain"], env)
     try:
         terminal.expect(b"you> ")
@@ -49,6 +49,12 @@ def plain_turns(args, env, messages, answer, tool=False):
         if tool:
             assert "> read_file fixture.txt" in output, output
             assert "< ok: 1 lines" in output, output
+        if usage is not None:
+            assert f"{usage} tokens (turn) · 0 cached · 5 reasoning" in output, output
+            terminal.send(b"/usage\r")
+            terminal.expect(b"you> ")
+            output = terminal.everything.decode()
+            assert f"Reported totals  {usage} tokens" in output, output
         finish(terminal)
         assert terminal.everything.decode().count(answer) == len(messages)
     finally:
@@ -113,7 +119,7 @@ def tui_usage(args, env, store, fixture):
         terminal.send(b"\x1b")
         for message, model, connection in [
             ("first", "fixture-first", "buffered"),
-            ("second", "fixture-second", "streamed"),
+            ("second", "fixture-second", "thinking"),
         ]:
             submit(terminal, f"/model {connection}/{model}")
             terminal.see(f"{connection}/{model}")
@@ -121,26 +127,27 @@ def tui_usage(args, env, store, fixture):
             started = terminal.await_event(store, "runStarted", lambda row: row["message"] == message)
             terminal.await_event(store, "runFinished", lambda row: row["runId"] == started["runId"])
             see_row(terminal, "usage:", f"{connection}/{model}")
+        see_row(terminal, "200 in / 15 out")
         submit(terminal, "/usage")
-        see_row(terminal, "Current model", "streamed/fixture-second")
+        see_row(terminal, "Current model", "thinking/fixture-second")
         see_row(terminal, "Current context", "estimated")
-        see_row(terminal, "Reported totals", "240 in / 24 out")
+        see_row(terminal, "Reported totals", "320 in / 27 out")
         settle(terminal, 0.3)
         print("TUI /usage after switching models:\n" + terminal.screen.text().rstrip(), flush=True)
         finish(terminal)
     finally:
         terminal.close()
 
-    chats = fixture.chats()
+    requests = fixture.requests()
     terminal = ScreenTerminal([*args, "--continue"], env)
     try:
         terminal.see("Describe a task")
         see_row(terminal, "usage:", "buffered/fixture-first")
-        see_row(terminal, "usage:", "streamed/fixture-second")
+        see_row(terminal, "usage:", "thinking/fixture-second")
         submit(terminal, "/usage")
         see_row(terminal, "Current model", "buffered/fixture-model")
-        see_row(terminal, "Reported totals", "240 in / 24 out")
-        assert fixture.chats() == chats
+        see_row(terminal, "Reported totals", "320 in / 27 out")
+        assert fixture.requests() == requests
         finish(terminal)
     finally:
         terminal.close()
@@ -158,14 +165,23 @@ def main(executable):
             config.write_text(json.dumps({
                 "schemaVersion": 2,
                 "connections": {
-                    name: {
-                        "protocol": "openai",
-                        "baseUrl": fixture.url("/terminal/v1"),
+                    "thinking": {
+                        "protocol": "gemini",
+                        "baseUrl": fixture.url("/terminal-gemini"),
                         "noAuth": True,
                         "discovery": "off",
-                        "stream": streaming,
-                    }
-                    for name, streaming in [("buffered", False), ("streamed", True)]
+                        "stream": True,
+                    },
+                    **{
+                        name: {
+                            "protocol": "openai",
+                            "baseUrl": fixture.url("/terminal/v1"),
+                            "noAuth": True,
+                            "discovery": "off",
+                            "stream": streaming,
+                        }
+                        for name, streaming in [("buffered", False), ("streamed", True)]
+                    },
                 },
             }), encoding="utf-8")
             env = environment(fixture)
@@ -189,6 +205,9 @@ def main(executable):
                     resume_tui(tui_args, env, answer, len(messages))
                     assert fixture.chats() == requests
             store = root / "tui-usage"
+            plain_turns([executable, "--workspace", str(work), "--config", str(config),
+                         "--store", str(root / "plain-gemini"), "--model", "thinking/fixture-second"],
+                        env, ["hi"], "Gemini fixture reply", usage="200 in / 15 out")
             tui_usage([executable, "--workspace", str(work), "--config", str(config),
                        "--store", str(store), "--model", "buffered/fixture-model"],
                       env, store, fixture)

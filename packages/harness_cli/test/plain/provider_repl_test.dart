@@ -5,6 +5,7 @@ import 'package:harness_cli/harness_cli.dart';
 import 'package:harness_cli/src/app/providers.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:test/test.dart';
+import '../../tool/model_fixture.dart' show geminiUsageFrames;
 import '../support/cli_terminal.dart';
 
 void main() {
@@ -208,53 +209,36 @@ void main() {
       requests++;
       await req.drain<void>();
       final response = req.response;
+      response.headers.contentType = ContentType('text', 'event-stream');
+      void frame(Object data) =>
+          response.write('data: ${jsonEncode(data)}\n\n');
       if (req.uri.path == '/v1/messages') {
         response.bufferOutput = false;
-        response.headers.contentType = ContentType('text', 'event-stream');
-        for (final frame in [
-          {
-            'type': 'message_start',
-            'message': {
-              'model': 'claude-fixture-version',
-              'usage': {
-                'input_tokens': 30,
-                'cache_creation_input_tokens': 20,
-                'cache_read_input_tokens': 50,
-              },
+        frame({
+          'type': 'message_start',
+          'message': {
+            'model': 'claude-fixture-version',
+            'usage': {
+              'input_tokens': 30,
+              'cache_creation_input_tokens': 20,
+              'cache_read_input_tokens': 50,
             },
           },
-          {
-            'type': 'content_block_delta',
-            'delta': {'type': 'text_delta', 'text': 'Cancel this answer'},
-          },
-        ]) {
-          response.write('data: ${jsonEncode(frame)}\n\n');
-        }
+        });
+        frame({
+          'type': 'content_block_delta',
+          'delta': {'type': 'text_delta', 'text': 'Cancel this answer'},
+        });
         await response.flush();
         await release.future;
       } else {
-        response.headers.contentType = ContentType.json;
-        response.write(
-          jsonEncode({
-            'modelVersion': 'gemini-fixture-version',
-            'candidates': [
-              {
-                'content': {
-                  'parts': [
-                    {'text': 'Second answer'},
-                  ],
-                },
-                'finishReason': 'STOP',
-              },
-            ],
-            'usageMetadata': {
-              'promptTokenCount': 200,
-              'candidatesTokenCount': 10,
-              'cachedContentTokenCount': 0,
-              'thoughtsTokenCount': 5,
-            },
-          }),
-        );
+        expect(req.uri.path, endsWith(':streamGenerateContent'));
+        for (final data in geminiUsageFrames(
+          'gemini-fixture',
+          'Second answer',
+        )) {
+          frame(data);
+        }
       }
       await response.close();
     });
@@ -280,7 +264,7 @@ void main() {
                 'baseUrl': 'http://127.0.0.1:${server.port}',
                 'noAuth': true,
                 'discovery': 'off',
-                'stream': name == 'a',
+                'stream': true,
               },
           },
         }),
@@ -333,7 +317,7 @@ void main() {
     expect(
       output,
       contains(
-        'b/thinking (response gemini-fixture-version) · 200 in / 15 out',
+        'b/thinking (response gemini-fixture-resolved) · 200 in / 15 out',
       ),
     );
     expect(output, contains('ctx 200/32000 (1%)'));
