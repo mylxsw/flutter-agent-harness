@@ -5,8 +5,7 @@ const slashUsage = {
   '/connect': '/connect [NAME]',
   '/permissions': '/permissions [TIER]',
   '/skills': '/skills',
-  '/mcp':
-      '/mcp [list | test NAME | trust NAME FINGERPRINT | add NAME TARGET | remove NAME]',
+  '/mcp': '/mcp [COMMAND ...]',
   '/memory': '/memory [show | refresh]',
   '/new': '/new',
   '/resume': '/resume [ID]',
