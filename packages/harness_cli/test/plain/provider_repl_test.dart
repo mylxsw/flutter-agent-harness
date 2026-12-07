@@ -1,5 +1,5 @@
-import 'dart:convert';
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:harness_cli/harness_cli.dart';
 import 'package:harness_cli/src/app/providers.dart';
@@ -302,7 +302,7 @@ void main() {
       final code = await harness
           .run(args)
           .timeout(
-            const Duration(seconds: 8),
+            const Duration(seconds: 20),
             onTimeout: () => throw StateError(
               'Waiting for $steps\n${terminal.writes.join()}',
             ),

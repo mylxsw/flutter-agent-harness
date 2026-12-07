@@ -954,13 +954,6 @@ class Run {
         onAccounting: (data) =>
             emit('modelUsageReported', {'attemptId': attemptId, ...data}),
       );
-      void settleUsage(int fallbackOutput) {
-        final input = assembler.usage['inputTokens'] as int? ?? inputEstimate;
-        final output =
-            assembler.usage['outputTokens'] as int? ?? fallbackOutput;
-        ledger?.settle(attemptId, input + output, output: output);
-      }
-
       Json interruptedEvidence() => {
         ...assembler.accounting(partial: true),
         'partial': {'textChars': assembler.text.length},
@@ -1061,7 +1054,7 @@ class Run {
               if (steering?.inputId != null) 'inputId': steering!.inputId,
               ...interruptedEvidence(),
             });
-          settleUsage(0);
+          ledger?.settle(attemptId, inputEstimate);
           if (!cancellation.cancelled && steering?.inputId != null) {
             turn--;
             attempt = 1;
@@ -1075,7 +1068,10 @@ class Run {
         reply = response;
       } catch (e) {
         flush();
-        settleUsage(tokens(assembler.text.toString()));
+        ledger?.settle(
+          attemptId,
+          inputEstimate + tokens(assembler.text.toString()),
+        );
         if (native == null) return finish('failed', {'reason': e.toString()});
         final error = e is ModelError ? e : const ModelError('protocol');
         if (error is ContinuationRecovery && recovery == null) {
@@ -1149,7 +1145,12 @@ class Run {
         timeout?.cancel();
         completed.complete();
       }
-      settleUsage(tokens(reply.text));
+      ledger?.settle(
+        attemptId,
+        (assembler.usage['inputTokens'] as int? ?? inputEstimate) +
+            (assembler.usage['outputTokens'] as int? ?? tokens(reply.text)),
+        output: assembler.usage['outputTokens'] as int? ?? tokens(reply.text),
+      );
       attempt = 1;
       forceReduce = false;
       recovery = null;

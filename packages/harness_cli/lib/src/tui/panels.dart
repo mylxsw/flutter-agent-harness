@@ -238,11 +238,12 @@ extension _Panels on _HarnessState {
         ),
       );
     }
-    var down = (ui.partial?.text.length ?? 0) ~/ 4;
     final run = agent.rows
         .where((r) => r['type'] == 'runStarted')
         .lastOrNull?['runId'];
-    if (agent.active != null && run is String) down += agent.usage(run).$2;
+    final down = agent.active != null && run is String
+        ? agent.usage(run).$2
+        : 0;
     final cancelling = agent.active?.cancelled == true;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 1),
@@ -287,8 +288,12 @@ extension _Panels on _HarnessState {
         ),
       span(' ⇧Tab', color: palette.faint),
     ];
-    final context = contextAttempt?.model == agent.selectedUsageModel
-        ? contextAttempt?.context
+    final lastContext = contextAttempt?.context;
+    final window = (agent.profile['contextWindow'] as int?) ?? 128000;
+    final context =
+        contextAttempt?.model == agent.selectedUsageModel &&
+            lastContext?.window == window
+        ? lastContext
         : null;
     final percent = context?.percent;
     final contextLabel = percent == null

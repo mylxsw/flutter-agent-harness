@@ -1255,30 +1255,24 @@ extension ConversationActions on ConversationScreen {
       );
     } else {
       final token = reason == 'tokenBudget', cost = reason == 'costBudget';
+      final usage = agent.reportedUsage(pause['runId']);
       final action = await choose(
-        Picker(
-          '${l('Turn paused', '本轮已暂停')}: ${pauseLabel(reason, l)}',
-          [
-            Option(
-              token
-                  ? l('Add tokens', '追加 token')
-                  : cost
-                  ? l('Add budget', '追加预算')
-                  : l('Retry', '重试'),
-              'resume',
-              key: token
-                  ? 't'
-                  : cost
-                  ? 'c'
-                  : 'r',
-            ),
-            Option(l('Stop this turn', '结束这一轮'), 'stop', key: 'x'),
-          ],
-          detail: l(
-            'Tokens used: ${agent.usage(pause['runId']).$1 + agent.usage(pause['runId']).$2}',
-            '已用 token：${agent.usage(pause['runId']).$1 + agent.usage(pause['runId']).$2}',
+        Picker('${l('Turn paused', '本轮已暂停')}: ${pauseLabel(reason, l)}', [
+          Option(
+            token
+                ? l('Add tokens', '追加 token')
+                : cost
+                ? l('Add budget', '追加预算')
+                : l('Retry', '重试'),
+            'resume',
+            key: token
+                ? 't'
+                : cost
+                ? 'c'
+                : 'r',
           ),
-        ),
+          Option(l('Stop this turn', '结束这一轮'), 'stop', key: 'x'),
+        ], detail: usage.label(l)),
       );
       if (action == null) return;
       if (action == 'stop') {
