@@ -11,6 +11,7 @@ import 'src/app/workspace_info.dart';
 import 'src/app/init.dart';
 import 'src/app/config.dart';
 import 'src/app/manage.dart';
+import 'src/app/mcp_command.dart';
 import 'src/app/providers.dart';
 import 'src/app/controller.dart';
 import 'src/plain/repl.dart';
@@ -39,6 +40,7 @@ class Harness {
           'harness [--plain] [--workspace DIR] [--store DIR] [--config FILE] [--model CONNECTION/MODEL | --model ALIAS | --profile ALIAS] [--tier TIER] [-c | --resume | --session ID]\n'
           'harness init [--provider NAME --model MODEL --name ALIAS --api-key-env VAR --base-url URL --stream on|off --tier TIER --default --force --non-interactive]\n'
           'harness connect list [--json] | connect add NAME --base-url URL [--protocol P] [--key-env VAR] [--models A,B] [--no-discovery] | connect remove NAME\n'
+          'harness mcp list | add NAME URL|COMMAND [ARGS] [--key-env VAR] | test NAME | remove NAME | trust NAME FINGERPRINT\n'
           'harness models [CONNECTION] [WORDS] [--refresh] [--json]\n'
           'harness graph run|status|resume|resolve --id ID --store DIR [--manifest FILE] [--memory [--workspace DIR]]\n'
           'harness memory remember|recall|correct|forget|replay|derive|maintain --session ID [--workspace DIR] [--store DIR]\n'
@@ -60,6 +62,18 @@ class Harness {
               1)
         throw const FormatException('Conflicting options. See harness --help.');
       config = Settings(host, flags);
+      if (positional.firstOrNull == 'mcp') {
+        final workspace = Directory(
+          config.paths.absolute(flags['--workspace'] ?? host.cwd.path),
+        ).resolveSymbolicLinksSync();
+        await mcpCommand(
+          config,
+          workspace,
+          positional.skip(1).toList(),
+          (line) => host.terminal.write('$line\n'),
+        );
+        return 0;
+      }
       if (positional.firstOrNull == 'memory') {
         return await runMemoryCommand(config, positional);
       }
@@ -138,6 +152,8 @@ class Harness {
               host.terminal.writeError(
                 'TUI unavailable; using plain mode. Pass --plain to skip this check.\n',
               );
+            } finally {
+              await controller.capabilities.close();
             }
           }
           input = Input.of(host.terminal);
@@ -149,7 +165,12 @@ class Harness {
             );
             if (spec == 'scripted') flags['--model'] = spec!;
           }
-          return await Repl(config, input, workspace).run();
+          final repl = Repl(config, input, workspace);
+          try {
+            return await repl.run();
+          } finally {
+            await repl.capabilities.close();
+          }
         default:
           throw const FormatException('Unknown command. See harness --help.');
       }

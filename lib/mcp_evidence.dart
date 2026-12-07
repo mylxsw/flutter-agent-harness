@@ -8,6 +8,9 @@ final _mcpToolId = RegExp(
 );
 final _mcpRevision = RegExp(r'^[a-f0-9]{64}\.[a-f0-9]{64}$');
 
+bool isMcpInvocation(Object? name) =>
+    name == 'mcp_invoke' || name is String && name.startsWith('mcp__');
+
 /// Redact copies of call evidence, including nested response calls and
 /// checkpoints. A checkpoint with redacted arguments must never dispatch.
 Json redactMcpEvidence(
@@ -19,7 +22,7 @@ Json redactMcpEvidence(
   Object? visit(Object? item) {
     if (item is Json) {
       final result = {for (final e in item.entries) e.key: visit(e.value)};
-      if (item['name'] != 'mcp_invoke') return result;
+      if (!isMcpInvocation(item['name'])) return result;
       final error = item['argumentsError'];
       if (error is Json) result['argumentsError'] = {'code': error['code']};
       final args = item['arguments'];
@@ -27,14 +30,14 @@ Json redactMcpEvidence(
         // Only canonical routing data can bypass credential-payload masking.
         // A malformed field cannot be replayed in place of the original.
         final routes = <String, Object?>{
-          if (args.containsKey('id'))
+          if (item['name'] == 'mcp_invoke' && args.containsKey('id'))
             'id':
                 args['id'] is String &&
                     _mcpToolId.hasMatch(args['id']) &&
                     known?.call(args['id']) != true
                 ? args['id']
                 : redactedCredential,
-          if (args.containsKey('revision'))
+          if (item['name'] == 'mcp_invoke' && args.containsKey('revision'))
             'revision':
                 args['revision'] is String &&
                     _mcpRevision.hasMatch(args['revision']) &&
@@ -44,7 +47,7 @@ Json redactMcpEvidence(
         };
         final payload = {
           for (final e in args.entries)
-            if (e.key != 'id' && e.key != 'revision') e.key: e.value,
+            if (!routes.containsKey(e.key)) e.key: e.value,
         };
         final safe = redactCredentialPayload(
           payload,

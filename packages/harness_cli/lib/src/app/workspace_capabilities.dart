@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_agent_harness/local_capabilities.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:path/path.dart' as p;
+import 'package:flutter_agent_harness/policy_host.dart' show digest;
 import 'config.dart';
 import 'workspace_info.dart';
 
@@ -11,27 +12,13 @@ LocalCapabilities workspaceLocalCapabilities(
   String workspace, {
   bool discoverSkills = false,
 }) {
-  File trustedCapabilityFile() {
-    final configured = p.normalize(p.absolute(config.file.path));
-    final resolved = config.file.resolveSymbolicLinksSync();
-    if ([
-      configured,
-      resolved,
-    ].any((path) => p.equals(workspace, path) || p.isWithin(workspace, path))) {
-      throw const FormatException(
-        'Capability configuration must be outside the workspace.',
-      );
-    }
-    return File(resolved);
-  }
-
   Json readCapabilitySettings() {
     if (!config.file.existsSync()) return const {};
     try {
       // A settings link can change after startup. Resolve it again before
       // admitting any source or reopening an approval.
       return workspaceCapabilities(
-        jsonDecode(trustedCapabilityFile().readAsStringSync()),
+        jsonDecode(privateMcpFile(config, workspace).readAsStringSync()),
         workspace,
       );
     } on FormatException {
@@ -51,16 +38,16 @@ LocalCapabilities workspaceLocalCapabilities(
   var trusted = true;
   if (config.file.existsSync()) {
     try {
-      trustedCapabilityFile();
+      privateMcpFile(config, workspace);
     } on FormatException {
-      if (initial != null) rethrow;
+      if (initial != null || config.data.containsKey('mcpServers')) rethrow;
       // A project settings file can configure a regular CLI session.
       // Only an operator-owned settings file can register capabilities.
       trusted = false;
     }
   }
   return LocalCapabilities(
-    initial as Json? ?? const {},
+    trusted ? workspaceCapabilities(config.data, workspace) : const {},
     currentConfiguration: trusted ? readCapabilitySettings : null,
     environment: config.host.environment,
     redact: config.redact,
@@ -73,14 +60,68 @@ LocalCapabilities workspaceLocalCapabilities(
 Json workspaceCapabilities(Object? settings, String workspace) {
   if (settings is! Json) throw const FormatException();
   final workspaces = settings['capabilities'];
-  if (workspaces == null) return const {};
-  if (settings['schemaVersion'] != 2 || workspaces is! Json) {
+  if (workspaces != null &&
+      (settings['schemaVersion'] != 2 || workspaces is! Json))
     throw const FormatException();
-  }
-  final source = workspaces[workspace];
-  if (source == null) return const {};
+  final source = workspaces?[workspace] ?? <String, dynamic>{};
   if (source is! Json) throw const FormatException();
-  return source;
+  final global = settings['mcpServers'] ?? <String, dynamic>{};
+  final overrides = source['mcpServers'] ?? <String, dynamic>{};
+  final legacy = source['mcp'] ?? <String, dynamic>{};
+  if (global is! Json || overrides is! Json || legacy is! Json)
+    throw const FormatException();
+  final trust = source['mcpTrust'];
+  final project = trust is Json && trust.isNotEmpty
+      ? projectMcpServers(workspace)
+      : const <String, dynamic>{};
+  return {
+    ...source,
+    'mcp': {
+      ...global,
+      for (final e in project.entries)
+        if (trust is Json && trust[e.key] == mcpFingerprint(e.key, e.value))
+          e.key: e.value,
+      ...legacy,
+      ...overrides,
+    },
+  };
+}
+
+String mcpFingerprint(String name, Object? config) =>
+    digest({'name': name, 'config': config});
+
+Json projectMcpServers(String workspace) {
+  final root = projectRoot(Directory(workspace));
+  final file = File(p.join(root.path, '.mcp.json'));
+  if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
+      FileSystemEntityType.file)
+    return {};
+  if (file.lengthSync() > 128 * 1024)
+    throw const FormatException('MCP configuration exceeds 128 KiB.');
+  final document = jsonDecode(file.readAsStringSync());
+  if (document is! Json ||
+      document['mcpServers'] is! Json ||
+      (document['mcpServers'] as Json).length > 32)
+    throw const FormatException('Invalid project MCP configuration.');
+  return document['mcpServers'];
+}
+
+File privateMcpFile(Settings config, String workspace) {
+  final file = config.file;
+  final configured = p.normalize(p.absolute(file.path));
+  final resolved = file.existsSync()
+      ? file.resolveSymbolicLinksSync()
+      : p.join(canonicalStorePath(file.parent), p.basename(file.path));
+  final project = projectRoot(Directory(workspace)).path;
+  if ([
+    configured,
+    resolved,
+  ].any((path) => p.equals(project, path) || p.isWithin(project, path))) {
+    throw const FormatException(
+      'Capability configuration must be outside the workspace.',
+    );
+  }
+  return File(resolved);
 }
 
 List<SkillDirectory> _skillDirectories(Settings config, String workspace) {
