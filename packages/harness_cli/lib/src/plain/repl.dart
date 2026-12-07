@@ -33,6 +33,9 @@ class Repl extends AgentController implements AgentView {
   @override
   void cancelled(int completedSteps) => line('Turn cancelled.');
   @override
+  void nonStreamedAnswer(String text) => line(text);
+
+  @override
   void delta(String text) {
     if (!partial) write('\n');
     write(redactor.add(text));

@@ -16,6 +16,7 @@
 //   /gemini    Gemini list (key ge-key; a wrong key gets 400 like Gemini)
 //   /echo      a list that echoes the presented key in names and IDs
 //              (synthetic key [echoKey])
+//   /terminal  fixed chat replies, SSE, and a read-only tool call for PTY tests
 //
 // Chat (`POST …/chat/completions`) answers "Hello from MODEL via PREFIX"
 // when the prefix's key is right, else 401. A model named with "typo" is
@@ -123,6 +124,59 @@ class ModelFixture {
     };
   }
 
+  void _terminalReply(HttpResponse response, Map body) {
+    final last = (body['messages'] as List).last as Map;
+    final answer = last['role'] == 'tool'
+        ? 'Fixture read complete'
+        : 'Fixture reply';
+    if (body['stream'] == true) {
+      response.headers.contentType = ContentType('text', 'event-stream');
+      for (final (delta, reason) in [
+        ({'content': 'Fixture '}, null),
+        ({'content': 'reply'}, null),
+        (<String, String>{}, 'stop'),
+      ]) {
+        response.write(
+          'data: ${jsonEncode({
+            'choices': [
+              {'delta': delta, 'finish_reason': reason},
+            ],
+          })}\n\n',
+        );
+      }
+      response.write('data: [DONE]\n\n');
+      return;
+    }
+
+    final read = last['content'] == 'read fixture';
+    response.headers.contentType = ContentType.json;
+    response.write(
+      jsonEncode({
+        'choices': [
+          {
+            'message': {
+              'role': 'assistant',
+              if (read)
+                'tool_calls': [
+                  {
+                    'id': 'fixture-read',
+                    'type': 'function',
+                    'function': {
+                      'name': 'read_file',
+                      'arguments': '{"path":"fixture.txt"}',
+                    },
+                  },
+                ]
+              else
+                'content': answer,
+            },
+            'finish_reason': read ? 'tool_calls' : 'stop',
+          },
+        ],
+      }),
+    );
+  }
+
   Future<void> _handle(HttpRequest req) async {
     final body = await utf8.decoder.bind(req).join();
     final segments = req.uri.pathSegments;
@@ -162,6 +216,10 @@ class ModelFixture {
         }
         if (prefix == 'edits') {
           json(_editReply((record['body'] as Map)['messages'] as List));
+          return;
+        }
+        if (prefix == 'terminal') {
+          _terminalReply(res, record['body'] as Map);
           return;
         }
         final model = (record['body'] as Map)['model'];
