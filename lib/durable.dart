@@ -633,6 +633,13 @@ class DurableSession {
     HarnessPolicy? gate;
     var active = false;
     final seen = <String>{};
+    Future<void> closeInputs() async {
+      _liveInput = null;
+      final channel = inputChannel;
+      inputChannel = null;
+      await channel?.close();
+    }
+
     void recordCancel(String id) {
       if (!active || !seen.add(id)) return;
       writer.record({
@@ -970,8 +977,8 @@ class DurableSession {
         evidenceCredentials: _inputCredentials,
         onFinished: client == null
             ? null
-            : (status) {
-                _liveInput = null;
+            : (status) async {
+                await closeInputs();
                 inbox.discardForTurn(
                   writer,
                   turn,
@@ -1099,7 +1106,7 @@ class DurableSession {
       active = false;
       timer?.cancel();
       try {
-        await inputChannel?.close();
+        if (inputChannel != null) await closeInputs();
         if (controls.existsSync()) {
           for (final f in controls.listSync()) {
             if (p.basename(f.path).startsWith('cancel-$turn-')) f.deleteSync();

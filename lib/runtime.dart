@@ -246,7 +246,7 @@ class Run {
   final void Function(Json)? onDelta;
   final List<Json> Function()? pendingInputs;
   final Json? inputReceipt;
-  final void Function(String)? onFinished;
+  final FutureOr<void> Function(String)? onFinished;
   final List<Json> checkpointCalls;
   final bool resumed;
   final Json Function(String, String, Object)? saveContinuation;
@@ -443,7 +443,7 @@ class Run {
 
     Future<String> finish(String status, [Json details = const {}]) async {
       await shutdown?.call();
-      onFinished?.call(status);
+      if (onFinished != null) await onFinished!(status);
       emit('runFinished', {'status': status, ...details});
       return status;
     }
