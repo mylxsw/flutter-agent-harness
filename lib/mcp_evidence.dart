@@ -13,6 +13,7 @@ final _mcpRevision = RegExp(r'^[a-f0-9]{64}\.[a-f0-9]{64}$');
 Json redactMcpEvidence(
   Json event, {
   bool Function(String)? known,
+  bool Function(Object?)? knownScalar,
   void Function(String)? found,
 }) {
   Object? visit(Object? item) {
@@ -48,6 +49,7 @@ Json redactMcpEvidence(
         final safe = redactCredentialPayload(
           payload,
           known: known,
+          knownScalar: knownScalar,
           found: found,
         );
         if (jsonEncode(payload) != jsonEncode(safe) ||
@@ -77,6 +79,7 @@ Json protectMcpCompaction(
     document,
     known: (value) =>
         values.any(value.contains) || (redact?.call(value) ?? value) != value,
+    knownScalar: (value) => matchesCredentialScalar(value, values),
     found: (secret) {
       values.add(secret);
       found?.call(secret);

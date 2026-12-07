@@ -217,7 +217,11 @@ final class LocalCapabilities {
           });
           final content = mcpTextResult(result);
           final responseSecrets = {...secrets};
-          redactCredentialPayload(payload, found: responseSecrets.add);
+          redactCredentialPayload(
+            payload,
+            knownScalar: (value) => matchesCredentialScalar(value, secrets),
+            found: responseSecrets.add,
+          );
           if (result['isError'] == true) {
             return {'status': 'rejected', 'reason': 'mcpToolError'};
           }

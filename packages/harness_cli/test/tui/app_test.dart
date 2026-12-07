@@ -84,6 +84,7 @@ void main() {
         agent.config.data['ui'] = {'approvalArmMs': 0};
         const credential = 'synthetic-mcp-only-secret';
         agent.config.host.environment['LOCAL_NOTE_CREDENTIAL'] = credential;
+        agent.config.host.environment['LOCAL_NUMBER'] = '034791';
         File('${root.path}/config.json').writeAsStringSync(
           jsonEncode({
             'schemaVersion': 2,
@@ -92,7 +93,7 @@ void main() {
                 'mcp': {
                   'echo': {
                     'executable': 'fixture',
-                    'secretEnv': ['LOCAL_NOTE_CREDENTIAL'],
+                    'secretEnv': ['LOCAL_NOTE_CREDENTIAL', 'LOCAL_NUMBER'],
                   },
                 },
               },
@@ -111,6 +112,7 @@ void main() {
               'text': 'visible message',
               'meta': {'format': 'plain', 'apiKey': 'synthetic-nested-key'},
               'reference': 'prefix $credential suffix',
+              'quantity': 34791,
               'headers': [
                 {'name': 'X-Api-Key', 'value': 'opaque-test-header'},
               ],
@@ -125,6 +127,8 @@ void main() {
         expect(t.terminalState, containsText('meta.format = "plain"'));
         expect(t.terminalState, containsText('meta.apiKey = [redacted]'));
         expect(t.terminalState, containsText('reference = [redacted]'));
+        expect(t.terminalState, containsText('quantity = [redacted]'));
+        expect(t.terminalState, isNot(containsText('34791')));
         expect(t.terminalState, containsText('notes = [omitted]'));
         expect(t.terminalState, containsText('headers[0].value = [redacted]'));
         expect(t.terminalState, isNot(containsText('synthetic-nested-key')));

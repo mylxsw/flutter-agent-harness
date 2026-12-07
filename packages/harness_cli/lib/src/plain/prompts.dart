@@ -18,7 +18,11 @@ extension _Prompts on Repl {
     line(
       "  ! approval required\n    role      ${event['role']}\n    tool      ${event['name']}\n    target    ${jsonEncode(resource)}\n    tier      $tier",
     );
-    final arguments = mcpApprovalPreview(event, redactApprovalValue);
+    final arguments = mcpApprovalPreview(
+      event,
+      redactApprovalValue,
+      knownScalar: isApprovalCredentialScalar,
+    );
     if (arguments != null) {
       line(
         event['name'] == 'mcp_discover'

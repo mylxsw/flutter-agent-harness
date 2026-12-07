@@ -626,11 +626,11 @@ Future<void> main(List<String> args) async {
               );
             exitCode = result.code;
             if (result.code != 0 || client == null) break;
-            final next = inbox.queued;
+            final next = session.queuedInput;
             if (next == null) break;
             resume = false;
-            request = next['requestId'];
-            task = next['text'];
+            request = next.requestId;
+            task = next.text;
           }
         } finally {
           await signal?.cancel();

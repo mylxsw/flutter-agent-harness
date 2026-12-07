@@ -2,7 +2,6 @@ import 'scripted_client.dart';
 import 'interactions.dart';
 import 'slash.dart';
 import 'redaction.dart';
-import 'package:flutter_agent_harness/inputs.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -112,9 +111,17 @@ class AgentController {
     }
   }
   String redactApprovalValue(String value) =>
-      capabilities.secrets.any(value.contains)
+      capabilities.secrets.any(value.contains) ||
+          session?.hasInputCredential(value) == true
       ? '[redacted]'
       : config.redact(value);
+
+  bool isApprovalCredentialScalar(Object? value) =>
+      session?.hasInputCredentialScalar(value) == true ||
+      matchesCredentialScalar(value, [
+        ...config.secrets,
+        ...capabilities.secrets,
+      ]);
 
   bool canRecallPrompt(String text) =>
       !isCredentialText(text) &&
@@ -124,6 +131,7 @@ class AgentController {
                 text,
                 (_) {},
                 (value) => redactApprovalValue(value) != value,
+                knownScalar: isApprovalCredentialScalar,
               ) ==
               text);
 
@@ -456,7 +464,7 @@ class AgentController {
     final s = ensure();
     active = Cancellation();
     var streamed = false;
-    Json? queued;
+    ({String text, String evidence, String requestId})? queued;
     try {
       final outcome = await s.submit(
         requestId ?? newId(),
@@ -469,6 +477,7 @@ class AgentController {
                 text,
                 found,
                 (value) => redactApprovalValue(value) != value,
+                knownScalar: isApprovalCredentialScalar,
               )
             : null,
         logDeltas: config.secrets.isEmpty,
@@ -524,7 +533,7 @@ class AgentController {
         }
       } else if (!streamed && outcome.answer != null)
         line(outcome.answer!);
-      if (outcome.code == 0) queued = InputInbox(s.directory).queued;
+      if (outcome.code == 0) queued = s.queuedInput;
       final (a, b) = usage(outcome.turnId);
       final (x, y) = usage();
       final prices = profile['prices'];
@@ -542,8 +551,8 @@ class AgentController {
       view.turnEnded();
     }
     if (queued != null) {
-      line("you (queued)> ${queued['text']}");
-      await turn(queued['text'], requestId: queued['requestId']);
+      line("you (queued)> ${queued.evidence}");
+      await turn(queued.text, requestId: queued.requestId);
     }
   }
 

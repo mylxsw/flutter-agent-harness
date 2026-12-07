@@ -21,6 +21,7 @@ String _literal(Object? value) => jsonEncode(value).replaceAllMapped(
 List<String>? mcpApprovalPreview(
   Json request,
   String Function(String) redact, {
+  bool Function(Object?)? knownScalar,
   int maxLines = 12,
   int width = 100,
 }) {
@@ -107,7 +108,7 @@ List<String>? mcpApprovalPreview(
       final rendered = _literal(value);
       final sensitive = switch (value) {
         final String text => redact(text) != text || isCredentialText(text),
-        _ => redact(rendered) != rendered,
+        _ => knownScalar?.call(value) == true || redact(rendered) != rendered,
       };
       add(path, sensitive ? _redacted : rendered);
     }

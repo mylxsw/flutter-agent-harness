@@ -9,6 +9,7 @@ import 'model.dart';
 import 'mcp_evidence.dart';
 import 'credential_redaction.dart';
 import 'questions.dart';
+import 'input_channel.dart';
 import 'inputs.dart';
 import 'budget.dart';
 import 'context.dart';
@@ -53,6 +54,24 @@ class DurableSession {
     this.redactJournal,
   });
   Json Function(Json)? _liveInput;
+  final _protectedInputs = <String, String>{};
+  final _inputCredentials = <String>{};
+
+  bool hasInputCredential(String text) => _inputCredentials.any(text.contains);
+
+  bool hasInputCredentialScalar(Object? value) =>
+      matchesCredentialScalar(value, _inputCredentials);
+
+  ({String text, String evidence, String requestId})? get queuedInput {
+    final inbox = InputInbox(directory, liveText: _protectedInputs);
+    final row = inbox.queued;
+    if (row == null) return null;
+    return (
+      text: inbox.liveText(row),
+      evidence: row['text'] as String,
+      requestId: row['requestId'] as String,
+    );
+  }
 
   /// Deliver local steering without writing its original text to a spool.
   Json steer(String text, {String? requestId}) {
@@ -453,8 +472,7 @@ class DurableSession {
   /// recover, another process holds the session, or an effect is
   /// unresolved.
   Future<bool> recover({void Function(Json)? onInputStatus}) async {
-    if (transcript.interrupted.isEmpty || SessionWriter.active(directory))
-      return false;
+    if (SessionWriter.active(directory)) return false;
     final SessionWriter writer;
     try {
       writer = await SessionWriter.open(directory, redact: redactJournal);
@@ -463,16 +481,19 @@ class DurableSession {
     }
     try {
       final state = transcript;
-      if (state.interrupted.isEmpty || state.unresolved.isNotEmpty)
-        return false;
+      if (state.unresolved.isNotEmpty) return false;
+      final inbox = InputInbox(
+        directory,
+        onStatus: onInputStatus,
+        liveText: _protectedInputs,
+      );
+      final before = writer.length;
+      inbox.discardUnavailableFollowUps(writer);
       for (final interrupted in state.interrupted) {
-        InputInbox(
-          directory,
-          onStatus: onInputStatus,
-        ).discardForTurn(writer, interrupted['runId'], 'interrupted');
+        inbox.discardForTurn(writer, interrupted['runId'], 'interrupted');
       }
       for (final event in state.recoveryRecords()) writer.record(event);
-      return true;
+      return writer.length != before;
     } finally {
       writer.close();
     }
@@ -608,6 +629,7 @@ class DurableSession {
     var turn = newId();
     final token = cancel ?? Cancellation();
     Timer? timer;
+    InputChannel? inputChannel;
     HarnessPolicy? gate;
     var active = false;
     final seen = <String>{};
@@ -625,14 +647,18 @@ class DurableSession {
     final steering = Steering();
     final inbox = InputInbox(
       directory,
+      liveText: _protectedInputs,
       redactText: (text) {
         final mcp = gate?.tools['mcp_invoke'];
-        final known = <String>{...?mcp?.credentialValues?.call()};
-        final evidence = redactInputEvidence?.call(text, known.add) ?? text;
+        _inputCredentials.addAll(mcp?.credentialValues?.call() ?? const []);
+        final evidence =
+            redactInputEvidence?.call(text, _inputCredentials.add) ?? text;
         final redacted = redactJournal?.call(evidence) ?? evidence;
-        return mcp != null && isCredentialText(redacted)
-            ? redactedCredential
-            : maskKnownCredentials(redacted, known);
+        if (mcp != null && isCredentialText(redacted)) {
+          _inputCredentials.add(redacted);
+          return redactedCredential;
+        }
+        return maskKnownCredentials(redacted, _inputCredentials);
       },
       onStatus: onEvent,
       onReceive: (e) {
@@ -641,7 +667,6 @@ class DurableSession {
       },
     );
     void poll() {
-      if (client != null) inbox.poll(writer, turn);
       if (!controls.existsSync()) return;
       for (final f in controls.listSync().whereType<File>()) {
         if (p.basename(f.path).startsWith('answer-')) {
@@ -700,6 +725,16 @@ class DurableSession {
           duplicateResume(state, false) ??
           duplicate(state, request, task, active: false);
       if (prior != null) return prior;
+      final inputReceipt = state.events
+          .where(
+            (e) => e['type'] == 'inputReceived' && e['requestId'] == request,
+          )
+          .lastOrNull;
+      inbox.discardUnavailableFollowUps(writer);
+      if (inputReceipt?['inputTextSha256'] != null &&
+          inbox.liveText(inputReceipt!) != task) {
+        throw const FormatException('Request id reused with different input');
+      }
       final workspace = files(state);
       guard(state, workspace);
       if (state.workspace == null)
@@ -856,6 +891,15 @@ class DurableSession {
           }
           return inbox.record(writer, input, turn);
         };
+        inputChannel = await inbox.listen((input) {
+          if (_liveInput == null ||
+              !active ||
+              token.cancelled ||
+              input['target'] != null && input['target'] != turn) {
+            throw const FormatException('Input addressed to an inactive turn');
+          }
+          inbox.record(writer, input, turn);
+        });
       }
       final rows = state.events.where((e) => e['runId'] == turn);
       final extensions = rows
@@ -922,15 +966,12 @@ class DurableSession {
         redactCredentialEvidence: redactJournal,
         steering: steering,
         questionTimeout: questionTimeout,
-        inputReceipt: state.events
-            .where(
-              (e) => e['type'] == 'inputReceived' && e['requestId'] == request,
-            )
-            .lastOrNull,
+        inputReceipt: inputReceipt,
+        evidenceCredentials: _inputCredentials,
         onFinished: client == null
             ? null
             : (status) {
-                inbox.poll(writer, turn);
+                _liveInput = null;
                 inbox.discardForTurn(
                   writer,
                   turn,
@@ -1037,7 +1078,12 @@ class DurableSession {
           return decision;
         },
         cancellation: token,
-        observe: onEvent,
+        observe: (event) {
+          if (event['type'] == 'runStarted' && inputReceipt != null) {
+            inbox.consume(inputReceipt);
+          }
+          onEvent?.call(event);
+        },
         beforeEffect: (_) => poll(),
         afterEffect: afterEffect,
       ).execute(task, runId: turn);
@@ -1053,6 +1099,7 @@ class DurableSession {
       active = false;
       timer?.cancel();
       try {
+        await inputChannel?.close();
         if (controls.existsSync()) {
           for (final f in controls.listSync()) {
             if (p.basename(f.path).startsWith('cancel-$turn-')) f.deleteSync();

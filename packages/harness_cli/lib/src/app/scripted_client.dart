@@ -4,23 +4,37 @@ import 'package:flutter_agent_harness/model.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 
 final _mcpCall = RegExp(r'^mcp\s+call\s+\S+\s+\S+\s+');
+final _jsonPayload = RegExp(r'^[{\["]');
+const _invalidPayload = '[invalid JSON payload omitted]';
+
+bool _looksLikeJson(String payload) =>
+    _jsonPayload.hasMatch(payload.trimLeft());
 
 /// Redact parsed scripted tool input, including rejected payload shapes.
-/// A prose message or a malformed command does not become a tool payload.
+/// A malformed JSON payload contributes only a diagnostic to evidence.
 String redactScriptedMcpInput(
   String message,
   void Function(String) found,
-  bool Function(String) known,
-) {
+  bool Function(String) known, {
+  bool Function(Object?)? knownScalar,
+}) {
   final call = _mcpCall.firstMatch(message);
   if (call == null) return message;
+  final raw = message.substring(call.end);
   final Object? payload;
   try {
-    payload = jsonDecode(message.substring(call.end));
+    payload = jsonDecode(raw);
   } on FormatException {
-    return message;
+    return _looksLikeJson(raw)
+        ? message.substring(0, call.end) + _invalidPayload
+        : message;
   }
-  final masked = redactCredentialPayload(payload, known: known, found: found);
+  final masked = redactCredentialPayload(
+    payload,
+    known: known,
+    knownScalar: knownScalar,
+    found: found,
+  );
   final serialized = jsonEncode(masked);
   return serialized == jsonEncode(payload)
       ? message
@@ -53,6 +67,19 @@ class ScriptedClient implements ModelClient, StreamingMode {
     Json args = {};
     var emittedChunks = false;
     var answer = 'You said: $message';
+    final command = _mcpCall.firstMatch(message);
+    if (command != null) {
+      final raw = message.substring(command.end);
+      if (_looksLikeJson(raw)) {
+        try {
+          jsonDecode(raw);
+        } on FormatException {
+          yield TextDelta('Expected a JSON object.');
+          yield AttemptCompleted('endTurn', 'answer');
+          return;
+        }
+      }
+    }
     if (history.last['origin'] == 'compaction') {
       answer = jsonEncode({
         'goal': 'Continue the task',

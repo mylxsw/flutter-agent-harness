@@ -16,7 +16,7 @@ const _secret = 'fixture-secret-value-test-only';
 void main() {
   late Directory build, root, work, store;
   late File config, skill;
-  late String cli, fixture;
+  late String cli, fixture, sessionCli;
 
   Future<String> compile(String source, String name) async {
     final output = p.join(build.path, Platform.isWindows ? '$name.exe' : name);
@@ -37,6 +37,7 @@ void main() {
     fixture = p.basename(
       await compile('test/fixtures/mcp_stdio.dart', 'mcp-fixture'),
     );
+    sessionCli = await compile('../../example/harness.dart', 'session-cli');
   });
   tearDownAll(() => build.deleteSync(recursive: true));
 
@@ -509,6 +510,227 @@ void main() {
       final replay = jsonEncode(Transcript.fold(rows).modelHistory());
       expect(replay, isNot(contains(rejected)));
       expect(replay, isNot(contains(_secret)));
+    },
+  );
+
+  test(
+    'malformed scripted commands omit the payload and preserve documentation prose',
+    () async {
+      const value = 'synthetic-malformed-only-credential';
+      const prose =
+          'mcp call is a documentation example without a JSON payload';
+      final output = await drive([
+        send('> ', 'mcp call echo echo {"password":"$value"'),
+        send('Expected a JSON object.', prose),
+        send('Run mcp list is first.', '/exit'),
+      ]);
+      expect(output, isNot(contains(value)));
+      final rows = events();
+      expect(
+        rows
+            .where((row) => row['type'] == 'runStarted')
+            .map((row) => row['message']),
+        ['mcp call echo echo [invalid JSON payload omitted]', prose],
+      );
+      expect(
+        jsonEncode(Transcript.fold(rows).modelHistory()),
+        isNot(contains(value)),
+      );
+      expect(log('echo'), isEmpty);
+    },
+  );
+
+  test(
+    'approval and rejected arrays mask equivalent numeric credentials',
+    () async {
+      editSources((sources) {
+        sources['mcp']['echo']['secretEnv'] = ['HARNESS_FIXTURE_NUMBER'];
+      });
+      final output = await drive([
+        send('> ', 'mcp list echo'),
+        send('approve> ', 'y'),
+        send('"id":"mcp:echo:echo"', 'mcp call echo echo [{"ordinary":34791}]'),
+        send(
+          'Expected a JSON object.',
+          'mcp call echo echo {"text":"visible quantity","metadata":{"quantity":34791}}',
+        ),
+        send('approve> ', 'y'),
+        send('"content":["visible quantity","[redacted]"]', '/exit'),
+      ]);
+      expect(output, contains('metadata.quantity = [redacted]'));
+      expect(output, isNot(contains('34791')));
+      expect(jsonEncode(events()), isNot(contains('34791')));
+      final delivery = jsonDecode(
+        File(p.join(work.path, 'echo.arguments.json')).readAsStringSync(),
+      );
+      expect(delivery['metadata']['quantity'], 34791);
+      expect(log('echo'), ['launch', 'launch', 'call']);
+    },
+  );
+
+  Future<ProcessResult> deliver(String kind, String request, String text) =>
+      Process.run(sessionCli, [
+        'send',
+        '--store',
+        store.path,
+        '--id',
+        p.basename(SessionStore(store).list().single.path),
+        '--$kind',
+        '--request-id',
+        request,
+        '--message',
+        text,
+      ]);
+
+  for (final protected in [false, true]) {
+    test(
+      'acknowledged ${protected ? "protected" : "ordinary"} follow-up starts once',
+      () async {
+        const learned = 'synthetic-learned-handoff-value';
+        final text = protected
+            ? 'Use $learned only here'
+            : 'Ordinary follow-up text';
+        final call = 'mcp call echo echo ${jsonEncode({'text': text})}';
+        final output = await drive([
+          send('> ', 'mcp list echo'),
+          send('approve> ', 'y'),
+          send(
+            '"id":"mcp:echo:echo"',
+            'mcp call echo echo {"text":"initial","metadata":{"accessToken":"$learned"}}',
+          ),
+          (
+            'approve> ',
+            () async {
+              if (protected) {
+                final steer = await deliver(
+                  'steer',
+                  'steering-id',
+                  'Keep $learned private',
+                );
+                expect(steer.exitCode, 0, reason: steer.stderr.toString());
+                expect(steer.stdout, contains('Steer accepted as input'));
+              }
+              final first = await deliver('queue', 'followup-id', call);
+              final retry = await deliver('queue', 'followup-id', call);
+              final different = await deliver('queue', 'followup-id', '$call ');
+              expect(first.exitCode, 0, reason: first.stderr.toString());
+              expect(retry.exitCode, 0, reason: retry.stderr.toString());
+              expect(
+                first.stdout,
+                contains('Queued request followup-id as input'),
+              );
+              expect(retry.stdout, first.stdout);
+              expect(different.exitCode, 1);
+              final control = Directory(
+                p.join(SessionStore(store).list().single.path, 'control'),
+              );
+              final files = control.listSync().whereType<File>().toList();
+              expect(files.map((file) => p.basename(file.path)), [
+                'input.endpoint',
+              ]);
+              expect(files.single.readAsStringSync(), isNot(contains(learned)));
+              return 'y';
+            },
+          ),
+          send('you (queued)> ', ''),
+          send('approve> ', 'y'),
+          send('"status":"ok","content":', '/exit'),
+        ]);
+        expect(output, isNot(contains(learned)));
+        final rows = events();
+        final receipt = rows.singleWhere(
+          (row) =>
+              row['type'] == 'inputReceived' &&
+              row['requestId'] == 'followup-id',
+        );
+        final started = rows.singleWhere(
+          (row) =>
+              row['type'] == 'runStarted' && row['requestId'] == 'followup-id',
+        );
+        expect(started['inputId'], receipt['inputId']);
+        expect(receipt['text'], contains(protected ? '[redacted]' : text));
+        expect(receipt.containsKey('inputTextSha256'), protected);
+        if (protected) {
+          for (final type in ['inputReceived', 'inputApplied']) {
+            expect(
+              rows.singleWhere(
+                (row) => row['type'] == type && row['kind'] == 'steer',
+              )['text'],
+              'Keep [redacted] private',
+            );
+          }
+        }
+        expect(jsonEncode(rows), isNot(contains(learned)));
+        expect(
+          jsonDecode(
+            File(p.join(work.path, 'echo.arguments.json')).readAsStringSync(),
+          ),
+          {'text': text},
+        );
+        expect(log('echo'), ['launch', 'launch', 'call', 'launch', 'call']);
+        expect(rows.where((row) => row['type'] == 'inputDiscarded'), isEmpty);
+      },
+    );
+  }
+
+  test(
+    'restart discards an acknowledged protected follow-up without substituting text',
+    () async {
+      editSources((sources) {
+        sources['mcp']['echo']['secretEnv'] = ['HARNESS_FIXTURE_SECRET'];
+        sources['mcp']['echo']['passEnv'] = [];
+      });
+      final process = await start();
+      addTearDown(process.kill);
+      final errors = process.stderr.drain<void>();
+      final approval = Completer<void>();
+      var output = '';
+      var prompted = false;
+      final reader = process.stdout.transform(utf8.decoder).listen((chunk) {
+        output += chunk;
+        if (!prompted && output.contains('you> ')) {
+          prompted = true;
+          process.stdin.writeln('mcp list echo');
+        }
+        if (!approval.isCompleted && output.contains('approve> '))
+          approval.complete();
+      });
+      await approval.future.timeout(const Duration(seconds: 20));
+      final ack = await deliver('queue', 'crash-followup', 'Remember $_secret');
+      expect(ack.exitCode, 0, reason: ack.stderr.toString());
+      expect(ack.stdout, contains('Queued request crash-followup as input'));
+      expect(process.kill(ProcessSignal.sigkill), isTrue);
+      await process.exitCode;
+      await reader.cancel();
+      await errors;
+      final resumed = await drive(
+        [send('approve> ', 'n'), send('"status":"denied"', '/exit')],
+        extra: ['--resume'],
+      );
+      expect(resumed, isNot(contains('you (queued)>')));
+      expect(resumed, isNot(contains('Remember [redacted]')));
+      final rows = events();
+      final receipt = rows.singleWhere(
+        (row) =>
+            row['type'] == 'inputReceived' &&
+            row['requestId'] == 'crash-followup',
+      );
+      final discard = rows.singleWhere(
+        (row) =>
+            row['type'] == 'inputDiscarded' &&
+            row['inputId'] == receipt['inputId'],
+      );
+      expect(discard['reason'], 'protectedInputUnavailable');
+      expect(
+        rows.where(
+          (row) =>
+              row['type'] == 'runStarted' &&
+              row['requestId'] == 'crash-followup',
+        ),
+        isEmpty,
+      );
+      expect(jsonEncode(rows), isNot(contains(_secret)));
+      expect(log('echo'), isEmpty);
     },
   );
 

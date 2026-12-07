@@ -64,11 +64,14 @@ const redactedCredential = '[redacted]';
 Object? redactCredentialPayload(
   Object? value, {
   bool Function(String)? known,
+  bool Function(Object?)? knownScalar,
   void Function(String)? found,
 }) {
   void collect(Object? data) {
     if (data is String && data.isNotEmpty) {
       found?.call(data);
+    } else if (data is num) {
+      found?.call(data.toString());
     } else if (data is Map) {
       for (final child in data.values) {
         collect(child);
@@ -107,7 +110,8 @@ Object? redactCredentialPayload(
           if (pair && index > 0) hide(child) else visit(child),
       ];
     }
-    if ((data is String && isCredentialText(data)) ||
+    if (knownScalar?.call(data) == true ||
+        (data is String && isCredentialText(data)) ||
         ((data is String || data is num || data is bool) &&
             known?.call(data.toString()) == true)) {
       return hide(data);

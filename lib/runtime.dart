@@ -225,6 +225,7 @@ class ApprovalDecision {
 }
 
 class Run {
+  final Set<String>? evidenceCredentials;
   final String Function(String, void Function(String))? redactInputEvidence;
   final String Function(String)? redactCredentialEvidence;
   final List<Json> history;
@@ -311,6 +312,7 @@ class Run {
     DateTime Function()? clock,
     this.maxTurns,
     this.redactInputEvidence,
+    this.evidenceCredentials,
     this.redactCredentialEvidence,
     this.parentRunId,
     this.observe,
@@ -330,7 +332,7 @@ class Run {
   }
   Future<String> execute(String message, {String? runId}) async {
     runId ??= newId();
-    final evidenceSecrets = <String>{};
+    final evidenceSecrets = evidenceCredentials ?? <String>{};
     final mcp = _tools['mcp_invoke'];
     var protectedTurn = false;
     bool known(String value) =>
@@ -355,7 +357,10 @@ class Run {
 
     String inputEvidence(String text) {
       final evidence = redactInputEvidence?.call(text, rememberSecret) ?? text;
-      return mcp == null ? evidence : protectedText(evidence);
+      if (evidence != text) protectedTurn = true;
+      return mcp == null && evidenceSecrets.isEmpty
+          ? evidence
+          : protectedText(evidence);
     }
 
     Set<String> displaySecrets() {
@@ -372,6 +377,7 @@ class Run {
       final sanitized = redactMcpEvidence(
         event,
         known: known,
+        knownScalar: (value) => matchesCredentialScalar(value, evidenceSecrets),
         found: rememberSecret,
       );
       final proseSecrets = displaySecrets();
@@ -392,9 +398,7 @@ class Run {
       if (result is Json && result['feedback'] is String) {
         result['feedback'] = protectedText(result['feedback']);
       }
-      if (event['name'] == 'mcp_invoke' &&
-          result is Json &&
-          result['status'] == 'rejected') {
+      if (event['name'] == 'mcp_invoke' && result is Json) {
         sanitized['result'] = protectMcpCompaction(
           result,
           evidenceSecrets,
@@ -467,8 +471,12 @@ class Run {
       emit('runResumed', {'requestId': requestId});
     } else {
       evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
+      final messageEvidence = inputEvidence(message);
+      if (inputReceipt?['inputTextSha256'] != null) protectedTurn = true;
       emit('runStarted', {
-        'message': inputEvidence(message),
+        'message': inputReceipt?['inputTextSha256'] == null
+            ? messageEvidence
+            : inputReceipt!['text'],
         if (requestId != null)
           'requestInputSha256': sha256.convert(utf8.encode(message)).toString(),
         if (inputReceipt != null) ...{
