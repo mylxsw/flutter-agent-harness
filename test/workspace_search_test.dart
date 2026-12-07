@@ -1,7 +1,9 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/workspace.dart';
+import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
 void main() {
@@ -159,6 +161,60 @@ void main() {
           relative,
         );
       }
+    }
+  });
+
+  test('Git graph and punct classes preserve a literal leading bang', () {
+    final fixture = Directory(p.join(root.path, 'git-fixture'))..createSync();
+    final init = Process.runSync('git', [
+      'init',
+      '-q',
+    ], workingDirectory: fixture.path);
+    expect(init.exitCode, 0, reason: init.stderr.toString());
+    const paths = ['t .txt', 't!.txt', 't-.txt', 't7.txt'];
+    for (final path in paths) {
+      file('git-fixture/$path');
+    }
+
+    for (final (name, expectedIgnored) in [
+      ('graph', ['t!.txt', 't-.txt', 't7.txt']),
+      ('punct', ['t!.txt', 't-.txt']),
+    ]) {
+      final pattern = 't[[:$name:]].txt';
+      file('git-fixture/.gitignore', '$pattern\n');
+      final git = Process.runSync('git', [
+        '-c',
+        'core.excludesFile=',
+        'check-ignore',
+        '--',
+        ...paths,
+      ], workingDirectory: fixture.path);
+      expect(git.exitCode, 0, reason: git.stderr.toString());
+      final ignored = const LineSplitter().convert(git.stdout as String);
+      expect(ignored, expectedIgnored, reason: pattern);
+      final retained = paths.where((path) => !ignored.contains(path)).toList();
+
+      for (final ripgrep in ['rg', null]) {
+        final search = Workspace(
+          fixture,
+          ripgrep: ripgrep,
+        ).search({'query': 'Hit 42', 'include': 't*.txt'});
+        final engine = ripgrep ?? 'Dart';
+        expect(search['searched'], retained, reason: '$engine, $pattern');
+        expect(
+          (search['matches'] as List).map((row) => row['path']),
+          retained,
+          reason: '$engine, $pattern',
+        );
+      }
+      final glob = Workspace(
+        fixture,
+      ).tools()['glob_files']!.execute({'include': 't*.txt'});
+      expect(
+        (glob['files'] as List).map((row) => row['path']),
+        retained,
+        reason: 'glob_files, $pattern',
+      );
     }
   });
 

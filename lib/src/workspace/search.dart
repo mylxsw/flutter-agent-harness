@@ -53,16 +53,17 @@ class _Ignore {
 }
 
 // Git wildmatch defines POSIX classes over ASCII, regardless of the locale.
+// Escape a leading literal ! so Glob does not parse it as class negation.
 const _posixRanges = {
   'alnum': '0-9A-Za-z',
   'alpha': 'A-Za-z',
   'blank': ' \t',
   'cntrl': '\x00-\x1f\x7f',
   'digit': '0-9',
-  'graph': '!-~',
+  'graph': r'\!-~',
   'lower': 'a-z',
   'print': ' -~',
-  'punct': r'!-.:-@\[-`{-~',
+  'punct': r'\!-.:-@\[-`{-~',
   'space': ' \t-\r',
   'upper': 'A-Z',
   'xdigit': '0-9A-Fa-f',
