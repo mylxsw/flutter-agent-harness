@@ -12,6 +12,8 @@ class StreamableHttpMcpTransport extends McpTransport {
   String? _session;
   Uri? _legacyPost;
   StreamSubscription<void>? _listener;
+  Timer? _reconnect;
+  int _retryMs = 50;
 
   StreamableHttpMcpTransport(this.endpoint, this.headers);
 
@@ -43,17 +45,38 @@ class StreamableHttpMcpTransport extends McpTransport {
     return value;
   }
 
-  Future<void> _listen({required bool legacy}) async {
+  void _retryNotifications() {
+    if (closed) return;
+    _reconnect = Timer(Duration(milliseconds: _retryMs), () {
+      if (!closed) {
+        unawaited(
+          _listen(
+            legacy: false,
+            reconnecting: true,
+          ).catchError((Object _) => _retryNotifications()),
+        );
+      }
+    });
+    _retryMs = (_retryMs * 2).clamp(50, 5000);
+  }
+
+  Future<void> _listen({
+    required bool legacy,
+    bool reconnecting = false,
+  }) async {
     final response = await (await _open('GET', endpoint)).close();
-    if (!legacy && [404, 405].contains(response.statusCode)) {
-      await _boundedBody(response);
-      return;
-    }
-    if (response.statusCode != 200 ||
+    if (closed ||
+        response.statusCode != 200 ||
         response.headers.contentType?.mimeType != 'text/event-stream') {
+      await response.listen(null).cancel();
+      if (closed ||
+          !legacy && response.statusCode >= 400 && response.statusCode < 500) {
+        return;
+      }
       throw ToolFailure('mcpInvalidResponse');
     }
     final ready = Completer<void>();
+    if (reconnecting) catalogVersion++;
     _listener = _events(response)
         .map<void>((event) {
           if (legacy && _legacyPost == null) {
@@ -71,20 +94,27 @@ class StreamableHttpMcpTransport extends McpTransport {
             if (!legacy && !message.containsKey('method'))
               throw ToolFailure('mcpInvalidResponse');
             receive(message, utf8.encode(event.data).length);
+            _retryMs = 50;
           }
         })
         .listen(
           null,
           cancelOnError: true,
           onError: (Object e) {
-            if (legacy && !ready.isCompleted) ready.completeError(e);
-            disconnect(e);
+            if (!legacy && e is IOException) {
+              _retryNotifications();
+            } else {
+              if (legacy && !ready.isCompleted) ready.completeError(e);
+              disconnect(e);
+            }
           },
           onDone: () {
             if (legacy) {
               if (!ready.isCompleted)
                 ready.completeError(ToolFailure('mcpDisconnected'));
               disconnect();
+            } else {
+              _retryNotifications();
             }
           },
         );
@@ -149,6 +179,7 @@ class StreamableHttpMcpTransport extends McpTransport {
   @override
   Future<void> close() async {
     disconnect();
+    _reconnect?.cancel();
     try {
       if (_session != null) {
         await (() async {

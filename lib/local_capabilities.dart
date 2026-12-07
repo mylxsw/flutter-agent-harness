@@ -407,8 +407,10 @@ final class LocalCapabilities {
               );
             },
           );
-        } on ToolFailure {
-          catalogs.remove(source);
+        } on ToolFailure catch (e) {
+          // A notification during tools/list leaves this snapshot dirty.
+          // Keep it available for the next model turn to refresh.
+          if (e.reason != 'mcpCatalogChanged') catalogs.remove(source);
         }
       }
       return aliases();

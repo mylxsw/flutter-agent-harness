@@ -57,8 +57,20 @@ abstract class McpTransport {
     if (reply == null || reply.isCompleted || message['id'] != _nextId) {
       throw ToolFailure('mcpInvalidResponse');
     }
-    if (message['error'] is Json) {
-      reply.completeError(ToolFailure('mcpRemoteError'));
+    if (message['error'] case final Json error) {
+      if (message.containsKey('result') ||
+          error['message'] is! String ||
+          error['code'] is! int)
+        throw ToolFailure('mcpInvalidResponse');
+      final code = error['code'] as int;
+      // These standard errors reject the request before executing the method.
+      // Internal and application errors may follow a partial side effect.
+      if (const {-32700, -32600, -32601, -32602}.contains(code)) {
+        dispatched = false;
+        reply.completeError(ToolFailure('mcpRemoteError', {'rpcCode': code}));
+      } else {
+        reply.completeError(ToolFailure('mcpRemoteError'));
+      }
     } else if (message['result'] is Json) {
       reply.complete(message['result']);
     } else {

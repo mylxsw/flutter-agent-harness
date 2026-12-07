@@ -78,6 +78,7 @@ void main() {
                   'unknown',
                   'drift',
                   'invalid-result',
+                  'rpc-rejected',
                 ])
                   mode: source(mode),
                 'preview': {
@@ -1197,6 +1198,33 @@ void main() {
         send('mcpRediscoveryRequired', '/exit'),
       ]);
       expect(log('drift'), ['launch']);
+    },
+  );
+
+  test(
+    'a definitive RPC rejection keeps the session usable after one dispatch',
+    () async {
+      await drive([
+        send('> ', 'mcp list rpc-rejected'),
+        send('approve> ', 'y'),
+        send(
+          '"id":"mcp:rpc-rejected:echo"',
+          'mcp call rpc-rejected echo {"text":"once"}',
+        ),
+        send('approve> ', 'y'),
+        send('mcpRemoteError', 'mcp list rpc-rejected'),
+        send('approve> ', 'y'),
+        send('"id":"mcp:rpc-rejected:echo"', '/exit'),
+      ]);
+      final result = events().singleWhere(
+        (row) => row['type'] == 'toolFinished' && row['name'] == 'mcp_invoke',
+      )['result'];
+      expect(result, {
+        'status': 'rejected',
+        'reason': 'mcpRemoteError',
+        'rpcCode': -32601,
+      });
+      expect(log('rpc-rejected'), ['launch', 'call']);
     },
   );
 

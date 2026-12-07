@@ -15,9 +15,15 @@ import 'package:flutter_agent_harness/workspace.dart';
 import 'package:test/test.dart';
 
 void main() {
-  for (final legacy in [false, true]) {
+  for (final (legacy, reconnect) in [
+    (false, false),
+    (true, false),
+    (false, true),
+  ]) {
     test(
-      '${legacy ? "legacy SSE" : "Streamable HTTP"} preserves a negotiated session across five direct calls',
+      reconnect
+          ? 'reopening a closed notification GET refreshes tools on the same HTTP session'
+          : '${legacy ? "legacy SSE" : "Streamable HTTP"} preserves a negotiated session across five direct calls',
       () async {
         const secret = 'synthetic-only-credential';
         final protocol = legacy ? '2024-11-05' : '2025-06-18';
@@ -47,13 +53,16 @@ void main() {
           [],
           (_) {},
         );
-        var calls = 0, inits = 0, deleted = 0;
+        var calls = 0, inits = 0, deleted = 0, gets = 0;
         HttpResponse? events;
         final notified = Completer<void>();
         server.listen((req) async {
           final res = req.response;
           expect(req.headers.value('Authorization'), 'Bearer $secret');
           if (req.method == 'GET') {
+            gets++;
+            if (!legacy)
+              expect(req.headers.value('Mcp-Session-Id'), 'session-1');
             events = res;
             res.headers.contentType = ContentType('text', 'event-stream');
             res.bufferOutput = false;
@@ -103,7 +112,9 @@ void main() {
             'tools/list' => {
               'tools': [
                 {
-                  'name': calls < 5 ? 'count' : 'finished',
+                  'name': (reconnect ? gets >= 2 : calls == 5)
+                      ? 'finished'
+                      : 'count',
                   'inputSchema': {'type': 'object'},
                 },
               ],
@@ -132,10 +143,14 @@ void main() {
             res.write(reply);
           }
           if (method == 'tools/call' && calls == 5) {
-            events!.write(
-              'data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n',
-            );
-            await events!.flush();
+            if (reconnect) {
+              await events!.close();
+            } else {
+              events!.write(
+                'data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n',
+              );
+              await events!.flush();
+            }
             notified.complete();
           }
           await res.close();
@@ -178,6 +193,8 @@ void main() {
           connected = await gate.connectedTools();
         }
         expect(connected.keys, ['mcp__counter__finished']);
+        expect(gets, reconnect ? 2 : 1);
+        expect(inits, 1);
         await sources.close();
         expect(deleted, legacy ? 0 : 1);
         await events?.close();

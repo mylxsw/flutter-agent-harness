@@ -76,6 +76,17 @@ Future<void> main(List<String> args) async {
         jsonEncode(request['params']['arguments']),
         flush: true,
       );
+      if (mode == 'rpc-rejected') {
+        stdout.writeln(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': request['id'],
+            'error': {'code': -32601, 'message': 'Method not found'},
+          }),
+        );
+        await stdout.flush();
+        continue;
+      }
       if (mode == 'interrupt' || mode == 'unknown') {
         if (mode == 'unknown') return;
         continue;
