@@ -146,10 +146,15 @@ class Harness {
           if (!hasModel(config) &&
               host.terminal.inputIsTerminal &&
               host.terminal.outputIsTerminal) {
-            final spec = await input.session(
-              () => initialize(config!, input!, firstRun: true),
-            );
-            if (spec == 'scripted') flags['--model'] = spec!;
+            final sig = host.terminal.interrupts.listen((_) => input!.close());
+            try {
+              final spec = await input.session(
+                () => initialize(config!, input!, firstRun: true),
+              );
+              if (spec == 'scripted') flags['--model'] = spec!;
+            } finally {
+              await sig.cancel();
+            }
           }
           final repl = Repl(config, input, workspace);
           try {

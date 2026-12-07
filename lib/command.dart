@@ -33,6 +33,10 @@ Json get capabilities => {
   ],
   'denyCaseFolding': Platform.isWindows || Platform.isMacOS,
 };
+final _environmentName = RegExp(r'^[a-zA-Z_][a-zA-Z0-9_]*');
+bool _validEnvironmentName(String name) =>
+    _environmentName.matchAsPrefix(name)?.end == name.length;
+
 final _inherited = RegExp(
   r'^(PATH|HOME|USER|LOGNAME|LANG|LC_.*|TERM|TZ|TMPDIR|TMP|TEMP|PUB_CACHE|DART_HOME|FLUTTER_ROOT|JAVA_HOME|ANDROID_HOME|ANDROID_SDK_ROOT|XDG_.*)$',
 );
@@ -138,7 +142,8 @@ class CommandTools {
     }
     if (!verified) _guardArguments(args.cast<String>(), directory);
     for (final key in env.keys) {
-      if (!RegExp(r'^[a-zA-Z_][a-zA-Z0-9_]*$').hasMatch(key) ||
+      if (key is! String ||
+          !_validEnvironmentName(key) ||
           env[key] is! String ||
           env[key].contains('\x00'))
         throw ToolFailure('invalidArguments');
@@ -199,6 +204,7 @@ class CommandTools {
     return {
       'kind': 'command',
       'isolation': verified ? sandbox.backend.mechanism : 'none',
+      if (verified) 'sandboxMode': sandbox.policy.mode.name,
       'executable': name,
       'resolved': resolved,
       'argsPrefix': args,
@@ -271,14 +277,7 @@ class CommandTools {
       } catch (_) {
         throw ToolFailure('outsideWorkspace');
       }
-      // In fallback the shell accepts only literal words and simple pipe and
-      // redirection operators. The guards cannot authorize expansions.
-      if (!RegExp(r'^[a-zA-Z0-9_./ ,+=@%|<>-]+$').hasMatch(command)) {
-        throw ToolFailure('unsupportedFallbackShellSyntax');
-      }
-      final words = command
-          .split(RegExp(r'[ |<>]+'))
-          .where((word) => word.isNotEmpty);
+      final words = _fallbackShellWords(command);
       _guardArguments(words, directory);
       for (final word in words) {
         final value = word.startsWith('--') && word.contains('=')
@@ -307,6 +306,41 @@ class CommandTools {
       'sandbox': sandbox.verified,
       'isolation': sandbox.backend.mechanism,
     };
+  }
+
+  // Inspect whole operator tokens before applying the workspace path guards
+  // to literal words and file targets.
+  List<String> _fallbackShellWords(String command) {
+    final words = <String>[];
+    var hasCommand = false, wantsTarget = false;
+    for (final match in RegExp(r'[^ |<>]+|[|<>]+').allMatches(command)) {
+      final token = match[0]!;
+      if (token == '|') {
+        if (!hasCommand || wantsTarget) {
+          throw ToolFailure('unsupportedFallbackShellSyntax');
+        }
+        hasCommand = false;
+      } else if (const {'<', '>', '>>'}.contains(token)) {
+        if (!hasCommand || wantsTarget || Platform.isWindows && token == '<') {
+          throw ToolFailure('unsupportedFallbackShellSyntax');
+        }
+        wantsTarget = true;
+      } else {
+        if (RegExp(r'[^a-zA-Z0-9_./,+=@%-]').hasMatch(token) ||
+            !hasCommand &&
+                RegExp(r'^[a-zA-Z_][a-zA-Z0-9_]*=').hasMatch(token) ||
+            Platform.isWindows && token.startsWith('@')) {
+          throw ToolFailure('unsupportedFallbackShellSyntax');
+        }
+        hasCommand = true;
+        wantsTarget = false;
+        words.add(token);
+      }
+    }
+    if (!hasCommand || wantsTarget) {
+      throw ToolFailure('unsupportedFallbackShellSyntax');
+    }
+    return words;
   }
 
   Map<String, Tool> tools() {
@@ -473,10 +507,21 @@ class CommandTools {
     Map<String, String> overrides, {
     bool network = false,
   }) async {
+    // On POSIX this shell runs inside the sandbox (when available) and
+    // reads the command environment from a private pipe. No values become
+    // launcher environment variables or process arguments.
     final launch = sandbox.backend.wrap(
       sandbox.policy.withNetwork(network),
-      executable,
-      arguments,
+      Platform.isWindows ? executable : '/bin/sh',
+      Platform.isWindows
+          ? arguments
+          : [
+              '-c',
+              r'. /dev/stdin && exec "$@"',
+              'harness-env',
+              executable,
+              ...arguments,
+            ],
     );
     final id = newId(),
         dir = Directory(p.join(spool.path, id))..createSync(recursive: true);
@@ -595,7 +640,7 @@ class _Job {
                 ...args,
               ],
         workingDirectory: cwd,
-        environment: env,
+        environment: windows ? env : const {'PATH': '/usr/bin:/bin'},
         includeParentEnvironment: false,
         mode: windows
             ? ProcessStartMode.normal
@@ -607,7 +652,6 @@ class _Job {
       rethrow;
     }
     started = true;
-    unawaited(process.stdin.close());
     if (!windows) {
       final candidate = processGroup(process.pid), own = processGroup(pid);
       if (own != null && candidate != null && candidate > 1 && candidate != own)
@@ -639,6 +683,7 @@ class _Job {
       drain(out, process.stdout),
       drain(err, process.stderr),
     ]);
+    final inputClosed = _sendEnvironment(windows ? const {} : env);
     final timer = Timer(
       Duration(milliseconds: timeout),
       () => stop('timedOut'),
@@ -668,6 +713,7 @@ class _Job {
         }
         await (stopping ??= _cleanup());
         await drains;
+        await inputClosed;
         final state = reason ?? 'exited';
         result = {
           'jobId': id,
@@ -722,6 +768,21 @@ class _Job {
     }
 
     unawaited(monitor());
+  }
+
+  Future<void> _sendEnvironment(Map<String, String> env) async {
+    final input = process.stdin;
+    try {
+      for (final entry in env.entries) {
+        if (!_validEnvironmentName(entry.key)) continue;
+        final quoted = entry.value.replaceAll("'", "'\\''");
+        input.write("export ${entry.key}='$quoted'\n");
+      }
+      await input.close();
+    } on Exception {
+      // A launcher that exits before reading the pipe reports its exit code
+      // and stderr through the same path as other command failures.
+    }
   }
 
   String _lastLine(List<int> bytes) {

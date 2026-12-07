@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_agent_harness/inputs.dart';
+import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:harness_cli/src/app/providers.dart';
 import 'package:harness_cli/src/app/config.dart';
@@ -17,9 +18,22 @@ import 'package:nocterm/nocterm.dart' show Color, FontWeight, Size, TextStyle;
 import 'package:test/test.dart';
 import '../support/cli_terminal.dart';
 
+class _TestController extends AgentController {
+  _TestController(super.config, super.workspace);
+
+  bool forceSandboxFallback = false;
+  late final _fallback = SandboxVerification.detect(
+    SandboxPolicy(workspace.path, mode: SandboxMode.dangerFullAccess),
+  );
+
+  @override
+  SandboxVerification get sandbox =>
+      forceSandboxFallback ? _fallback : super.sandbox;
+}
+
 void main() {
   late Directory root, project;
-  late AgentController agent;
+  late _TestController agent;
   late ConversationScreen screen;
   setUp(() {
     root = Directory.systemTemp.createTempSync();
@@ -39,7 +53,7 @@ void main() {
     final host = HarnessHost(TestTerminal([]), Platform.operatingSystem, {
       'TEST_API_KEY': 'sentinel-secret-123456',
     }, project);
-    agent = AgentController(
+    agent = _TestController(
       Settings(host, {
         '--store': '${root.path}/store',
         '--config': '${root.path}/config.json',
@@ -52,7 +66,10 @@ void main() {
     agent.initialize();
     screen.replay();
   });
-  tearDown(() => root.deleteSync(recursive: true));
+  tearDown(() async {
+    await agent.closeSession();
+    root.deleteSync(recursive: true);
+  });
   // Generous: CI runners are slow and the demo streams its replies.
   Future<void> waitFor(NoctermTester t, bool Function() ready) async {
     final watch = Stopwatch()..start();
@@ -62,6 +79,17 @@ void main() {
     }
     await t.pump();
     expect(ready(), isTrue, reason: t.terminalState.getText());
+  }
+
+  Future<void> approveFallbackWrite(NoctermTester tester) async {
+    await waitFor(tester, () {
+      final approval = screen.picker;
+      return approval != null &&
+          approval.kind == PickerKind.approval &&
+          !DateTime.now().isBefore(approval.armed);
+    });
+    expect(screen.picker!.request?['deciding']?['code'], 'sandboxUnavailable');
+    await tester.enterText('1');
   }
 
   test(
@@ -498,14 +526,12 @@ void main() {
     'tool cards retain their result and diff counts on replay',
     () => testNocterm('tool card replay', (t) async {
       File('${project.path}/note.txt').writeAsStringSync('Status: draft\n');
+      agent.forceSandboxFallback = true;
       agent.tier = 'semi_auto';
       await t.pumpComponent(HarnessApp(screen, (_) {}));
       await t.enterText('edit note.txt draft ready');
       await t.sendEnter();
-      if (!agent.sandbox.verified) {
-        await waitFor(t, () => screen.picker?.kind == PickerKind.approval);
-        await t.enterText('1');
-      }
+      await approveFallbackWrite(t);
       await waitFor(t, () => agent.active == null);
       expect(t.terminalState, containsText('✓ edit_file'));
       expect(t.terminalState, containsText('+1 −1'));
@@ -658,7 +684,7 @@ void main() {
           },
         }),
       );
-      agent = AgentController(
+      agent = _TestController(
         Settings(agent.config.host, {
           '--store': '${root.path}/store',
           '--config': '${root.path}/config.json',
@@ -1053,6 +1079,7 @@ void main() {
   test(
     'permission commands share inline validation and set the next tier while busy',
     () => testNocterm('permission command aliases', (tester) async {
+      agent.forceSandboxFallback = true;
       await tester.pumpComponent(HarnessApp(screen, (_) {}));
       await tester.enterText('/');
       expect(tester.terminalState, containsText('/permissions'));
@@ -1106,6 +1133,7 @@ void main() {
       await waitFor(tester, () => agent.active == null);
       await tester.enterText('write next.txt ready');
       await tester.sendEnter();
+      await approveFallbackWrite(tester);
       final next = File('${project.path}/next.txt');
       await waitFor(tester, () => next.existsSync() && agent.active == null);
       expect(next.readAsStringSync(), 'ready');

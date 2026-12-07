@@ -4,6 +4,7 @@ import '../app/redaction.dart';
 import '../app/render.dart';
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show ProcessSignal;
 import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/questions.dart';
 import 'package:flutter_agent_harness/runtime.dart';
@@ -153,11 +154,28 @@ class Repl extends AgentController implements AgentView {
 
   Future<int> run() async {
     initialize();
-    final sig = config.host.terminal.interrupts.listen((_) => interrupt());
+    final terminal = config.host.terminal;
+    var terminating = false;
+    final signals = terminal is IoTerminal
+        ? terminal.signals.listen((signal) {
+            if (signal == ProcessSignal.sigterm) {
+              terminating = true;
+              exiting = true;
+              active?.cancel();
+              input.discardPending();
+              input.close();
+              input.modes?.raw(false);
+              if (!forced.isCompleted) forced.complete(143);
+            } else {
+              interrupt();
+            }
+          })
+        : terminal.interrupts.listen((_) => interrupt());
     try {
-      return await Future.any([loop(), forced.future]);
+      final code = await Future.any([loop(), forced.future]);
+      return terminating ? 143 : code;
     } finally {
-      await sig.cancel();
+      await signals.cancel();
     }
   }
 

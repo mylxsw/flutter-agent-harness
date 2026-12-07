@@ -21,7 +21,8 @@ def controlling_terminal():
 
 def processes():
     table = subprocess.check_output(
-        ["/bin/ps", "-A", "-o", "pid=,ppid=,pgid=,stat=,comm=,args="], text=True,
+        ["/bin/ps", "-A", "-ww", "-o", "pid=,ppid=,pgid=,stat=,comm=,args="],
+        text=True, errors="replace",
     )
     for line in table.splitlines():
         fields = line.split(None, 5)

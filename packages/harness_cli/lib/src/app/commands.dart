@@ -99,8 +99,8 @@ extension AgentCommands on AgentController {
     }
     if (ui == null) return;
     await ui.session(() async {
-      final ask = l('Ask', '需审批');
-      final allow = l('Allow', '免审批');
+      final ask = l('Ask', '询问');
+      final allow = l('Allow', '允许');
       final next = await ui.pick(
         l('Permission tier', '权限档'),
         [
@@ -115,7 +115,7 @@ extension AgentCommands on AgentController {
                     : ask,
                 choice.value == 'yolo' ? allow : ask,
                 choice.value != 'safe' && sandbox.verified ? allow : ask,
-              ].join(' / '),
+              ].join('/'),
             ),
           if (activePermissions.isNotEmpty)
             Choice(l('Saved permissions', '已保存的授权'), 'rules', key: 'r'),

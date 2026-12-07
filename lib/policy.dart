@@ -85,7 +85,9 @@ bool matches(
       rule['toolMajor'] != null && rule['toolMajor'] != major)
     return false;
   final s = rule['scope'];
-  if (s['kind'] == 'any') return true;
+  if (s['kind'] == 'any') {
+    return resource['kind'] != 'command' || rule['effect'] != 'allow';
+  }
   if (s['kind'] != resource['kind']) return false;
   if (s['kind'] == 'path') {
     String path = resource['path'], pattern = s['path'];
@@ -96,7 +98,14 @@ bool matches(
     return s['match'] == 'prefix' ? path.startsWith(pattern) : path == pattern;
   }
   if (s['kind'] != 'command') return false;
-  if (resource['overrides'] == true && rule['effect'] == 'allow') return false;
+  // Old grants carry no proof of which confinement was approved.
+  if (rule['effect'] == 'allow' &&
+      (resource['overrides'] == true ||
+          s['isolation'] == null ||
+          s['isolation'] != resource['isolation'] ||
+          s['sandboxMode'] != resource['sandboxMode'])) {
+    return false;
+  }
   String? canonical(dynamic value) =>
       foldCase ? (value as String?)?.toLowerCase() : value;
   if (canonical(s['resolved']) != canonical(resource['resolved']) ||
@@ -218,7 +227,9 @@ Json ruleScope(Json resource) => resource['kind'] == 'command'
           'resolved',
           'cwd',
           'argsPrefix',
+          'isolation',
+          'sandboxMode',
         ])
-          key: resource[key],
+          if (resource.containsKey(key)) key: resource[key],
       }
     : (Map.of(resource)..remove('sandbox'));

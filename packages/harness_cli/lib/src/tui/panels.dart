@@ -440,13 +440,18 @@ extension _Panels on _HarnessState {
       return approvalPanel(picker, width, height);
     }
     final l = ui.l;
+    final title = ui.clean(picker.title);
+    final subtitle = ui.clean(picker.subtitle);
+    final inlineSubtitle = cells(title) + cells(subtitle) + 4 <= width;
     final rows = <Component>[
       line([
         span('◆ ', color: palette.amber),
-        span(ui.clean(picker.title), color: palette.bright, bold: true),
-        if (picker.subtitle.isNotEmpty)
-          span('  ${ui.clean(picker.subtitle)}', color: palette.dim),
+        span(title, color: palette.bright, bold: true),
+        if (inlineSubtitle && subtitle.isNotEmpty)
+          span('  $subtitle', color: palette.dim),
       ]),
+      if (!inlineSubtitle && subtitle.isNotEmpty)
+        Text('  $subtitle', style: TextStyle(color: palette.dim)),
     ];
     if (picker.kind == PickerKind.help) {
       final lines = picker.detail.split('\n');

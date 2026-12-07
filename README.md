@@ -193,7 +193,7 @@ rules revoke --rule "$ruleId"
 code=0
 turn --message 'run dart check.dart' --decision deny || code=$?
 test "$code" -eq 2
-turn --tier semi_auto --message 'replace a + b with b + a' </dev/null
+printf 'y\n' | turn --tier semi_auto --message 'replace a + b with b + a'
 
 turn --tier yolo --message 'run dart slow.dart' >"$d/long-turn" &
 holder=$!
@@ -235,8 +235,10 @@ redirections, with workspace path checks.
 Deny rules and tool policy still apply. Answer `y` to approve once, `s` for this
 session, or `a` for this workspace when offered. A workspace rule binds the role
 and tool to a file path or a resolved executable, working directory and argument
-prefix. Use `rules list --all` to inspect revoked rules. An execution check
-reloads rules before each call. File replacements also recheck the expected
+prefix. Saved command approvals also bind to the sandbox mechanism and mode.
+Approve a fresh command if its confinement changes or if its saved approval
+predates confinement binding. Use `rules list --all` to inspect revoked rules.
+An execution check reloads rules before each call. File replacements also recheck the expected
 whole-file version.
 
 Pass `background: true` to keep a job running through turn completion and
