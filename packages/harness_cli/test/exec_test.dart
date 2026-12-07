@@ -529,6 +529,7 @@ printf '%s\n' '{"decision":"deny","message":"Pre approval","reason":"test denial
                   '-c',
                   r'''
 test "$HOME" != "$PWD" && cat > "$TMPDIR/event" &&
+! cat "$TMPDIR/../runner/status.ready" >/dev/null 2>&1 &&
 grep -q '"status":"failed"' "$TMPDIR/event" &&
 printf '%s\n' '{"message":"Stop saw failure in scratch"}'
 ''',

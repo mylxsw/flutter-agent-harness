@@ -174,7 +174,7 @@ workspace path after a tool invocation returns.
       {
         "matcher": "write_file|edit_file",
         "command": "dart",
-        "args": ["format", "lib/main.dart"],
+        "args": ["format", "--show=none", "--summary=none", "lib/main.dart"],
         "timeoutMs": 5000
       }
     ]
@@ -187,6 +187,7 @@ has started and returned a result. Observer hooks may print ordinary command
 output, which Harness captures. `Stop` runs when a turn finishes or pauses.
 `Notification` runs when the turn starts, finishes or pauses. Commands run
 from the workspace with the selected OS sandbox and a small environment.
+Each command receives a separate temporary home and scratch directory.
 `command` names an executable and `args` supplies its argv. `matcher` defaults
 to `*` or accepts tool names separated by `|`. Each command has its own timeout.
 

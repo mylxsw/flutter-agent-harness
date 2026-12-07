@@ -37,8 +37,14 @@ final class SandboxPolicy {
       SandboxPolicy._(workspace, mode, network, maskedPaths, scratch);
 
   /// Allow a host-created temporary directory without changing workspace access.
-  SandboxPolicy withScratch(String path) =>
-      SandboxPolicy._(workspace, mode, network, maskedPaths, _canonical(path));
+  SandboxPolicy withScratch(String path, {required String runnerDirectory}) =>
+      SandboxPolicy._(
+        workspace,
+        mode,
+        network,
+        Set.unmodifiable({...maskedPaths, _canonical(runnerDirectory)}),
+        _canonical(path),
+      );
 
   static Iterable<String> _privatePaths(Iterable<String> extra) sync* {
     final env = Platform.environment;

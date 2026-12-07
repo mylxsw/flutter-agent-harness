@@ -590,12 +590,13 @@ Future<Json> runHookProcess(
   final dir = await Directory(temp).createTemp('harness-hook-');
   try {
     final scratch = await Directory(p.join(dir.path, 'scratch')).create();
+    final runner = await Directory(p.join(dir.path, 'runner')).create();
     final launch = sandbox.backend.wrap(
-      sandbox.policy.withScratch(scratch.path),
+      sandbox.policy.withScratch(scratch.path, runnerDirectory: runner.path),
       executable,
       arguments,
     );
-    final job = _Job(newId(), dir, (_, _) {}, null);
+    final job = _Job(newId(), runner, (_, _) {}, null);
     await job.launch(
       launch.executable,
       launch.arguments,
