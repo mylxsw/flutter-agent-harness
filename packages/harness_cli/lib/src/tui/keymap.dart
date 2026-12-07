@@ -331,10 +331,10 @@ extension _Keyboard on _HarnessState {
       return true;
     }
     Option? chosen;
-    if (picker.kind == PickerKind.rules &&
-            (char == 'r' || k == LogicalKey.delete) ||
-        k == LogicalKey.enter && picker.kind != PickerKind.confirm) {
-      chosen = picker.options.elementAtOrNull(picker.selected);
+    if (k == LogicalKey.enter ||
+        picker.kind == PickerKind.rules &&
+            (char == 'r' || k == LogicalKey.delete)) {
+      chosen = row;
     } else {
       chosen = picker.options.where((o) => o.key == char).firstOrNull;
       final digit = int.tryParse(char);
