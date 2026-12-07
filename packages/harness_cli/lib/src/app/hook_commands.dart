@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -366,6 +367,26 @@ SessionHooks? configuredHooks({
         : HookDecision.modify(replacement);
   }
 
+  Future<void> observeTerminal(
+    _HookEvent kind,
+    Json event,
+    Cancellation turn,
+  ) async {
+    if (event['status'] != 'cancelled') {
+      await invoke(kind, event, turn);
+      return;
+    }
+    // Active tools and hooks stop on the turn token. Terminal observers get a
+    // short, independent window to record the interruption.
+    final cleanup = Cancellation();
+    final deadline = Timer(const Duration(seconds: 1), cleanup.cancel);
+    try {
+      await invoke(kind, event, cleanup);
+    } finally {
+      deadline.cancel();
+    }
+  }
+
   bool has(_HookEvent event) =>
       (global[event]?.isNotEmpty ?? false) ||
       (project[event]?.isNotEmpty ?? false);
@@ -377,11 +398,11 @@ SessionHooks? configuredHooks({
         ? (event, cancel) async => invoke(_HookEvent.PostToolUse, event, cancel)
         : null,
     onTurnFinished: has(_HookEvent.Stop)
-        ? (event, cancel) async => invoke(_HookEvent.Stop, event, cancel)
+        ? (event, cancel) => observeTerminal(_HookEvent.Stop, event, cancel)
         : null,
     onTaskStateChanged: has(_HookEvent.Notification)
-        ? (event, cancel) async =>
-              invoke(_HookEvent.Notification, event, cancel)
+        ? (event, cancel) =>
+              observeTerminal(_HookEvent.Notification, event, cancel)
         : null,
   );
 }

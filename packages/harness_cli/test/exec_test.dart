@@ -150,9 +150,12 @@ void main() {
   Future<({int code, String out, String errors})> run(
     List<String> args, {
     List<String>? input,
+    bool interruptAfterDelta = false,
     ClientFactory clients = const ClientFactory(),
   }) async {
-    final terminal = TestTerminal([]);
+    final terminal = TestTerminal([
+      if (interruptAfterDelta) ('"type":"assistant_delta"', '<interrupt>'),
+    ]);
     final host = HarnessHost(
       terminal,
       Platform.operatingSystem,
@@ -271,6 +274,46 @@ void main() {
       expect(finish, containsPair('reason', 'answerValidation'));
     },
   );
+
+  test('cancelled turns reach Stop and final Notification once', () async {
+    final observe = {
+      'command': '/bin/sh',
+      'args': [
+        '-c',
+        r'''
+if grep -q '"status":"cancelled"'; then
+  printf '%s\n' '{"message":"observed cancellation"}'
+fi
+''',
+      ],
+    };
+    config.writeAsStringSync(
+      jsonEncode({
+        'schemaVersion': 2,
+        'hooks': {
+          'Stop': [observe],
+          'Notification': [observe],
+        },
+      }),
+    );
+    final result = await run([
+      'exec',
+      '--json',
+      '--sandbox',
+      'danger_full_access',
+      'stream 300 slow',
+    ], interruptAfterDelta: true);
+    expect(result.code, 3, reason: result.errors);
+    expect(events(result.out).last, containsPair('status', 'cancelled'));
+    expect(
+      'Stop: observed cancellation'.allMatches(result.errors),
+      hasLength(1),
+    );
+    expect(
+      'Notification: observed cancellation'.allMatches(result.errors),
+      hasLength(1),
+    );
+  }, skip: Platform.isWindows);
 
   test('reads a multiline stdin prompt and streams only NDJSON', () async {
     final result = await run(['exec', '--json'], input: ['line 1', 'line 2']);

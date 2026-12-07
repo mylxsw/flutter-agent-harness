@@ -510,12 +510,15 @@ class Run {
     }
 
     Future<void> endHooks(String status, Json details) async {
-      final data = {'status': status, ...details};
-      await notify(hooks?.onTurnFinished, 'turnFinished', data);
-      await notify(hooks?.onTaskStateChanged, 'taskStateChanged', {
-        ...data,
-        if (cancellation.cancelled) 'status': 'cancelled',
-      });
+      Json terminalState() => cancellation.cancelled
+          ? {'status': 'cancelled'}
+          : {'status': status, ...details};
+      await notify(hooks?.onTurnFinished, 'turnFinished', terminalState());
+      await notify(
+        hooks?.onTaskStateChanged,
+        'taskStateChanged',
+        terminalState(),
+      );
     }
 
     Future<HookDecision> guard(
