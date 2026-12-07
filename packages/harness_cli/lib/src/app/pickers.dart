@@ -113,7 +113,7 @@ extension ConversationActions on ConversationScreen {
       case '/permissions':
         await agent.permissions(
           TuiSetupUi(this),
-          confirm: (yolo) => confirm(yolo),
+          confirmRevoke: () => confirm(false),
           chooseTier: () => command('/tier', confirmTierChange: true),
         );
         return;

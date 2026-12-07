@@ -57,7 +57,7 @@ extension AgentCommands on AgentController {
 
   Future<void> permissions(
     SetupUi? ui, {
-    Future<bool> Function(bool yolo)? confirm,
+    Future<bool> Function()? confirmRevoke,
     Future<void> Function()? chooseTier,
   }) async {
     if (ui == null) {
@@ -72,7 +72,7 @@ extension AgentCommands on AgentController {
           Choice(l('Confirm', '确认'), 'yes', key: 'y'),
         ]) ==
         'yes';
-    await ui.session(() async {
+    final action = await ui.session<String?>(() async {
       final saved = activePermissions;
       final selected = await ui.pick(
         l('Permissions', '权限'),
@@ -97,27 +97,28 @@ extension AgentCommands on AgentController {
         subtitle: l('Current tier: $tier', '当前权限档：$tier'),
         initial: 'close',
       );
-      if (selected == null || selected == 'close') return;
+      if (selected == null || selected == 'close') return null;
       if (selected == 'tier') {
         if (chooseTier != null) {
           await chooseTier();
-          return;
+          return null;
         }
         final next = await ui.pick(l('Permission tier', '权限档'), [
           for (final value in ['safe', 'semi_auto', 'yolo'])
             Choice(value, value, detail: tierSummary(value, l)),
         ], initial: tier);
-        if (next == null || next == tier) return;
-        if (!await ask(l('Change permission tier to $next?', '将权限档改为 $next？')))
-          return;
-        await slash('/tier $next');
-        return;
+        if (next == null || next == tier) return null;
+        final confirmed = await ask(
+          l('Change permission tier to $next?', '将权限档改为 $next？'),
+        );
+        return confirmed ? '/tier $next' : null;
       }
-      if (await (confirm?.call(false) ??
-          ask(l('Revoke this permission?', '撤销这条授权？')))) {
-        await slash(selected);
-      }
+      final confirmed =
+          await (confirmRevoke?.call() ??
+              ask(l('Revoke this permission?', '撤销这条授权？')));
+      return confirmed ? selected : null;
     });
+    if (action != null) await slash(action);
   }
 
   void showSkills() {
