@@ -25,6 +25,17 @@ class Repl extends AgentController implements AgentView {
   Repl(super.config, this.input, super.workspace) {
     view = this;
     setupUi = () => LineSetupUi(config, input);
+    if (config.host.terminal case final IoTerminal terminal) {
+      runEditor = (body) async {
+        input.discardPending();
+        terminal.pauseInput();
+        try {
+          return await body();
+        } finally {
+          terminal.resumeInput();
+        }
+      };
+    }
   }
   @override
   void info(String title, Json fields) => line(jsonEncode(fields));

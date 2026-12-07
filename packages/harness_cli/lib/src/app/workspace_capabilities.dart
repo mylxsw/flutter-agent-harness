@@ -4,11 +4,13 @@ import 'package:flutter_agent_harness/local_capabilities.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:path/path.dart' as p;
 import 'config.dart';
+import 'workspace_info.dart';
 
 LocalCapabilities workspaceLocalCapabilities(
   Settings config,
-  String workspace,
-) {
+  String workspace, {
+  bool discoverSkills = false,
+}) {
   File trustedCapabilityFile() {
     final configured = p.normalize(p.absolute(config.file.path));
     final resolved = config.file.resolveSymbolicLinksSync();
@@ -62,6 +64,9 @@ LocalCapabilities workspaceLocalCapabilities(
     currentConfiguration: trusted ? readCapabilitySettings : null,
     environment: config.host.environment,
     redact: config.redact,
+    skillDirectories: discoverSkills
+        ? _skillDirectories(config, workspace)
+        : const [],
   );
 }
 
@@ -76,4 +81,28 @@ Json workspaceCapabilities(Object? settings, String workspace) {
   if (source == null) return const {};
   if (source is! Json) throw const FormatException();
   return source;
+}
+
+List<SkillDirectory> _skillDirectories(Settings config, String workspace) {
+  final root = projectRoot(Directory(workspace)).path;
+  final result = <SkillDirectory>[];
+  for (var at = workspace; ; at = p.dirname(at)) {
+    final path = p.join(at, '.agents', 'skills');
+    final relative = p.split(p.relative(path, from: root)).join('/');
+    result.add((root: root, directory: relative, source: 'project $relative'));
+    if (p.equals(at, root)) break;
+  }
+  final home = config.paths.home;
+  if (home != null && home.isNotEmpty) {
+    try {
+      result.add((
+        root: Directory(home).resolveSymbolicLinksSync(),
+        directory: '.agents/skills',
+        source: 'user ~/.agents/skills',
+      ));
+    } on FileSystemException {
+      // The host may not have a local home directory.
+    }
+  }
+  return result;
 }

@@ -7,6 +7,9 @@ final class CapabilityResource {
   /// A canonical workspace-relative path read by this operation.
   final String? readPath;
 
+  /// Whether this host-admitted source always requires activation consent.
+  final bool requiresApproval;
+
   /// For a capability that starts a process, this is the command target
   /// returned by the host command resolver. It is used for policy matching
   /// and deliberately omitted from the public authorization resource.
@@ -20,6 +23,7 @@ final class CapabilityResource {
     this.revision, {
     Set<String> roles = const {'coding'},
     this.readPath,
+    this.requiresApproval = false,
     Map<String, dynamic>? command,
     this.launchPreview,
   }) : roles = Set.unmodifiable(roles),

@@ -1,6 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
-import 'package:crypto/crypto.dart';
+import 'workspace_info.dart';
 import 'package:path/path.dart' as p;
 
 /// Command history is shared by terminals attached to the same workspace.
@@ -8,11 +8,7 @@ class PromptHistory {
   final File file;
   PromptHistory(Directory store, Directory workspace)
     : file = File(
-        p.join(
-          store.path,
-          'history',
-          '${sha256.convert(utf8.encode(workspace.path))}.jsonl',
-        ),
+        p.join(store.path, 'history', '${workspaceKey(workspace.path)}.jsonl'),
       );
 
   List<String> read() {
