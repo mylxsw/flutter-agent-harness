@@ -13,6 +13,11 @@ import 'package:test/test.dart';
 typedef Json = Map<String, dynamic>;
 const _secret = 'fixture-secret-value-test-only';
 
+// Check numeric values and their zero-padded forms without matching digits
+// embedded in unrelated IDs and digests.
+Matcher omitsFixtureNumber(int value) =>
+    isNot(contains(RegExp(r'\b0*' + value.toString() + r'\b')));
+
 void main() {
   late Directory build, root, work, store;
   late File config, skill;
@@ -457,7 +462,7 @@ void main() {
       send('approve> ', 'y'),
       send('mcpUnsafeDescriptor', '/exit'),
     ]);
-    expect(output, isNot(contains('34791')));
+    expect(output, omitsFixtureNumber(34791));
     expect(jsonEncode(events()), isNot(contains('"minimum":34791')));
     expect(log('reflect-bound'), ['launch']);
   });
@@ -556,8 +561,19 @@ void main() {
         send('"content":["visible quantity","[redacted]"]', '/exit'),
       ]);
       expect(output, contains('metadata.quantity = [redacted]'));
-      expect(output, isNot(contains('34791')));
-      expect(jsonEncode(events()), isNot(contains('34791')));
+      expect(output, omitsFixtureNumber(34791));
+      final rows = events();
+      expect(jsonEncode(rows), omitsFixtureNumber(34791));
+      expect(
+        rows
+            .where((row) => row['type'] == 'runStarted')
+            .map((row) => row['message']),
+        [
+          'mcp list echo',
+          'mcp call echo echo [{"ordinary":"[redacted]"}]',
+          'mcp call echo echo {"text":"visible quantity","metadata":{"quantity":"[redacted]"}}',
+        ],
+      );
       final delivery = jsonDecode(
         File(p.join(work.path, 'echo.arguments.json')).readAsStringSync(),
       );
@@ -611,8 +627,8 @@ void main() {
           jsonEncode(rows),
           jsonEncode(Transcript.fold(rows).modelHistory()),
         ]) {
-          expect(evidence, isNot(contains(rejected.toString())));
-          expect(evidence, isNot(contains(approved.toString())));
+          expect(evidence, omitsFixtureNumber(rejected));
+          expect(evidence, omitsFixtureNumber(approved));
         }
         expect(
           jsonDecode(
