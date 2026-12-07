@@ -414,9 +414,10 @@ class ConversationScreen implements AgentView {
             agent.showUsageFooter(standalone);
             standalone.clear();
           }
-        } else if (type == 'runFinished' || type == 'runPaused') {
+        } else if (type == 'runFinished') {
           agent.showUsageFooter(pending.remove(run) ?? const []);
         } else if (type == 'configSnapshot' ||
+            type == 'runPaused' ||
             type == 'runResumed' ||
             type is String &&
                 type.startsWith('model') &&

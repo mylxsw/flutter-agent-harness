@@ -1282,8 +1282,9 @@ extension ConversationActions on ConversationScreen {
       );
       if (action == null) return;
       if (action == 'stop') {
-        await session.cancelPaused(newId(), onInputStatus: event);
+        final turn = await session.cancelPaused(newId(), onInputStatus: event);
         notice(l('Turn cancelled.', '本轮已取消。'));
+        if (turn != null) agent.showTurnUsageFooter(turn);
         return;
       }
       if (token || cost) {

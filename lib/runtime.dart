@@ -954,8 +954,15 @@ class Run {
         onAccounting: (data) =>
             emit('modelUsageReported', {'attemptId': attemptId, ...data}),
       );
-      Json interruptedEvidence() => {
+      Json interruptedEvidence({bool estimateMissing = false}) => {
         ...assembler.accounting(partial: true),
+        if (estimateMissing && assembler.usage.isEmpty)
+          'usage': {
+            'inputTokens': inputEstimate,
+            'outputTokens': tokens(assembler.text.toString()),
+            'source': 'estimated',
+            'partial': true,
+          },
         'partial': {'textChars': assembler.text.length},
       };
       final attemptCancel = Cancellation();
@@ -1079,7 +1086,7 @@ class Run {
             ...metadata,
             'error': error.toJson(),
             'disposition': 'retry',
-            ...interruptedEvidence(),
+            ...interruptedEvidence(estimateMissing: true),
           });
           recovery = error;
           attempt++;
@@ -1095,7 +1102,7 @@ class Run {
             'error': error.toJson(),
             'disposition': retry ? 'retry' : 'pause',
             if (planner != null) 'nextCalibration': planner!.calibration,
-            ...interruptedEvidence(),
+            ...interruptedEvidence(estimateMissing: true),
           });
           if (!retry) return pause('contextOverflow');
           forceReduce = true;
@@ -1122,7 +1129,7 @@ class Run {
               : error.retryable
               ? 'pause'
               : 'fail',
-          ...interruptedEvidence(),
+          ...interruptedEvidence(estimateMissing: true),
         });
         if (!retry)
           return error.retryable

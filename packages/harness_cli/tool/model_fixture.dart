@@ -150,13 +150,18 @@ class ModelFixture {
   }
 
   void _terminalReply(HttpResponse response, Map body) {
-    final last = (body['messages'] as List).last as Map;
-    final answer = last['role'] == 'tool'
-        ? 'Fixture read complete'
-        : 'Fixture reply';
+    final messages = body['messages'] as List;
+    final last = messages.last as Map;
+    final resumedUsage = messages.any(
+      (m) => m['role'] == 'user' && m['content'] == 'pause usage',
+    );
+    final toolResult = last['role'] == 'tool';
+    final answer = toolResult ? 'Fixture read complete' : 'Fixture reply';
     final usage = {
-      'prompt_tokens': last['role'] == 'tool' ? 180 : 120,
-      'completion_tokens': 12,
+      'prompt_tokens': resumedUsage
+          ? (toolResult ? 200 : 10000)
+          : (toolResult ? 180 : 120),
+      'completion_tokens': resumedUsage ? (toolResult ? 15 : 7) : 12,
       'prompt_tokens_details': {'cached_tokens': 0, 'cache_write_tokens': 9},
       'completion_tokens_details': {'reasoning_tokens': 3},
     };
@@ -182,11 +187,14 @@ class ModelFixture {
       return;
     }
 
-    final read = last['content'] == 'read fixture';
+    final read =
+        last['content'] == 'read fixture' || last['content'] == 'pause usage';
     response.headers.contentType = ContentType.json;
     response.write(
       jsonEncode({
-        'model': '${body['model']}-resolved',
+        'model': resumedUsage
+            ? (toolResult ? 'backend-B' : 'backend-A')
+            : '${body['model']}-resolved',
         'usage': usage,
         'choices': [
           {

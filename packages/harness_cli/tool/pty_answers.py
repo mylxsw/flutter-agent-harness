@@ -35,7 +35,7 @@ def assert_answers(terminal, answer, expected):
     assert (assistant, notices) == (expected, 0), terminal.screen.text()
 
 
-def plain_turns(args, env, messages, answer, tool=False, usage=None):
+def plain_turns(args, env, messages, answer, tool=False, usage=None, priced=False):
     terminal = LineTerminal([*args, "--plain"], env)
     try:
         terminal.expect(b"you> ")
@@ -55,13 +55,20 @@ def plain_turns(args, env, messages, answer, tool=False, usage=None):
             terminal.expect(b"you> ")
             output = terminal.everything.decode()
             assert f"Reported totals  {usage} tokens" in output, output
+        if priced:
+            assert "cost $0.0012 (estimate)" in output, output
+            terminal.send(b"/model buffered/unused\r")
+            terminal.expect(b"you> ")
+            terminal.send(b"/usage\r")
+            terminal.expect(b"you> ")
+            assert "buffered/fixture-model (response fixture-model-resolved)  240 in / 24 out" in terminal.everything.decode()
         finish(terminal)
         assert terminal.everything.decode().count(answer) == len(messages)
     finally:
         terminal.close()
 
 
-def tui_turns(args, env, store, messages, answer, streaming=False, tool=False):
+def tui_turns(args, env, store, messages, answer, streaming=False, tool=False, priced=False):
     terminal = ScreenTerminal(args, env)
     try:
         for count, message in enumerate(messages, 1):
@@ -81,6 +88,9 @@ def tui_turns(args, env, store, messages, answer, streaming=False, tool=False):
             terminal.see("usage:")
             see_row(terminal, "300 in / 24 out" if tool else "120 in / 12 out")
             assert terminal.screen.text().count("usage:") == count, terminal.screen.text()
+            if priced and count == 1:
+                see_row(terminal, "cost $0.0012 (estimate)")
+                see_row(terminal, "132 tok", "$0.0012 est.")
         finish(terminal)
     finally:
         terminal.close()
@@ -153,6 +163,44 @@ def tui_usage(args, env, store, fixture):
         terminal.close()
 
 
+def resumed_usage(args, env):
+    plain = LineTerminal([*args, "--plain"], env)
+    try:
+        plain.expect(b"you> ")
+        plain.send(b"pause usage\r")
+        plain.expect(b"paused> ")
+        assert "usage:" not in plain.everything.decode()
+        plain.send(b"t 20000\r")
+        plain.expect(b"you> ")
+        plain.send(b"/model buffered/unused\r")
+        plain.expect(b"you> ")
+        plain.send(b"/usage\r")
+        plain.expect(b"you> ")
+        output = plain.everything.decode()
+        assert output.count("usage:") == 1, output
+        for snippet in [
+            "10200 in / 22 out tokens (turn)", "ctx 200/16000",
+            "Current model  buffered/unused",
+            "buffered/resume (response backend-A)  10000 in / 7 out",
+            "buffered/resume (response backend-B)  200 in / 15 out",
+        ]:
+            assert snippet in output, output
+        print("Plain resumed usage: 10200 in / 22 out from backend-A and backend-B", flush=True)
+        finish(plain)
+    finally:
+        plain.close()
+
+    tui = ScreenTerminal([*args, "--continue"], env)
+    try:
+        see_row(tui, "10200 in / 22 out tokens")
+        see_row(tui, "ctx 200/16000")
+        assert tui.screen.text().count("usage:") == 1, tui.screen.text()
+        print("TUI replay: one full-turn footer with context from the latest request", flush=True)
+        finish(tui)
+    finally:
+        tui.close()
+
+
 def main(executable):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -164,6 +212,14 @@ def main(executable):
         try:
             config.write_text(json.dumps({
                 "schemaVersion": 2,
+                "models": {
+                    "buffered/fixture-model": {
+                        "prices": {"currency": "USD", "inputPerMillion": 10, "outputPerMillion": 1},
+                    },
+                    "buffered/resume": {
+                        "contextWindow": 16000, "maxOutputTokens": 256, "limits": {"turnTokens": 6000},
+                    },
+                },
                 "connections": {
                     "thinking": {
                         "protocol": "gemini",
@@ -194,11 +250,11 @@ def main(executable):
                 args = [executable, "--workspace", str(work), "--config", str(config),
                         "--model", f"{model}/fixture-model", "--tier", "semi_auto"]
                 plain_turns([*args, "--store", str(root / f"plain-{case}")],
-                            env, messages, answer, tool=case == "tool")
+                            env, messages, answer, tool=case == "tool", priced=case == "buffered")
                 store = root / f"tui-{case}"
                 tui_args = [*args, "--store", str(store)]
                 tui_turns(tui_args, env, store, messages, answer,
-                          streaming=case == "streamed", tool=case == "tool")
+                          streaming=case == "streamed", tool=case == "tool", priced=case == "buffered")
                 if case == "buffered":
                     print("PTY answers: replay buffered turns", flush=True)
                     requests = fixture.chats()
@@ -211,6 +267,8 @@ def main(executable):
             tui_usage([executable, "--workspace", str(work), "--config", str(config),
                        "--store", str(store), "--model", "buffered/fixture-model"],
                       env, store, fixture)
+            resumed_usage([executable, "--workspace", str(work), "--config", str(config),
+                           "--store", str(root / "resumed-usage"), "--model", "buffered/resume"], env)
         finally:
             fixture.stop()
 

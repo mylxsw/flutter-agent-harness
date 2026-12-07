@@ -192,8 +192,9 @@ extension _Prompts on Repl {
     }
     final parts = answer.trim().split(RegExp(r'\s+'));
     if (answer == 'x') {
-      await s.cancelPaused(newId(), onInputStatus: event);
+      final turn = await s.cancelPaused(newId(), onInputStatus: event);
       line('Turn cancelled.');
+      if (turn != null) showTurnUsageFooter(turn);
       return;
     }
     if (reason == 'tokenBudget' && parts.first == 't') {

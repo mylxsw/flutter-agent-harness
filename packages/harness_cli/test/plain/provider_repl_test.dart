@@ -37,6 +37,7 @@ void main() {
       final t = TestTerminal([
         ('you> ', 'hello'),
         ('you> ', '/config'),
+        ('you> ', '/usage'),
         ('you> ', '/exit'),
       ]);
       final h = Harness(HarnessHost(t, Platform.operatingSystem, env, work));
@@ -67,6 +68,20 @@ void main() {
       }
       final rows = Session.history(
         SessionStore(Directory(env['HARNESS_STORE']!)).list().single,
+      );
+      final request = rows.singleWhere((r) => r['type'] == 'modelRequested');
+      final failure = rows.singleWhere(
+        (r) => r['type'] == 'modelAttemptFailed',
+      );
+      expect(failure['usage'], {
+        'inputTokens': request['estimate']['total'],
+        'outputTokens': 0,
+        'source': 'estimated',
+        'partial': true,
+      });
+      expect(
+        t.writes.join(),
+        contains('Reported totals  not reported by provider'),
       );
       expect(
         rows.lastWhere((r) => r['type'] == 'runFinished')['status'],

@@ -179,6 +179,8 @@ class AgentController {
   String get modelName =>
       "${profile['connection'] ?? profile['provider']}/${profile['model']}";
   UsageModel get selectedUsageModel => usageModel(profile);
+  UsageRate get usageRate =>
+      (model: selectedUsageModel, prices: profile['prices']);
   List<Directory> get sessions => store
       .list()
       .where((dir) => Session.history(dir).first['workspace'] == workspace.path)
@@ -398,24 +400,31 @@ class AgentController {
     passEnv: Set<String>.from(config.data['policy']?['passEnv'] ?? []),
     block: Set<String>.from(config.data['policy']?['block'] ?? []),
   );
-  UsageTotals reportedUsage([String? turn]) => UsageTotals(
-    modelUsage(rows).where((a) => turn == null || a.runId == turn),
-  );
+  Iterable<Json> _turnUsageRows(String turn) =>
+      rows.where((e) => e['runId'] == turn && e['standalone'] != true);
+
+  UsageTotals reportedUsage([String? turn]) =>
+      UsageTotals(modelUsage(turn == null ? rows : _turnUsageRows(turn)));
 
   (int, int) usage([String? turn]) {
     final totals = reportedUsage(turn);
     return (totals[UsageCounter.input] ?? 0, totals[UsageCounter.output] ?? 0);
   }
 
-  void showUsageFooter(Iterable<Json> evidence) {
-    if (usageFooter(modelUsage(evidence), l) case final String footer) {
+  void showUsageFooter(Iterable<Json> evidence, {UsageRate? rate}) {
+    if (usageFooter(modelUsage(evidence), l, rate ?? usageRate)
+        case final String footer) {
       view.usageFooter(footer);
     }
   }
 
+  void showTurnUsageFooter(String turn, {UsageRate? rate}) =>
+      showUsageFooter(_turnUsageRows(turn), rate: rate);
+
   Future<void> showSessionUsage() async {
     final s = session;
-    final selected = modelLabel(selectedUsageModel, l);
+    final selection = selectedUsageModel;
+    final selected = modelLabel(selection, l);
     if (s == null) {
       view.usageReport(
         '${l('No session yet.', '还没有会话。')}\n${l('Current model', '当前模型')}  $selected',
@@ -423,7 +432,12 @@ class AgentController {
       return;
     }
     final evidence = modelUsage(s.transcript.events);
-    final groups = usageByModel(evidence).values;
+    final groups = usageByModel(evidence);
+    final showModels =
+        groups.length > 1 ||
+        groups.keys.any(
+          (group) => group.configured != selection || group.response != null,
+        );
     final totals = UsageTotals(evidence);
     final current = await s.inspectContext(
       profile['contextWindow'] ?? 128000,
@@ -443,9 +457,9 @@ class AgentController {
         '${l('Current model', '当前模型')}  $selected',
         '${l('Current context', '当前上下文')}  ${context.label(l)}',
         '${l('Reported totals', '已报告用量')}  ${totals.label(l, details: true)}',
-        if (groups.length > 1)
-          for (final group in groups)
-            '  ${usageModelLabel(group, l)}  ${UsageTotals(group).label(l, details: true)}',
+        if (showModels)
+          for (final group in groups.entries)
+            '  ${usageModelLabel(group.key, l)}  ${UsageTotals(group.value).label(l, details: true)}',
         if (totals[UsageCounter.input] != null ||
             totals[UsageCounter.output] != null)
           l(
@@ -480,7 +494,7 @@ class AgentController {
       client = built;
     }
     final s = ensure();
-    final firstEvent = s.transcript.events.length;
+    final rate = usageRate;
     final turnConnection = using;
     active = Cancellation();
     var streamed = false;
@@ -527,10 +541,10 @@ class AgentController {
       );
       lastTurnStatus = outcome.status;
       view.finishStream();
-      if (outcome.duplicate) return;
+      if (outcome.duplicate || outcome.status == 'paused') return;
       if (outcome.status == 'cancelled') {
         view.cancelled(completedSteps(s.transcript.events, outcome.turnId));
-      } else if (outcome.status != 'completed' && outcome.status != 'paused') {
+      } else if (outcome.status != 'completed') {
         final reason =
             s.transcript.finishes[outcome.turnId]?['reason'] ??
             outcome.answer ??
@@ -551,17 +565,11 @@ class AgentController {
             ),
           );
         }
-      } else if (outcome.status == 'completed' &&
-          !streamed &&
-          outcome.answer != null) {
+      } else if (!streamed && outcome.answer != null) {
         view.nonStreamedAnswer(outcome.answer!);
       }
       if (outcome.code == 0) queued = s.queuedInput;
-      showUsageFooter(
-        s.transcript.events
-            .skip(firstEvent)
-            .where((e) => e['runId'] == outcome.turnId),
-      );
+      showTurnUsageFooter(outcome.turnId, rate: rate);
     } finally {
       active = null;
       view.turnEnded();

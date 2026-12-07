@@ -300,6 +300,7 @@ extension _Panels on _HarnessState {
         ? null
         : 'ctx ${context!.method == 'heuristic' ? '~' : ''}${percent == 0 && context.tokens > 0 ? '<1' : percent}%';
     final tokens = totals.tokens;
+    final cost = totals.estimatedCost(agent.usageRate, symbol: true);
     final right = <TextSpan>[];
     if (picker?.kind == PickerKind.approval) {
       right.add(
@@ -341,6 +342,7 @@ extension _Panels on _HarnessState {
             if (contextLabel != null) contextLabel,
             if (tokens case final int count)
               '${totals.complete ? '' : '≥'}${compactCount(count)} tok',
+            if (cost != null) l('$cost est.', '$cost 估算'),
             tokens == null
                 ? l('? for keys', '? 快捷键')
                 : '${agent.profile['model']}',

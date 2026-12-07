@@ -166,20 +166,17 @@ extension AgentCommands on AgentController {
                 .lastOrNull?['compactionId'] ??
             'none';
         final endpoint = description['endpointOrigin'] ?? 'offline';
-        final prices = profile['prices'];
-        final evidence = modelUsage(rows);
-        final totals = UsageTotals(evidence);
-        final a = totals[UsageCounter.input] ?? 0;
-        final b = totals[UsageCounter.output] ?? 0;
+        final rate = usageRate;
+        final totals = reportedUsage();
         final tokens = totals.tokens == null
             ? 'n/a'
             : '${totals.tokens}${totals.complete ? '' : ' (reported; incomplete)'}';
-        final cost = prices == null
+        final estimate = totals.estimatedCost(rate);
+        final cost = rate.prices == null
             ? 'n/a (no prices in profile)'
-            : !totals.complete ||
-                  evidence.any((a) => a.model != selectedUsageModel)
+            : estimate == null
             ? 'n/a (mixed models or missing usage)'
-            : '${prices['currency']} ${((a * prices['inputPerMillion'] + b * prices['outputPerMillion']) / 1000000).toStringAsFixed(4)} (estimate)';
+            : '$estimate (estimate)';
         line(
           "workspace: ${workspace.path}\nstore: ${store.directory.path}\nsession: ${session == null ? 'none yet' : p.basename(session!.directory.path)}\nprofile: ${profile['profile'] ?? 'ad hoc'}\nmodel: $modelName\nconnection: ${using ?? 'none'} (${protocolNames[profile['provider']] ?? profile['provider']})\nendpoint: $endpoint ${description['endpointKind'] ?? ''}\ncompaction: $compaction\ncost: $cost\nstreaming: ${profile['stream']}\ntier: $tier\nrules: ${rules.file.path} (${rules.list().length})\ngrants: ${sessionGrants(rows).length}\ntokens: $tokens\n$isolationWarning",
         );
