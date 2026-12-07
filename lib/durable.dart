@@ -190,7 +190,8 @@ class DurableSession {
       throw FormatException('Workspace differs from recorded path');
     if (path == null && supplied == null)
       throw FormatException('Supply --workspace to attach the legacy session');
-    final workspace = Workspace(Directory(path ?? supplied!));
+    final workspace = Workspace(Directory(path ?? supplied!))
+      ..restoreObservations(state.events);
     final journal = directory.resolveSymbolicLinksSync();
     if (workspace.root == journal || p.isWithin(workspace.root, journal))
       throw FormatException('Keep the session outside the workspace');
@@ -202,13 +203,16 @@ class DurableSession {
     String request,
     String task, {
     required bool active,
+    List<ImageContent> images = const [],
   }) {
     final run = state.requests[request];
     if (run == null) return null;
     final identity = run['requestInputSha256'];
     if (identity is String
-        ? identity != sha256.convert(utf8.encode(task)).toString()
-        : run['message'] != task)
+        ? identity != requestInputDigest(task, images) ||
+              (run['images'] is List && (run['images'] as List).isNotEmpty) !=
+                  images.isNotEmpty
+        : run['message'] != task || images.isNotEmpty)
       throw FormatException('Request id $request was used for different input');
     final id = run['runId'] as String;
     final finish = state.finishes[id];
@@ -674,6 +678,7 @@ class DurableSession {
     Future<bool> Function(Json) approve, {
     ModelClient? client,
     bool resume = false,
+    List<ImageContent> images = const [],
     bool logDeltas = true,
     void Function(Json)? onDelta,
     int? costLimit,
@@ -695,6 +700,10 @@ class DurableSession {
     void Function(Json)? afterEffect,
   }) async {
     if (_closing != null) throw StateError('Session is closed');
+    images = List.unmodifiable(images);
+    if (resume && images.isNotEmpty) {
+      throw const FormatException('Attach images to a new turn');
+    }
     TurnOutcome? duplicateResume(Transcript state, bool active) {
       if (!resume) return null;
       final row = state.events
@@ -727,6 +736,7 @@ class DurableSession {
       transcript,
       request,
       task,
+      images: images,
       active: SessionWriter.active(directory),
     );
     if (previous != null) return previous;
@@ -736,7 +746,13 @@ class DurableSession {
     try {
       writer = await SessionWriter.open(directory, redact: redactJournal);
     } on SessionBusy {
-      final result = duplicate(transcript, request, task, active: true);
+      final result = duplicate(
+        transcript,
+        request,
+        task,
+        active: true,
+        images: images,
+      );
       if (result != null) return result;
       rethrow;
     }
@@ -851,7 +867,7 @@ class DurableSession {
       var state = transcript;
       final prior =
           duplicateResume(state, false) ??
-          duplicate(state, request, task, active: false);
+          duplicate(state, request, task, active: false, images: images);
       if (prior != null) return prior;
       final inputReceipt = state.events
           .where(
@@ -1225,7 +1241,7 @@ class DurableSession {
         },
         beforeEffect: (_) => poll(),
         afterEffect: afterEffect,
-      ).execute(task, runId: turn);
+      ).execute(task, runId: turn, images: images);
       final end = transcript;
       return TurnOutcome(
         turn,
@@ -1256,7 +1272,8 @@ class DurableSession {
 
   Json observation(Json call, Workspace workspace) {
     final args = call['arguments'];
-    final expected = args['expectedVersion'] ?? 'absent',
+    final expected =
+            call['expectedVersion'] ?? args['expectedVersion'] ?? 'absent',
         proposed =
             call['proposedVersion'] ??
             sha256.convert(utf8.encode(args['content'])).toString(),

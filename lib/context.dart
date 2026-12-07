@@ -392,7 +392,10 @@ class ContextPlanner {
             .toList();
         final summaryInput = {
           'messages': [
-            for (final item in range) Map.of(item)..remove('continuation'),
+            for (final item in range)
+              Map.of(item)
+                ..remove('continuation')
+                ..remove('images'),
           ],
         };
         final safeRange =

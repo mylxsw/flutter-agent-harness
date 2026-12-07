@@ -48,9 +48,6 @@ void runReadEditParity(
             expect(body, contains('Changed note.txt from draft to ready.'));
           }
           expect(req.uri.toString() + body, isNot(contains(key)));
-          final version = RegExp(
-            '[a-f0-9]{64}',
-          ).allMatches(body).lastOrNull?.group(0);
           final name = [
             null,
             'search_text',
@@ -70,7 +67,6 @@ void runReadEditParity(
                 'content': '',
                 'replaceAll': false,
               },
-              'expectedVersion': version,
             },
             _ => <String, dynamic>{},
           };
@@ -140,12 +136,13 @@ void runReadEditParity(
           edit['parameters']['properties']['newText']['description'],
           contains('only the matched substring'),
         );
-        expect(edit['description'], contains('omit content'));
+        expect(edit['description'], contains('Omit content'));
         expect(
           edit['parameters']['required'],
-          unorderedEquals(['expectedVersion', 'path', 'oldText', 'newText']),
+          unorderedEquals(['path', 'oldText', 'newText']),
         );
         expect(edit['parameters']['properties'], isNot(contains('content')));
+        expect(edit['parameters']['properties'], contains('expectedVersion'));
       }
       expect(bodies.last, contains('I will search.'));
       final rows = Session.history(Directory('$store/$id')).toList();

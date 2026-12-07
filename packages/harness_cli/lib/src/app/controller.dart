@@ -138,6 +138,7 @@ class AgentController {
       profile['provider'] == 'scripted' && profile['model'] == 'demo';
 
   late AgentView view;
+  List<String> pendingImagePaths = const [];
   AgentController(this.config, Directory workspace)
     : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
     capabilities = workspaceLocalCapabilities(
@@ -593,12 +594,34 @@ class AgentController {
     var streamed = false;
     ({String text, String evidence, String requestId})? queued;
     try {
+      final images = <ImageContent>[];
+      if (!resume) {
+        for (final path in pendingImagePaths) {
+          try {
+            images.add(
+              await ImageContent.fromFile(File(config.paths.absolute(path))),
+            );
+          } on FormatException {
+            throw FormatException(
+              l(
+                'Use a PNG, JPEG, GIF or WebP image up to 5 MiB.',
+                '请使用不超过 5 MiB 的 PNG、JPEG、GIF 或 WebP 图像。',
+              ),
+            );
+          } on FileSystemException {
+            throw FormatException(
+              l('Could not read the image file.', '无法读取图像文件。'),
+            );
+          }
+        }
+      }
       final outcome = await s.submit(
         requestId ?? newId(),
         message,
         null,
         (_) async => false,
         client: client,
+        images: images,
         redactInputEvidence: client is ScriptedClient
             ? (text, found) => redactScriptedMcpInput(
                 text,
@@ -626,6 +649,9 @@ class AgentController {
           streamed = true;
         },
         onEvent: (e) {
+          if (e['type'] == 'runStarted' && images.isNotEmpty) {
+            pendingImagePaths = const [];
+          }
           if (e['type'] == 'modelAttemptFailed' ||
               e['type'] == 'modelAttemptAborted')
             streamed = false;

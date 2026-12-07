@@ -46,14 +46,21 @@ class OpenAiResponsesClient extends WireClient {
             'call_id': m['providerId'],
             'output': jsonEncode(m['result']),
           }
-        else if ((m['preamble'] ?? m['text']) != null)
+        else if ((m['preamble'] ?? m['text']) != null ||
+            imageBlocks(m).isNotEmpty)
           {
             'role': m['role'],
             'content': [
-              {
-                'type': m['role'] == 'assistant' ? 'output_text' : 'input_text',
-                'text': m['preamble'] ?? m['text'],
-              },
+              if ((m['preamble'] ?? m['text']) != null &&
+                  (m['text'] != '' || imageBlocks(m).isEmpty))
+                {
+                  'type': m['role'] == 'assistant'
+                      ? 'output_text'
+                      : 'input_text',
+                  'text': m['preamble'] ?? m['text'],
+                },
+              for (final image in imageBlocks(m))
+                {'type': 'input_image', 'image_url': imageDataUrl(image)},
             ],
           },
         for (final c in calls(m))

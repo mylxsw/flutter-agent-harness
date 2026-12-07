@@ -1,9 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
+import 'src/workspace/search.dart';
 
 Json fields(List<String> names, [List<String>? required]) => {
   'type': 'object',
@@ -23,7 +25,28 @@ String observationPath(Json args) => switch (args['path']) {
 
 class Workspace {
   final String root;
-  Workspace(Directory directory) : root = directory.resolveSymbolicLinksSync();
+  final String? ripgrep;
+  final _observedVersions = <String, String>{};
+  Workspace(Directory directory, {this.ripgrep = 'rg'})
+    : root = directory.resolveSymbolicLinksSync();
+
+  void restoreObservations(Iterable<Json> events) {
+    for (final event in events) {
+      if (event['type'] != 'toolFinished' || event['name'] != 'read_file')
+        continue;
+      final result = event['result'];
+      if (result is! Json ||
+          result['version'] is! String ||
+          result['path'] is! String)
+        continue;
+      try {
+        _observedVersions[resolve(result['path'])] = result['version'];
+      } on ArgumentError {
+        // A previously observed path may now be a symbolic link.
+      }
+    }
+  }
+
   String resolve(String path) {
     if (path.isEmpty ||
         p.windows.rootPrefix(path).isNotEmpty ||
@@ -45,9 +68,27 @@ class Workspace {
       p.split(p.relative(path, from: root)).join('/');
   String observe(String path) {
     final file = File(resolve(path));
-    if (FileSystemEntity.typeSync(file.path) == FileSystemEntityType.notFound)
+    if (FileSystemEntity.typeSync(file.path, followLinks: false) ==
+        FileSystemEntityType.notFound)
       return 'absent';
-    return sha256.convert(file.readAsBytesSync()).toString();
+    final handle = file.openSync();
+    try {
+      late Digest digest;
+      final hash = sha256.startChunkedConversion(
+        ChunkedConversionSink<Digest>.withCallback(
+          (values) => digest = values.single,
+        ),
+      );
+      while (true) {
+        final bytes = handle.readSync(64 * 1024);
+        if (bytes.isEmpty) break;
+        hash.add(bytes);
+      }
+      hash.close();
+      return digest.toString();
+    } finally {
+      handle.closeSync();
+    }
   }
 
   Json read(Json args) {
@@ -62,7 +103,10 @@ class Workspace {
       'content': content,
       'version': sha256.convert(bytes).toString(),
     };
-    if (!ranged) return result;
+    if (!ranged) {
+      _observedVersions[file.path] = result['version'];
+      return result;
+    }
     final lines = RegExp(
       r'[^\n]*\n|[^\n]+$',
     ).allMatches(content).map((m) => m[0]!).toList();
@@ -75,9 +119,11 @@ class Workspace {
         start > math.max(1, lines.length))
       throw ToolFailure('invalidRange');
     final last = math.min(end, lines.length);
+    final rangedContent = lines.sublist(start - 1, last).join();
+    _observedVersions[file.path] = result['version'];
     return {
       ...result,
-      'content': lines.sublist(start - 1, last).join(),
+      'content': rangedContent,
       'startLine': start,
       'endLine': last,
       'totalLines': lines.length,
@@ -92,16 +138,36 @@ class Workspace {
     List<dynamic> rows,
     int fallback,
   ) {
-    final hash = sha256
-        .convert(
-          utf8.encode('${observationPath(args)}\u0000${args['query'] ?? ''}'),
-        )
-        .toString();
+    final shape = tool == 'list_dir'
+        ? '${observationPath(args)}\u0000'
+        : jsonEncode([
+            observationPath(args),
+            args['query'],
+            args['regex'] == true,
+            args['caseSensitive'] != false,
+            args['include'],
+            args['orderBy'] ?? 'path',
+          ]);
+    final hash = sha256.convert(utf8.encode(shape)).toString();
     final limit = args['limit'] ?? fallback;
     if (limit is! int || limit < 1 || limit > 1000)
       throw ToolFailure('invalidLimit');
-    Object key(dynamic row) =>
-        field == 'entries' ? row : [row['path'], row['line']];
+    final byTime = tool == 'glob_files' && args['orderBy'] == 'modified';
+    Object key(dynamic row) => switch (field) {
+      'entries' => row,
+      'files' => byTime ? [row['path'], row['modifiedMicros']] : row['path'],
+      _ => [row['path'], row['line']],
+    };
+    int compare(dynamic a, dynamic b) {
+      if (a is String) return a.compareTo(b as String);
+      final path = (a[0] as String).compareTo(b[0] as String);
+      final number = (a[1] as int).compareTo(b[1] as int);
+      return byTime
+          ? (number == 0 ? path : -number)
+          : (path == 0 ? number : path);
+    }
+
+    rows.sort((a, b) => compare(key(a), key(b)));
     var start = 0;
     if (args.containsKey('cursor') && args['cursor'] != '') {
       try {
@@ -111,18 +177,14 @@ class Workspace {
         if (cursor.length != 3 || cursor[0] != tool || cursor[1] != hash)
           throw FormatException();
         final last = cursor[2];
-        if (field == 'entries'
+        if (field == 'entries' || (field == 'files' && !byTime)
             ? last is! String
             : last is! List ||
                   last.length != 2 ||
                   last[0] is! String ||
                   last[1] is! int)
           throw FormatException();
-        start = rows.takeWhile((row) {
-          if (row is String) return row.compareTo(last) <= 0;
-          final d = (row['path'] as String).compareTo(last[0]);
-          return d < 0 || (d == 0 && row['line'] <= last[1]);
-        }).length;
+        start = rows.takeWhile((row) => compare(key(row), last) <= 0).length;
       } catch (_) {
         throw ToolFailure('invalidCursor');
       }
@@ -140,49 +202,90 @@ class Workspace {
     };
   }
 
-  Json search(Json args) {
-    final matches = <Json>[], searched = <String>[], skipped = <String>[];
+  String _scope(Json args) {
     final target = resolve(observationPath(args));
-    final entities = File(target).existsSync()
-        ? [File(target)]
-        : (Directory(target).listSync(recursive: true, followLinks: false)
-            ..sort((a, b) => relative(a.path).compareTo(relative(b.path))));
-    for (final entity in entities.whereType<File>()) {
-      final path = relative(entity.path);
-      try {
-        final lines = const LineSplitter().convert(
-          File(resolve(path)).readAsStringSync(),
-        );
-        searched.add(path);
-        for (var i = 0; i < lines.length; i++) {
-          if (lines[i].contains(args['query'] as String))
-            matches.add({
-              'path': path,
-              'line': i + 1,
-              'text': lines[i].substring(0, math.min(500, lines[i].length)),
-              if (lines[i].length > 500) 'truncated': true,
-            });
-        }
-      } on FormatException {
-        skipped.add(path);
-      }
+    if (FileSystemEntity.typeSync(target) == FileSystemEntityType.notFound) {
+      throw ToolFailure('pathNotFound');
     }
-    return {
-      'searched': searched,
-      ...page('search_text', 'matches', args, matches, 200),
-      'skipped': skipped,
-    };
+    return relative(target);
+  }
+
+  Json search(Json args) {
+    final scope = _scope(args);
+    final result = searchFiles(root, scope, args, ripgrep);
+    return _searchPage({...args, 'path': scope}, result);
+  }
+
+  Json _searchPage(Json args, Json result) => {
+    'searched': (result['searched'] as List<String>)..sort(),
+    ...page('search_text', 'matches', args, result['matches'], 200),
+    'skipped': (result['skipped'] as List<String>)..sort(),
+  };
+
+  Json _globPage(Json args, List<Json> rows) {
+    final result = page('glob_files', 'files', args, rows, 200);
+    for (final row in result['files']) {
+      row.remove('modifiedMicros');
+    }
+    return result;
+  }
+
+  String _observedVersion(Json args) {
+    final expected = args['expectedVersion'];
+    if (expected is String) return expected;
+    if (args.containsKey('expectedVersion'))
+      throw ToolFailure('invalidArguments');
+    final path = resolve(args['path']);
+    return _observedVersions[path] ??
+        (throw ToolFailure('readFileFirst', {'path': relative(path)}));
+  }
+
+  Tool delete() {
+    void validate(Json args) {
+      final expected = _observedVersion(args);
+      final actual = observe(args['path']);
+      if (actual == 'absent' || actual != expected) throw Conflict();
+    }
+
+    return Tool(
+      (args) {
+        validate(args);
+        File(resolve(args['path'])).deleteSync();
+        return {'status': 'ok', 'version': 'absent'};
+      },
+      meta: const ToolMeta(
+        'delete_file',
+        '1.0.0',
+        SideEffect.write,
+        resourceKind: 'path',
+      ),
+      validate: validate,
+      resolveExpectedVersion: _observedVersion,
+      diff: (args) {
+        validate(args);
+        final path = relative(resolve(args['path']));
+        final size = File(resolve(path)).lengthSync();
+        return '--- a/$path\n+++ /dev/null\nDelete $size bytes';
+      },
+      proposedVersion: (_) => 'absent',
+      schema: schema(
+        'Delete a file after read_file or with its expected version',
+        ['path', 'expectedVersion'],
+        ['path'],
+      ),
+    );
   }
 
   Tool mutation(bool create) {
     bool creating(Json args) => create && !args.containsKey('expectedVersion');
     void validate(Json args) {
-      if (!create && args['expectedVersion'] is! String)
-        throw ToolFailure('invalidArguments');
+      final expected = create
+          ? args['expectedVersion']
+          : _observedVersion(args);
       final actual = observe(args['path']);
       if (creating(args)
           ? actual != 'absent'
-          : actual == 'absent' || actual != args['expectedVersion'])
+          : actual == 'absent' || actual != expected)
         throw Conflict();
     }
 
@@ -200,11 +303,26 @@ class Workspace {
         throw ToolFailure('invalidArguments');
       if (old == updated) throw ToolFailure('noChange');
       final original = File(resolve(args['path'])).readAsStringSync();
-      final count = old.allMatches(original).length;
-      if (count == 0) throw ToolFailure('noMatch');
-      if (count > 1 && args['replaceAll'] != true)
-        throw ToolFailure('ambiguousMatch', {'count': count});
-      final result = original.replaceAll(old, updated);
+      // An unqualified edit needs a unique starting position. Preserve
+      // replaceAll's non-overlapping exact replacements when explicitly asked.
+      final exact = args['replaceAll'] == true
+          ? old.allMatches(original).length
+          : _matchStarts(original, old).length;
+      final fuzzy = exact == 0
+          ? _whitespaceMatches(original, old)
+          : <(int, int)>[];
+      final count = exact == 0 ? fuzzy.length : exact;
+      if (count == 0 ||
+          count > 1 && (exact == 0 || args['replaceAll'] != true)) {
+        throw ToolFailure(count == 0 ? 'noMatch' : 'ambiguousMatch', {
+          if (count > 1) 'count': count,
+          'nearby': _nearby(original, old, fuzzy),
+        });
+      }
+      final result = exact != 0
+          ? original.replaceAll(old, updated)
+          : original.replaceRange(fuzzy.single.$1, fuzzy.single.$2, updated);
+      if (result == original) throw ToolFailure('noChange');
       // Some gateways fill unused optional fields. Never grant a mixed call
       // if its nonempty full-file proposal differs from the targeted result.
       if (content is String && content.isNotEmpty && content != result)
@@ -251,6 +369,7 @@ class Workspace {
         resourceKind: 'path',
       ),
       validate: validate,
+      resolveExpectedVersion: create ? null : _observedVersion,
       diff: (args) {
         validate(args);
         final oldContent = creating(args)
@@ -280,9 +399,9 @@ class Workspace {
       modelSchema: create
           ? null
           : schema(
-              'Replace exact oldText with newText using the version from read_file; omit content. Use write_file with expectedVersion for a whole-file replacement.',
+              'Replace oldText with newText after read_file. Omit content and reuse the observed version or supply expectedVersion. Use write_file with expectedVersion for a whole-file replacement.',
               ['path', 'expectedVersion', 'oldText', 'newText', 'replaceAll'],
-              ['path', 'expectedVersion', 'oldText', 'newText'],
+              ['path', 'oldText', 'newText'],
             ),
       schema: schema(
         create ? 'Create or replace a versioned file' : 'Edit a versioned file',
@@ -292,7 +411,7 @@ class Workspace {
           'expectedVersion',
           if (!create) ...['oldText', 'newText', 'replaceAll'],
         ],
-        ['path', if (create) 'content' else 'expectedVersion'],
+        ['path', if (create) 'content'],
       ),
     );
   }
@@ -300,15 +419,15 @@ class Workspace {
   Map<String, Tool> tools({bool writable = false}) => {
     if (writable) 'write_file': mutation(true),
     if (writable) 'edit_file': mutation(false),
+    if (writable) 'delete_file': delete(),
     'list_dir': Tool(
       (args) => page(
         'list_dir',
         'entries',
         args,
         Directory(
-            resolve(observationPath(args)),
-          ).listSync(followLinks: false).map((e) => relative(e.path)).toList()
-          ..sort(),
+          resolve(observationPath(args)),
+        ).listSync(followLinks: false).map((e) => relative(e.path)).toList(),
         500,
       ),
       meta: const ToolMeta(
@@ -322,6 +441,13 @@ class Workspace {
     ),
     'search_text': Tool(
       search,
+      start: (args, _) async {
+        final scope = _scope(args), root = this.root, executable = ripgrep;
+        final result = await Isolate.run(
+          () => searchFiles(root, scope, args, executable),
+        );
+        return _searchPage({...args, 'path': scope}, result);
+      },
       meta: const ToolMeta(
         'search_text',
         '1.1.0',
@@ -330,9 +456,45 @@ class Workspace {
         resourceKind: 'path',
       ),
       schema: schema(
-        'Find literal text',
-        ['path', 'query', 'limit', 'cursor'],
+        'Search workspace text. Literal and case-sensitive by default. Regex uses Dart Unicode syntax. Include can be a file glob.',
+        [
+          'path',
+          'query',
+          'regex',
+          'include',
+          'caseSensitive',
+          'limit',
+          'cursor',
+        ],
         ['query'],
+      ),
+    ),
+    'glob_files': Tool(
+      (args) {
+        final scope = _scope(args);
+        return _globPage({
+          ...args,
+          'path': scope,
+        }, globFiles(root, scope, args['include']));
+      },
+      start: (args, _) async {
+        final scope = _scope(args),
+            root = this.root,
+            include = args['include'] as String?;
+        final rows = await Isolate.run(() => globFiles(root, scope, include));
+        return _globPage({...args, 'path': scope}, rows);
+      },
+      meta: const ToolMeta(
+        'glob_files',
+        '1.0.0',
+        SideEffect.read,
+        idempotent: true,
+        resourceKind: 'path',
+      ),
+      schema: schema(
+        'Find workspace files matching an include glob. Order by path or newest modification time.',
+        ['path', 'include', 'orderBy', 'limit', 'cursor'],
+        [],
       ),
     ),
     'read_file': Tool(
@@ -379,10 +541,100 @@ class Workspace {
       if (n == 'cursor')
         result['properties'][n]['description'] =
             'Omit on the first page. For subsequent pages use the returned nextCursor.';
-      if (n == 'replaceAll') result['properties'][n] = {'type': 'boolean'};
+      if (['replaceAll', 'regex', 'caseSensitive'].contains(n)) {
+        result['properties'][n] = {'type': 'boolean'};
+      }
+      if (n == 'orderBy')
+        result['properties'][n]['enum'] = ['path', 'modified'];
     }
     return result;
   }
+}
+
+Iterable<int> _matchStarts(String text, String needle) sync* {
+  for (
+    var index = text.indexOf(needle);
+    index != -1;
+    index = text.indexOf(needle, index + 1)
+  ) {
+    yield index;
+  }
+}
+
+// Store offsets only for whitespace removed during normalization.
+List<(int, int)> _whitespaceMatches(String original, String old) {
+  final trailing = RegExp(r'(?<![ \t])[ \t]+(?=\r?\n|$)');
+  final needle = old.replaceAll(trailing, '');
+  if (needle.isEmpty) return [];
+  final gaps = <(int, int)>[];
+  var removed = 0;
+  for (final match in trailing.allMatches(original)) {
+    removed += match.end - match.start;
+    gaps.add((match.end - removed, removed));
+  }
+  int offset(int position, {required bool end}) {
+    var low = 0, high = gaps.length;
+    while (low < high) {
+      final mid = (low + high) ~/ 2;
+      final gap = gaps[mid].$1;
+      if (gap < position || (!end && gap == position)) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    return position + (low == 0 ? 0 : gaps[low - 1].$2);
+  }
+
+  final normalized = original.replaceAll(trailing, '');
+  final needsLineEnd =
+      old.length != old.trimRight().length &&
+      (old.endsWith(' ') || old.endsWith('\t'));
+  final matches = <(int, int)>[];
+  for (final start in _matchStarts(normalized, needle)) {
+    final end = start + needle.length;
+    if (needsLineEnd &&
+        end != normalized.length &&
+        !normalized.startsWith('\n', end) &&
+        !normalized.startsWith('\r\n', end))
+      continue;
+    matches.add((offset(start, end: false), offset(end, end: !needsLineEnd)));
+    if (matches.length == 2) break;
+  }
+  return matches;
+}
+
+List<Json> _nearby(String original, String old, List<(int, int)> fuzzy) {
+  final lines = const LineSplitter().convert(original);
+  final anchor = const LineSplitter()
+      .convert(old)
+      .map((line) => line.trim())
+      .firstWhere((line) => line.isNotEmpty, orElse: () => '');
+  Iterable<int> matchingLines() sync* {
+    if (anchor.isEmpty) return;
+    final firstWord = anchor.split(RegExp(r'\s+')).first;
+    for (final (i, line) in lines.indexed) {
+      if (line.contains(anchor) || line.trimLeft().startsWith(firstWord))
+        yield i;
+    }
+  }
+
+  final anchors = fuzzy.isNotEmpty
+      ? [
+          for (final match in fuzzy.take(3))
+            '\n'.allMatches(original.substring(0, match.$1)).length,
+        ]
+      : matchingLines().take(3).toList();
+  final indices = <int>{};
+  for (final i in anchors.isEmpty ? [0] : anchors) {
+    for (var j = math.max(0, i - 1); j < math.min(i + 2, lines.length); j++) {
+      indices.add(j);
+    }
+  }
+  return [
+    for (final i in indices)
+      {'line': i + 1, 'text': String.fromCharCodes(lines[i].runes.take(200))},
+  ];
 }
 
 String _targetedDiff(String path, String before, String after) {

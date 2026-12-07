@@ -11,7 +11,7 @@ void main() {
     final tools = Workspace(root).tools();
     expect(
       tools.keys,
-      unorderedEquals(['list_dir', 'read_file', 'search_text']),
+      unorderedEquals(['list_dir', 'read_file', 'search_text', 'glob_files']),
     );
     expect(tools['list_dir']!.execute({})['entries'], ['note']);
     expect(
