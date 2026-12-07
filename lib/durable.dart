@@ -10,6 +10,7 @@ import 'mcp_evidence.dart';
 import 'credential_redaction.dart';
 import 'questions.dart';
 import 'input_channel.dart';
+import 'input_policy.dart';
 import 'inputs.dart';
 import 'budget.dart';
 import 'context.dart';
@@ -47,11 +48,13 @@ class DurableSession {
   final SessionStore? store;
   final Directory? suppliedWorkspace;
   final String Function(String)? redactJournal;
+  final InputPolicySource Function()? offlineInputPolicy;
   DurableSession(
     this.directory, {
     this.store,
     this.suppliedWorkspace,
     this.redactJournal,
+    this.offlineInputPolicy,
   });
   Json Function(Json)? _liveInput;
   final _protectedInputs = <String, String>{};
@@ -891,6 +894,16 @@ class DurableSession {
         );
       }
       gate?.rules?.history();
+      InputPolicy.bind(
+        directory,
+        workspace.root,
+        writer,
+        offlineInputPolicy,
+        hasCredentials:
+            redactJournal != null ||
+            gate?.tools.values.any((tool) => tool.credentialValues != null) ==
+                true,
+      );
       if (client != null) {
         _liveInput = (input) {
           if (!active || token.cancelled) {

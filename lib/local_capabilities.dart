@@ -55,7 +55,7 @@ final class LocalCapabilities {
     this.redact,
   });
 
-  Iterable<String> get secrets sync* {
+  Iterable<String> get credentialEnvironment sync* {
     final snapshots = [configuration];
     try {
       final current = currentConfiguration?.call();
@@ -68,11 +68,15 @@ final class LocalCapabilities {
         'mcp',
         snapshot,
       ).values.where(_validMcp).cast<Json>()) {
-        for (final key in _credentialKeys(source)) {
-          final value = environment[key];
-          if (value != null && value.isNotEmpty) yield value;
-        }
+        yield* _credentialKeys(source);
       }
+    }
+  }
+
+  Iterable<String> get secrets sync* {
+    for (final key in credentialEnvironment) {
+      final value = environment[key];
+      if (value != null && value.isNotEmpty) yield value;
     }
   }
 

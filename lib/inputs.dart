@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'credential_redaction.dart';
 import 'input_channel.dart';
+import 'input_policy.dart';
 import 'runtime.dart';
 import 'session.dart';
 
@@ -117,6 +118,16 @@ class InputInbox {
         final retry = received(rows, input);
         if (retry != null) return retry;
         if (requiresLiveReceiver?.call(input['text'] as String) == true) {
+          throw const FormatException(
+            'Protected input requires an active session receiver',
+          );
+        }
+        final credentials = InputPolicy.load(
+          session,
+          rows,
+          Platform.environment,
+        );
+        if (credentials.any((input['text'] as String).contains)) {
           throw const FormatException(
             'Protected input requires an active session receiver',
           );

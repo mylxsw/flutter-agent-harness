@@ -119,34 +119,30 @@ void main() {
     return file.existsSync() ? file.readAsLinesSync() : [];
   }
 
-  Future<Process> start([
-    List<String> extra = const [],
-    File? settings,
-  ]) => Process.start(
-    cli,
-    [
-      '--plain',
-      '--workspace',
-      work.path,
-      '--config',
-      (settings ?? config).path,
-      '--store',
-      store.path,
-      '--model',
-      'scripted:test',
-      ...extra,
-    ],
-    environment: {
-      'PATH':
-          '${build.path}${Platform.isWindows ? ';' : ':'}${Platform.environment['PATH'] ?? ''}',
-      'HARNESS_LANG': 'en',
-      'HARNESS_FIXTURE_SECRET': _secret,
-      'HARNESS_FIXTURE_FLAG': '1',
-      'APP_ENV': 'production',
-      'HARNESS_FIXTURE_PIN': 'q7',
-      'HARNESS_FIXTURE_NUMBER': '034791',
-    },
-  );
+  Map<String, String> getFixtureEnvironment() => {
+    'PATH':
+        '${build.path}${Platform.isWindows ? ';' : ':'}${Platform.environment['PATH'] ?? ''}',
+    'HARNESS_LANG': 'en',
+    'HARNESS_FIXTURE_SECRET': _secret,
+    'HARNESS_FIXTURE_FLAG': '1',
+    'APP_ENV': 'production',
+    'HARNESS_FIXTURE_PIN': 'q7',
+    'HARNESS_FIXTURE_NUMBER': '034791',
+  };
+
+  Future<Process> start([List<String> extra = const [], File? settings]) =>
+      Process.start(cli, [
+        '--plain',
+        '--workspace',
+        work.path,
+        '--config',
+        (settings ?? config).path,
+        '--store',
+        store.path,
+        '--model',
+        'scripted:test',
+        ...extra,
+      ], environment: getFixtureEnvironment());
 
   Future<String> drive(
     List<(String, FutureOr<String?> Function())> steps, {
@@ -629,23 +625,35 @@ void main() {
     );
   }
 
-  Future<ProcessResult> deliver(String kind, String request, String text) =>
-      Process.run(sessionCli, [
-        'send',
-        '--store',
-        store.path,
-        '--id',
-        p.basename(SessionStore(store).list().single.path),
-        '--$kind',
-        '--request-id',
-        request,
-        '--message',
-        text,
-      ]);
+  Future<ProcessResult> deliver(
+    String kind,
+    String request,
+    String text, {
+    Map<String, String> environmentOverrides = const {},
+  }) => Process.run(
+    sessionCli,
+    [
+      'send',
+      '--store',
+      store.path,
+      '--id',
+      p.basename(SessionStore(store).list().single.path),
+      '--$kind',
+      '--request-id',
+      request,
+      '--message',
+      text,
+    ],
+    environment: {...getFixtureEnvironment(), ...environmentOverrides},
+  );
 
   test(
     'a paused session declines protected input and keeps an ordinary queue',
     () async {
+      editSources((sources) {
+        sources['mcp']['echo']['secretEnv'] = ['HARNESS_FIXTURE_SECRET'];
+        sources['mcp']['echo']['passEnv'] = [];
+      });
       await drive([
         send('> ', 'ask Color? | blue, red'),
         ('answer> ', () => null),
@@ -657,6 +665,7 @@ void main() {
         'mcp call echo echo {"text":"$protected"', // malformed JSON
         '{"cookie":"$protected"}',
         'Authorization: Bearer $protected',
+        'Please include $_secret in the note.',
       ]) {
         final rejected = await deliver('queue', 'paused-private', payload);
         expect(rejected.exitCode, 1);
@@ -669,6 +678,58 @@ void main() {
           '${rejected.stdout}${rejected.stderr}',
           isNot(contains(protected)),
         );
+        expect(
+          '${rejected.stdout}${rejected.stderr}',
+          isNot(contains(_secret)),
+        );
+      }
+      for (final changed in ['', 'different-synthetic-environment-value']) {
+        final rejected = await deliver(
+          'queue',
+          'paused-unavailable',
+          'An ordinary note',
+          environmentOverrides: {'HARNESS_FIXTURE_SECRET': changed},
+        );
+        expect(rejected.exitCode, 1);
+        expect(
+          rejected.stderr,
+          contains('Offline input credential policy is unavailable'),
+        );
+        expect(rejected.stdout, isNot(contains('Queued request')));
+      }
+      final sidecar = File(
+        p.join(SessionStore(store).list().single.path, 'input-policy.json'),
+      );
+      expect(sidecar.readAsStringSync(), isNot(contains(_secret)));
+      final backup = sidecar.renameSync('${sidecar.path}.bak');
+      try {
+        final rejected = await deliver(
+          'queue',
+          'paused-unavailable',
+          'An ordinary note',
+        );
+        expect(rejected.exitCode, 1);
+        expect(
+          rejected.stderr,
+          contains('Offline input credential policy is unavailable'),
+        );
+      } finally {
+        backup.renameSync(sidecar.path);
+      }
+      final settings = config.renameSync('${config.path}.bak');
+      try {
+        final rejected = await deliver(
+          'queue',
+          'paused-unavailable',
+          'An ordinary note',
+        );
+        expect(rejected.exitCode, 1);
+        expect(
+          rejected.stderr,
+          contains('Offline input credential policy is unavailable'),
+        );
+      } finally {
+        settings.renameSync(config.path);
       }
       expect(events().where((row) => row['type'] == 'inputReceived'), isEmpty);
       const ordinary = 'An ordinary postcard';
@@ -699,6 +760,7 @@ void main() {
       );
       expect(followUp['inputId'], receipt['inputId']);
       expect(jsonEncode(rows), isNot(contains(protected)));
+      expect(jsonEncode(rows), isNot(contains(_secret)));
       expect(log('echo'), isEmpty);
     },
   );

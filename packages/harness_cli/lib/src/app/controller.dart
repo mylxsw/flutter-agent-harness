@@ -216,6 +216,16 @@ class AgentController {
       store: store,
       suppliedWorkspace: workspace,
       redactJournal: config.redact,
+      offlineInputPolicy: () => (
+        configuration: config.file,
+        environmentNames: {
+          ...capabilities.credentialEnvironment,
+          for (final connection in config.connections.values)
+            if (connection['apiKeyEnv'] case final String name) name,
+        },
+        environment: env,
+        credentials: {...config.secrets, ...capabilities.secrets},
+      ),
     );
   }
 
