@@ -67,24 +67,65 @@ Object? redactCredentialPayload(
   bool Function(Object?)? knownScalar,
   void Function(String)? found,
 }) {
-  void collect(Object? data) {
+  final learned = <String>{};
+  final removed = <String>{};
+
+  void collect(Object? data, Set<String> values) {
     if (data is String && data.isNotEmpty) {
-      found?.call(data);
+      values.add(data);
     } else if (data is num) {
-      found?.call(data.toString());
+      values.add(data.toString());
     } else if (data is Map) {
       for (final child in data.values) {
-        collect(child);
+        collect(child, values);
       }
     } else if (data is List) {
       for (final child in data) {
-        collect(child);
+        collect(child, values);
       }
     }
   }
 
+  bool sensitiveField(String key, bool pair) =>
+      isCredentialName(key) || pair && isCredentialPairValue(key);
+
+  bool sensitiveScalar(Object? data) =>
+      knownScalar?.call(data) == true ||
+      data is String && isCredentialText(data) ||
+      (data is String || data is num || data is bool) &&
+          known?.call(data.toString()) == true;
+
+  // Discover values before masking so forward references and numeric
+  // equivalents are treated the same in either field order.
+  void learn(Object? data) {
+    if (data is Map<String, dynamic>) {
+      final pair = isCredentialPair(data);
+      for (final entry in data.entries) {
+        if (sensitiveField(entry.key, pair) || known?.call(entry.key) == true) {
+          collect(entry.value, learned);
+        } else {
+          learn(entry.value);
+        }
+      }
+    } else if (data is List) {
+      final pair = isCredentialTuple(data);
+      for (final (index, child) in data.indexed) {
+        if (pair && index > 0) {
+          collect(child, learned);
+        } else {
+          learn(child);
+        }
+      }
+    } else if (sensitiveScalar(data)) {
+      collect(data, learned);
+    }
+  }
+
+  bool knownText(String value) =>
+      known?.call(value) == true || learned.any(value.contains);
+
   Object? hide(Object? data) {
-    collect(data);
+    collect(data, removed);
     return redactedCredential;
   }
 
@@ -93,12 +134,10 @@ Object? redactCredentialPayload(
       final pair = isCredentialPair(data);
       return {
         for (final entry in data.entries)
-          if (known?.call(entry.key) == true)
+          if (knownText(entry.key))
             '[redacted name]': hide(entry.value)
           else
-            entry.key:
-                isCredentialName(entry.key) ||
-                    (pair && isCredentialPairValue(entry.key))
+            entry.key: sensitiveField(entry.key, pair)
                 ? hide(entry.value)
                 : visit(entry.value),
       };
@@ -110,16 +149,22 @@ Object? redactCredentialPayload(
           if (pair && index > 0) hide(child) else visit(child),
       ];
     }
-    if (knownScalar?.call(data) == true ||
-        (data is String && isCredentialText(data)) ||
-        ((data is String || data is num || data is bool) &&
-            known?.call(data.toString()) == true)) {
+    if (sensitiveScalar(data) ||
+        data is String && learned.any(data.contains) ||
+        matchesCredentialScalar(data, learned)) {
       return hide(data);
     }
     return data;
   }
 
-  return visit(value);
+  learn(value);
+  final result = visit(value);
+  if (found != null) {
+    for (final credential in removed) {
+      found(credential);
+    }
+  }
+  return result;
 }
 
 String maskKnownCredentials(String value, Iterable<String> credentials) {

@@ -149,7 +149,7 @@ void main() {
   );
 
   Future<String> drive(
-    List<(String, FutureOr<String> Function())> steps, {
+    List<(String, FutureOr<String?> Function())> steps, {
     List<String> extra = const [],
     int exitCode = 0,
   }) async {
@@ -167,7 +167,9 @@ void main() {
           cursor = at + prompt.length;
           step++;
           final input = await reply();
-          if (input.isNotEmpty) {
+          if (input == null) {
+            await process.stdin.close();
+          } else if (input.isNotEmpty) {
             process.stdin.writeln(input);
             await process.stdin.flush();
           }
@@ -568,6 +570,65 @@ void main() {
     },
   );
 
+  for (final numericFirst in [true, false]) {
+    test(
+      'same-input numeric equivalence with the numeric field ${numericFirst ? "first" : "last"}',
+      () async {
+        Json metadata(int number) => {
+          if (numericFirst) 'quantity': number,
+          'pin': '0$number',
+          if (!numericFirst) 'quantity': number,
+        };
+        const rejected = 581720317, approved = 624930289;
+        final intended = {
+          'text': 'ordinary text',
+          'metadata': metadata(approved),
+        };
+        final output = await drive([
+          send('> ', 'mcp list echo'),
+          send('approve> ', 'y'),
+          send(
+            '"id":"mcp:echo:echo"',
+            'mcp call echo echo ${jsonEncode([metadata(rejected)])}',
+          ),
+          send(
+            'Expected a JSON object.',
+            'mcp call echo echo ${jsonEncode(intended)}',
+          ),
+          send('approve> ', 'y'),
+          send('"content":["ordinary text","[redacted]"]', '/exit'),
+        ]);
+        expect(output, contains('metadata.quantity = [redacted]'));
+        final rows = events();
+        final requests = rows.where(
+          (row) =>
+              row['type'] == 'runStarted' &&
+              (row['message'] as String).startsWith('mcp call'),
+        );
+        expect(requests, hasLength(2));
+        for (final input in requests) {
+          expect(input['message'], contains('"quantity":"[redacted]"'));
+          expect(input['message'], contains('"pin":"[redacted]"'));
+        }
+        for (final evidence in [
+          output,
+          jsonEncode(rows),
+          jsonEncode(Transcript.fold(rows).modelHistory()),
+        ]) {
+          expect(evidence, isNot(contains(rejected.toString())));
+          expect(evidence, isNot(contains(approved.toString())));
+        }
+        expect(
+          jsonDecode(
+            File(p.join(work.path, 'echo.arguments.json')).readAsStringSync(),
+          ),
+          intended,
+        );
+        expect(log('echo'), ['launch', 'launch', 'call']);
+      },
+    );
+  }
+
   Future<ProcessResult> deliver(String kind, String request, String text) =>
       Process.run(sessionCli, [
         'send',
@@ -581,6 +642,66 @@ void main() {
         '--message',
         text,
       ]);
+
+  test(
+    'a paused session declines protected input and keeps an ordinary queue',
+    () async {
+      await drive([
+        send('> ', 'ask Color? | blue, red'),
+        ('answer> ', () => null),
+      ]);
+      expect(Transcript.fold(events()).pause?['reason'], 'awaitingAnswer');
+      const protected = 'synthetic-paused-queue-value';
+      for (final payload in [
+        'mcp call echo echo {"metadata":{"password":"$protected"}}',
+        'mcp call echo echo {"text":"$protected"', // malformed JSON
+        '{"cookie":"$protected"}',
+        'Authorization: Bearer $protected',
+      ]) {
+        final rejected = await deliver('queue', 'paused-private', payload);
+        expect(rejected.exitCode, 1);
+        expect(
+          rejected.stderr,
+          contains('Protected input requires an active session receiver'),
+        );
+        expect(rejected.stdout, isNot(contains('Queued request')));
+        expect(
+          '${rejected.stdout}${rejected.stderr}',
+          isNot(contains(protected)),
+        );
+      }
+      expect(events().where((row) => row['type'] == 'inputReceived'), isEmpty);
+      const ordinary = 'An ordinary postcard';
+      final accepted = await deliver('queue', 'paused-ordinary', ordinary);
+      expect(accepted.exitCode, 0, reason: accepted.stderr.toString());
+      expect(
+        accepted.stdout,
+        contains('Queued request paused-ordinary as input'),
+      );
+      expect(
+        (await deliver('queue', 'paused-ordinary', ordinary)).stdout,
+        accepted.stdout,
+      );
+      final receipt = events().singleWhere(
+        (row) => row['type'] == 'inputReceived',
+      );
+      expect(receipt['text'], ordinary);
+
+      await drive(
+        [send('answer> ', '1'), send('You said: $ordinary', '/exit')],
+        extra: ['--resume'],
+      );
+      final rows = events();
+      final followUp = rows.singleWhere(
+        (row) =>
+            row['type'] == 'runStarted' &&
+            row['requestId'] == 'paused-ordinary',
+      );
+      expect(followUp['inputId'], receipt['inputId']);
+      expect(jsonEncode(rows), isNot(contains(protected)));
+      expect(log('echo'), isEmpty);
+    },
+  );
 
   for (final protected in [false, true]) {
     test(

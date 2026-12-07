@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
+import 'credential_redaction.dart';
 import 'input_channel.dart';
 import 'runtime.dart';
 import 'session.dart';
@@ -67,6 +68,11 @@ class InputInbox {
     final id = newId();
     final evidence = redactText?.call(text) ?? text;
     final protected = evidence != text;
+    if (turn == null && (protected || isCredentialText(text))) {
+      throw const FormatException(
+        'Protected input requires an active session receiver',
+      );
+    }
     final fields = {
       for (final key in [
         'kind',
@@ -95,7 +101,10 @@ class InputInbox {
     return row;
   }
 
-  Future<Json> send(Json input) async {
+  Future<Json> send(
+    Json input, {
+    bool Function(String)? requiresLiveReceiver,
+  }) async {
     if (utf8.encode(input['text'] as String).length > 65536)
       throw FormatException('Input too large (limit 65536 bytes)');
     final previous = received(rows, input);
@@ -105,6 +114,13 @@ class InputInbox {
       try {
         if (input['kind'] == 'steer')
           throw StateError('No active turn to steer');
+        final retry = received(rows, input);
+        if (retry != null) return retry;
+        if (requiresLiveReceiver?.call(input['text'] as String) == true) {
+          throw const FormatException(
+            'Protected input requires an active session receiver',
+          );
+        }
         return record(writer, input, null);
       } finally {
         writer.close();
