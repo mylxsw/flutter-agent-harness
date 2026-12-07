@@ -202,6 +202,7 @@ def exercise(exe, base, fixture, plain):
         cli.see("Revoke this permission?")
         cli.choose(line="y", keys=[b"y"])
         cli.see("Revoked")
+        cli.ready()
         cli.send("/permissions")
         cli.see("No active rules or grants.")
         cli.choose(line="q", keys=[b"\x1b"])
@@ -239,14 +240,17 @@ def exercise(exe, base, fixture, plain):
         cli.terminal.expect(b"FIXTURE_EDITOR_READY")
         cli.terminal.send(b"GUL761_MEMORY_FIRST\r")
         cli.see("Project memory refreshed.")
+        cli.ready()
         cli.send("/memory show")
         cli.see("GUL761_MEMORY_FIRST")
+        cli.ready()
         memory = next((store / "project-memory").glob("*/MEMORY.md"))
         assert memory.read_text().strip() == "GUL761_MEMORY_FIRST"
         assert_system(wire(cli, "memory before refresh"), "GUL761_MEMORY_FIRST", "GUL761_AGENTS_CONTEXT")
         memory.write_text("GUL761_MEMORY_SECOND\n")
         cli.send("/memory refresh")
         cli.see("Project memory refreshed.")
+        cli.ready()
         assert_system(wire(cli, "memory after refresh"), "GUL761_MEMORY_SECOND",
                       "GUL761_AGENTS_CONTEXT", absent=("GUL761_MEMORY_FIRST",))
         cli.exit()
@@ -260,6 +264,7 @@ def exercise(exe, base, fixture, plain):
         memory.unlink()
         cli.send("/memory reload")
         cli.see("No project memory loaded.")
+        cli.ready()
         assert_system(wire(cli, "memory after deletion"), "GUL761_CLAUDE_CONTEXT",
                       absent=("GUL761_MEMORY_SECOND", "GUL761_MEMORY_FIRST"))
         cli.exit()
