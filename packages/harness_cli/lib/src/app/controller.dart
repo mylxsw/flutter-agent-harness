@@ -48,7 +48,6 @@ const commands = '''/help                         Show commands.
 /permissions [TIER]           Choose a tier or review saved permissions.
 /skills                       List available skills and sources.
 /memory [show|refresh]        Edit, show or refresh project memory.
-/tier [safe|semi_auto|yolo]   Inspect or change permission tier.
 /rules [list|revoke ID]       Inspect or revoke permissions.
 /sessions                     List workspace sessions.
 /new                          Start a fresh conversation.
@@ -59,7 +58,11 @@ const commands = '''/help                         Show commands.
 /config                       Show effective configuration.
 /compact [now]                Inspect or compact context.
 /resolve CALL [--terminate]   Reconcile an interrupted effect.
-/exit, /quit                  Leave harness.''';
+/exit, /quit                  Leave harness.
+
+safe: file writes and commands ask by default.
+Select YOLO in /permissions and press Enter once to apply it to the next turn.
+In full-screen mode, Shift+Tab asks before switching to YOLO.''';
 
 /// `/model` matched more than one model.
 class AmbiguousModel extends FormatException {

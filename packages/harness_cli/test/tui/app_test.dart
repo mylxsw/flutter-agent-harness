@@ -1026,29 +1026,92 @@ void main() {
         for (final label in ['safe', '⇧Tab', '? for keys', 'Describe a task']) {
           expect(tester.terminalState, containsText(label));
         }
-        await tester.enterText('/tier');
-        await tester.sendEnter();
-        await tester.pump();
-        expect(tester.terminalState, containsText('Permission tier'));
-        await tester.sendArrowDown();
-        await tester.sendEnter();
-        await tester.pump();
-        expect(agent.tier, 'semi_auto');
-
+        for (final command in ['/permissions', '/tier']) {
+          await tester.enterText(command);
+          await tester.sendEnter();
+          await waitFor(tester, () => screen.picker?.kind == PickerKind.list);
+          expect(tester.terminalState, containsText('Permission tier'));
+          expect(tester.terminalState, containsText('● safe'));
+          await tester.sendEnter();
+          await waitFor(tester, () => screen.picker == null);
+          expect(agent.tier, 'safe');
+        }
         await tester.enterText('/tier');
         await tester.sendEnter();
         await waitFor(tester, () => screen.picker?.kind == PickerKind.list);
         await tester.sendKey(LogicalKey.end);
         await tester.sendEnter();
-        await waitFor(tester, () => screen.picker?.kind == PickerKind.confirm);
-        expect(agent.tier, 'semi_auto');
-        expect(tester.terminalState, containsText('❯ n  Keep current setting'));
-        await tester.sendEnter();
-        await tester.pump();
-        expect(screen.picker, isNull);
-        expect(agent.tier, 'semi_auto');
+        await waitFor(tester, () => screen.picker == null);
+        expect(agent.tier, 'yolo');
       },
     ),
+  );
+  test(
+    'permission commands share inline validation and set the next tier while busy',
+    () => testNocterm('permission command aliases', (tester) async {
+      await tester.pumpComponent(HarnessApp(screen, (_) {}));
+      await tester.enterText('/');
+      expect(tester.terminalState, containsText('/permissions'));
+      expect(tester.terminalState, isNot(containsText('/tier')));
+      await tester.sendKey(LogicalKey.escape);
+      for (final command in ['/permissions', '/tier']) {
+        await tester.enterText('$command "yolo"');
+        await tester.sendEnter();
+        await waitFor(tester, () => agent.tier == 'yolo');
+        expect(screen.picker, isNull);
+        await tester.enterText('$command invalid');
+        await tester.sendEnter();
+        await tester.pump();
+        expect(tester.terminalState, containsText('Choose --tier'));
+        expect(agent.tier, 'yolo');
+        agent.tier = 'safe';
+      }
+      await tester.enterText('stream 1000 slow');
+      await tester.sendEnter();
+      await waitFor(
+        tester,
+        () => agent.rows.any((e) => e['type'] == 'configSnapshot'),
+      );
+      final active = agent.active;
+      expect(active, isNotNull);
+      for (final command in ['/permissions', '/tier']) {
+        await tester.enterText('$command yolo');
+        await tester.sendEnter();
+        await waitFor(tester, () => agent.tier == 'yolo');
+        await tester.enterText(command);
+        await tester.sendEnter();
+        await waitFor(tester, () => screen.picker?.kind == PickerKind.list);
+        expect(tester.terminalState, containsText('● YOLO'));
+        await tester.sendKey(LogicalKey.home);
+        await tester.sendEnter();
+        await waitFor(
+          tester,
+          () => screen.picker == null && agent.tier == 'safe',
+        );
+        expect(agent.active, same(active));
+      }
+      await tester.enterText('/tier semi_auto');
+      await tester.sendEnter();
+      await waitFor(tester, () => agent.tier == 'semi_auto');
+      await tester.enterText('/rules revoke fixture');
+      await tester.sendEnter();
+      await tester.pump();
+      expect(tester.terminalState, containsText('Wait for the turn to finish'));
+      expect(screen.picker, isNull);
+      await tester.sendKey(LogicalKey.escape);
+      await waitFor(tester, () => agent.active == null);
+      await tester.enterText('write next.txt ready');
+      await tester.sendEnter();
+      final next = File('${project.path}/next.txt');
+      await waitFor(tester, () => next.existsSync() && agent.active == null);
+      expect(next.readAsStringSync(), 'ready');
+      expect(
+        agent.rows
+            .where((e) => e['type'] == 'configSnapshot')
+            .map((e) => e['policy']['tier']),
+        ['safe', 'semi_auto'],
+      );
+    }),
   );
   test(
     'approval',

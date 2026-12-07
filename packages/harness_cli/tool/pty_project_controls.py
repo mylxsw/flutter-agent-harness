@@ -1,6 +1,6 @@
 """Verify project controls in both CLI modes against captured loopback requests.
 
-    python3 packages/harness_cli/tool/pty_project_controls.py path/to/harness
+    python3 packages/harness_cli/tool/pty_project_controls.py path/to/harness [--permissions-only]
 """
 import json
 import os
@@ -138,7 +138,7 @@ def make_workspace(base):
     return project, subdir, home
 
 
-def exercise(exe, base, fixture, plain):
+def exercise(exe, base, fixture, plain, *, permissions_only=False):
     mode = "plain" if plain else "full-screen"
     print(f"{mode}: permission selection, confirmation, cancellation and revocation", flush=True)
     project, subdir, home = make_workspace(base)
@@ -204,26 +204,66 @@ def exercise(exe, base, fixture, plain):
 
     cli = open_cli(subdir)
     try:
-        if not plain:
-            press(cli.terminal, b"/")
-            for ch in b"perm":
-                press(cli.terminal, bytes([ch]))
-            cli.see("/permissions")
-            cli.terminal.send(b"\r")
-        else:
+        if plain:
+            # Plain uses the terminal's cooked-line editor and has no palette.
+            # Submit "/" and check the error and command listing.
+            cli.send("/")
+            cli.see("Unknown command /.")
+            cli.ready()
             cli.send("/help")
             cli.see("/permissions")
             cli.ready()
-            cli.send("/permissions")
+            help_text = cli.terminal.everything.decode(errors="replace")
+            assert "/tier" not in help_text, help_text
+            help_rows = help_text.splitlines()
+        else:
+            cli.keys(b"/")
+            cli.see("/permissions")
+            palette_rows = set()
+            # The palette shows seven rows at a time. Visit every row.
+            for _ in range(20):
+                palette_rows.update(row.strip() for row in cli.terminal.screen.text().splitlines()
+                                    if row.strip().lstrip("❯ ").startswith("/"))
+                cli.keys(DOWN)
+            assert any("/permissions " in row for row in palette_rows), palette_rows
+            assert not any("/tier " in row for row in palette_rows), palette_rows
+            print("Completion:", next(row for row in sorted(palette_rows, key=len, reverse=True)
+                                      if "/permissions " in row))
+            cli.keys(ESC)
+            cli.send("/help")
+            cli.see("scroll · Esc close")
+            help_rows = set()
+            for _ in range(7):
+                help_rows.update(cli.terminal.screen.text().splitlines())
+                cli.keys(b"\x1b[6~")
+            assert any("/permissions" in row for row in help_rows), help_rows
+            assert any("/exit " in row for row in help_rows), help_rows
+            assert not any("/tier " in row for row in help_rows), help_rows
+            cli.keys(ESC)
+        assert any("file writes and commands ask by default" in row for row in help_rows), help_rows
+        assert any("press Enter once" in row for row in help_rows), help_rows
+        if plain:
+            assert "Shift+Tab asks before switching to YOLO" in help_text
+        else:
+            assert any("confirm before entering YOLO" in row for row in help_rows), help_rows
+        print(f"{mode} help:", *sorted(row.strip() for row in help_rows
+                                      if "/permissions" in row or "before entering YOLO" in row
+                                      or "file writes and commands ask by default" in row), sep="\n")
+        cli.send("/permissions")
         cli.picker(0, capture=True)
         cli.keys(ENTER)  # Default Enter leaves safe selected.
         cli.ready()
-        cli.send("/permissions")
-        cli.picker(0)
-        print(f"{mode}: default Enter kept safe", flush=True)
+        cli.send("/tier")
+        cli.picker(0, capture=True)
+        print(f"{mode}: default Enter kept safe; /tier opened the same picker", flush=True)
         cli.keys(DOWN, DOWN, ENTER)
         cli.see("Permission tier: yolo")  # One Enter, no confirmation.
         cli.ready()
+        result = wire(cli, "run permission fixture", tool=True)
+        command_file = subdir / "command.txt"
+        assert result["exitCode"] == 0 and command_file.exists(), result
+        command_file.unlink()
+        print(f"{mode}: next YOLO turn ran the fixture command without approval", flush=True)
         cli.send("/permissions")
         cli.picker(2, capture=True)
         cli.keys(UP, ESC)
@@ -250,40 +290,30 @@ def exercise(exe, base, fixture, plain):
             cli.picker(2)
             cli.keys(UP, UP, ENTER)
             cli.see("Permission tier: safe")
-            for keys in [(ESC,), (b"y",)]:
-                cli.send("/tier")
-                cli.see("Permission tier")
-                cli.keys(b"3")
-                cli.see("Allow writes and commands without asking?")
-                cli.keys(*keys)
-            cli.send("/permissions")
+            print("full-screen: Shift+Tab confirmation passed", flush=True)
+
+        for command in ("/permissions", "/tier"):
+            cli.send(f'{command} "yolo"')
+            cli.see("Permission tier: yolo")
+            cli.ready()
+            cli.send(command)
             cli.picker(2)
             cli.keys(ESC)
-            print("full-screen: Shift+Tab and /tier YOLO confirmation passed", flush=True)
-
-        cli.send('/permissions "safe"')
-        cli.see("Permission tier: safe")
-        cli.ready()
-        cli.send("/permissions yolo")
-        cli.see("Permission tier: yolo")
-        cli.ready()
-        cli.send("/permissions")
-        cli.picker(2)
-        cli.keys(ESC)
-        cli.ready()
-        cli.send("/permissions safe")
-        cli.see("Permission tier: safe")
-        cli.ready()
-        cli.send("/permissions invalid")
-        cli.see("Choose --tier safe, semi_auto or yolo")
-        cli.ready()
-        cli.send("/permissions")
-        cli.picker(0)
-        cli.keys(ESC)
-        cli.ready()
+            cli.ready()
+            cli.send(f"{command} invalid")
+            cli.see("Choose --tier safe, semi_auto or yolo")
+            cli.ready()
+            cli.send(f"{command} safe")
+            cli.see("Permission tier: safe")
+            cli.ready()
+            cli.send(command)
+            cli.picker(0)
+            cli.keys(ESC)
+            cli.ready()
+        print(f"{mode}: both commands directly set quoted YOLO and safe, and reject invalid modes")
 
         written = subdir / "allowed.txt"
-        command_file = subdir / "command.txt"
+
         def absent(path):
             assert not path.exists(), path.name
 
@@ -358,8 +388,12 @@ def exercise(exe, base, fixture, plain):
         assert result["exitCode"] == 0 and command_file.exists(), result
         print(f"{mode}: safe write/command approval, semi write/command policy and denial passed", flush=True)
 
-        cli.send("/tier safe")
-        cli.see("Tier: safe")
+        if permissions_only:
+            cli.exit()
+            return
+
+        cli.send("/permissions safe")
+        cli.see("Permission tier: safe")
         cli.ready()
         print(f"{mode}: Skills metadata, precedence, consent and request contents", flush=True)
         cli.send("/skills")
@@ -378,7 +412,7 @@ def exercise(exe, base, fixture, plain):
         assert skills["manual"]["source"] == "configured", skills
         assert skills["manual"]["description"] == "explicit fixture description", skills
         assert "SYNTHETIC_SKILL_BODY" not in json.dumps(catalog)
-        cli.send("/tier yolo")  # Standard Skill consent remains required here.
+        cli.send("/permissions yolo")  # Standard Skill consent remains required here.
         cli.ready()
         wire(cli, "activate user-only", tool=True,
              decision=("n", [b"\x1b"]),
@@ -450,16 +484,21 @@ def narrow_picker(exe, base, plain, cols):
     for lang in ("en", "zh"):
         zh = lang == "zh"
         env.update(HOME=str(home), HARNESS_LANG=lang)
-        cli = Cli(args, env, plain, cols=cols,
-                  ready="描述要做的事" if not plain and zh else None)
+        ready = "you> " if plain else "描述要做的事" if zh else "Describe a task"
+        cli = Cli(args, env, plain, cols=cols, ready=ready)
         try:
             print(f"{'plain' if plain else 'full-screen'}: {lang}, {cols} columns", flush=True)
             cli.send("/permissions")
             cli.picker(0, zh=zh, capture=True)
             cli.keys(ENTER)
+            cli.see(ready)
             cli.send("/permissions")
             cli.picker(0, zh=zh)
-            cli.keys(DOWN, DOWN, ESC)
+            cli.keys(DOWN, DOWN)
+            if not plain:
+                see_row(cli.terminal, "❯", "YOLO")
+            cli.keys(ESC)
+            cli.see(ready)
             cli.send("/permissions")
             cli.picker(0, zh=zh)
             cli.keys(DOWN, DOWN, ENTER)
@@ -467,6 +506,7 @@ def narrow_picker(exe, base, plain, cols):
             cli.send("/permissions")
             cli.picker(2, zh=zh, capture=True)
             cli.keys(ESC)
+            cli.see(ready)
             cli.exit()
             print("Current Enter and moved Esc kept safe; one Enter applied YOLO.", flush=True)
         finally:
@@ -478,14 +518,15 @@ def piped_picker(exe, base):
     workspace.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith("HARNESS_")}
     result = subprocess.run(
-        [exe, "--plain", "--model", "scripted:test", "--workspace", str(workspace),
+        [exe, "--plain", "--model", "scripted:test", "--tier", "yolo", "--workspace", str(workspace),
          "--store", str(base / "piped-store"), "--config", str(base / "piped.json")],
-        input="/permissions yolo\n/tier\n/permissions\n2\n2\ny\n/tier\n/exit\n", text=True,
+        input="/permissions safe\n/tier\n/tier safe\n/permissions\n2\n2\ny\n/tier\n/exit\n", text=True,
         env={**env, "HARNESS_LANG": "en"}, capture_output=True, check=True, timeout=20,
     )
     expected = (
         "Usage: /permissions",
-        "Tier: safe (write: ask, exec: ask)",
+        "Tier: yolo (write: allow, exec: allow)",
+        "Tier: safe (write: ask, exec: ask). Applies from the next message.",
         "Current tier: safe",
         "Change permission tier to semi_auto?",
         "Tier: semi_auto (write: allow, exec: ask)",
@@ -495,7 +536,7 @@ def piped_picker(exe, base):
         found = result.stdout.find(text, offset)
         assert found >= 0, result.stdout
         offset = found + len(text)
-    print("Piped input: inline YOLO rejected, existing numbered menu and confirmation passed", flush=True)
+    print("Piped input with --tier yolo:", *expected, sep="\n", flush=True)
 
 
 def runs(store, message):
@@ -521,13 +562,14 @@ def assert_system(messages, *present, absent=()):
 
 def main():
     exe = str(Path(sys.argv[1]).resolve())
+    permissions_only = sys.argv[2:] == ["--permissions-only"]
     with tempfile.TemporaryDirectory(prefix="harness-project-pty-") as tmp:
         for plain in (True, False):
             base = Path(tmp) / ("plain" if plain else "tui")
             base.mkdir()
             fixture = Fixture(base / "http.jsonl")
             try:
-                exercise(exe, base, fixture, plain)
+                exercise(exe, base, fixture, plain, permissions_only=permissions_only)
             finally:
                 try:
                     fixture.stop()
@@ -537,7 +579,8 @@ def main():
             for cols in (40, 54):
                 narrow_picker(exe, base, plain, cols)
         piped_picker(exe, Path(tmp))
-    print("Project controls PTY passed in plain and full-screen modes.")
+    scope = "Permission controls" if permissions_only else "Project controls"
+    print(f"{scope} PTY passed in plain and full-screen modes.")
 
 
 if __name__ == "__main__":

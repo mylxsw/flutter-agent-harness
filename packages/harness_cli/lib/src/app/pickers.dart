@@ -52,7 +52,10 @@ String keyHelp(Lang l) {
     ),
     (
       'Shift+Tab',
-      l('Cycle permission tier safe → semi → yolo', '切换权限档 safe → semi → yolo'),
+      l(
+        'Cycle safe → semi → YOLO (confirm before entering YOLO)',
+        '切换 safe → semi → YOLO（进入 YOLO 前需确认）',
+      ),
     ),
     (
       'Ctrl+O',
@@ -69,17 +72,23 @@ String keyHelp(Lang l) {
     '',
     for (final c in slashUsage.keys.where((c) => c != '/quit'))
       '${padCells(slashUsage[c]!, usage + 2)}${slashHelp(c, l)}',
+    '',
+    l('safe: file writes and commands ask by default.', 'safe：写文件和执行命令默认需审批。'),
+    l(
+      'Select YOLO in /permissions and press Enter once to apply it to the next turn.',
+      '在 /permissions 菜单选中 YOLO，按一次 Enter 即可应用到下一轮。',
+    ),
   ].join('\n');
 }
 
 extension ConversationActions on ConversationScreen {
   Future<void> command(String message) async {
+    final words = message == '?' ? const ['?'] : parseSlash(message);
     if (agent.active != null) {
-      final words = parseSlash(message);
       if (![
+            '/permissions',
             '/model',
             '/provider',
-            '/tier',
             '/status',
             '/usage',
             '/config',
@@ -99,35 +108,22 @@ extension ConversationActions on ConversationScreen {
         return;
       }
     }
-    if (message != '?') {
-      final words = parseSlash(message);
-      if (words.length == 1 || words.first == '/rules' && words.length == 2) {
-        message = words.join(' ');
-      }
+    if (words.first == '/permissions') {
+      await agent.permissions(
+        TuiSetupUi(this),
+        mode: words.elementAtOrNull(1),
+        showRules: () => command('/rules'),
+      );
+      return;
+    }
+    if (words.length == 1 || words.first == '/rules' && words.length == 2) {
+      message = words.join(' ');
     }
     final options = <Option>[];
     String title, subtitle = '', hint = '';
     var header = <String>[];
     List<(String, String, String)> Function(Option)? preview;
     switch (message) {
-      case '/permissions':
-        await agent.permissions(
-          TuiSetupUi(this),
-          showRules: () => command('/rules'),
-        );
-        return;
-      case '/tier':
-        title = l('Permission tier', '权限档');
-        for (final Choice(:value, :detail) in agent.permissionTiers) {
-          final t = value;
-          options.add(
-            Option(
-              "${agent.tier == t ? '● ' : '  '}${tierName(t)}",
-              '/tier $t',
-              cells: ["${agent.tier == t ? '● ' : '  '}${tierName(t)}", detail],
-            ),
-          );
-        }
       case '/model':
         await modelPicker();
         return;
@@ -297,12 +293,6 @@ extension ConversationActions on ConversationScreen {
       return;
     }
     if (selected.startsWith('/rules revoke ') && !await confirm(false)) return;
-    if (selected.startsWith('/tier ')) {
-      final next = selected.substring(6);
-      if (next == 'yolo' && !await confirm(true)) return;
-      agent.applyPermissionTier(next, fromTierPicker: true);
-      return;
-    }
     await agent.slash(selected);
     if (selected.startsWith('/resume ')) replay();
   }

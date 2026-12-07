@@ -257,13 +257,28 @@ foreach ($rule in $rules) {
     },
   );
   test('switches model and tier for subsequent turns', () async {
-    final output = await run(repl(), [
-      ('you> ', '/model scripted:test'),
-      ('you> ', '/tier semi_auto'),
-      ('you> ', 'write note.txt ready'),
-      ('you> ', '/exit'),
-    ]);
+    final output = await run(
+      [...repl(), '--tier', 'yolo'],
+      [
+        ('you> ', '/permissions safe'),
+        ('you> ', '/tier'),
+        ('you> ', '/model scripted:test'),
+        ('you> ', '/tier semi_auto'),
+        ('you> ', '/tier'),
+        ('you> ', 'write note.txt ready'),
+        ('you> ', '/exit'),
+      ],
+    );
     expect(output, contains('Active model:'));
+    expect(
+      output,
+      stringContainsInOrder([
+        'Usage: /permissions',
+        'Tier: yolo (write: allow, exec: allow)',
+        'Tier: semi_auto (write: allow, exec: ask). Applies from the next message.',
+        'Tier: semi_auto (write: allow, exec: ask)\n',
+      ]),
+    );
     expect(File('${work.path}/note.txt').readAsStringSync(), 'ready');
     expect(output, isNot(contains('approve> ')));
   });

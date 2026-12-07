@@ -469,7 +469,12 @@ class _HarnessState extends State<HarnessApp> {
 
   List<String> get matches {
     final q = composer.text;
-    if (!q.startsWith('/') || q.contains(' ') || q.startsWith('//')) return [];
+    if (!q.startsWith('/') ||
+        q.contains(' ') ||
+        q.startsWith('//') ||
+        canonicalSlash(q.toLowerCase()) != q.toLowerCase()) {
+      return [];
+    }
     final prefix = slashUsage.keys
         .where((k) => k.startsWith(q) && k != '/quit')
         .toList();

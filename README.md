@@ -30,8 +30,10 @@ The [local task graph guide](docs/task-graphs.md) shows how to run a graph, veri
 ## Project controls
 
 In a terminal, `/permissions` lists `safe`, `semi_auto` and `YOLO` with the
-current tier selected. Use ↑/↓ and Enter to apply a tier for the next message,
-or Esc to cancel. You can also name a tier directly, for example
+current tier selected. In `safe`, file writes and commands ask for approval
+by default. Use ↑/↓ to highlight a tier and press Enter once to apply it to the
+next turn, including YOLO, or press Esc to cancel. You can also name a tier
+directly, for example
 `/permissions semi_auto`. Open **Saved permissions** to review or revoke a rule
 or grant. Revocation asks for confirmation. `/rules` still lists saved
 permissions, and Shift+Tab still asks before switching to YOLO.

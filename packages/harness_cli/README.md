@@ -74,9 +74,13 @@ Commands include:
 - `/connect` adds a gateway or local endpoint, then lets you check its models into the favorites (Space checks, Enter keeps them, Esc skips). The full upstream list is cached, but models the endpoint marks as taking no tool definitions, and embedding, speech or image models, are filtered out by default: the **Show all** row at the end of the list (or Ctrl+H, where the terminal reports it apart from Backspace) brings them in and folds them away again. In line mode, type `all`. `/provider NAME` opens `/model` at that connection.
 - `/permissions [TIER]` opens the tier picker or applies the named tier
   (`safe`, `semi_auto` or `yolo`). The picker starts on the current tier.
-  Press ↑/↓ and Enter to apply, or Esc to cancel. **Saved permissions** appears
-  when a rule or grant exists and asks for confirmation before revoking it.
-- `/tier`, `/rules` (review or revoke saved permissions), `/new`, `/compact` and `/status`.
+  In `safe`, file writes and commands ask for approval by default. Highlight
+  a tier and press Enter once to apply it to the next turn, including YOLO.
+  Press Esc to cancel. Shift+Tab still asks before switching to YOLO in
+  full-screen mode. **Saved permissions** appears when a rule or grant exists
+  and asks for confirmation before revoking it. While a full-screen turn is
+  running, you can set the next turn's tier. Revocation is available when idle.
+- `/rules` (review or revoke saved permissions), `/new`, `/compact` and `/status`.
 - `/usage` shows session token totals and breaks them down by connection, configured model and provider-reported model when those differ. It also estimates the current context against the window Harness uses for the selected model.
 - `/resume` and `/sessions`.
 
