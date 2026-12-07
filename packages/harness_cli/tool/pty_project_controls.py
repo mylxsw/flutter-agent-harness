@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from unicodedata import east_asian_width
 
 sys.dont_write_bytecode = True
 from pty_models import DOWN, UP, Fixture, LineTerminal, ScreenTerminal, press, see_row, settle, submit
@@ -64,33 +65,35 @@ class Cli:
 
     def picker(self, current, *, zh=False, capture=False):
         tier_labels = ["safe", "semi_auto", "YOLO"]
-        summaries = ([
-            "写文件、执行命令前先问你",
-            "写文件免确认，运行命令需确认",
-            "写文件和执行命令都不再询问",
-        ] if zh else [
-            "Ask before writes and commands",
-            "Allow writes, confirm commands",
-            "Allow writes and commands",
-        ])
+        summaries = (["需审批 / 需审批", "免审批 / 需审批", "免审批 / 免审批"] if zh
+                     else ["Ask / Ask", "Allow / Ask", "Allow / Allow"])
         title = "权限档" if zh else "Permission tier"
+        legend = "写文件 / 执行命令" if zh else "Writes / commands"
         marker = f"● {tier_labels[current]}"
         prompt = f"{'选择' if zh else 'Choose'} [{current + 1}]: "
         if self.plain:
             self.see(title)
+            self.see(legend)
             for label, summary in zip(tier_labels, summaries):
                 self.see(f"{marker if label == tier_labels[current] else label}  {summary}")
             self.see(prompt)
+            frame = self.terminal.everything.decode(errors="replace").rsplit(legend, 1)[1]
         else:
+            self.see(title)
+            self.see(legend)
             for label, summary in zip(tier_labels, summaries):
                 see_row(self.terminal, label, summary)
             see_row(self.terminal, "❯", marker)
+            frame = self.terminal.screen.text()
+        rows = [row for row in frame.splitlines()
+                if any(summary in row for summary in summaries)]
+        assert len(rows) == len(tier_labels), rows
+        cols = os.get_terminal_size(self.terminal.slave).columns
+        for row, label, summary in zip(rows, tier_labels, summaries):
+            assert label in row and summary in row, row
+            assert sum(2 if east_asian_width(ch) in "WF" else 1 for ch in row) <= cols, row
         if capture and os.environ.get("HARNESS_PTY_EVIDENCE"):
-            frame = (self.terminal.everything.decode(errors="replace")
-                     if self.plain else self.terminal.screen.text())
-            rows = [row.strip() for row in frame.splitlines()
-                    if any(summary in row for summary in summaries)]
-            print(title, *rows[-3:], sep="\n", flush=True)
+            print(title, legend, *rows, sep="\n", flush=True)
             if self.plain:
                 print(prompt, flush=True)
 
@@ -334,12 +337,17 @@ def exercise(exe, base, fixture, plain):
         cli.ready()
         print(f"{mode}: saved grant survived Enter, Esc and n; Down+Enter revoked it", flush=True)
 
+        written.unlink()
+        wire(cli, "write permission fixture", tool=True, decision=deny,
+             check_pending=lambda: absent(written))
+        absent(written)
+        print(f"{mode}: revoked write grant asked again; denial left no file", flush=True)
+
         cli.send("/permissions")
         cli.picker(0)
         cli.keys(DOWN, ENTER)
         cli.see("Permission tier: semi_auto")
         cli.ready()
-        written.unlink()
         wire(cli, "write permission fixture", tool=True)
         assert written.read_text() == "synthetic edit"
         wire(cli, "run permission fixture", tool=True, decision=deny,
@@ -429,8 +437,8 @@ def exercise(exe, base, fixture, plain):
         cli.close()
 
 
-def narrow_picker(exe, base, plain):
-    base = base / "narrow"
+def narrow_picker(exe, base, plain, cols):
+    base = base / f"narrow-{cols}"
     workspace = base / "work"
     workspace.mkdir(parents=True)
     args = [exe, "--workspace", str(workspace), "--store", str(base / "store"),
@@ -440,16 +448,27 @@ def narrow_picker(exe, base, plain):
     home.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith("HARNESS_")}
     for lang in ("en", "zh"):
+        zh = lang == "zh"
         env.update(HOME=str(home), HARNESS_LANG=lang)
-        cli = Cli(args, env, plain, cols=54,
-                  ready="描述要做的事" if not plain and lang == "zh" else None)
+        cli = Cli(args, env, plain, cols=cols,
+                  ready="描述要做的事" if not plain and zh else None)
         try:
-            print(f"{'plain' if plain else 'full-screen'}: {lang}, 54 columns", flush=True)
+            print(f"{'plain' if plain else 'full-screen'}: {lang}, {cols} columns", flush=True)
             cli.send("/permissions")
-            cli.picker(0, zh=lang == "zh", capture=True)
+            cli.picker(0, zh=zh, capture=True)
+            cli.keys(ENTER)
+            cli.send("/permissions")
+            cli.picker(0, zh=zh)
+            cli.keys(DOWN, DOWN, ESC)
+            cli.send("/permissions")
+            cli.picker(0, zh=zh)
             cli.keys(DOWN, DOWN, ENTER)
-            cli.see("权限档：yolo" if lang == "zh" else "Permission tier: yolo")
+            cli.see("权限档：yolo" if zh else "Permission tier: yolo")
+            cli.send("/permissions")
+            cli.picker(2, zh=zh, capture=True)
+            cli.keys(ESC)
             cli.exit()
+            print("Current Enter and moved Esc kept safe; one Enter applied YOLO.", flush=True)
         finally:
             cli.close()
 
@@ -515,7 +534,8 @@ def main():
                 except subprocess.TimeoutExpired:
                     fixture.process.terminate()
                     fixture.process.wait(timeout=10)
-            narrow_picker(exe, base, plain)
+            for cols in (40, 54):
+                narrow_picker(exe, base, plain, cols)
         piped_picker(exe, Path(tmp))
     print("Project controls PTY passed in plain and full-screen modes.")
 

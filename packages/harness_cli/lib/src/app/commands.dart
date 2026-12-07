@@ -77,6 +77,8 @@ extension AgentCommands on AgentController {
     SetupUi ui, {
     Future<void> Function()? showRules,
   }) => ui.session(() async {
+    final ask = l('Ask', '需审批');
+    final allow = l('Allow', '免审批');
     final next = await ui.pick(
       l('Permission tier', '权限档'),
       [
@@ -84,12 +86,14 @@ extension AgentCommands on AgentController {
           Choice(
             '${tier == choice.value ? '● ' : '  '}${choice.value == 'yolo' ? 'YOLO' : choice.value}',
             choice.value,
-            detail: choice.detail,
+            detail:
+                "${choice.value == 'safe' ? ask : allow} / ${choice.value == 'yolo' ? allow : ask}",
           ),
         if (activePermissions.isNotEmpty)
           Choice(l('Saved permissions', '已保存的授权'), 'rules', key: 'r'),
       ],
       initial: tier,
+      subtitle: l('Writes / commands', '写文件 / 执行命令'),
       arrowKeys: true,
     );
     if (next == 'rules') {
