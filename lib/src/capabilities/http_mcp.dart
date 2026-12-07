@@ -14,6 +14,9 @@ class StreamableHttpMcpTransport extends McpTransport {
   StreamSubscription<void>? _listener;
   Timer? _reconnect;
   int _retryMs = 50;
+  static const _maxReconnects = 3;
+  int _reconnectsLeft = _maxReconnects;
+  DateTime? _probeOnListAfter;
 
   StreamableHttpMcpTransport(this.endpoint, this.headers);
 
@@ -45,9 +48,18 @@ class StreamableHttpMcpTransport extends McpTransport {
     return value;
   }
 
-  void _retryNotifications() {
+  void _retryNotifications({Duration retryAfter = Duration.zero}) {
     if (closed) return;
-    _reconnect = Timer(Duration(milliseconds: _retryMs), () {
+    final backoff = Duration(milliseconds: _retryMs);
+    final delay = retryAfter > backoff ? retryAfter : backoff;
+    if (_reconnectsLeft == 0) {
+      // Stop background GETs. A later catalog request can probe again while
+      // ordinary POSTs continue to use the negotiated session.
+      _probeOnListAfter = DateTime.now().add(delay);
+      return;
+    }
+    _reconnectsLeft--;
+    _reconnect = Timer(delay, () {
       if (!closed) {
         unawaited(
           _listen(
@@ -69,6 +81,15 @@ class StreamableHttpMcpTransport extends McpTransport {
         response.statusCode != 200 ||
         response.headers.contentType?.mimeType != 'text/event-stream') {
       await response.listen(null).cancel();
+      if (!closed &&
+          !legacy &&
+          const {
+            HttpStatus.requestTimeout,
+            HttpStatus.tooManyRequests,
+          }.contains(response.statusCode)) {
+        _retryNotifications(retryAfter: _retryAfter(response.headers));
+        return;
+      }
       if (closed ||
           !legacy && response.statusCode >= 400 && response.statusCode < 500) {
         return;
@@ -76,6 +97,7 @@ class StreamableHttpMcpTransport extends McpTransport {
       throw ToolFailure('mcpInvalidResponse');
     }
     final ready = Completer<void>();
+    _reconnectsLeft = _maxReconnects;
     if (reconnecting) catalogVersion++;
     _listener = _events(response)
         .map<void>((event) {
@@ -124,6 +146,14 @@ class StreamableHttpMcpTransport extends McpTransport {
   @override
   Future<void> send(Json message) async {
     if (closed) throw ToolFailure('mcpDisconnected');
+    final earliest = _probeOnListAfter;
+    if (message['method'] == 'tools/list' &&
+        earliest != null &&
+        !DateTime.now().isBefore(earliest)) {
+      _probeOnListAfter = null;
+      _reconnectsLeft = _maxReconnects;
+      _retryNotifications();
+    }
     var response = await _post(message);
     final init = message['method'] == 'initialize';
     if (init && [400, 404, 405].contains(response.statusCode)) {
@@ -193,6 +223,18 @@ class StreamableHttpMcpTransport extends McpTransport {
       _client.close(force: true);
       await _listener?.cancel();
     }
+  }
+}
+
+Duration _retryAfter(HttpHeaders headers) {
+  final value = headers[HttpHeaders.retryAfterHeader]?.firstOrNull;
+  if (value == null) return Duration.zero;
+  final seconds = int.tryParse(value);
+  if (seconds != null) return Duration(seconds: seconds.clamp(0, 0x7fffffff));
+  try {
+    return HttpDate.parse(value).difference(DateTime.now().toUtc());
+  } on HttpException {
+    return Duration.zero;
   }
 }
 

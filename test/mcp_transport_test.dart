@@ -15,13 +15,17 @@ import 'package:flutter_agent_harness/workspace.dart';
 import 'package:test/test.dart';
 
 void main() {
-  for (final (legacy, reconnect) in [
-    (false, false),
-    (true, false),
-    (false, true),
+  for (final (legacy, expectedGets) in [
+    (false, 1),
+    (true, 1),
+    (false, 2),
+    (false, 3),
   ]) {
+    final reconnect = expectedGets > 1;
     test(
-      reconnect
+      expectedGets == 3
+          ? 'rate-limited notification reconnect refreshes tools on the third GET'
+          : reconnect
           ? 'reopening a closed notification GET refreshes tools on the same HTTP session'
           : '${legacy ? "legacy SSE" : "Streamable HTTP"} preserves a negotiated session across five direct calls',
       () async {
@@ -63,6 +67,12 @@ void main() {
             gets++;
             if (!legacy)
               expect(req.headers.value('Mcp-Session-Id'), 'session-1');
+            if (expectedGets == 3 && gets == 2) {
+              res.statusCode = HttpStatus.tooManyRequests;
+              res.headers.set(HttpHeaders.retryAfterHeader, '0');
+              await res.close();
+              return;
+            }
             events = res;
             res.headers.contentType = ContentType('text', 'event-stream');
             res.bufferOutput = false;
@@ -112,7 +122,7 @@ void main() {
             'tools/list' => {
               'tools': [
                 {
-                  'name': (reconnect ? gets >= 2 : calls == 5)
+                  'name': (reconnect ? gets == expectedGets : calls == 5)
                       ? 'finished'
                       : 'count',
                   'inputSchema': {'type': 'object'},
@@ -193,7 +203,7 @@ void main() {
           connected = await gate.connectedTools();
         }
         expect(connected.keys, ['mcp__counter__finished']);
-        expect(gets, reconnect ? 2 : 1);
+        expect(gets, expectedGets);
         expect(inits, 1);
         await sources.close();
         expect(deleted, legacy ? 0 : 1);
@@ -201,6 +211,67 @@ void main() {
       },
     );
   }
+
+  test(
+    'persistent rate limiting stops background GETs and preserves POSTs',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final client = StreamableHttpMcpTransport(
+        Uri.parse('http://127.0.0.1:${server.port}'),
+        {},
+      );
+      addTearDown(client.close);
+      var gets = 0;
+      final exhausted = Completer<void>(), resumed = Completer<void>();
+      server.listen((req) async {
+        final res = req.response;
+        if (req.method == 'GET') {
+          gets++;
+          expect(req.headers.value('Mcp-Session-Id'), 'limited');
+          res.statusCode = gets <= 4
+              ? HttpStatus.tooManyRequests
+              : HttpStatus.methodNotAllowed;
+          res.headers.set(HttpHeaders.retryAfterHeader, '0');
+          await res.close();
+          if (gets == 4) exhausted.complete();
+          if (gets == 5) resumed.complete();
+          return;
+        }
+        if (req.method == 'POST') {
+          final msg = jsonDecode(await utf8.decoder.bind(req).join()) as Json;
+          if (msg['id'] == null) {
+            res.statusCode = HttpStatus.accepted;
+          } else {
+            res.headers.contentType = ContentType.json;
+            if (msg['method'] == 'initialize')
+              res.headers.set('Mcp-Session-Id', 'limited');
+            res.write(
+              jsonEncode({
+                'jsonrpc': '2.0',
+                'id': msg['id'],
+                'result': msg['method'] == 'initialize'
+                    ? {
+                        'protocolVersion': '2025-06-18',
+                        'capabilities': {'tools': {}},
+                      }
+                    : {'tools': []},
+              }),
+            );
+          }
+        }
+        await res.close();
+      });
+      await client.initialize();
+      await exhausted.future.timeout(const Duration(seconds: 3));
+      // A fourth background retry would fire after 400 ms.
+      await Future<void>.delayed(const Duration(milliseconds: 650));
+      expect(gets, 4);
+      expect(await client.request('tools/list'), {'tools': []});
+      await resumed.future.timeout(const Duration(seconds: 3));
+      expect(gets, 5);
+    },
+  );
 
   test(
     'stdio counter retains state and redacts its bounded stderr tail',
