@@ -517,7 +517,7 @@ void main() {
     editSources((sources) => sources.remove('mcp'));
     final output = await drive([
       send('> ', 'mcp call echo echo [{"password":"$rejected"}]'),
-      send('Run mcp list echo first.', '/exit'),
+      send('You said: mcp call echo echo [{"password":"[redacted]"}]', '/exit'),
     ]);
     expect(output, isNot(contains(rejected)));
     final rows = events();
