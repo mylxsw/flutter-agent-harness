@@ -331,6 +331,16 @@ class DurableSession {
     }
   }
 
+  // The answering client and active writer can both clean up this receipt's
+  // mailbox file. A successful removal by either process is sufficient.
+  void _removeAnswerRequest(File file) {
+    try {
+      file.deleteSync();
+    } on PathNotFoundException {
+      // The other process already removed it.
+    }
+  }
+
   Future<Json> answer(
     String questionId,
     String request, {
@@ -385,7 +395,7 @@ class DurableSession {
           await Future<void>.delayed(const Duration(milliseconds: 50));
         }
       } finally {
-        if (file.existsSync()) file.deleteSync();
+        _removeAnswerRequest(file);
       }
       throw SessionBusy();
     }
@@ -697,7 +707,7 @@ class DurableSession {
           } on FileSystemException {
             /* The client withdrew its request. */
           }
-          if (f.existsSync()) f.deleteSync();
+          _removeAnswerRequest(f);
           continue;
         }
         if (p.basename(f.path).startsWith('revoke-') && gate != null) {
