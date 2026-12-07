@@ -7,6 +7,7 @@ import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/transcript.dart';
 import 'package:harness_cli/harness_cli.dart';
+import 'package:harness_cli/src/app/providers.dart' show providers;
 import 'package:test/test.dart';
 
 import 'support/cli_terminal.dart';
@@ -336,7 +337,7 @@ fi
         'schemaVersion': 2,
         'connections': {
           'fixture': {
-            'protocol': 'openai',
+            'protocol': providers.keys.first,
             'baseUrl': 'https://example.invalid/v1',
             'apiKeyEnv': 'FIXTURE_TOKEN',
           },
@@ -560,7 +561,7 @@ fi
             'schemaVersion': 2,
             'connections': {
               'fixture': {
-                'protocol': 'openai',
+                'protocol': providers.keys.first,
                 'baseUrl': 'https://example.invalid/v1',
                 'apiKeyEnv': 'FIXTURE_TOKEN',
               },
