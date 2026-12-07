@@ -2,9 +2,8 @@ part of 'repl.dart';
 
 extension _Prompts on Repl {
   void discard() {
-    if (input.queue.isNotEmpty) {
+    if (input.discardPending()) {
       line('  (discarded typed-ahead input before prompt)');
-      input.queue.clear();
     }
   }
 

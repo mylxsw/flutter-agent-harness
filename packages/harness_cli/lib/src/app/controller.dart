@@ -25,6 +25,7 @@ import 'init.dart';
 import 'l10n.dart';
 import 'providers.dart';
 import 'workspace_info.dart';
+import 'workspace_capabilities.dart';
 
 part 'commands.dart';
 
@@ -103,7 +104,7 @@ class AgentController {
   late AgentView view;
   AgentController(this.config, Directory workspace)
     : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
-    capabilities = _localCapabilities();
+    capabilities = workspaceLocalCapabilities(config, this.workspace.path);
     // Session identity requires the canonical path to be recorded verbatim.
     if (config.redact(this.workspace.path) != this.workspace.path) {
       throw const FormatException(
@@ -136,81 +137,12 @@ class AgentController {
               ) ==
               text);
 
-  LocalCapabilities _localCapabilities() {
-    final workspaces = config.data['capabilities'];
-    final initial = workspaces is Json ? workspaces[workspace.path] : null;
-    if (initial != null && initial is! Json) {
-      throw const FormatException(
-        'Expected an object for workspace capabilities.',
-      );
-    }
-    var trusted = true;
-    if (config.file.existsSync()) {
-      try {
-        _trustedCapabilityFile();
-      } on FormatException {
-        if (initial != null) rethrow;
-        // A project settings file can configure a regular CLI session.
-        // Only an operator-owned settings file can register capabilities.
-        trusted = false;
-      }
-    }
-    return LocalCapabilities(
-      initial as Json? ?? const {},
-      currentConfiguration: trusted ? _readCapabilitySettings : null,
-      environment: env,
-      redact: config.redact,
-    );
-  }
-
-  File _trustedCapabilityFile() {
-    final configured = p.normalize(p.absolute(config.file.path));
-    final resolved = config.file.resolveSymbolicLinksSync();
-    if ([configured, resolved].any(
-      (path) =>
-          p.equals(workspace.path, path) || p.isWithin(workspace.path, path),
-    )) {
-      throw const FormatException(
-        'Capability configuration must be outside the workspace.',
-      );
-    }
-    return File(resolved);
-  }
-
-  Json _readCapabilitySettings() {
-    if (!config.file.existsSync()) return const {};
-    try {
-      // A settings link can change after startup. Resolve it again before
-      // admitting any source or reopening an approval.
-      return _workspaceCapabilities(
-        jsonDecode(_trustedCapabilityFile().readAsStringSync()),
-      );
-    } on FormatException {
-      throw ToolFailure('capabilityConfigurationUnavailable');
-    } on FileSystemException {
-      throw ToolFailure('capabilityConfigurationUnavailable');
-    }
-  }
-
-  Json _workspaceCapabilities(Object? settings) {
-    if (settings is! Json) throw const FormatException();
-    final workspaces = settings['capabilities'];
-    if (workspaces == null) return const {};
-    if (settings['schemaVersion'] != 2 || workspaces is! Json) {
-      throw const FormatException();
-    }
-    final source = workspaces[workspace.path];
-    if (source == null) return const {};
-    if (source is! Json) throw const FormatException();
-    return source;
-  }
-
   InputPolicySource _offlineInputPolicy() {
     final settings = InputSettingsSnapshot.read(config.file, workspace.path);
     final document = settings.document;
     final environment = Map<String, String>.unmodifiable(env);
     final current = LocalCapabilities(
-      _workspaceCapabilities(document),
+      workspaceCapabilities(document, workspace.path),
       environment: environment,
     );
     // Startup sources and connection keys can still be in use after edits to

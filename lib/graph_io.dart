@@ -8,6 +8,8 @@ import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 
 import 'graph.dart';
+import 'memory.dart';
+import 'policy_host.dart';
 import 'runtime.dart';
 import 'session.dart';
 import 'src/graph_files.dart';
@@ -20,6 +22,7 @@ class GraphWork {
   final int attempt;
   final Map<String, String> inputs, snapshot;
   final String? snapshotDigest, receipt;
+  final WorkerMemory? memory;
 
   GraphWork._(
     this.task,
@@ -30,7 +33,41 @@ class GraphWork {
     this.snapshot,
     this.snapshotDigest,
     this.receipt,
+    this.memory,
   );
+}
+
+/// Optional host configuration, pinned to the graph journal on creation.
+class GraphMemory {
+  final MemoryStore store;
+  final String workspace, location;
+  final Set<String> writableRoles;
+  final HarnessPolicy Function(String role, Directory session) policyFor;
+  final Future<bool> Function(String task, MemoryApproval approval)? approve;
+
+  GraphMemory(
+    this.store,
+    Directory workspace,
+    Set<String> writableRoles, {
+    required this.policyFor,
+    this.approve,
+  }) : workspace = workspace.resolveSymbolicLinksSync(),
+       location = store.location,
+       writableRoles = Set.unmodifiable(writableRoles);
+
+  Json get _binding {
+    if (store.location != location ||
+        Directory(workspace).resolveSymbolicLinksSync() != workspace) {
+      throw const FormatException(
+        'Graph memory location changed since configuration',
+      );
+    }
+    return {
+      'workspace': workspace,
+      'location': location,
+      'writableRoles': writableRoles.toList()..sort(),
+    };
+  }
 }
 
 class GraphEffectRequest {
@@ -57,6 +94,7 @@ class GraphStore {
   final Map<String, GraphWorker> _workers;
   final GraphEffects? effects;
   final GraphCheckpoint? checkpoint;
+  final GraphMemory? memory;
 
   GraphStore(
     this.directory,
@@ -64,6 +102,7 @@ class GraphStore {
     Map<String, GraphWorker> workers, {
     this.effects,
     this.checkpoint,
+    this.memory,
   }) : _workers = Map.unmodifiable(workers);
 
   Directory _run(String id) =>
@@ -120,6 +159,7 @@ class GraphStore {
         'manifest': plan.manifest,
         'planDigest': plan.digest,
         'authority': plan.authority,
+        if (memory case final config?) 'memory': config._binding,
         'snapshot': {
           for (final entry in captured.entries)
             entry.key: blobs.stageBytes(entry.value),
@@ -197,6 +237,11 @@ class GraphStore {
       if (plan.authority != start['authority']) {
         throw const FormatException(
           'Graph role authority changed since admission',
+        );
+      }
+      if (graphJson(start['memory']) != graphJson(memory?._binding)) {
+        throw const FormatException(
+          'Graph memory authority changed since admission',
         );
       }
       final execution = _Execution(
@@ -628,15 +673,47 @@ class _Execution {
       if (answer == null) {
         final receipt = await _effect(task, child, rows, graphJson(context));
         if (task.role.effect != null && receipt == null) return;
+        var active = true;
+        final config = host.memory;
+        final inputs = Map<String, String>.unmodifiable(
+          context['inputs'] as Map<String, String>,
+        );
+        final memory = config?.store.graph(
+          Directory(config.workspace),
+          run: state.run,
+          task: task.id,
+          session: admission.session,
+          attempt: admission.attempt,
+          role: task.roleName,
+          roleRevision: task.role.revision,
+          writable: config.writableRoles.contains(task.roleName),
+          admitted: {
+            for (final binding in task.bindings.entries)
+              binding.key: (
+                state.commits[binding.value.task]![binding.value.port]!,
+                inputs[binding.key]!,
+              ),
+          },
+          active: () => active,
+        );
         final work = GraphWork._(
           task.id,
           task.roleName,
           admission.session,
           admission.attempt,
-          Map.unmodifiable(context['inputs'] as Map<String, String>),
+          inputs,
           Map.unmodifiable(context['snapshot'] as Map<String, String>),
           snapshotDigest,
           receipt,
+          memory == null
+              ? null
+              : WorkerMemory(
+                  memory,
+                  config!.policyFor(task.roleName, dir),
+                  approve: config.approve == null
+                      ? null
+                      : (approval) => config.approve!(task.id, approval),
+                ),
         );
         final status =
             await Run(
@@ -656,6 +733,8 @@ class _Execution {
                   return Reply.incomplete(
                     'Worker failed or returned invalid outputs',
                   );
+                } finally {
+                  active = false;
                 }
               },
             ).execute(

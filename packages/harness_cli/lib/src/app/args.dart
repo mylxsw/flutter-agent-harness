@@ -46,14 +46,17 @@
     '--dispatch',
     '--no-effect-evidence',
   };
+  const memoryValues = {'--id', '--revision', '--request'};
   for (var i = 0; i < args.length; i++) {
     final original = args[i], key = original.split('=').first;
     if (original == '-c') {
       flags['--continue'] = 'true';
-    } else if (switches.contains(original)) {
+    } else if (switches.contains(original) ||
+        original == '--memory' && positional.firstOrNull == 'graph') {
       flags[original] = 'true';
     } else if (values.contains(key) ||
-        positional.firstOrNull == 'graph' && graphValues.contains(key)) {
+        positional.firstOrNull == 'graph' && graphValues.contains(key) ||
+        positional.firstOrNull == 'memory' && memoryValues.contains(key)) {
       if (original.contains('=')) {
         flags[key] = original.substring(key.length + 1);
       } else if (i + 1 < args.length && !args[i + 1].startsWith('--')) {

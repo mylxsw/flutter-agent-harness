@@ -63,6 +63,9 @@ One writer owns a session for the turn. Exit 6 means a writer is busy or the req
 
 For a milestone 1 directory, use `h show --session "$legacy"` or `h events --session "$legacy"`. To continue, run `h send --session "$legacy" --workspace "$workspace" --message report` once. Later sends use the recorded workspace.
 
+See [scoped long-term memory](docs/memory.md) for local session memory,
+revision checks, and graph artifact imports.
+
 ### Live custom tasks
 
 Set `OPENAI_API_KEY` locally, and optionally `OPENAI_BASE_URL` and `OPENAI_MODEL` as described under Optional OpenAI mode. Use the same session for both commands. Live mode sends the task and recorded conversation, including tool results, to the configured provider.

@@ -3,7 +3,10 @@ import 'dart:io';
 
 import 'package:flutter_agent_harness/graph.dart';
 import 'package:flutter_agent_harness/graph_io.dart';
-import 'package:flutter_agent_harness/runtime.dart' show newId;
+import 'package:flutter_agent_harness/memory.dart';
+import 'package:flutter_agent_harness/policy_host.dart';
+import 'package:flutter_agent_harness/runtime.dart' show ToolFailure, newId;
+import 'package:flutter_agent_harness/workspace.dart';
 import 'package:path/path.dart' as p;
 
 import 'host.dart';
@@ -57,16 +60,94 @@ final _policy = GraphPolicy(
   maxParallel: 16,
 );
 
+const _privateMarker = 'offline review memo';
+
+Future<bool> _denied(Future<Object?> action, String reason) async {
+  try {
+    await action;
+    return false;
+  } on ToolFailure catch (error) {
+    if (error.reason != reason) rethrow;
+    return true;
+  }
+}
+
+Future<Map<String, bool>> _memoryEvidence(
+  GraphWork work,
+  WorkerMemory memory,
+) async {
+  final remember = {'text': '$_privateMarker: ${work.task}'};
+  switch (work.role) {
+    case 'reviewer':
+      final receipt = await memory.invoke(
+        'memory_remember',
+        remember,
+        operation: digest({
+          'session': work.session,
+          'step': 'review',
+        }).substring(0, 32),
+      );
+      final results =
+          (await memory.invoke('memory_recall', {
+                'query': _privateMarker,
+              }))['matches']
+              as List;
+      return {
+        'taskScope':
+            results.length == 1 && results.single['id'] == receipt['id'],
+      };
+    case 'synthesizer':
+      final private =
+          (await memory.invoke('memory_recall', {
+                'query': _privateMarker,
+              }))['matches']
+              as List;
+      final unknown = await _denied(
+        memory.invoke('memory_import', {'alias': 'unbound'}),
+        'memoryArtifactNotAdmitted',
+      );
+      final receipt = await memory.invoke(
+        'memory_import',
+        {'alias': 'left'},
+        operation: digest({
+          'session': work.session,
+          'step': 'import-left',
+        }).substring(0, 32),
+      );
+      final result = (await memory.invoke('memory_replay', {
+        'id': receipt['id'],
+        'revision': receipt['revision'],
+      }))['record'];
+      return {
+        'siblingScope': private.isEmpty,
+        'unboundArtifactDenied': unknown,
+        'admittedArtifact':
+            result['text'] == work.inputs['left'] &&
+            result['provenance']['artifact'] != null,
+      };
+    default:
+      return {
+        'readOnly': await _denied(
+          memory.invoke('memory_remember', remember),
+          'memoryDenied',
+        ),
+      };
+  }
+}
+
 Future<Map<String, String>> _work(GraphWork work) async {
   // Asynchronous deterministic workers let the CLI exercise dispatch and joins
   // without provider credentials. The worker never receives a filesystem path.
   await Future<void>.delayed(
     Duration(milliseconds: work.task.endsWith('-a') ? 35 : 5),
   );
+  final memory = work.memory;
+  final evidence = memory == null ? null : await _memoryEvidence(work, memory);
   return switch (work.role) {
     'reviewer' => {
       'review': graphJson({
         'reviewer': work.task,
+        if (evidence != null) 'memory': evidence,
         'snapshot': work.snapshotDigest,
         'lines': work.snapshot.values.fold<int>(
           0,
@@ -74,10 +155,16 @@ Future<Map<String, String>> _work(GraphWork work) async {
         ),
       }),
     },
-    'synthesizer' => {'summary': graphJson(work.inputs)},
+    'synthesizer' => {
+      'summary': graphJson({
+        ...work.inputs,
+        if (evidence != null) 'memory': evidence,
+      }),
+    },
     _ => {
       'result': graphJson({
         'consumer': work.task,
+        if (evidence != null) 'memory': evidence,
         'summary': work.inputs['summary'],
         if (work.receipt != null) 'effect': work.receipt,
       }),
@@ -167,7 +254,16 @@ Future<int> runGraphCommand(
       'Expected graph run, status, resume or resolve',
     ),
   };
-  graphFields(flags, {'--id', '--store', ...options});
+  final withMemory = flags.containsKey('--memory');
+  if (withMemory && !(Platform.isMacOS || Platform.isLinux)) {
+    throw ToolFailure('memoryStorageUnavailable');
+  }
+  graphFields(flags, {
+    '--id',
+    '--store',
+    ...options,
+    if (withMemory) ...{'--memory', '--workspace', '--tier'},
+  });
   String require(String option) =>
       flags[option] ??
       (throw FormatException('Graph $command requires $option'));
@@ -176,6 +272,29 @@ Future<int> runGraphCommand(
       p.normalize(p.isAbsolute(value) ? value : p.join(host.cwd.path, value));
   final root = Directory(absolute(require('--store')));
   final pause = flags['--pause-after-receipt'];
+  final workspace = withMemory
+      ? Workspace(Directory(absolute(flags['--workspace'] ?? host.cwd.path)))
+      : null;
+  final memoryRoot = Directory(p.join(root.path, 'memory-v1'));
+  if (workspace != null) {
+    final target = MemoryStore(memoryRoot).location;
+    final local = Platform.isMacOS
+        ? workspace.root.toLowerCase()
+        : workspace.root;
+    final storage = Platform.isMacOS ? target.toLowerCase() : target;
+    if (p.equals(local, storage) ||
+        p.isWithin(local, storage) ||
+        p.isWithin(storage, local)) {
+      throw ToolFailure('invalidMemoryLocation');
+    }
+  }
+  final memoryTier = withMemory
+      ? PolicyOptions(tier: flags['--tier'] ?? 'safe').tier
+      : null;
+  final input = workspace == null || command == 'status' || command == 'resolve'
+      ? null
+      : Input.of(host.terminal, echoToError: true);
+  Future<void> approvalQueue = Future.value();
   final graph = GraphStore(
     Directory(p.join(root.path, 'graphs')),
     _policy,
@@ -184,6 +303,36 @@ Future<int> runGraphCommand(
         effects ??
         OfflineGraphEffects(Directory(p.join(root.path, 'graph-effects'))),
     checkpoint: checkpoint,
+    memory: workspace == null
+        ? null
+        : GraphMemory(
+            MemoryStore(memoryRoot),
+            Directory(workspace.root),
+            {'reviewer', 'synthesizer'},
+            policyFor: (role, session) => createPolicy(
+              PolicyOptions(role: role, tier: memoryTier!),
+              workspace,
+              root,
+              session,
+              const [],
+              (_) {},
+            ),
+            approve: (task, approval) {
+              final result = approvalQueue.then<bool>(
+                (_) async =>
+                    await input?.approveOnce(
+                      host.terminal,
+                      'Approve graph memory ${approval.metadata['name']} for $task once? [y/N]\n',
+                    ) ??
+                    false,
+              );
+              approvalQueue = result.then<void>(
+                (_) {},
+                onError: (Object _, StackTrace __) {},
+              );
+              return result;
+            },
+          ),
   );
   final noEffect = flags['--no-effect-evidence'];
   final receipt = flags['--receipt'];
@@ -196,7 +345,7 @@ Future<int> runGraphCommand(
       'Graph resolve requires --dispatch N and exactly one of --receipt or --no-effect-evidence',
     );
   }
-  final result = switch (command) {
+  Future<Map<String, dynamic>> execute() async => switch (command) {
     'run' => await graph.run(
       id,
       File(absolute(require('--manifest'))),
@@ -213,6 +362,12 @@ Future<int> runGraphCommand(
     ),
     _ => await graph.status(id),
   };
+  final Map<String, dynamic> result;
+  try {
+    result = input == null ? await execute() : await input.session(execute);
+  } finally {
+    await input?.subscription.cancel();
+  }
   host.terminal.write('${graphJson(result)}\n');
   return command == 'run' || command == 'resume'
       ? (result['state'] == 'completed' ? 0 : 1)

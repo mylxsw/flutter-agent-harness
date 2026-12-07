@@ -114,6 +114,9 @@ abstract interface class TerminalModes {
 }
 
 class IoTerminalModes implements TerminalModes {
+  final void Function(String) echo;
+  IoTerminalModes({void Function(String)? echo}) : echo = echo ?? stdout.write;
+
   bool? _echo, _lines;
   final _signals = <StreamSubscription<ProcessSignal>>[];
   @override
@@ -156,7 +159,7 @@ class IoTerminalModes implements TerminalModes {
   }
 
   @override
-  void write(String text) => stdout.write(text);
+  void write(String text) => echo(text);
 }
 
 // Collect lines while a turn runs. An authorization prompt starts a fresh
@@ -197,9 +200,12 @@ class Input {
   }
 
   /// Raw-capable input on a real terminal, lines otherwise.
-  factory Input.of(Terminal terminal) =>
+  factory Input.of(Terminal terminal, {bool echoToError = false}) =>
       terminal is IoTerminal && stdin.hasTerminal
-      ? Input.chunks(terminal.text, IoTerminalModes())
+      ? Input.chunks(
+          terminal.text,
+          IoTerminalModes(echo: echoToError ? terminal.writeError : null),
+        )
       : Input(terminal.lines);
 
   void _deliver(String line) {
@@ -258,6 +264,25 @@ class Input {
       _pump();
       return edit.result.future;
     });
+  }
+
+  bool discardPending() {
+    final discarded = queue.isNotEmpty || _pending.isNotEmpty;
+    queue.clear();
+    _pending = '';
+    return discarded;
+  }
+
+  /// Interactive approvals start with a fresh input window. Piped commands
+  /// can still explicitly supply one answer per prompt.
+  Future<bool> approveOnce(Terminal terminal, String prompt) async {
+    if (terminal.inputIsTerminal) {
+      interrupt();
+      discardPending();
+    }
+    terminal.writeError(prompt);
+    final answer = (await read())?.trim().toLowerCase();
+    return answer == 'y' || answer == 'yes';
   }
 
   void interrupt() {
