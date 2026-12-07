@@ -341,6 +341,32 @@ class Run {
       protectedTurn = true;
     }
 
+    String protectedText(String text) {
+      if (isCredentialText(text)) {
+        rememberSecret(text);
+        return redactedCredential;
+      }
+      if (known(text)) protectedTurn = true;
+      return maskKnownCredentials(
+        redactCredentialEvidence?.call(text) ?? text,
+        evidenceSecrets,
+      );
+    }
+
+    String inputEvidence(String text) {
+      final evidence = redactInputEvidence?.call(text, rememberSecret) ?? text;
+      return mcp == null ? evidence : protectedText(evidence);
+    }
+
+    Set<String> displaySecrets() {
+      final values = {...evidenceSecrets};
+      for (final secret in evidenceSecrets) {
+        final encoded = jsonEncode(secret);
+        values.add(encoded.substring(1, encoded.length - 1));
+      }
+      return values;
+    }
+
     Json evidence(Json event) {
       evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
       final sanitized = redactMcpEvidence(
@@ -348,12 +374,24 @@ class Run {
         known: known,
         found: rememberSecret,
       );
-      for (final field in ['message', 'text', 'content', 'answer']) {
+      final proseSecrets = displaySecrets();
+      for (final field in [
+        'message',
+        'text',
+        'content',
+        'answer',
+        'feedback',
+      ]) {
         final value = sanitized[field];
         if (value is! String) continue;
-        sanitized[field] = maskKnownCredentials(value, evidenceSecrets);
+        sanitized[field] = field == 'feedback'
+            ? protectedText(value)
+            : maskKnownCredentials(value, proseSecrets);
       }
       final result = sanitized['result'];
+      if (result is Json && result['feedback'] is String) {
+        result['feedback'] = protectedText(result['feedback']);
+      }
       if (event['name'] == 'mcp_invoke' &&
           result is Json &&
           result['status'] == 'rejected') {
@@ -384,8 +422,19 @@ class Run {
           'at': DateTime.now().toUtc().toIso8601String(),
         ...data,
       };
-      log.append(evidence(event));
-      observe?.call(event);
+      final safe = evidence(event);
+      log.append(safe);
+      observe?.call(
+        type == 'runStarted' ||
+                type == 'modelResponded' ||
+                type == 'runFinished' ||
+                event['name'] == 'mcp_invoke' ||
+                event.containsKey('feedback') ||
+                event['result'] is Json &&
+                    (event['result'] as Json).containsKey('feedback')
+            ? safe
+            : event,
+      );
     }
 
     Future<String> finish(String status, [Json details = const {}]) async {
@@ -416,11 +465,10 @@ class Run {
     ];
     if (resumed) {
       emit('runResumed', {'requestId': requestId});
-    } else
+    } else {
+      evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
       emit('runStarted', {
-        'message': mcp == null
-            ? message
-            : redactInputEvidence?.call(message, rememberSecret) ?? message,
+        'message': inputEvidence(message),
         if (requestId != null)
           'requestInputSha256': sha256.convert(utf8.encode(message)).toString(),
         if (inputReceipt != null) ...{
@@ -428,6 +476,7 @@ class Run {
         },
         if (requestId != null) 'requestId': requestId,
       });
+    }
     if (!resumed && policy != null) emit('configSnapshot', policy!.snapshot());
     Future<String?> dispatch(List<Json> calls) async {
       var revise = false;
@@ -772,7 +821,14 @@ class Run {
     }
     for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
       if (cancellation.cancelled) return finish('cancelled');
-      if (pendingInputs != null) history.addAll(pendingInputs!());
+      if (pendingInputs != null) {
+        final inputs = pendingInputs!();
+        for (final input in inputs) {
+          final text = input['text'];
+          if (text is String) inputEvidence(text);
+        }
+        history.addAll(inputs);
+      }
       if (deadline != null && !now().isBefore(deadline!))
         return pause('deadline');
       final native = client;
@@ -911,6 +967,17 @@ class Run {
         progress.clear();
       }
 
+      final display = StreamRedactor(displaySecrets());
+      void showDelta(String text) {
+        if (text.isEmpty) return;
+        onDelta?.call({
+          'type': 'textDelta',
+          'ephemeral': true,
+          'attemptId': attemptId,
+          'text': text,
+        });
+      }
+
       Future<Reply> request() async {
         if (native == null) return model!(List.unmodifiable(history), _schemas);
         await for (final event in native.stream(
@@ -920,13 +987,9 @@ class Run {
         )) {
           if (attemptCancel.cancelled) break;
           assembler.add(event);
-          if (streaming && event is TextDelta)
-            onDelta?.call({
-              'type': 'textDelta',
-              'ephemeral': true,
-              'attemptId': attemptId,
-              'text': event.text,
-            });
+          if (streaming && onDelta != null && event is TextDelta) {
+            showDelta(display.add(event.text));
+          }
           if (streaming && logDeltas) {
             if (event is TextDelta && mcp == null) buffered.write(event.text);
             if (event is CallFragment) {
@@ -979,6 +1042,7 @@ class Run {
               ? await finish('cancelled')
               : await pause('deadline');
         }
+        showDelta(display.flush());
         reply = response;
       } catch (e) {
         flush();

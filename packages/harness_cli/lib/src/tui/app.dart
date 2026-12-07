@@ -224,7 +224,9 @@ class _HarnessState extends State<HarnessApp> {
     }
     ui.agent.deferredPause = false;
     hint = '';
-    if (message.isNotEmpty && !raw.startsWith(' ')) {
+    if (message.isNotEmpty &&
+        !raw.startsWith(' ') &&
+        ui.agent.canRecallPrompt(message)) {
       archive.add(message);
       history.add(message);
       historyIndex = history.length;

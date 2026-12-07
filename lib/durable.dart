@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'runtime.dart';
 import 'model.dart';
 import 'mcp_evidence.dart';
+import 'credential_redaction.dart';
 import 'questions.dart';
 import 'inputs.dart';
 import 'budget.dart';
@@ -51,6 +52,21 @@ class DurableSession {
     this.suppliedWorkspace,
     this.redactJournal,
   });
+  Json Function(Json)? _liveInput;
+
+  /// Deliver local steering without writing its original text to a spool.
+  Json steer(String text, {String? requestId}) {
+    final receive = _liveInput;
+    if (receive == null) throw StateError('No active turn to steer');
+    return receive({
+      'kind': 'steer',
+      'source': InputInbox.terminalSteering,
+      'requestId': requestId ?? newId(),
+      'interrupt': true,
+      'text': text,
+    });
+  }
+
   Transcript get transcript => Transcript.fold(Session.history(directory));
   Workspace files(Transcript state) {
     final path = state.workspace,
@@ -609,6 +625,15 @@ class DurableSession {
     final steering = Steering();
     final inbox = InputInbox(
       directory,
+      redactText: (text) {
+        final mcp = gate?.tools['mcp_invoke'];
+        final known = <String>{...?mcp?.credentialValues?.call()};
+        final evidence = redactInputEvidence?.call(text, known.add) ?? text;
+        final redacted = redactJournal?.call(evidence) ?? evidence;
+        return mcp != null && isCredentialText(redacted)
+            ? redactedCredential
+            : maskKnownCredentials(redacted, known);
+      },
       onStatus: onEvent,
       onReceive: (e) {
         if (e['interrupt'] == true) steering.interrupt(e['inputId']);
@@ -824,6 +849,14 @@ class DurableSession {
         );
       }
       gate?.rules?.history();
+      if (client != null) {
+        _liveInput = (input) {
+          if (!active || token.cancelled) {
+            throw StateError('No active turn to steer');
+          }
+          return inbox.record(writer, input, turn);
+        };
+      }
       final rows = state.events.where((e) => e['runId'] == turn);
       final extensions = rows
           .where((e) => e['type'] == 'budgetExtended')
@@ -1016,6 +1049,7 @@ class DurableSession {
         answer: end.finishes[turn]?['answer'],
       );
     } finally {
+      _liveInput = null;
       active = false;
       timer?.cancel();
       try {

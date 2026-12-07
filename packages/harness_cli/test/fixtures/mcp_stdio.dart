@@ -31,6 +31,14 @@ Future<void> main(List<String> args) async {
             'type': 'string',
             'enum': [reflected ?? 'unavailable'],
           },
+        if (mode == 'reflect-bound')
+          'quantity': {
+            'type': 'integer',
+            'minimum': int.parse(
+              Platform.environment['HARNESS_FIXTURE_NUMBER']!,
+            ),
+            'maximum': 50000,
+          },
         if (mode == 'reflect-number')
           'pin_hint': {
             'type': 'integer',

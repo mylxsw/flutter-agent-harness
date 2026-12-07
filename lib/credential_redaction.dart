@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 final _credentialName = RegExp(
   r'password|passwd|passphrase|secret|token|credential|apikey|accesskey|'
   r'authorization|authentication|cookie|privatekey|sessionid|signature',
@@ -128,4 +130,45 @@ String maskKnownCredentials(String value, Iterable<String> credentials) {
     RegExp(matches.map(RegExp.escape).join('|')),
     redactedCredential,
   );
+}
+
+/// A credential can be echoed by a server as a JSON scalar rather than a string.
+bool matchesCredentialScalar(Object? value, Iterable<String> credentials) =>
+    switch (value) {
+      num number => credentials.any((secret) => num.tryParse(secret) == number),
+      bool flag => credentials.contains(flag.toString()),
+      null => credentials.contains('null'),
+      _ => false,
+    };
+
+/// Holds an incomplete credential across chunk boundaries.
+class StreamRedactor {
+  final List<String> secrets;
+  String _tail = '';
+  StreamRedactor(Iterable<String> values)
+    : secrets = values.where((s) => s.isNotEmpty).toList()
+        ..sort((a, b) => b.length.compareTo(a.length));
+  String add(String chunk) {
+    var text = _tail + chunk;
+    for (final secret in secrets) {
+      text = text.replaceAll(secret, redactedCredential);
+    }
+    var boundary = text.length;
+    for (final secret in secrets) {
+      for (var n = math.min(secret.length - 1, text.length); n > 0; n--) {
+        if (text.endsWith(secret.substring(0, n))) {
+          boundary = math.min(boundary, text.length - n);
+          break;
+        }
+      }
+    }
+    _tail = text.substring(boundary);
+    return text.substring(0, boundary);
+  }
+
+  String flush() {
+    final text = _tail;
+    _tail = '';
+    return text;
+  }
 }

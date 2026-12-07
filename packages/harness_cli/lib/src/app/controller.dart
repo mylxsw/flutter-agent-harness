@@ -8,6 +8,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:flutter_agent_harness/command.dart';
+import 'package:flutter_agent_harness/credential_redaction.dart';
 import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/model.dart';
 import 'package:flutter_agent_harness/local_capabilities.dart';
@@ -114,6 +115,17 @@ class AgentController {
       capabilities.secrets.any(value.contains)
       ? '[redacted]'
       : config.redact(value);
+
+  bool canRecallPrompt(String text) =>
+      !isCredentialText(text) &&
+      redactApprovalValue(text) == text &&
+      (profile['provider'] != 'scripted' ||
+          redactScriptedMcpInput(
+                text,
+                (_) {},
+                (value) => redactApprovalValue(value) != value,
+              ) ==
+              text);
 
   LocalCapabilities _localCapabilities() {
     final workspaces = config.data['capabilities'];
@@ -423,13 +435,7 @@ class AgentController {
     if (s == null || active == null || active!.cancelled) {
       throw StateError('No active turn to steer');
     }
-    await InputInbox(s.directory).send({
-      'kind': 'steer',
-      'source': InputInbox.terminalSteering,
-      'requestId': newId(),
-      'interrupt': true,
-      'text': message,
-    });
+    s.steer(message);
   }
 
   Future<void> turn(

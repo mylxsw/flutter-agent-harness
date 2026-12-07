@@ -86,10 +86,11 @@ void main() {
                   ...source('reflect'),
                   'secretEnv': ['HARNESS_FIXTURE_PIN'],
                 },
-                'reflect-number': {
-                  ...source('reflect-number'),
-                  'secretEnv': ['HARNESS_FIXTURE_NUMBER'],
-                },
+                for (final mode in ['reflect-number', 'reflect-bound'])
+                  mode: {
+                    ...source(mode),
+                    'secretEnv': ['HARNESS_FIXTURE_NUMBER'],
+                  },
                 'absent': {'executable': 'missing-mcp-fixture'},
                 'blocked': {'executable': 'sudo'},
                 'broken': {'executable': false},
@@ -450,6 +451,83 @@ void main() {
       expect(log('reflect-number'), ['launch']);
     },
   );
+
+  test('a schema bound cannot disclose an equivalent credential', () async {
+    final output = await drive([
+      send('> ', 'mcp list reflect-bound'),
+      send('approve> ', 'y'),
+      send('mcpUnsafeDescriptor', '/exit'),
+    ]);
+    expect(output, isNot(contains('34791')));
+    expect(jsonEncode(events()), isNot(contains('"minimum":34791')));
+    expect(log('reflect-bound'), ['launch']);
+  });
+
+  test(
+    'rejected CLI arguments and denial feedback stay out of evidence',
+    () async {
+      const rejected = 'fixture-array-secret-test-only';
+      editSources((sources) {
+        sources['mcp']['echo']['secretEnv'] = ['HARNESS_FIXTURE_SECRET'];
+        sources['mcp']['echo']['passEnv'] = [];
+      });
+      final output = await drive([
+        send('> ', 'mcp list echo'),
+        send('approve> ', 'y'),
+        send(
+          '"id":"mcp:echo:echo"',
+          'mcp call echo echo [{"password":"$rejected"}]',
+        ),
+        send('Expected a JSON object.', 'mcp call echo echo {"text":"denied"}'),
+        send('approve> ', 'r'),
+        send('reason> ', 'decline $_secret please'),
+        send('"feedback":"decline [redacted] please"', '/exit'),
+      ]);
+      expect(output, isNot(contains(rejected)));
+      expect(log('echo'), ['launch']);
+      final rows = events();
+      expect(jsonEncode(rows), isNot(contains(rejected)));
+      expect(jsonEncode(rows), isNot(contains(_secret)));
+      final input = rows.singleWhere(
+        (row) =>
+            row['type'] == 'runStarted' &&
+            (row['message'] as String).startsWith('mcp call echo echo ['),
+      );
+      expect(
+        input['message'],
+        'mcp call echo echo [{"password":"[redacted]"}]',
+      );
+      final decision = rows.singleWhere(
+        (row) =>
+            row['type'] == 'approvalDecided' && row['name'] == 'mcp_invoke',
+      );
+      expect(decision['feedback'], 'decline [redacted] please');
+      final finished = rows.singleWhere(
+        (row) => row['type'] == 'toolFinished' && row['name'] == 'mcp_invoke',
+      );
+      expect(finished['result']['feedback'], 'decline [redacted] please');
+      final replay = jsonEncode(Transcript.fold(rows).modelHistory());
+      expect(replay, isNot(contains(rejected)));
+      expect(replay, isNot(contains(_secret)));
+    },
+  );
+
+  test('unconfigured MCP input still masks recognizable credentials', () async {
+    const rejected = 'fixture-unconfigured-secret-test-only';
+    editSources((sources) => sources.remove('mcp'));
+    final output = await drive([
+      send('> ', 'mcp call echo echo [{"password":"$rejected"}]'),
+      send('Run mcp list echo first.', '/exit'),
+    ]);
+    expect(output, isNot(contains(rejected)));
+    final rows = events();
+    expect(jsonEncode(rows), isNot(contains(rejected)));
+    expect(log('echo'), isEmpty);
+    expect(
+      rows.singleWhere((row) => row['type'] == 'runStarted')['message'],
+      'mcp call echo echo [{"password":"[redacted]"}]',
+    );
+  });
 
   test(
     'a malformed text result leaves the dispatched outcome unknown',

@@ -161,6 +161,12 @@ class SessionWriter implements EventLog {
             RegExp(r'^[0-9a-f]{64}$').hasMatch(identity)) {
       row['requestInputSha256'] = identity;
     }
+    if (event['inputTextSha256'] case final String identity
+        when (event['type'] == 'inputReceived' ||
+                event['type'] == 'inputApplied') &&
+            RegExp(r'^[0-9a-f]{64}$').hasMatch(identity)) {
+      row['inputTextSha256'] = identity;
+    }
     journal.writeStringSync('${jsonEncode(row)}\n');
     journal.flushSync();
     length++;

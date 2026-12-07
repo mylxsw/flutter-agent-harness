@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
 
@@ -381,12 +382,89 @@ void main() {
         proposals[0]['arguments']['arguments'][0]['password'],
         '[redacted]',
       );
+      expect(proposals[0]['arguments']['id'], '[redacted]');
+      expect(proposals[0]['arguments']['revision'], '[redacted]');
       expect(proposals[1]['argumentsError'], {'code': 'invalidJson'});
+      expect(
+        jsonEncode(log.events),
+        isNot(contains('synthetic-routing-secret')),
+      );
       expect(
         jsonEncode(log.events),
         isNot(contains('synthetic-invalid-secret')),
       );
       expect(log.events.where((row) => row['type'] == 'toolStarted'), isEmpty);
+    },
+  );
+
+  test(
+    'protected local steering delivers the original once and journals masked text',
+    () async {
+      const secret = 'synthetic-steering-value';
+      const message = 'Focus on $secret please';
+      final configured = LocalCapabilities(
+        {
+          'mcp': {
+            'fixture': {
+              'executable': 'no-such-fixture',
+              'secretEnv': ['FIXTURE_STEERING'],
+            },
+          },
+        },
+        environment: {'FIXTURE_STEERING': secret},
+      );
+      final store = SessionStore(state);
+      final directory = store.create(work);
+      final session = DurableSession(directory, store: store);
+      final client = _SteeredClient();
+      final deltas = StringBuffer();
+      final turn = session.submit(
+        'steering-turn',
+        'Begin work.',
+        null,
+        (_) async => false,
+        client: client,
+        policy: PolicyOptions(capabilities: configured.tools),
+        onDelta: (row) => deltas.write(row['text']),
+      );
+      await client.started.future;
+      final receipt = session.steer(message, requestId: 'steering-message');
+      expect(
+        session.steer(message, requestId: 'steering-message')['inputId'],
+        receipt['inputId'],
+      );
+      expect(
+        () => session.steer('Different input.', requestId: 'steering-message'),
+        throwsFormatException,
+      );
+      expect((await turn).status, 'completed');
+      expect(client.seen, [message]);
+      expect(deltas.toString(), 'Focus on [redacted] please');
+      final rows = Session.history(directory).toList();
+      for (final type in ['inputReceived', 'inputApplied']) {
+        expect(
+          rows.singleWhere((row) => row['type'] == type)['text'],
+          'Focus on [redacted] please',
+        );
+      }
+      expect(jsonEncode(rows), isNot(contains(secret)));
+      final response = rows.singleWhere(
+        (row) => row['type'] == 'modelResponded',
+      );
+      expect(response, isNot(contains('continuation')));
+      expect(
+        jsonEncode(Transcript.fold(rows).modelHistory()),
+        isNot(contains(secret)),
+      );
+      final control = Directory(p.join(directory.path, 'control'));
+      expect(
+        control.existsSync()
+            ? control.listSync().where(
+                (file) => p.basename(file.path).startsWith('input-'),
+              )
+            : [],
+        isEmpty,
+      );
     },
   );
 
@@ -478,7 +556,13 @@ class _MalformedMcpClient implements ModelClient {
     }
     yield CallFragment(
       0,
-      '{"arguments":[{"password":"synthetic-invalid-secret"}]}',
+      jsonEncode({
+        'id': {'password': 'synthetic-routing-secret'},
+        'revision': 'invalid-synthetic-routing-secret',
+        'arguments': [
+          {'password': 'synthetic-invalid-secret'},
+        ],
+      }),
       name: 'mcp_invoke',
       id: 'wrong-shape',
     );
@@ -489,5 +573,40 @@ class _MalformedMcpClient implements ModelClient {
       id: 'invalid-json',
     );
     yield AttemptCompleted('toolUse', 'call');
+  }
+}
+
+class _SteeredClient implements ModelClient, StreamingMode {
+  final started = Completer<void>();
+  final seen = <String>[];
+
+  @override
+  String get adapter => 'fixture';
+
+  @override
+  bool get streaming => true;
+
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    if (!started.isCompleted) {
+      started.complete();
+      await cancel.signal;
+      return;
+    }
+    final text =
+        history.singleWhere((row) => row['origin'] == 'steer')['text']
+            as String;
+    seen.add(text);
+    yield TextDelta(text.substring(0, 15));
+    yield TextDelta(text.substring(15));
+    yield AttemptCompleted(
+      'endTurn',
+      'answer',
+      continuation: {'privateProviderState': text},
+    );
   }
 }

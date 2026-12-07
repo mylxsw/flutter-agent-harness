@@ -5,7 +5,7 @@ import 'package:flutter_agent_harness/runtime.dart';
 
 final _mcpCall = RegExp(r'^mcp\s+call\s+\S+\s+\S+\s+');
 
-/// Redact valid scripted tool input, which is otherwise stored as user text.
+/// Redact parsed scripted tool input, including rejected payload shapes.
 /// A prose message or a malformed command does not become a tool payload.
 String redactScriptedMcpInput(
   String message,
@@ -20,7 +20,6 @@ String redactScriptedMcpInput(
   } on FormatException {
     return message;
   }
-  if (payload is! Json) return message;
   final masked = redactCredentialPayload(payload, known: known, found: found);
   final serialized = jsonEncode(masked);
   return serialized == jsonEncode(payload)

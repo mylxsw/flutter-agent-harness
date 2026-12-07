@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
 import 'session.dart';
@@ -9,7 +10,11 @@ class InputInbox {
 
   final Directory session;
   final void Function(Json)? onReceive, onStatus;
-  InputInbox(this.session, {this.onReceive, this.onStatus});
+  final String Function(String)? redactText;
+  final Map<String, String> _liveText = {};
+  InputInbox(this.session, {this.onReceive, this.onStatus, this.redactText});
+
+  String _identity(String text) => sha256.convert(utf8.encode(text)).toString();
   Directory get directory => Directory(p.join(session.path, 'control'));
   List<Json> get rows => Session.history(session).toList();
   Json? received(List<Json> events, Json input) {
@@ -29,7 +34,11 @@ class InputInbox {
         'pin',
         'interrupt',
       ]) {
-        if (existing[key] != input[key])
+        final same = key == 'text' && existing['inputTextSha256'] is String
+            ? input[key] is String &&
+                  existing['inputTextSha256'] == _identity(input[key])
+            : existing[key] == input[key];
+        if (!same)
           throw FormatException('Request id reused with different input');
       }
     }
@@ -39,16 +48,26 @@ class InputInbox {
   Json record(SessionWriter writer, Json input, String? turn) {
     final existing = received(rows, input);
     if (existing != null) return existing;
+    final text = input['text'] as String;
+    if (utf8.encode(text).length > 65536)
+      throw FormatException('Input too large (limit 65536 bytes)');
+    final id = newId();
+    final evidence = redactText?.call(text) ?? text;
+    final protected = evidence != text;
+    final fields = Map.of(input)..remove('inputTextSha256');
     final row = writer.record({
-      ...input,
+      ...fields,
+      'text': evidence,
+      if (protected) 'inputTextSha256': _identity(text),
       'type': 'inputReceived',
-      'inputId': newId(),
+      'inputId': id,
       if (turn != null) 'runId': turn,
       'origin': {
         'kind': input['kind'] == 'context' ? 'host' : 'user',
         'client': 'cli',
       },
     });
+    if (protected) _liveText[id] = text;
     onReceive?.call(row);
     return row;
   }
@@ -127,23 +146,35 @@ class InputInbox {
         .where((r) => ['inputApplied', 'inputDiscarded'].contains(r['type']))
         .map((r) => r['inputId'])
         .toSet();
-    return [
-      for (final input in history.where(
-        (e) =>
-            e['type'] == 'inputReceived' &&
-            !applied.contains(e['inputId']) &&
-            (e['kind'] == 'steer' && e['runId'] == turn ||
-                e['kind'] == 'context' && e['visibility'] != 'host'),
-      ))
-        renderInput(
-          _update(writer, {
-            ...input,
-            'type': 'inputApplied',
-            'runId': turn,
-            'boundary': {'kind': 'beforeModelRequest'},
-          }),
-        ),
-    ];
+    final messages = <Json>[];
+    for (final input in history.where(
+      (e) =>
+          e['type'] == 'inputReceived' &&
+          !applied.contains(e['inputId']) &&
+          (e['kind'] == 'steer' && e['runId'] == turn ||
+              e['kind'] == 'context' && e['visibility'] != 'host'),
+    )) {
+      final raw = _liveText.remove(input['inputId']);
+      if (raw == null && input['inputTextSha256'] != null) {
+        _update(writer, {
+          'type': 'inputDiscarded',
+          'runId': turn,
+          'inputId': input['inputId'],
+          'kind': input['kind'],
+          'reason': 'protectedInputUnavailable',
+          'protectedInput': true,
+        });
+        continue;
+      }
+      final row = _update(writer, {
+        ...input,
+        'type': 'inputApplied',
+        'runId': turn,
+        'boundary': {'kind': 'beforeModelRequest'},
+      });
+      messages.add(renderInput(raw == null ? row : {...row, 'text': raw}));
+    }
+    return messages;
   }
 
   void discardForTurn(
@@ -167,11 +198,15 @@ class InputInbox {
       (e) =>
           e['type'] == 'inputReceived' &&
           !consumed.contains(e['inputId']) &&
-          ((!keepFollowUps && e['kind'] == 'queue') ||
+          (((!keepFollowUps || e['inputTextSha256'] != null) &&
+                  e['kind'] == 'queue') ||
               e['kind'] == 'steer' &&
                   e['runId'] == turn &&
-                  (!keepFollowUps || e['source'] == terminalSteering)),
+                  (!keepFollowUps ||
+                      e['source'] == terminalSteering ||
+                      e['inputTextSha256'] != null)),
     )) {
+      _liveText.remove(input['inputId']);
       _update(writer, {
         'type': 'inputDiscarded',
         'runId': turn,
@@ -179,6 +214,7 @@ class InputInbox {
         'kind': input['kind'],
         if (input['source'] != null) 'source': input['source'],
         'reason': reason,
+        if (input['inputTextSha256'] != null) 'protectedInput': true,
       });
     }
   }
@@ -238,6 +274,7 @@ class InputInbox {
     final pending = history.where(
       (e) =>
           e['type'] == 'inputReceived' &&
+          e['inputTextSha256'] == null &&
           !consumed.contains(e['inputId']) &&
           !requests.contains(e['requestId']),
     );

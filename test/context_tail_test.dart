@@ -77,6 +77,7 @@ void main() {
     () async {
       const opaque = 'opaque-synthetic-credential';
       const configured = 'configured-synthetic-credential';
+      const numeric = 34791;
       final events = <Json>[
         {
           'type': 'runStarted',
@@ -96,7 +97,7 @@ void main() {
               'headers': [
                 {'name': 'X-API-Key', 'value': opaque},
               ],
-              'reference': 'prefix $configured suffix',
+              'reference': ['prefix $configured suffix', numeric],
             },
           },
         };
@@ -116,8 +117,8 @@ void main() {
           {'role': 'tool', ...call, 'result': result},
         ]);
       }
-      final model = _UnsafeSummary(opaque, configured);
-      final secrets = {configured};
+      final model = _UnsafeSummary(opaque, configured, numeric);
+      final secrets = {configured, '0$numeric'};
       final planner = ContextPlanner(
         5000,
         512,
@@ -136,11 +137,17 @@ void main() {
       expect(model.request, contains('[redacted]'));
       expect(model.request, isNot(contains(opaque)));
       expect(model.request, isNot(contains(configured)));
+      expect(model.request, isNot(contains(numeric.toString())));
       final commit = events.singleWhere(
         (e) => e['type'] == 'compactionCommitted',
       );
       expect(commit['method'], 'model');
       expect(commit['summary']['notes'], '[redacted] and [redacted]');
+      expect(commit['summary']['progress'], [
+        '[redacted]',
+        {'note': '[redacted]'},
+      ]);
+      expect(jsonEncode(history), contains(numeric.toString()));
       expect(jsonEncode(history), contains(opaque));
     },
   );
@@ -149,7 +156,8 @@ void main() {
 class _UnsafeSummary implements ModelClient {
   final String opaque, configured;
   String? request;
-  _UnsafeSummary(this.opaque, this.configured);
+  final int numeric;
+  _UnsafeSummary(this.opaque, this.configured, this.numeric);
   @override
   String get adapter => 'fixture';
   @override
@@ -163,7 +171,10 @@ class _UnsafeSummary implements ModelClient {
       jsonEncode({
         'goal': 'Continue',
         'notes': '$opaque and $configured',
-        'progress': [],
+        'progress': [
+          numeric,
+          {'note': numeric},
+        ],
         'decisions': [],
         'files': [],
         'openItems': [],

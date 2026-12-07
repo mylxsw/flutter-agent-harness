@@ -476,10 +476,13 @@ final class LocalCapabilities {
   }
 
   Json _visibleDescriptor(Json tool, List<String> secrets) {
-    // Only prose can be rewritten. An identifier, schema key or enum
-    // literally carrying a known credential makes the descriptor unusable.
-    String structural(String value) {
-      if (_cleanText(value, const []) != value || secrets.any(value.contains)) {
+    // Only prose can be rewritten. A structural schema value carrying a
+    // known credential makes the descriptor unusable.
+    String structural(String value, {bool keyword = false}) {
+      final credential = keyword
+          ? secrets.contains(value)
+          : secrets.any(value.contains);
+      if (_cleanText(value, const []) != value || credential) {
         throw ToolFailure('mcpUnsafeDescriptor');
       }
       return value;
@@ -496,24 +499,15 @@ final class LocalCapabilities {
               : {'description', 'title'}.contains(entry.key) &&
                     entry.value is String
               ? _cleanText(entry.value as String, secrets)
-              : entry.key == 'type'
-              ? entry.value
-              : entry.key == 'enum'
-              ? [
-                  for (final scalar in entry.value as List)
-                    if (scalar is num &&
-                            secrets.any(
-                              (secret) => num.tryParse(secret) == scalar,
-                            ) ||
-                        scalar is bool && secrets.contains(scalar.toString()))
-                      throw ToolFailure('mcpUnsafeDescriptor')
-                    else
-                      schema(scalar),
-                ]
+              : entry.key == 'type' && entry.value is String
+              ? structural(entry.value as String, keyword: true)
               : schema(entry.value)),
       },
       List list => list.map(schema).toList(),
       String text => structural(text),
+      _ when matchesCredentialScalar(value, secrets) => throw ToolFailure(
+        'mcpUnsafeDescriptor',
+      ),
       _ => value,
     };
 

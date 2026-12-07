@@ -1,37 +1,8 @@
 import 'dart:convert';
-import 'dart:math' as math;
+import 'package:flutter_agent_harness/credential_redaction.dart';
 
-/// Holds an incomplete credential across chunk boundaries.
-class StreamRedactor {
-  final List<String> secrets;
-  String _tail = '';
-  StreamRedactor(Iterable<String> values)
-    : secrets = values.where((s) => s.isNotEmpty).toList()
-        ..sort((a, b) => b.length.compareTo(a.length));
-  String add(String chunk) {
-    var text = _tail + chunk;
-    for (final secret in secrets) {
-      text = text.replaceAll(secret, '[redacted]');
-    }
-    var boundary = text.length;
-    for (final secret in secrets) {
-      for (var n = math.min(secret.length - 1, text.length); n > 0; n--) {
-        if (text.endsWith(secret.substring(0, n))) {
-          boundary = math.min(boundary, text.length - n);
-          break;
-        }
-      }
-    }
-    _tail = text.substring(boundary);
-    return text.substring(0, boundary);
-  }
-
-  String flush() {
-    final text = _tail;
-    _tail = '';
-    return text;
-  }
-}
+export 'package:flutter_agent_harness/credential_redaction.dart'
+    show StreamRedactor;
 
 /// Latin-1 provides a lossless byte-to-code-unit mapping, even for binary output.
 Stream<List<int>> redactCommandOutput(

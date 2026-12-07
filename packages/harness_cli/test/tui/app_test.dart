@@ -631,6 +631,57 @@ void main() {
     }),
   );
   test(
+    'full-screen steering journals only masked credentials and keeps public text',
+    () => testNocterm('private local steering', (t) async {
+      const secret = 'synthetic-steering-secret';
+      agent.config.host.environment['LOCAL_NOTE_CREDENTIAL'] = secret;
+      File('${root.path}/config.json').writeAsStringSync(
+        jsonEncode({
+          'schemaVersion': 2,
+          'capabilities': {
+            project.resolveSymbolicLinksSync(): {
+              'mcp': {
+                'echo': {
+                  'executable': 'fixture',
+                  'secretEnv': ['LOCAL_NOTE_CREDENTIAL'],
+                },
+              },
+            },
+          },
+        }),
+      );
+      agent = AgentController(
+        Settings(agent.config.host, {
+          '--store': '${root.path}/store',
+          '--config': '${root.path}/config.json',
+          '--model': 'scripted:test',
+        }),
+        project,
+      );
+      screen = ConversationScreen(agent);
+      agent.view = screen;
+      agent.initialize();
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('stream 24 slow');
+      await t.sendEnter();
+      await waitFor(
+        t,
+        () => agent.rows.any((e) => e['type'] == 'modelRequested'),
+      );
+      await t.enterText('Focus on $secret please');
+      await t.sendEnter();
+      await waitFor(
+        t,
+        () => agent.rows.any((e) => e['type'] == 'inputApplied'),
+      );
+      await waitFor(t, () => agent.active == null);
+      expect(t.terminalState, containsText('Focus on [redacted] please'));
+      expect(t.terminalState, isNot(containsText(secret)));
+      expect(jsonEncode(agent.rows), isNot(contains(secret)));
+    }),
+  );
+
+  test(
     'external steering remains selectable without retaining a later receipt',
     () => testNocterm('branch from externally delivered steering', (t) async {
       final source = agent.ensure().directory;
@@ -715,6 +766,15 @@ void main() {
           'source': InputInbox.terminalSteering,
           'text': 'Keep the old API.',
         });
+        writer.record({
+          'type': 'inputReceived',
+          'kind': 'steer',
+          'runId': 'crashed',
+          'inputId': 'protected-steer',
+          'source': InputInbox.terminalSteering,
+          'text': 'Use [redacted] for the next step.',
+          'inputTextSha256': 'a' * 64,
+        });
       } finally {
         writer.close();
       }
@@ -725,6 +785,7 @@ void main() {
         () => t.terminalState.containsText('Undelivered steering returned'),
       );
       expect(t.terminalState, containsText('› Keep the old API.'));
+      expect(t.terminalState, isNot(containsText('› Use [redacted]')));
       expect(t.terminalState, containsText('Steering discarded'));
       expect(
         agent.rows.where((e) => e['type'] == 'inputApplied'),
