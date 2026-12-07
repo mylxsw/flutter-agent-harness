@@ -366,7 +366,10 @@ extension ConversationActions on ConversationScreen {
           '创建历史分支不会撤销工作区更改。磁盘上已有的更改会保留。',
         ),
         subtitle: point.cells.last,
-        hint: l('y create · n or Esc cancel', 'y 创建 · n 或 Esc 取消'),
+        hint: l(
+          '↑↓ move · Enter select · y create · n or Esc cancel',
+          '↑↓ 移动 · Enter 选择 · y 创建 · n 或 Esc 取消',
+        ),
       ),
     );
     if (confirmed != 'yes') return;
@@ -392,7 +395,10 @@ extension ConversationActions on ConversationScreen {
             Option(l('Confirm', '确认'), 'yes', key: 'y'),
           ],
           kind: PickerKind.confirm,
-          hint: l('y confirm · n or Esc cancel', 'y 确认 · n 或 Esc 取消'),
+          hint: l(
+            '↑↓ move · Enter select · y confirm · n or Esc cancel',
+            '↑↓ 移动 · Enter 选择 · y 确认 · n 或 Esc 取消',
+          ),
         ),
       ) ==
       'yes';
