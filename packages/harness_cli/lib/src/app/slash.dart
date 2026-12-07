@@ -5,6 +5,8 @@ const slashUsage = {
   '/connect': '/connect [NAME]',
   '/permissions': '/permissions [TIER]',
   '/skills': '/skills',
+  '/mcp':
+      '/mcp [list | test NAME | trust NAME FINGERPRINT | add NAME TARGET | remove NAME]',
   '/memory': '/memory [show | refresh]',
   '/new': '/new',
   '/resume': '/resume [ID]',
@@ -30,6 +32,7 @@ String slashHelp(String command, Lang l) => switch (command) {
     'Choose a tier or review saved permissions',
     '选择权限档或查看已保存的授权',
   ),
+  '/mcp' => l('Manage MCP servers', '管理 MCP 服务'),
   '/skills' => l('List available skills', '查看可用 Skills'),
   '/memory' => l('Edit or refresh project memory', '编辑或刷新项目记忆'),
   '/new' => l('New session', '新会话'),
@@ -89,6 +92,7 @@ List<String> parseSlash(String input, {bool piped = false}) {
       words.length == 1 ||
           words.length == 2 &&
               const {'show', 'refresh', 'reload'}.contains(words[1]),
+    '/mcp' => true,
     '/compact' => words.length == 1 || words.length == 2 && words[1] == 'now',
     '/resume' => words.length <= 2,
     '/resolve' =>

@@ -12,6 +12,9 @@ import 'policy_host.dart';
 import 'runtime.dart';
 import 'src/capabilities/mcp_catalog.dart';
 import 'src/capabilities/stdio_mcp.dart';
+import 'src/capabilities/http_mcp.dart';
+import 'src/capabilities/mcp_connection_manager.dart';
+import 'src/capabilities/mcp_transport.dart';
 import 'workspace.dart';
 
 const _discover = 'capability_discover';
@@ -57,6 +60,14 @@ final class LocalCapabilities {
   final String Function(String)? redact;
   final List<SkillDirectory> skillDirectories;
 
+  final connections = McpConnectionManager();
+  final _workspaceCatalogs = <String, Map<String, _Catalog>>{};
+
+  Future<void> close() async {
+    _workspaceCatalogs.clear();
+    await connections.close();
+  }
+
   LocalCapabilities(
     this.configuration, {
     required this.environment,
@@ -77,7 +88,7 @@ final class LocalCapabilities {
       for (final source in _sources(
         'mcp',
         snapshot,
-      ).values.where(_validMcp).cast<Json>()) {
+      ).values.where(validMcpSource).cast<Json>()) {
         yield* _credentialKeys(source);
       }
     }
@@ -99,6 +110,11 @@ final class LocalCapabilities {
 
   Map<String, Tool> tools(HarnessPolicy gate) {
     if (!_roles.contains(gate.role)) return {};
+    final catalogs = _workspaceCatalogs.putIfAbsent(
+      gate.workspace.root,
+      () => {},
+    );
+    String poolKey(String source) => '${gate.workspace.root}\x00$source';
     Json skills() => _skills(gate);
     Json servers() => _sources('mcp');
     final configuredSkills =
@@ -165,6 +181,32 @@ final class LocalCapabilities {
       );
     }
 
+    Future<Map<String, Json>> refreshCatalog(
+      McpTransport client,
+      String source,
+      String revision,
+      List<String> masked,
+    ) async {
+      final version = client.catalogVersion;
+      final catalog = await mcpCatalog(client, source, revision, reserved);
+      if (version != client.catalogVersion)
+        throw ToolFailure('mcpCatalogChanged');
+      catalogs[source] = (
+        revision: revision,
+        client: client,
+        version: version,
+        tools: [
+          for (final tool in catalog.values)
+            if (gate.canDiscover(
+              _invoke,
+              CapabilityResource(tool['id'], tool['revision']),
+            ))
+              _visibleDescriptor(tool, masked),
+        ],
+      );
+      return catalog;
+    }
+
     Future<Json> mcp(
       Json args,
       ToolContext context, {
@@ -181,40 +223,71 @@ final class LocalCapabilities {
         throw ToolFailure('capabilityChanged');
       }
       final secrets = launch.secrets;
-      return StdioMcp.connect(
-        launch.command['resolved'],
-        launch.command['argsPrefix'],
-        gate.workspace.resolve(launch.command['cwd']),
-        launch.environment,
+      void recheck() {
+        if (tierRevision != gate.tighteningRevision ||
+            _launch(gate, servers()[source]).revision != launch.revision ||
+            !gate.canDiscover(
+              _inspect,
+              CapabilityResource(
+                source,
+                launch.revision,
+                command: launch.command,
+              ),
+            )) {
+          throw ToolFailure('capabilityChanged');
+        }
+      }
+
+      return connections.use(
+        poolKey(source),
+        launch.revision,
         context,
+        () async {
+          recheck();
+          if (launch.command['kind'] == 'http') {
+            final config = sources[source] as Json;
+            return StreamableHttpMcpTransport(
+              Uri.parse(config['url']),
+              _headers(config),
+            );
+          }
+          return StdioMcpTransport.open(
+            launch.command['resolved'],
+            List<String>.from(launch.command['argsPrefix']),
+            gate.workspace.resolve(launch.command['cwd']),
+            launch.environment,
+            secrets,
+          );
+        },
         (client) async {
-          final catalog = await mcpCatalog(
+          recheck();
+          final catalog = await refreshCatalog(
             client,
             source,
             launch.revision,
-            reserved,
+            secrets,
           );
-          if (!invoke) {
+          if (!invoke)
             return {
               'status': 'ok',
               'tools': [
-                for (final tool in catalog.values)
-                  if (gate.canDiscover(
-                    _invoke,
-                    CapabilityResource(tool['id'], tool['revision']),
-                  ))
-                    _visibleDescriptor(tool, secrets),
+                for (final d in catalogs[source]!.tools)
+                  {...d, 'inputSchema': mcpModelSchema(d['inputSchema'])},
               ],
             };
-          }
           final tool = catalog[args['id']];
           if (tool == null || tool['revision'] != target.revision) {
             throw ToolFailure('mcpRediscoveryRequired');
           }
           // Recheck while the process is open and immediately before dispatch.
           // A denied result can never be overridden by the earlier approval.
+          recheck();
           final decision = gate.decision(_invoke, gate.tools[_invoke]!, args);
-          if (decision['verdict'] == 'deny' ||
+          if (!gate.canDiscover(
+                _directName(source.substring(4), tool['name']),
+                target,
+              ) ||
+              decision['verdict'] == 'deny' ||
               tierRevision != gate.tighteningRevision ||
               !sameCapability(target, decision['resource'])) {
             throw ToolFailure('capabilityChanged');
@@ -249,7 +322,99 @@ final class LocalCapabilities {
       );
     }
 
+    Map<String, Tool> aliases() {
+      final result = <String, Tool>{};
+      final configured = servers();
+      for (final entry in catalogs.entries) {
+        final source = entry.key, saved = entry.value;
+        if (saved.client.closed ||
+            saved.version != saved.client.catalogVersion ||
+            !configured.containsKey(source))
+          continue;
+        final CapabilityResource target;
+        try {
+          target = resolveMcp({'id': source}, invocation: false);
+        } on ToolFailure {
+          continue;
+        }
+        if (target.revision != saved.revision ||
+            !gate.canDiscover(_inspect, target))
+          continue;
+        for (final descriptor in saved.tools) {
+          final resource = CapabilityResource(
+            descriptor['id'],
+            descriptor['revision'],
+            command: target.command,
+          );
+          final name = _directName(source.substring(4), descriptor['name']);
+          if (!gate.canDiscover(_invoke, resource) ||
+              !gate.canDiscover(name, resource))
+            continue;
+          Json wrap(Json args) => {
+            'id': descriptor['id'],
+            'revision': descriptor['revision'],
+            'arguments': args,
+          };
+          result[name] = ConnectedTool(
+            (_) => throw ToolFailure('capabilityPolicyRequired'),
+            schema: {
+              ...descriptor['inputSchema'] as Json,
+              'description': descriptor['description'],
+            },
+            modelSchema: {
+              ...mcpModelSchema(descriptor['inputSchema']),
+              'description': descriptor['description'],
+            },
+            meta: ToolMeta(
+              name,
+              '1.0.0',
+              SideEffect.exec,
+              resourceKind: 'capability',
+            ),
+            resolveCapability: (args) =>
+                resolveMcp(wrap(args), invocation: true),
+            discoveryRoles: _roles,
+            credentialValues: () => secrets,
+            start: (args, context) => mcp(wrap(args), context, invoke: true),
+          );
+        }
+      }
+      return result;
+    }
+
+    gate.refreshConnectedTools = () async {
+      for (final entry in catalogs.entries.toList()) {
+        final saved = entry.value, source = entry.key;
+        if (saved.client.closed || saved.version == saved.client.catalogVersion)
+          continue;
+        try {
+          final target = resolveMcp({'id': source}, invocation: false);
+          if (target.revision != saved.revision ||
+              !gate.canDiscover(_inspect, target))
+            continue;
+          await connections.use(
+            poolKey(source),
+            saved.revision,
+            ToolContext(Cancellation(), (_, _) {}),
+            () async => throw ToolFailure('mcpRediscoveryRequired'),
+            (client) async {
+              if (!identical(client, saved.client)) return;
+              await refreshCatalog(
+                client,
+                source,
+                saved.revision,
+                secrets.toList(),
+              );
+            },
+          );
+        } on ToolFailure {
+          catalogs.remove(source);
+        }
+      }
+      return aliases();
+    };
     return {
+      ...aliases(),
       _discover: _tool(
         _discover,
         'List available host tools, Skill headers and configured MCP sources. '
@@ -292,7 +457,7 @@ final class LocalCapabilities {
                 ))
                   {
                     'id': entry.key,
-                    'status': _validMcp(entry.value)
+                    'status': validMcpSource(entry.value)
                         ? 'configured'
                         : 'malformed',
                   },
@@ -335,7 +500,7 @@ final class LocalCapabilities {
       if (configuredServers) ...{
         _inspect: _tool(
           _inspect,
-          'Start a configured local MCP process and discover its tool descriptors.',
+          'Connect to a configured MCP server and discover its tools.',
           const ['id'],
           SideEffect.exec,
           (args) => resolveMcp(args, invocation: false),
@@ -343,7 +508,7 @@ final class LocalCapabilities {
         ),
         _invoke: _tool(
           _invoke,
-          'Start a configured local MCP process and invoke one discovered tool '
+          'Invoke a discovered MCP tool on a configured server '
           'using its qualified id and revision. This is an external effect.',
           const ['id', 'revision', 'arguments'],
           SideEffect.exec,
@@ -462,8 +627,27 @@ final class LocalCapabilities {
   }
 
   _Launch _launch(HarnessPolicy gate, Object? entry) {
-    if (!_validMcp(entry)) throw ToolFailure('malformedMcpSource');
+    if (!validMcpSource(entry)) throw ToolFailure('malformedMcpSource');
     final config = entry as Json;
+    if (config.containsKey('url')) {
+      final headers = _headers(config);
+      final uri = Uri.parse(config['url']);
+      return (
+        command: {'kind': 'http', 'origin': uri.origin},
+        environment: const {},
+        secrets: [
+          for (final key in _credentialKeys(config))
+            if (environment[key]?.isNotEmpty == true) environment[key]!,
+        ],
+        revision: digest({
+          'configuration': config,
+          'headers': headers,
+          'credentials': {
+            for (final key in _credentialKeys(config)) key: environment[key],
+          },
+        }),
+      );
+    }
     final credentials = _credentialKeys(config);
     final requested = {
       ...(config['passEnv'] as List? ?? []).cast<String>(),
@@ -485,7 +669,7 @@ final class LocalCapabilities {
     };
     final args = List<String>.from(config['args'] as List? ?? []);
     final command = gate.commands.resolve({
-      'executable': config['executable'],
+      'executable': config['executable'] ?? config['command'],
       'args': args,
       'cwd': config['cwd'] ?? '.',
       'env': {
@@ -595,6 +779,14 @@ final class LocalCapabilities {
     };
   }
 
+  Map<String, String> _headers(Json config) => {
+    for (final entry in (config['headers'] as Json? ?? {}).entries)
+      entry.key: (entry.value as String).replaceAllMapped(
+        _envReference,
+        (m) => environment[m[1]] ?? (throw ToolFailure('mcpMissingSecret')),
+      ),
+  };
+
   Json? _launchPreview(_Launch launch) {
     if (launch.command['blocked'] == true) return null;
     String display(String value) {
@@ -606,6 +798,8 @@ final class LocalCapabilities {
       return value;
     }
 
+    if (launch.command['kind'] == 'http')
+      return {'origin': display(launch.command['origin'])};
     final args = <String>[];
     var hideNext = false;
     for (final arg in (launch.command['argsPrefix'] as List).cast<String>()) {
@@ -670,10 +864,77 @@ String _mcpSource(Json args, Json servers, {required bool invocation}) {
   return _id({'id': parts.take(2).join(':')}, servers);
 }
 
-bool _validMcp(Object? entry) {
-  if (entry is! Json ||
-      entry.keys.any(
+String _directName(String source, String tool) {
+  final name = 'mcp__${source}__${tool}';
+  if (name.length <= 64 &&
+      !source.endsWith('_') &&
+      !tool.startsWith('_') &&
+      !source.contains('__') &&
+      !tool.contains('__') &&
+      RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(name))
+    return name;
+  String prefix(String value) => value
+      .substring(0, value.length.clamp(0, 18))
+      .replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+  final suffix = digest({'source': source, 'tool': tool}).substring(0, 16);
+  return 'mcp__${prefix(source)}__${prefix(tool)}__$suffix';
+}
+
+final _envReference = RegExp(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}');
+
+bool validMcpSource(Object? entry) {
+  if (entry is! Json) return false;
+  if (entry.containsKey('url')) {
+    final uri = entry['url'] is String ? Uri.tryParse(entry['url']) : null;
+    final headers = entry['headers'] ?? <String, dynamic>{};
+    final keys = entry['secretEnv'] ?? [];
+    if (uri == null ||
+        !['http', 'https'].contains(uri.scheme) ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.queryParameters.keys.any(isCredentialName) ||
+        uri.hasFragment ||
+        entry.keys.any(
+          (k) => !{'type', 'url', 'headers', 'secretEnv'}.contains(k),
+        ) ||
+        ![null, 'http', 'sse', 'streamable-http'].contains(entry['type']) ||
+        headers is! Json ||
+        headers.length > 32 ||
+        keys is! List ||
+        keys.length > 32 ||
+        keys.any((k) => k is! String || !_envName.hasMatch(k)))
+      return false;
+    return headers.entries.every((e) {
+      if (!RegExp(r'^[a-zA-Z0-9-]{1,80}$').hasMatch(e.key) ||
+          {
+            'host',
+            'connection',
+            'content-length',
+            'transfer-encoding',
+            'mcp-session-id',
+            'mcp-protocol-version',
+            'accept',
+            'content-type',
+          }.contains(e.key.toLowerCase()) ||
+          e.value is! String)
+        return false;
+      final value = e.value as String;
+      if (value.length > 2048 || value.contains(RegExp(r'[\x00-\x1f\x7f]')))
+        return false;
+      final refs = _envReference.allMatches(value);
+      if (refs.any((m) => !keys.contains(m[1]))) return false;
+      if (isCredentialName(e.key))
+        return RegExp(
+          r'^(?:(?:Bearer|Basic) )?\$\{[A-Za-z_][A-Za-z0-9_]*\}$',
+          caseSensitive: false,
+        ).hasMatch(value);
+      return true;
+    });
+  }
+  if (entry.keys.any(
         (key) => !{
+          'type',
+          'command',
           'executable',
           'args',
           'cwd',
@@ -681,7 +942,9 @@ bool _validMcp(Object? entry) {
           'secretEnv',
         }.contains(key),
       ) ||
-      entry['executable'] is! String ||
+      ![null, 'stdio'].contains(entry['type']) ||
+      (entry['command'] ?? entry['executable']) is! String ||
+      entry.containsKey('command') && entry.containsKey('executable') ||
       (entry['cwd'] ?? '.') is! String)
     return false;
   final args = entry['args'] ?? [];
@@ -699,6 +962,13 @@ bool _validMcp(Object? entry) {
             !_blockedEnv.hasMatch(key),
       );
 }
+
+typedef _Catalog = ({
+  String revision,
+  McpTransport client,
+  int version,
+  List<Json> tools,
+});
 
 typedef _Launch = ({
   Json command,
