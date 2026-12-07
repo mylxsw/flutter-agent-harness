@@ -83,13 +83,8 @@ class Harness {
           host.terminal.write('${config.show()}\n');
         case 'init':
           input = Input.of(host.terminal);
-          final sig = host.terminal.interrupts.listen((_) => input!.close());
-          try {
-            // Raw from the first prompt to the last: see Input.session.
-            await input.session(() => initialize(config!, input!));
-          } finally {
-            await sig.cancel();
-          }
+          final setup = await _runSetup(config, input);
+          return setup.terminated ? 143 : 0;
         case '':
           final workspace = Directory(
             Directory(
@@ -146,15 +141,9 @@ class Harness {
           if (!hasModel(config) &&
               host.terminal.inputIsTerminal &&
               host.terminal.outputIsTerminal) {
-            final sig = host.terminal.interrupts.listen((_) => input!.close());
-            try {
-              final spec = await input.session(
-                () => initialize(config!, input!, firstRun: true),
-              );
-              if (spec == 'scripted') flags['--model'] = spec!;
-            } finally {
-              await sig.cancel();
-            }
+            final setup = await _runSetup(config, input, firstRun: true);
+            if (setup.terminated) return 143;
+            if (setup.model == 'scripted') flags['--model'] = 'scripted';
           }
           final repl = Repl(config, input, workspace);
           try {
@@ -179,6 +168,37 @@ class Harness {
     } finally {
       await input?.subscription.cancel();
     }
+  }
+
+  Future<({String? model, bool terminated})> _runSetup(
+    Settings config,
+    Input input, {
+    bool firstRun = false,
+  }) async {
+    final terminal = host.terminal;
+    var terminated = false;
+    final signals = terminal is IoTerminal
+        ? terminal.signals.listen((signal) {
+            if (signal == ProcessSignal.sigterm) {
+              terminated = true;
+              input.discardPending();
+            }
+            input.close();
+          })
+        : terminal.interrupts.listen((_) => input.close());
+    String? model;
+    try {
+      model = await input.session(
+        () => initialize(config, input, firstRun: firstRun),
+      );
+    } catch (_) {
+      // Closing input on SIGTERM can make setup throw a cancellation error.
+      // Input.session has already restored the terminal before we handle it.
+      if (!terminated) rethrow;
+    } finally {
+      await signals.cancel();
+    }
+    return (model: model, terminated: terminated);
   }
 }
 
