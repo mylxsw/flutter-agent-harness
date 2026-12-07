@@ -345,7 +345,7 @@ extension _Blocks on _HarnessState {
       field('tier', [
         span(tierName(w.tier), color: palette.tier(w.tier)),
         span(
-          '  ${tierSummary(w.tier, l)} · ${l('⇧Tab to change', '⇧Tab 切换')}',
+          '  ${tierSummary(w.tier, l, sandboxVerified: ui.agent.sandbox.verified)} · ${l('⇧Tab to change', '⇧Tab 切换')}',
           color: palette.dim,
         ),
       ]),

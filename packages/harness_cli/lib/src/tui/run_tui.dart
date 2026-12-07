@@ -74,6 +74,18 @@ class _Backend extends StdioBackend {
     super.dispose();
   }
 
+  // The framework maps its shutdown stream to Ctrl+C. Handle SIGTERM
+  // separately so it cannot race with a synthetic key during shutdown.
+  @override
+  Stream<void>? get shutdownStream => Platform.isWindows
+      ? super.shutdownStream
+      : ProcessSignal.sigint.watch().map((_) {});
+
+  // TerminalBinding already ends the event loop before requesting exit.
+  // Let Harness finish session cleanup before its executable exits.
+  @override
+  void requestExit([int exitCode = 0]) {}
+
   bool restored = false, editorOpen = false;
   @override
   void writeRaw(String data) {
@@ -119,6 +131,7 @@ Future<int> runTui(AgentController agent) async {
   final host = agent.config.host.terminal;
   final backend = _Backend(host is IoTerminal ? host : null);
   TerminalBinding? binding;
+  StreamSubscription<ProcessSignal>? termination;
   bool? echo, lines;
   bool firstFrame = false;
   var code = 0;
@@ -155,9 +168,15 @@ Future<int> runTui(AgentController agent) async {
       terminal.addPostFrameCallback((_) {
         firstFrame = true;
       });
+      if (host is IoTerminal && !Platform.isWindows) {
+        termination = ProcessSignal.sigterm.watch().listen((_) {
+          code = 143;
+          terminal.shutdown();
+        });
+      }
       terminal.attachRootComponent(
         HarnessApp(ui, (result) {
-          code = result;
+          if (code != 143) code = result;
           terminal.shutdown();
           backend.restored = true;
         }, animate: true),
@@ -173,6 +192,7 @@ Future<int> runTui(AgentController agent) async {
       backend.writeRaw('\x1b[23;0t');
     }
     binding?.shutdown();
+    await termination?.cancel();
     backend.dispose();
     if (lines != null) stdin.lineMode = lines;
     if (echo != null) stdin.echoMode = echo;

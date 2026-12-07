@@ -25,7 +25,7 @@ underscores, starting with a letter or digit.
   "schemaVersion": 2,
   "capabilities": {
     "/absolute/path/to/workspace": {
-      "skills": { "review": ".agents/skills/review" },
+      "skills": { "lint": "custom-skills/lint" },
       "mcp": {
         "notes": {
           "executable": "notes-server",
@@ -55,12 +55,17 @@ scope. Workspace file deny rules apply to Skill reads in the active workspace.
 The host admits only the standard search directories for Skills outside it,
 and those paths remain unavailable to ordinary workspace file tools.
 
-For a discovered Skill, the `/skills` listing and capability discovery expose
-metadata only. Activation always asks for consent, including at the `yolo`
-tier. The existing approval fingerprint binds the selected file's bytes. The
-approved file is decoded and returned as untrusted guidance after the dispatcher
-revalidates the fingerprint. Any tool action suggested by the Skill runs
-through its own policy decision.
+The `/skills` listing and capability discovery expose Skill metadata only.
+To trust a Skill in a standard `.agents/skills` directory, set `trustedSkills`
+under the workspace's entry
+in the private configuration. Map the Skill directory name to the lowercase
+SHA-256 of the complete `SKILL.md` file. You can compute the digest with
+`shasum -a 256 .agents/skills/review/SKILL.md`.
+
+A matching pin allows automatic activation in `semi_auto` and `yolo`.
+The `safe` tier always asks. A discovered Skill without a matching pin also
+requires confirmation. Harness revalidates the bytes and pin before activation
+and applies tool policy independently to each action the Skill suggests.
 
 `mcp_discover` shows the executable, arguments and working directory before it
 starts an approved stdio process. It returns qualified IDs, input schemas and

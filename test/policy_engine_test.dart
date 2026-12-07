@@ -39,6 +39,60 @@ void main() {
       );
     },
   );
+  test('saved command allows match only their approved confinement', () {
+    const command = {
+      'kind': 'command',
+      'executable': 'dart',
+      'resolved': '/usr/bin/dart',
+      'argsPrefix': ['check.dart'],
+      'cwd': '.',
+    };
+    const verified = {
+      ...command,
+      'isolation': 'seatbelt',
+      'sandboxMode': 'workspaceWrite',
+    };
+    const fallback = {...command, 'isolation': 'none'};
+    Map<String, dynamic> verdict(
+      Map<String, Object> resource,
+      Map<String, Object> rule,
+    ) => evaluate('safe', 'coding', 'run_command', 'exec', resource, [rule]);
+    for (final id in ['grantId', 'ruleId']) {
+      final allow = {
+        'effect': 'allow',
+        id: 'saved',
+        'scope': ruleScope(verified),
+      };
+      expect(verdict(verified, allow)['verdict'], 'allow');
+      expect(verdict(fallback, allow)['verdict'], 'ask');
+      expect(
+        verdict({...verified, 'isolation': 'bubblewrap'}, allow)['verdict'],
+        'ask',
+      );
+      final readOnly = {...verified, 'sandboxMode': 'readOnly'};
+      expect(
+        verdict(verified, {...allow, 'scope': ruleScope(readOnly)})['verdict'],
+        'ask',
+      );
+
+      final legacy = {...allow, 'scope': command};
+      expect(verdict(verified, legacy)['verdict'], 'ask');
+      expect(verdict(fallback, legacy)['verdict'], 'ask');
+      expect(
+        verdict(fallback, {...allow, 'scope': ruleScope(fallback)})['verdict'],
+        'allow',
+      );
+      expect(
+        verdict(fallback, {...legacy, 'effect': 'deny'})['verdict'],
+        'deny',
+      );
+      expect(
+        verdict(fallback, {...allow, 'effect': 'deny'})['verdict'],
+        'deny',
+      );
+    }
+  });
+
   test(
     'executable aliases to launchers and inline-code flags are once-only',
     () {

@@ -51,19 +51,19 @@ class IoTerminal implements Terminal {
       )
       .transform(const LineSplitter());
   @override
-  Stream<void> get interrupts {
-    final subscriptions = <StreamSubscription>[];
-    late StreamController<void> controller;
-    controller = StreamController<void>(
+  Stream<void> get interrupts => signals.map((_) {});
+
+  Stream<ProcessSignal> get signals {
+    final subscriptions = <StreamSubscription<ProcessSignal>>[];
+    late StreamController<ProcessSignal> controller;
+    controller = StreamController<ProcessSignal>(
       onListen: () {
         try {
           for (final signal in [
             ProcessSignal.sigint,
             if (!Platform.isWindows) ProcessSignal.sigterm,
           ]) {
-            subscriptions.add(
-              signal.watch().listen((_) => controller.add(null)),
-            );
+            subscriptions.add(signal.watch().listen(controller.add));
           }
         } on SignalException {
           writeError('Interrupt handling unavailable. Use /exit to quit.\n');
@@ -130,13 +130,6 @@ class IoTerminalModes implements TerminalModes {
         _signals.add(
           ProcessSignal.sigint.watch().listen((_) => onInterrupt?.call()),
         );
-        if (!Platform.isWindows)
-          _signals.add(
-            ProcessSignal.sigterm.watch().listen((_) {
-              _restore();
-              exit(143);
-            }),
-          );
       } on SignalException {
         // The default action still ends the process.
       }

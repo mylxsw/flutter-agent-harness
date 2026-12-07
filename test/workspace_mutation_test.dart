@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/policy_host.dart';
 import 'package:flutter_agent_harness/runtime.dart';
+import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/workspace.dart';
 import 'package:path/path.dart' as p;
@@ -30,6 +31,8 @@ void main() {
     String tool,
     Json args, {
     Future<String> Function(Json)? decide,
+    String tier = 'safe',
+    SandboxVerification? sandbox,
   }) => DurableSession(session).submit(
     request,
     tool,
@@ -42,7 +45,7 @@ void main() {
           : Reply.answer('finished');
     },
     (_) async => false,
-    policy: PolicyOptions(decide: decide),
+    policy: PolicyOptions(tier: tier, sandbox: sandbox, decide: decide),
   );
 
   test(
@@ -162,6 +165,83 @@ void main() {
       expect(file.existsSync(), false);
     },
   );
+
+  for (final (label, tier, verified, verdict, reason) in [
+    ('verified semi_auto', 'semi_auto', true, 'allow', 'tierDefault'),
+    ('fallback semi_auto', 'semi_auto', false, 'ask', 'sandboxUnavailable'),
+    ('verified safe', 'safe', true, 'ask', 'tierDefault'),
+  ]) {
+    test('delete applies workspace-write policy in $label', () async {
+      const path = {'path': 'note.txt'};
+      final workspace = Workspace(work);
+      final sandbox = SandboxVerification.detect(
+        SandboxPolicy(
+          workspace.root,
+          mode: verified
+              ? SandboxMode.workspaceWrite
+              : SandboxMode.dangerFullAccess,
+        ),
+      );
+      expect(sandbox.verified, verified);
+      if (verified) expect(sandbox.backend.mechanism, 'seatbelt');
+      expect((await call('read', 'read_file', path)).code, 0);
+
+      final outside = file.copySync(p.join(work.parent.path, 'outside.txt'));
+      final original = outside.readAsStringSync();
+      Future<String> unexpectedApproval(Json _) async =>
+          fail('an invalid deletion must fail before approval');
+      final escaped = await call(
+        'escape',
+        'delete_file',
+        {
+          'path': '../outside.txt',
+          'expectedVersion': workspace.observe('note.txt'),
+        },
+        tier: tier,
+        sandbox: sandbox,
+        decide: unexpectedApproval,
+      );
+      expect(escaped.code, 1);
+      expect(outside.readAsStringSync(), original);
+
+      file.writeAsStringSync('New version');
+      final stale = await call(
+        'stale',
+        'delete_file',
+        path,
+        tier: tier,
+        sandbox: sandbox,
+        decide: unexpectedApproval,
+      );
+      expect(stale.code, 4);
+      expect(file.readAsStringSync(), 'New version');
+      expect((await call('read-again', 'read_file', path)).code, 0);
+
+      final deleted = await call(
+        'delete',
+        'delete_file',
+        path,
+        tier: tier,
+        sandbox: sandbox,
+        decide: (_) async => 'once',
+      );
+      expect(deleted.code, 0);
+      expect(file.existsSync(), false);
+      final events = Session.history(
+        session,
+      ).where((e) => e['runId'] == deleted.turnId);
+      final proposal = events.singleWhere(
+        (e) => e['type'] == 'policyEvaluated' && e['phase'] == 'proposal',
+      );
+      expect(proposal['resource'], containsPair('sandbox', verified));
+      expect(proposal['verdict'], verdict);
+      expect(proposal['deciding']['code'], reason);
+      expect(
+        events.where((e) => e['type'] == 'approvalRequested'),
+        hasLength(verdict == 'ask' ? 1 : 0),
+      );
+    }, skip: verified && !Platform.isMacOS ? 'macOS Seatbelt test' : false);
+  }
 
   test('overlapping exact or fuzzy candidates leave file bytes unchanged', () {
     final tools = Workspace(work).tools(writable: true);

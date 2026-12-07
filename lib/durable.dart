@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -61,6 +62,93 @@ class DurableSession {
     this.redactJournal,
     this.offlineInputPolicy,
   });
+  final _jobs = CommandJobs();
+  final _pendingJobEvents = Queue<Json>();
+  Future<void>? _idleJobFlush;
+  SessionWriter? _jobWriter;
+  Cancellation? _turnToken;
+  Completer<void>? _turnEnded;
+  Future<void>? _closing;
+
+  void _flushJobEvents(SessionWriter writer) {
+    while (_pendingJobEvents.isNotEmpty) {
+      writer.record(_pendingJobEvents.first);
+      _pendingJobEvents.removeFirst();
+    }
+  }
+
+  Future<void> _persistIdleJobEvents() async {
+    try {
+      final writer = await SessionWriter.open(directory, redact: redactJournal);
+      try {
+        _flushJobEvents(writer);
+      } finally {
+        writer.close();
+      }
+    } on Exception {
+      // A concurrent client or an I/O failure can prevent an idle append.
+      // Keep the evidence for the next turn or close, where errors surface.
+    }
+  }
+
+  void _recordJobEvent(
+    SessionWriter originWriter,
+    ToolContext context,
+    String type,
+    Json data,
+  ) {
+    final origin = context.invocation!;
+    final writer = _jobWriter;
+    if (identical(writer, originWriter)) {
+      context.emit(type, data);
+      return;
+    }
+    // The originating Run has finished or paused. Keep its runId and callId,
+    // but use the current writer so sequence numbers remain session-wide.
+    final event = {
+      'type': type,
+      'runId': origin.runId,
+      'toolCallId': origin.toolCallId,
+      'at': DateTime.now().toUtc().toIso8601String(),
+      ...data,
+    };
+    if (writer != null) {
+      writer.record(event);
+    } else if (type != 'jobProgress') {
+      _pendingJobEvents.add(event);
+      _idleJobFlush ??= _persistIdleJobEvents().whenComplete(() {
+        _idleJobFlush = null;
+      });
+    }
+  }
+
+  /// Stop this host's jobs and persist their final events before closing.
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
+    _turnToken?.cancel();
+    await _turnEnded?.future;
+    try {
+      await _jobs.shutdown();
+    } finally {
+      await _idleJobFlush;
+      if (_pendingJobEvents.isNotEmpty) {
+        final writer = await SessionWriter.open(
+          directory,
+          redact: redactJournal,
+        );
+        try {
+          _flushJobEvents(writer);
+        } finally {
+          writer.close();
+        }
+      }
+    }
+  }
+
+  Iterable<Json> unresolvedEffects(Transcript state) =>
+      state.unresolved.where((row) => !_jobs.owns(row['result']?['jobId']));
+
   Json Function(Json)? _liveInput;
   final _protectedInputs = <String, String>{};
   final _inputCredentials = <String>{};
@@ -148,18 +236,17 @@ class DurableSession {
   }
 
   void guard(Transcript state, Workspace workspace) {
-    void check(Transcript s) {
-      if (s.unresolved.isNotEmpty) {
-        final e = s.unresolved.first;
-        throw UnknownEffect(e['sessionId'], e['toolCallId']);
-      }
+    void check(Iterable<Json> unresolved) {
+      final e = unresolved.firstOrNull;
+      if (e != null) throw UnknownEffect(e['sessionId'], e['toolCallId']);
     }
 
-    check(state);
+    check(unresolvedEffects(state));
+    final sessionPath = directory.resolveSymbolicLinksSync();
     for (final dir in store?.list() ?? <Directory>[]) {
-      if (dir.path == directory.path) continue;
+      if (p.equals(dir.resolveSymbolicLinksSync(), sessionPath)) continue;
       final sibling = Transcript.fold(Session.history(dir));
-      if (sibling.workspace == workspace.root) check(sibling);
+      if (sibling.workspace == workspace.root) check(sibling.unresolved);
     }
   }
 
@@ -499,6 +586,7 @@ class DurableSession {
   /// recover, another process holds the session, or an effect is
   /// unresolved.
   Future<bool> recover({void Function(Json)? onInputStatus}) async {
+    await _idleJobFlush;
     if (SessionWriter.active(directory)) return false;
     final SessionWriter writer;
     try {
@@ -507,8 +595,9 @@ class DurableSession {
       return false;
     }
     try {
+      _flushJobEvents(writer);
       final state = transcript;
-      if (state.unresolved.isNotEmpty) return false;
+      if (unresolvedEffects(state).isNotEmpty) return false;
       final inbox = InputInbox(
         directory,
         onStatus: onInputStatus,
@@ -610,6 +699,7 @@ class DurableSession {
     void Function(Json)? onEvent,
     void Function(Json)? afterEffect,
   }) async {
+    if (_closing != null) throw StateError('Session is closed');
     images = List.unmodifiable(images);
     if (resume && images.isNotEmpty) {
       throw const FormatException('Attach images to a new turn');
@@ -650,6 +740,7 @@ class DurableSession {
       active: SessionWriter.active(directory),
     );
     if (previous != null) return previous;
+    await _idleJobFlush;
     files(transcript);
     late SessionWriter writer;
     try {
@@ -665,8 +756,14 @@ class DurableSession {
       if (result != null) return result;
       rethrow;
     }
+    if (_closing != null) {
+      writer.close();
+      throw StateError('Session is closed');
+    }
+    _jobWriter = writer;
+    final turnEnded = _turnEnded = Completer<void>();
     var turn = newId();
-    final token = cancel ?? Cancellation();
+    final token = _turnToken = cancel ?? Cancellation();
     Timer? timer;
     InputChannel? inputChannel;
     HarnessPolicy? gate;
@@ -766,6 +863,7 @@ class DurableSession {
     }
 
     try {
+      _flushJobEvents(writer);
       var state = transcript;
       final prior =
           duplicateResume(state, false) ??
@@ -913,6 +1011,9 @@ class DurableSession {
           directory,
           state.events,
           (e) => writer.record({'runId': turn, ...e}),
+          sessionJobs: _jobs,
+          recordBackgroundEvent: (context, type, data) =>
+              _recordJobEvent(writer, context, type, data),
           check: (call) async {
             poll();
             if (Platform.environment['HARNESS_TEST_HOLD_BEFORE'] ==
@@ -1109,10 +1210,6 @@ class DurableSession {
         policy: gate,
         decide: policy?.decide,
         decideWithReason: policy?.decideWithReason,
-        shutdown: gate?.commands.shutdown,
-        onPause: gate == null
-            ? null
-            : () => gate!.commands.shutdown('turnPaused'),
         log: writer,
         model: model,
         client: client,
@@ -1164,6 +1261,10 @@ class DurableSession {
           }
         }
       } finally {
+        _jobWriter = null;
+        _turnToken = null;
+        _turnEnded = null;
+        turnEnded.complete();
         writer.close();
       }
     }
@@ -1199,10 +1300,10 @@ class DurableSession {
       final state = transcript;
       final call = state.calls[callId];
       if (call?['type'] == 'toolReconciled') return call!;
-      if (call == null || !state.unresolved.contains(call))
+      if (call == null || !unresolvedEffects(state).contains(call))
         throw StateError('No unresolved write with that ID');
       final workspace = files(state);
-      final command = call['name'] == 'run_command';
+      final command = isCommandTool(call['name']);
       final spawn = state.spawnFor(callId);
       final external = call['capability'] != null;
       final evidence = command
@@ -1247,7 +1348,7 @@ class DurableSession {
       };
       final recorded = writer.record(result);
       final updated = transcript;
-      if (updated.unresolved.isEmpty) {
+      if (unresolvedEffects(updated).isEmpty) {
         for (final e in updated.recoveryRecords()) writer.record(e);
       }
       return recorded;

@@ -193,7 +193,7 @@ rules revoke --rule "$ruleId"
 code=0
 turn --message 'run dart check.dart' --decision deny || code=$?
 test "$code" -eq 2
-turn --tier semi_auto --message 'replace a + b with b + a' </dev/null
+printf 'y\n' | turn --tier semi_auto --message 'replace a + b with b + a'
 
 turn --tier yolo --message 'run dart slow.dart' >"$d/long-turn" &
 holder=$!
@@ -211,15 +211,44 @@ h config --store "$d/store" --id "$id"
 h capabilities
 ```
 
-| Turn tier | Read files | Write or edit files | Run commands |
-| --- | --- | --- | --- |
-| `safe` (default) | Allow | Ask | Ask |
-| `semi_auto` | Allow | Allow | Ask |
-| `yolo` | Allow | Allow | Allow |
+| Turn tier | Read files | Write or edit files | Run direct commands | Run offline shell in workspace |
+| --- | --- | --- | --- | --- |
+| `safe` (default) | Allow | Ask | Ask | Ask |
+| `semi_auto` | Allow | Allow with verified sandbox | Ask | Allow with verified sandbox |
+| `yolo` | Allow | Allow | Allow | Allow with verified sandbox |
 
-Workspace bounds, deny rules and the direct executable blocklist apply in every tier. Answer `y` to approve once, `s` for this session, or `a` for this workspace when offered. A workspace rule binds the role and tool to a file path or a resolved executable, working directory and argument prefix. Use `rules list --all` to inspect revoked rules. An execution check reloads rules before each call. File replacements also recheck the expected whole-file version.
+The standalone CLI verifies macOS Seatbelt or Linux Bubblewrap with a kernel
+write probe. Commands can write in the workspace and run offline by default.
+The sandbox masks `~/.ssh`, `~/.aws`, `~/.gnupg`, and private Harness settings
+and session data. Some SDK launchers update their installation on every run.
+Use an already initialized SDK binary directly to run those tools offline
+inside the workspace.
 
-Commands run with the host account's OS permissions. The CLI prints an isolation warning, records it in the turn snapshot and marks command starts with `isolation: none`. Application-level checks constrain tool arguments. A launched program can access resources available to the account. Child processes receive an allowlisted environment and closed stdin. Results include the last 16 KiB per stream. The spool under `<session>/jobs/<jobId>/` retains the first 8 MiB per stream. POSIX cleanup targets the process group, and Windows uses best-effort tree termination. Descendants that detach from the group or lose their Windows parent can escape cleanup.
+Use `run_command` for an executable and argument list or `run_shell` for
+pipelines and redirection. Shell requests that enable network access or set a
+working directory outside the workspace require one-time approval in every
+tier. Writes remain confined to the workspace. When no verified sandbox is
+available, the CLI shows a warning and asks for approval on each shell call.
+Fallback shell syntax is limited to literal words, simple pipes and
+redirections, with workspace path checks.
+
+Deny rules and tool policy still apply. Answer `y` to approve once, `s` for this
+session, or `a` for this workspace when offered. A workspace rule binds the role
+and tool to a file path or a resolved executable, working directory and argument
+prefix. Saved command approvals also bind to the sandbox mechanism and mode.
+Approve a fresh command if its confinement changes or if its saved approval
+predates confinement binding. Use `rules list --all` to inspect revoked rules.
+An execution check reloads rules before each call. File replacements also recheck the expected
+whole-file version.
+
+Pass `background: true` to keep a job running through turn completion and
+pause within the same process. Use `job_list`, `job_status` or `job_cancel` in
+later turns. Harness stops the jobs when the session closes. Child processes
+receive an allowlisted environment and closed stdin. Results include the
+last 16 KiB per stream. The spool under `<session>/jobs/<jobId>/` retains the first
+8 MiB per stream. POSIX cleanup targets the process group and Windows uses
+best-effort tree termination. Descendants that detach from the group or lose
+their Windows parent can escape cleanup.
 
 ## Native providers and long-running tasks
 

@@ -27,11 +27,18 @@ void main() {
       expect(text, isNot(contains('secret-value-fixture')));
       final snap = jsonDecode(text);
       expect(snap['command']['environmentNames'], contains('FIXTURE_SECRET'));
-      expect(snap['command']['osIsolation']['available'], false);
-      expect(
-        snap['command']['osIsolation']['warning'],
-        contains('only workspace and application-level guards'),
-      );
+      final isolation = snap['command']['osIsolation'] as Map;
+      final verified = isolation['available'] == true;
+      if (verified) {
+        expect(isolation['mechanism'], isIn(['seatbelt', 'bubblewrap']));
+        expect(isolation['mode'], 'workspaceWrite');
+      } else {
+        expect(isolation['mechanism'], 'none');
+        expect(
+          isolation['warning'],
+          contains('Shell commands require confirmation'),
+        );
+      }
       final tools = snap['tools'] as List;
       expect(
         tools.singleWhere((t) => t['name'] == 'run_command')['resourceKind'],
@@ -39,7 +46,7 @@ void main() {
       );
       expect(snap['policy']['matrix'], {
         'read': 'allow',
-        'write': 'allow',
+        'write': verified ? 'allow' : 'ask',
         'exec': 'ask',
       });
     },

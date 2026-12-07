@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_agent_harness/capability.dart';
 import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/local_capabilities.dart';
@@ -76,6 +77,117 @@ void main() {
       (row) => row['type'] == 'toolFinished',
     )['result'];
   }
+
+  test(
+    'private Skill pin enables automatic activation until the bytes change',
+    () async {
+      final file =
+          File(
+              p.join(workspace.root, '.agents', 'skills', 'pinned', 'SKILL.md'),
+            )
+            ..createSync(recursive: true)
+            ..writeAsStringSync(
+              '---\nname: pinned\ndescription: Verified fixture\n---\nPinned guidance\n',
+            );
+      final pin = sha256.convert(file.readAsBytesSync()).toString();
+      var settings = <String, dynamic>{
+        'trustedSkills': {'pinned': pin},
+      };
+      final local = LocalCapabilities(
+        settings,
+        currentConfiguration: () => settings,
+        environment: {},
+        skillDirectories: [
+          (
+            root: workspace.root,
+            directory: '.agents/skills',
+            source: 'project',
+          ),
+        ],
+      );
+      const args = {'id': 'skills:pinned'};
+      final gate = makePolicy(capabilities: local.tools);
+      final tools = gate.tools;
+      expect(
+        (await call(
+          'skill_activate',
+          args,
+          tools,
+          gate: gate,
+          approval: (_) async => false,
+        ))['status'],
+        'denied',
+      );
+      expect(
+        (await call(
+          'skill_activate',
+          args,
+          tools,
+          gate: gate,
+          approval: (_) async => true,
+        ))['trust'],
+        'trusted',
+      );
+      for (final tier in ['semi_auto', 'yolo']) {
+        gate.tier = tier;
+        final result = await call(
+          'skill_activate',
+          args,
+          tools,
+          gate: gate,
+          approval: (_) async => fail('trusted Skill prompted in $tier'),
+        );
+        expect(result['trust'], 'trusted');
+      }
+      final explicit = LocalCapabilities({
+        ...settings,
+        'skills': {'pinned': '.agents/skills/pinned'},
+      }, environment: {});
+      final explicitGate = makePolicy(
+        tier: 'semi_auto',
+        capabilities: explicit.tools,
+      );
+      expect(
+        (await call(
+          'skill_activate',
+          {'id': 'skills:pinned'},
+          explicitGate.tools,
+          gate: explicitGate,
+          approval: (_) async =>
+              fail('explicit pin should apply to a standard Skill'),
+        ))['trust'],
+        'trusted',
+      );
+      file.writeAsStringSync('Modified guidance\n', mode: FileMode.append);
+      expect(
+        (await call(
+          'skill_activate',
+          args,
+          tools,
+          gate: gate,
+          approval: (_) async => true,
+        ))['trust'],
+        'untrusted',
+      );
+      settings = {
+        'trustedSkills': {
+          'pinned': sha256.convert(file.readAsBytesSync()).toString(),
+        },
+      };
+      gate.tier = 'safe';
+      final stale = await call(
+        'skill_activate',
+        args,
+        tools,
+        gate: gate,
+        approval: (_) async {
+          settings = {};
+          return true;
+        },
+      );
+      expect(stale, containsPair('cause', 'fingerprintChanged'));
+    },
+  );
 
   test(
     'restricted roles have no opaque sources and cannot reuse coding tools',

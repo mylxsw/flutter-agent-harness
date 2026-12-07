@@ -7,6 +7,7 @@ import 'command.dart';
 import 'policy.dart';
 import 'rules.dart';
 import 'runtime.dart';
+import 'sandbox.dart';
 import 'workspace.dart';
 
 String digest(Json value) {
@@ -25,6 +26,8 @@ class PolicyOptions {
   final Map<String, Tool> Function(HarnessPolicy)? capabilities;
   final String tier, role, decisionSource;
   final Directory? policyHome;
+  final SandboxVerification? sandbox;
+  final Iterable<String> privatePaths;
   final Set<String> passEnv, block;
   final Json model;
   final Future<String> Function(Json)? decide;
@@ -35,6 +38,8 @@ class PolicyOptions {
     String tier = 'safe',
     this.role = 'coding',
     this.policyHome,
+    this.sandbox,
+    this.privatePaths = const [],
     this.passEnv = const {},
     this.block = const {},
     this.model = const {'mode': 'scripted'},
@@ -90,6 +95,8 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
     if (name == 'ask_user') return {'kind': 'question'};
     if (name == 'history_search') return {'kind': 'history'};
     if (name == 'run_command') return commands.resolve(args);
+    if (name == 'run_shell') return commands.resolveShell(args);
+    if (name == 'job_list') return {'kind': 'job'};
     if (name == 'job_status' || name == 'job_cancel') {
       if (!commands.jobs.containsKey(args['jobId']))
         throw ToolFailure('unknownJob');
@@ -117,6 +124,8 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
           ),
         ),
         'match': 'exact',
+        if (const {'write_file', 'edit_file', 'delete_file'}.contains(name))
+          'sandbox': commands.sandbox.verified,
       };
     } catch (_) {
       throw ToolFailure('outsideWorkspace');
@@ -175,6 +184,12 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
         decision['verdict'] == 'allow') {
       decision['verdict'] = 'ask';
       decision['deciding'] = {'code': 'capabilityConsent'};
+    }
+    if (capability?.trustedSkill == true && decision['verdict'] != 'deny') {
+      decision['verdict'] = tier == 'safe' ? 'ask' : 'allow';
+      decision['deciding'] = {
+        'code': tier == 'safe' ? 'capabilityConsent' : 'trustedSkill',
+      };
     }
     if (target['kind'] == 'job' && decision['verdict'] != 'deny') {
       decision['verdict'] = 'allow';
@@ -306,7 +321,10 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
         'tier': tier,
         'matrix': {
           'read': 'allow',
-          'write': tier == 'safe' ? 'ask' : 'allow',
+          'write':
+              tier == 'yolo' || tier == 'semi_auto' && commands.sandbox.verified
+              ? 'allow'
+              : 'ask',
           'exec': tier == 'yolo' ? 'allow' : 'ask',
         },
         'decisionSource': options.decisionSource,
@@ -325,12 +343,12 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
       },
       'tools': [for (final e in tools.entries) e.value.metaFor(e.key).toJson()],
       'command': {
-        'osIsolation': isolation,
+        'osIsolation': commands.sandbox.toJson(),
         'guards': [
           'workspacePathResolution',
           'symlinkRejection',
           'cwdContainment',
-          'argumentPathHeuristic',
+          if (!commands.sandbox.verified) 'argumentPathHeuristic',
           'environmentAllowlist',
           'executableResolution',
           'blocklist',
@@ -373,6 +391,8 @@ HarnessPolicy createPolicy(
   List<Json> history,
   void Function(Json) record, {
   Future<void> Function(Json)? check,
+  CommandJobs? sessionJobs,
+  JobEventSink? recordBackgroundEvent,
 }) {
   final home =
       options.policyHome ??
@@ -383,6 +403,15 @@ HarnessPolicy createPolicy(
     blocklist: {...defaultBlocklist, ...options.block},
     passEnv: options.passEnv,
     filterOutput: options.filterOutput,
+    sessionJobs: sessionJobs,
+    recordBackgroundEvent: recordBackgroundEvent,
+    sandbox: options.sandbox,
+    privatePaths: [
+      if (home != null) home.path,
+      if (store != null) store.path,
+      session.path,
+      ...options.privatePaths,
+    ],
   );
   final gate = HarnessPolicy(
     options,

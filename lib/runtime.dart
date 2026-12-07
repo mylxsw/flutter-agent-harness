@@ -683,7 +683,8 @@ class Run {
                   'offers': offers,
                   'role': gate.role,
                   'binding': binding,
-                  if (name == 'run_command') 'command': proposal?['resource'],
+                  if (name == 'run_command' || name == 'run_shell')
+                    'command': proposal?['resource'],
                   ...proposal!,
                 },
               };
@@ -798,11 +799,12 @@ class Run {
               if (cancellation.cancelled) {
                 result = {'status': 'cancelled'};
               } else {
+                final command = name == 'run_command' || name == 'run_shell';
                 final effectiveTimeout =
-                    (name == 'run_command' || tool.resolveCapability != null) &&
+                    (command || tool.resolveCapability != null) &&
                         deadline != null
                     ? min(
-                        name == 'run_command'
+                        command
                             ? arguments['timeoutMs'] as int? ?? 600000
                             : 600000,
                         deadline!.difference(now()).inMilliseconds,
@@ -822,8 +824,8 @@ class Run {
                   if ((policy != null || resolveVersion != null) &&
                       tool.proposedVersion != null)
                     'proposedVersion': tool.proposedVersion!(arguments),
-                  if (policy != null && name == 'run_command')
-                    'isolation': 'none',
+                  if (policy != null && command)
+                    'isolation': resource?['isolation'] ?? 'none',
                   if (resource?['kind'] == 'capability') 'capability': resource,
                 });
                 result =

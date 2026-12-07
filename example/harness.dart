@@ -299,12 +299,15 @@ Future<void> main(List<String> args) async {
           }
         }
         for (final call in state.unresolved) {
-          if (call['name'] == 'run_command') {
+          if (isCommandTool(call['name'])) {
             final spawn = state.spawnFor(call['toolCallId']),
                 args = call['arguments'];
             final alive = commandObservation(spawn)['processAlive'];
+            final target = call['name'] == 'run_shell'
+                ? jsonEncode(args['command'])
+                : "${args['executable']} ${jsonEncode(args['args'] ?? [])}";
             print(
-              'Unresolved command: ${args['executable']} ${jsonEncode(args['args'] ?? [])} (${spawn == null ? 'no pid recorded' : 'pid ${spawn['pid']}, ${alive == true
+              'Unresolved command: $target (${spawn == null ? 'no pid recorded' : 'pid ${spawn['pid']}, ${alive == true
                         ? 'alive'
                         : alive == false
                         ? 'exited'
@@ -556,13 +559,16 @@ Future<void> main(List<String> args) async {
               policy: policyOptions(
                 options,
                 decide: (event) async {
-                  final command = event['name'] == 'run_command';
+                  final command = isCommandTool(event['name']);
                   if (event['diff'] != null) print(event['diff']);
                   final resource = event['resource'],
                       offers = event['offers'] as List;
-                  final summary = command
-                      ? "command ${resource['executable']} ${jsonEncode(resource['argsPrefix'])} in cwd ${resource['cwd']}"
-                      : "file ${resource['path']}";
+                  final summary = switch (resource['kind']) {
+                    'shell' => jsonEncode(resource),
+                    'command' =>
+                      "command ${resource['executable']} ${jsonEncode(resource['argsPrefix'])} in cwd ${resource['cwd']}",
+                    _ => "file ${resource['path']}",
+                  };
                   if (decision != 'prompt')
                     return decision == 'approve' ? 'once' : 'deny';
                   print(
@@ -608,9 +614,14 @@ Future<void> main(List<String> args) async {
                   : null,
               onEvent: (e) {
                 if (e['type'] == 'toolStarted' &&
-                    e['name'] == 'run_command' &&
+                    isCommandTool(e['name']) &&
+                    e['isolation'] == 'none' &&
                     !warned) {
-                  stderr.writeln(isolationWarning);
+                  stderr.writeln(
+                    e['name'] == 'run_command'
+                        ? isolationWarning
+                        : 'Warning: OS-level isolation is unavailable. Shell commands require confirmation.',
+                  );
                   warned = true;
                 }
                 if (e['type'] == 'effectPreviewed') print(e['diff']);
@@ -653,6 +664,7 @@ Future<void> main(List<String> args) async {
           await signal?.cancel();
           await term?.cancel();
           await input?.cancel();
+          await session.close();
         }
       default:
         throw FormatException('Unknown command $action');

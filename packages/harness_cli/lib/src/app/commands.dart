@@ -1,10 +1,22 @@
 part of 'controller.dart';
 
-String tierSummary(String tier, Lang l) => switch (tier) {
-  'safe' => l('Ask before writes and commands', '写文件、执行命令前先问你'),
-  'semi_auto' => l('Allow writes, confirm commands', '写文件免确认，运行命令需确认'),
-  _ => l('Allow writes and commands', '写文件和执行命令都不再询问'),
-};
+String tierSummary(String tier, Lang l, {bool? sandboxVerified}) =>
+    switch (tier) {
+      'safe' => l('Ask before writes and commands', '写文件、执行命令前先问你'),
+      'semi_auto' when sandboxVerified == true => l(
+        'Allow writes and offline shell, confirm direct commands',
+        '写入和离线 Shell 免确认，直接执行需确认',
+      ),
+      'semi_auto' when sandboxVerified == false => l(
+        'Ask before writes and commands while the sandbox is unavailable',
+        '沙箱不可用时，写文件和执行命令均需确认',
+      ),
+      'semi_auto' => l('Allow writes, confirm commands', '写文件免确认，运行命令需确认'),
+      _ => l(
+        'Allow writes and direct commands. Shell elevation requires approval.',
+        '写入和直接执行免确认。Shell 权限提升需确认。',
+      ),
+    };
 
 extension AgentCommands on AgentController {
   /// Why a connection's list may be out of date, for listings.
@@ -57,7 +69,11 @@ extension AgentCommands on AgentController {
 
   List<Choice> get permissionTiers => [
     for (final value in ['safe', 'semi_auto', 'yolo'])
-      Choice(value, value, detail: tierSummary(value, l)),
+      Choice(
+        value,
+        value,
+        detail: tierSummary(value, l, sandboxVerified: sandbox.verified),
+      ),
   ];
 
   void applyPermissionTier(String value) {
@@ -66,8 +82,8 @@ extension AgentCommands on AgentController {
     tier = next;
     line(
       l(
-        'Permission tier: $tier — ${tierSummary(tier, l)}. Applies from the next message.',
-        '权限档：$tier，${tierSummary(tier, l)}。从下一条消息起生效。',
+        'Permission tier: $tier — ${tierSummary(tier, l, sandboxVerified: sandbox.verified)}. Applies from the next message.',
+        '权限档：$tier，${tierSummary(tier, l, sandboxVerified: sandbox.verified)}。从下一条消息起生效。',
       ),
     );
   }
@@ -83,8 +99,8 @@ extension AgentCommands on AgentController {
     }
     if (ui == null) return;
     await ui.session(() async {
-      final ask = l('Ask', '需审批');
-      final allow = l('Allow', '免审批');
+      final ask = l('Ask', '询问');
+      final allow = l('Allow', '允许');
       final next = await ui.pick(
         l('Permission tier', '权限档'),
         [
@@ -92,14 +108,23 @@ extension AgentCommands on AgentController {
             Choice(
               '${tier == choice.value ? '● ' : '  '}${choice.value == 'yolo' ? 'YOLO' : choice.value}',
               choice.value,
-              detail:
-                  "${choice.value == 'safe' ? ask : allow} / ${choice.value == 'yolo' ? allow : ask}",
+              detail: [
+                choice.value == 'yolo' ||
+                        choice.value == 'semi_auto' && sandbox.verified
+                    ? allow
+                    : ask,
+                choice.value == 'yolo' ? allow : ask,
+                choice.value != 'safe' && sandbox.verified ? allow : ask,
+              ].join('/'),
             ),
           if (activePermissions.isNotEmpty)
             Choice(l('Saved permissions', '已保存的授权'), 'rules', key: 'r'),
         ],
         initial: tier,
-        subtitle: l('Writes / commands', '写文件 / 执行命令'),
+        subtitle: l(
+          'Writes / direct commands / offline shell',
+          '写文件 / 直接执行 / 离线 Shell',
+        ),
         arrowKeys: true,
       );
       if (next == 'rules') {
@@ -198,13 +223,13 @@ extension AgentCommands on AgentController {
   void pipedTier(String? mode) {
     if (mode != null) tier = parseTier(mode);
     line(
-      "Tier: $tier (write: ${tier == 'safe' ? 'ask' : 'allow'}, exec: ${tier == 'yolo' ? 'allow' : 'ask'})${mode == null ? '' : '. Applies from the next message.'}",
+      "Tier: $tier (write: ${tier == 'yolo' || tier == 'semi_auto' && sandbox.verified ? 'allow' : 'ask'}, exec: ${tier == 'yolo' ? 'allow' : 'ask'})${mode == null ? '' : '. Applies from the next message.'}",
     );
   }
 
   void showSkills() {
     final gate = createPolicy(
-      PolicyOptions(tier: tier),
+      PolicyOptions(tier: tier, sandbox: sandbox),
       Workspace(workspace),
       config.store,
       session?.directory ?? config.store,
@@ -278,7 +303,7 @@ extension AgentCommands on AgentController {
       case '/help':
         line(commands);
       case '/new':
-        session = null;
+        await closeSession();
         try {
           loadProjectMemory();
         } on FormatException catch (e) {
@@ -290,7 +315,7 @@ extension AgentCommands on AgentController {
           await slash('/sessions');
           return;
         }
-        open(arg);
+        await switchSession(findSession(arg));
         line('Resumed session ${p.basename(session!.directory.path)}.');
       case '/branch':
         line('Use /branch in the full-screen terminal UI to select a message.');
@@ -424,7 +449,7 @@ extension AgentCommands on AgentController {
             ? 'n/a (mixed models or missing usage)'
             : '$estimate (estimate)';
         line(
-          "workspace: ${workspace.path}\nstore: ${store.directory.path}\nsession: ${session == null ? 'none yet' : p.basename(session!.directory.path)}\nprofile: ${profile['profile'] ?? 'ad hoc'}\nmodel: $modelName\nconnection: ${using ?? 'none'} (${protocolNames[profile['provider']] ?? profile['provider']})\nendpoint: $endpoint ${description['endpointKind'] ?? ''}\ncompaction: $compaction\ncost: $cost\nstreaming: ${profile['stream']}\ntier: $tier\nrules: ${rules.file.path} (${rules.list().length})\ngrants: ${sessionGrants(rows).length}\ntokens: $tokens\n$isolationWarning",
+          "workspace: ${workspace.path}\nstore: ${store.directory.path}\nsession: ${session == null ? 'none yet' : p.basename(session!.directory.path)}\nprofile: ${profile['profile'] ?? 'ad hoc'}\nmodel: $modelName\nconnection: ${using ?? 'none'} (${protocolNames[profile['provider']] ?? profile['provider']})\nendpoint: $endpoint ${description['endpointKind'] ?? ''}\ncompaction: $compaction\ncost: $cost\nstreaming: ${profile['stream']}\ntier: $tier\nrules: ${rules.file.path} (${rules.list().length})\ngrants: ${sessionGrants(rows).length}\ntokens: $tokens\n$sandboxStatus",
         );
       case '/rules':
         final grants = sessionGrants(rows), saved = rules.list();

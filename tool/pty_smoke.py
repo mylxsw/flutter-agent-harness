@@ -21,7 +21,8 @@ def controlling_terminal():
 
 def processes():
     table = subprocess.check_output(
-        ["/bin/ps", "-A", "-o", "pid=,ppid=,pgid=,stat=,comm=,args="], text=True,
+        ["/bin/ps", "-A", "-ww", "-o", "pid=,ppid=,pgid=,stat=,comm=,args="],
+        text=True, errors="replace",
     )
     for line in table.splitlines():
         fields = line.split(None, 5)
@@ -135,6 +136,33 @@ def setup_env():
            if not k.endswith("_API_KEY") and k != "HARNESS_CONFIG"}
     env["HARNESS_LANG"] = "en"
     return env
+
+
+def setup_termination(executable, directory):
+    work = Path(directory, "setup-work")
+    work.mkdir()
+    for name, flags in (("init", ["init"]), ("plain first run", ["--plain"])):
+        config = Path(directory, f"setup-{flags[0]}.json")
+        terminal = Terminal([
+            executable, *flags, "--workspace", str(work),
+            "--store", str(Path(directory, "setup-store")), "--config", str(config),
+        ], setup_env())
+        try:
+            terminal.expect(b"Choose [")
+            assert not termios.tcgetattr(terminal.slave)[3] & termios.ICANON, name
+            pid, = subprocess.check_output(
+                ["pgrep", "-P", str(terminal.process.pid)], text=True,
+            ).split()
+            os.kill(int(pid), signal.SIGTERM)
+            terminal.expect(b"HARNESS_SMOKE_EXIT_")
+            assert termios.tcgetattr(terminal.slave) == terminal.before, name
+            os.write(terminal.release_fd, b"verified\n")
+            status = terminal.process.wait(timeout=15)
+            assert status == 143, (name, status)
+            assert not config.exists(), name
+            print(f"PTY smoke: {name} restored the terminal and exited 143", flush=True)
+        finally:
+            terminal.close()
 
 
 def first_run(executable, directory):
@@ -569,6 +597,7 @@ def main(executable):
         work.mkdir()
         base = [executable, "--workspace", str(work), "--store", directory + "/store",
                 "--config", directory + "/config.json"]
+        setup_termination(executable, directory)
         first_run(executable, directory)
         pending_approval(executable, directory)
         memory_approval(executable, directory)

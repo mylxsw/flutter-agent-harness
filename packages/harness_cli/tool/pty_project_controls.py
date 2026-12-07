@@ -4,22 +4,43 @@
 """
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import termios
 from unicodedata import east_asian_width
 
 sys.dont_write_bytecode = True
 from pty_models import DOWN, UP, Fixture, LineTerminal, ScreenTerminal, press, see_row, settle, submit
+from pty_smoke import processes, verify_cleanup, wait_for_sleep
 
 
 ENTER, ESC, SHIFT_TAB = b"\r", b"\x1b", b"\x1b[Z"
 
 
+def sandbox_verified(transcript):
+    if "OS sandbox: seatbelt" in transcript or "OS sandbox: bubblewrap" in transcript:
+        return True
+    assert "OS sandbox unavailable." in transcript, transcript
+    return False
+
+
+def probe_cli_sandbox(args, env):
+    flags = [] if "--plain" in args else ["--plain"]
+    result = subprocess.run(
+        [*args, *flags], input="/status\n/exit\n", text=True,
+        capture_output=True, check=True, timeout=10,
+        env={**env, "HARNESS_LANG": "en"},
+    )
+    return sandbox_verified(result.stdout)
+
+
 class Cli:
     def __init__(self, args, env, plain, *, cols=None, ready=None):
         self.plain = plain
+        self.sandbox_verified = probe_cli_sandbox(args, env)
         self.terminal = (LineTerminal if plain else ScreenTerminal)(args, env)
         if cols is not None:
             if not plain:
@@ -65,10 +86,15 @@ class Cli:
 
     def picker(self, current, *, zh=False, capture=False):
         tier_labels = ["safe", "semi_auto", "YOLO"]
-        summaries = (["需审批 / 需审批", "免审批 / 需审批", "免审批 / 免审批"] if zh
-                     else ["Ask / Ask", "Allow / Ask", "Allow / Allow"])
+        ask, allow = ("询问", "允许") if zh else ("Ask", "Allow")
+        sandboxed = allow if self.sandbox_verified else ask
+        summaries = [
+            f"{ask}/{ask}/{ask}",
+            f"{sandboxed}/{ask}/{sandboxed}",
+            f"{allow}/{allow}/{sandboxed}",
+        ]
         title = "权限档" if zh else "Permission tier"
-        legend = "写文件 / 执行命令" if zh else "Writes / commands"
+        legend = "写文件 / 直接执行 / 离线 Shell" if zh else "Writes / direct commands / offline shell"
         marker = f"● {tier_labels[current]}"
         prompt = f"{'选择' if zh else 'Choose'} [{current + 1}]: "
         if self.plain:
@@ -80,11 +106,12 @@ class Cli:
             frame = self.terminal.everything.decode(errors="replace").rsplit(legend, 1)[1]
         else:
             self.see(title)
-            self.see(legend)
             for label, summary in zip(tier_labels, summaries):
                 see_row(self.terminal, label, summary)
             see_row(self.terminal, "❯", marker)
             frame = self.terminal.screen.text()
+            # The full-screen legend wraps at narrow terminal widths.
+            assert legend in " ".join(frame.split()), frame
         rows = [row for row in frame.splitlines()
                 if any(summary in row for summary in summaries)]
         assert len(rows) == len(tier_labels), rows
@@ -262,7 +289,7 @@ def exercise(exe, base, fixture, plain, *, permissions_only=False):
         cli.ready()
         result = wire(cli, "run permission fixture", tool=True)
         command_file = subdir / "command.txt"
-        assert result["exitCode"] == 0 and command_file.exists(), result
+        assert result.get("exitCode") == 0 and command_file.exists(), result
         command_file.unlink()
         print(f"{mode}: next YOLO turn ran the fixture command without approval", flush=True)
         cli.send("/permissions")
@@ -279,11 +306,11 @@ def exercise(exe, base, fixture, plain, *, permissions_only=False):
         if not plain:
             for keys in [(ENTER,), (ESC,), (b"n",)]:
                 cli.keys(SHIFT_TAB)
-                cli.see("Allow writes and commands without asking?")
+                cli.see("Allow writes and direct commands without asking?")
                 see_row(cli.terminal, "❯ n", "Keep current setting")
                 cli.keys(*keys)
             cli.keys(SHIFT_TAB)
-            cli.see("Allow writes and commands without asking?")
+            cli.see("Allow writes and direct commands without asking?")
             cli.keys(DOWN)
             see_row(cli.terminal, "❯ y", "Confirm")
             cli.keys(ENTER)
@@ -330,7 +357,7 @@ def exercise(exe, base, fixture, plain, *, permissions_only=False):
         assert written.read_text() == "synthetic edit"
         result = wire(cli, "run permission fixture", tool=True, decision=("y", [b"1"]),
                       check_pending=lambda: absent(command_file))
-        assert result["exitCode"] == 0 and command_file.exists(), result
+        assert result.get("exitCode") == 0 and command_file.exists(), result
         command_file.unlink()
 
         def open_saved_from_permissions():
@@ -379,14 +406,16 @@ def exercise(exe, base, fixture, plain, *, permissions_only=False):
         cli.keys(DOWN, ENTER)
         cli.see("Permission tier: semi_auto")
         cli.ready()
-        wire(cli, "write permission fixture", tool=True)
-        assert written.read_text() == "synthetic edit"
+        decision = None if cli.sandbox_verified else ("y", [b"1"])
+        result = wire(cli, "write permission fixture", tool=True, decision=decision,
+                      check_pending=lambda: absent(written))
+        assert result["status"] == "ok" and written.read_text() == "synthetic edit", result
         wire(cli, "run permission fixture", tool=True, decision=deny,
              check_pending=lambda: absent(command_file))
         absent(command_file)
         result = wire(cli, "run permission fixture", tool=True, decision=("y", [b"1"]),
                       check_pending=lambda: absent(command_file))
-        assert result["exitCode"] == 0 and command_file.exists(), result
+        assert result.get("exitCode") == 0 and command_file.exists(), result
         print(f"{mode}: safe write/command approval, semi write/command policy and denial passed", flush=True)
 
         if permissions_only:
@@ -524,13 +553,14 @@ def piped_picker(exe, base):
         input="/permissions safe\n/tier\n/tier safe\n/permissions\n2\n2\ny\n/tier\n/exit\n", text=True,
         env={**env, "HARNESS_LANG": "en"}, capture_output=True, check=True, timeout=20,
     )
+    write = "allow" if sandbox_verified(result.stdout) else "ask"
     expected = (
         "Usage: /permissions",
         "Tier: yolo (write: allow, exec: allow)",
         "Tier: safe (write: ask, exec: ask). Applies from the next message.",
         "Current tier: safe",
         "Change permission tier to semi_auto?",
-        "Tier: semi_auto (write: allow, exec: ask)",
+        f"Tier: semi_auto (write: {write}, exec: ask)",
     )
     offset = 0
     for text in expected:
@@ -538,6 +568,53 @@ def piped_picker(exe, base):
         assert found >= 0, result.stdout
         offset = found + len(text)
     print("Piped input with --tier yolo:", *expected, sep="\n", flush=True)
+
+
+def terminate_during_picker(exe, base, plain):
+    workspace = base / "term-work"
+    workspace.mkdir()
+    store = base / "term-store"
+    args = [
+        exe, "--model", "scripted:test", "--tier", "semi_auto",
+        "--workspace", str(workspace), "--store", str(store),
+        "--config", str(base / "term.json"), *(["--plain"] if plain else []),
+    ]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HARNESS_")}
+    cli = Cli(args, {**env, "HARNESS_LANG": "en"}, plain)
+    job = sleep_pid = None
+    try:
+        cli.send("shell-bg sleep 30")
+        if not cli.sandbox_verified:
+            cli.see("approve> " if plain else "Allow once")
+            settle(cli.terminal, 0.5)
+            cli.choose(line="y", keys=[b"1"])
+        job = cli.terminal.await_event(store, "jobSpawned", lambda row: row["background"])
+        sleep_pid = wait_for_sleep(job)
+        cli.terminal.await_event(store, "runFinished", lambda row: row["runId"] == job["runId"])
+        cli.ready()
+        cli.send("/permissions")
+        cli.picker(1)
+        if plain:
+            assert not cli.terminal.canonical(), "Expected the raw permissions picker"
+        harness_pid, = [pid for pid, parent, *_ in processes()
+                        if parent == cli.terminal.process.pid]
+        os.kill(harness_pid, signal.SIGTERM)
+        cli.terminal.expect(b"HARNESS_SMOKE_EXIT_143")
+        assert termios.tcgetattr(cli.terminal.slave) == cli.terminal.before
+        result = cli.terminal.await_event(
+            store, "jobFinished", lambda row: row["jobId"] == job["jobId"],
+        )
+        assert result["status"] == "sessionClosed" and result["cleanup"]["remaining"] == 0, result
+        verify_cleanup(job, sleep_pid)
+        sleep_pid = None
+        print(f"{'plain' if plain else 'full-screen'}: SIGTERM closed the permissions picker and reaped the job", flush=True)
+    finally:
+        if sleep_pid is not None:
+            try:
+                os.kill(sleep_pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        cli.close()
 
 
 def runs(store, message):
@@ -579,6 +656,7 @@ def main():
                     fixture.process.wait(timeout=10)
             for cols in (40, 54):
                 narrow_picker(exe, base, plain, cols)
+            terminate_during_picker(exe, base, plain)
         piped_picker(exe, Path(tmp))
     scope = "Permission controls" if permissions_only else "Project controls"
     print(f"{scope} PTY passed in plain and full-screen modes.")

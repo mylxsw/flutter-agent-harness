@@ -169,6 +169,46 @@ class ScriptedClient implements ModelClient, StreamingMode {
                 ? 'exit ${result['exitCode']}: ${result['stdout'].toString().trimRight().split('\n').last}'
                 : '${result['status']}';
           }
+        case 'shell' || 'shell-bg'
+            when words.length >= 2 && schemas.containsKey('run_shell'):
+          if (result == null) {
+            tool = 'run_shell';
+            args = {
+              'command': message.substring(words.first.length).trimLeft(),
+              if (words.first == 'shell-bg') 'background': true,
+            };
+          } else {
+            answer = jsonEncode(result);
+          }
+        case 'jobs' when schemas.containsKey('job_list'):
+          if (result == null) {
+            tool = 'job_list';
+          } else {
+            answer = jsonEncode(result);
+          }
+        case 'job-status' || 'job-cancel':
+          final name = words.first == 'job-status'
+              ? 'job_status'
+              : 'job_cancel';
+          if (result != null) {
+            answer = jsonEncode(result);
+          } else if (schemas.containsKey(name)) {
+            final id =
+                words.elementAtOrNull(1) ??
+                history
+                    .take(index)
+                    .map((row) => row['result'])
+                    .whereType<Json>()
+                    .where(
+                      (row) =>
+                          row['status'] == 'running' && row['jobId'] is String,
+                    )
+                    .lastOrNull?['jobId'];
+            if (id is String) {
+              tool = name;
+              args = {'jobId': id};
+            }
+          }
         case 'capabilities' when schemas.containsKey('capability_discover'):
           if (result == null) {
             tool = 'capability_discover';

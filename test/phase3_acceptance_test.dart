@@ -54,14 +54,17 @@ void main() {
         original.replaceFirst('a - b', 'a + b'),
       );
       expect(fix.exitCode, 0);
-      expect(
-        'OS-level isolation is unavailable'.allMatches(fix.stderr).length,
-        1,
-      );
       Iterable<Map> events(String text) => const LineSplitter()
           .convert(text)
           .where((line) => line.startsWith('{'))
           .map((line) => jsonDecode(line) as Map);
+      final isolation = events(fix.stdout).singleWhere(
+        (e) => e['type'] == 'configSnapshot',
+      )['command']['osIsolation'];
+      expect(
+        'OS-level isolation is unavailable'.allMatches(fix.stderr).length,
+        isolation['available'] == true ? 0 : 1,
+      );
       final steps = events(
         fix.stdout,
       ).where((e) => e['type'] == 'toolFinished').toList();
@@ -81,19 +84,28 @@ void main() {
       expect(again.stdout, contains('exit 0: PASS'));
       expect(again.stdout, isNot(contains('approvalRequested')));
       final rule = jsonDecode((await cli(['rules', 'list', ...target])).stdout);
-      final simulation = await cli([
-        'policy',
-        'simulate',
-        ...target,
-        '--tool',
-        'run_command',
-        '--arguments',
-        '{"executable":"dart","args":["check.dart"]}',
-      ]);
-      expect(
-        jsonDecode(simulation.stdout)['deciding']['ruleId'],
-        rule['ruleId'],
-      );
+      expect(rule['scope']['isolation'], isolation['mechanism']);
+      if (isolation['available'] == true) {
+        expect(rule['scope']['sandboxMode'], isolation['mode']);
+      }
+      for (final context in [
+        target,
+        ['--id', id],
+      ]) {
+        final simulation = await cli([
+          'policy',
+          'simulate',
+          ...context,
+          '--tool',
+          'run_command',
+          '--arguments',
+          '{"executable":"dart","args":["check.dart"]}',
+        ]);
+        expect(simulation.exitCode, 0, reason: simulation.stderr.toString());
+        final decision = jsonDecode(simulation.stdout);
+        expect(decision['verdict'], 'allow', reason: simulation.stdout);
+        expect(decision['deciding']['ruleId'], rule['ruleId']);
+      }
       expect(
         (await cli([
           'rules',

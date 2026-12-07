@@ -361,7 +361,7 @@ extension ConversationActions on ConversationScreen {
       rows.first['sessionId'] as String,
       int.parse(selected),
     );
-    agent.bind(branch);
+    await agent.switchSession(branch);
     replay();
     final id = p.basename(branch.path);
     notice(l('Opened branch session $id.', '已打开分支会话 $id。'));
@@ -371,7 +371,10 @@ extension ConversationActions on ConversationScreen {
       await choose(
         Picker(
           yolo
-              ? l('Allow writes and commands without asking?', '写文件和执行命令都不再询问？')
+              ? l(
+                  'Allow writes and direct commands without asking?',
+                  '允许写入和直接执行免确认？',
+                )
               : l('Revoke this permission?', '撤销这条授权？'),
           [
             Option(l('Keep current setting', '保持不变'), 'no', key: 'n'),
