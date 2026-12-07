@@ -32,6 +32,7 @@ import 'usage.dart';
 import 'workspace_info.dart';
 import 'workspace_capabilities.dart';
 import 'mcp_command.dart';
+import 'hook_commands.dart';
 
 part 'commands.dart';
 
@@ -75,8 +76,11 @@ class AmbiguousModel extends FormatException {
       );
 }
 
+typedef ExecOptions = ({SandboxMode sandbox, int? maxTurns, int? budgetMicros});
+
 class AgentController {
   final Settings config;
+  final ExecOptions? execution;
 
   final Directory workspace;
   late final store = SessionStore(config.store);
@@ -84,6 +88,7 @@ class AgentController {
   late final sandbox = SandboxVerification.detect(
     SandboxPolicy(
       workspace.path,
+      mode: execution?.sandbox ?? SandboxMode.workspaceWrite,
       privatePaths: [config.file.path, config.store.path],
     ),
   );
@@ -139,7 +144,15 @@ class AgentController {
 
   late AgentView view;
   List<String> pendingImagePaths = const [];
-  AgentController(this.config, Directory workspace)
+  late final _hooks = configuredHooks(
+    config: config,
+    workspace: workspace,
+    sandbox: sandbox,
+    diagnostic: line,
+    redact: redactApprovalValue,
+    knownScalar: isApprovalCredentialScalar,
+  );
+  AgentController(this.config, Directory workspace, {this.execution})
     : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
     capabilities = workspaceLocalCapabilities(
       config,
@@ -441,6 +454,17 @@ class AgentController {
         recoveryNotice();
       }
     }
+    if (execution != null) {
+      if (!sandbox.verified && sandbox.failure != 'disabled') {
+        line(
+          l(
+            'OS sandbox unavailable. Subprocess tools are disabled for this run.',
+            '系统沙箱不可用，本次运行已禁用子进程工具。',
+          ),
+        );
+      }
+      return;
+    }
     if (banner)
       line(
         'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${session!.transcript.starts.length} turns)'}\n  model      $modelName\n  tier       $tier\n  store      ${store.directory.path}\n  note       $sandboxStatus\nType a message, or /help.',
@@ -484,8 +508,10 @@ class AgentController {
   PolicyOptions get policy => PolicyOptions(
     tier: tier,
     sandbox: sandbox,
+    enforceSandbox: execution != null,
+    privatePaths: [config.file.path],
     capabilities: capabilities.tools,
-    decideWithReason: view.approve,
+    decideWithReason: execution == null ? view.approve : null,
     filterOutput: config.secrets.isEmpty
         ? null
         : (stream) => redactCommandOutput(stream, config.secrets),
@@ -571,9 +597,11 @@ class AgentController {
     s.steer(message);
   }
 
-  Future<void> turn(
+  Future<TurnOutcome> turn(
     String message, {
     String? requestId,
+    Cancellation? cancellation,
+    String Function(String)? validateAnswer,
     bool resume = false,
     int? addTokens,
     int? addCost,
@@ -587,11 +615,27 @@ class AgentController {
       }
       client = built;
     }
+    final cliBudget = execution?.budgetMicros;
+    final prices =
+        profile['prices'] as Json? ??
+        (cliBudget != null && profile['provider'] == 'scripted'
+            ? <String, dynamic>{
+                'currency': 'USD',
+                'inputPerMillion': 1,
+                'outputPerMillion': 1,
+              }
+            : null);
+    if (cliBudget != null && prices?['currency'] != 'USD') {
+      throw const FormatException(
+        '--budget-usd requires USD prices for the selected model.',
+      );
+    }
     final s = ensure();
     final rate = usageRate;
     final turnConnection = using;
-    active = Cancellation();
+    active = cancellation ?? Cancellation();
     var streamed = false;
+    late TurnOutcome outcome;
     ({String text, String evidence, String requestId})? queued;
     try {
       final images = <ImageContent>[];
@@ -615,7 +659,7 @@ class AgentController {
           }
         }
       }
-      final outcome = await s.submit(
+      outcome = await s.submit(
         requestId ?? newId(),
         message,
         null,
@@ -630,20 +674,23 @@ class AgentController {
                 knownScalar: isApprovalCredentialScalar,
               )
             : null,
-        logDeltas: config.secrets.isEmpty,
+        logDeltas: config.secrets.isEmpty && validateAnswer == null,
         cancel: active,
         policy: policy,
         resume: resume,
         outputReserve: profile['maxOutputTokens'],
         contextWindow: profile['contextWindow'],
         tokenBudget: profile['limits']?['turnTokens'],
-        costLimit: micros(profile['limits']?['turnCost']),
-        prices: profile['prices'] == null
-            ? null
-            : {...profile['prices'], 'key': modelName},
+        costLimit: cliBudget ?? micros(profile['limits']?['turnCost']),
+        prices: prices == null ? null : {...prices, 'key': modelName},
+        hooks: _hooks,
+        validateAnswer: validateAnswer,
+        maxTurns: execution?.maxTurns,
+        nonInteractive: execution != null,
+        strictLimits: execution != null,
         addTokens: addTokens,
         addCost: addCost,
-        promptQuestion: view.ask,
+        promptQuestion: execution == null ? view.ask : null,
         onDelta: (e) {
           view.delta(e['text']);
           streamed = true;
@@ -660,7 +707,11 @@ class AgentController {
       );
       lastTurnStatus = outcome.status;
       view.finishStream();
-      if (outcome.duplicate || outcome.status == 'paused') return;
+      if (execution != null ||
+          outcome.duplicate ||
+          outcome.status == 'paused') {
+        return outcome;
+      }
       if (outcome.status == 'cancelled') {
         view.cancelled(completedSteps(s.transcript.events, outcome.turnId));
       } else if (outcome.status != 'completed') {
@@ -697,6 +748,7 @@ class AgentController {
       line("you (queued)> ${queued.evidence}");
       await turn(queued.text, requestId: queued.requestId);
     }
+    return outcome;
   }
 
   int? micros(num? n) => n == null ? null : (n * 1000000).round();

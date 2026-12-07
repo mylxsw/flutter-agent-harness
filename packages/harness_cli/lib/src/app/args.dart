@@ -1,10 +1,12 @@
 ({Map<String, String> flags, List<String> positional}) parseArgs(
   List<String> args, {
   List<String>? imagePaths,
+  bool rejectInvalid = true,
 }) {
   final flags = <String, String>{}, positional = <String>[];
   const switches = {
     '--plain',
+    '-p',
     '--resume',
     '--continue',
     '--color',
@@ -26,6 +28,10 @@
     '--store',
     '--model',
     '--tier',
+    '--schema',
+    '--sandbox',
+    '--max-turns',
+    '--budget-usd',
     '--session',
     '--profile',
     '--provider',
@@ -50,7 +56,10 @@
   const memoryValues = {'--id', '--revision', '--request'};
   for (var i = 0; i < args.length; i++) {
     final original = args[i], key = original.split('=').first;
-    if (original == '--' && positional.take(2).join(' ') == 'mcp add') {
+    if (original == '--' &&
+        (positional.take(2).join(' ') == 'mcp add' ||
+            positional.firstOrNull == 'exec' ||
+            flags.containsKey('-p'))) {
       positional.addAll(args.skip(i + 1));
       break;
     }
@@ -64,7 +73,7 @@
         imagePaths.add(original.substring(key.length + 1));
       } else if (i + 1 < args.length && !args[i + 1].startsWith('--')) {
         imagePaths.add(args[++i]);
-      } else {
+      } else if (rejectInvalid) {
         throw const FormatException('Missing value for --image');
       }
     } else if (values.contains(key) ||
@@ -74,11 +83,13 @@
         flags[key] = original.substring(key.length + 1);
       } else if (i + 1 < args.length && !args[i + 1].startsWith('--')) {
         flags[key] = args[++i];
-      } else {
+      } else if (rejectInvalid) {
         throw FormatException('Missing value for $key');
       }
     } else if (original.startsWith('-')) {
-      throw const FormatException('Unknown option. See harness --help.');
+      if (rejectInvalid) {
+        throw const FormatException('Unknown option. See harness --help.');
+      }
     } else {
       positional.add(original);
     }

@@ -63,6 +63,7 @@ class ScriptedClient implements ModelClient, StreamingMode {
     final words = message.split(RegExp(r'\s+'));
     final results = history.skip(index + 1).where((r) => r['role'] == 'tool');
     final result = results.lastOrNull?['result'];
+    final modifiedPath = result?['hookModifiedArguments']?['path'];
     String? tool;
     Json args = {};
     var emittedChunks = false;
@@ -146,7 +147,7 @@ class ScriptedClient implements ModelClient, StreamingMode {
               'bulk' => 'Read ${results.length} times',
               'edit' =>
                 result['status'] == 'ok'
-                    ? 'Edited ${words[1]}'
+                    ? 'Edited ${modifiedPath ?? words[1]}'
                     : '${result['status']}',
               _ => '${result['content'] ?? result['status']}'.split('\n').first,
             };
@@ -157,7 +158,7 @@ class ScriptedClient implements ModelClient, StreamingMode {
             args = {'path': words[1], 'content': words.skip(2).join(' ')};
           } else {
             answer = result['status'] == 'ok'
-                ? 'Wrote ${words[1]}'
+                ? 'Wrote ${modifiedPath ?? words[1]}'
                 : '${result['status']}';
           }
         case 'run' when words.length >= 2:

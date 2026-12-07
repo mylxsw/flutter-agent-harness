@@ -304,6 +304,8 @@ class CommandTools {
       'outsideWorkspace': outside,
       'network': input['network'] == true,
       'sandbox': sandbox.verified,
+      if (sandbox.policy.mode == SandboxMode.dangerFullAccess)
+        'unsandboxedByRequest': true,
       'isolation': sandbox.backend.mechanism,
     };
   }
@@ -569,25 +571,71 @@ class CommandTools {
       sessionJobs.shutdown(reason);
 }
 
+/// Runs an operator-configured hook with the command runner's timeout and
+/// process-tree cleanup. The only input is the already redacted event.
+Future<Json> runHookProcess(
+  SandboxVerification sandbox,
+  String executable,
+  List<String> arguments,
+  Map<String, String> environment,
+  String input,
+  int timeoutMs,
+  Cancellation cancellation,
+) async {
+  final workspace = sandbox.policy.workspace;
+  final temp = await Directory.systemTemp.resolveSymbolicLinks();
+  if (p.equals(workspace, temp) || p.isWithin(workspace, temp)) {
+    throw ToolFailure('hookScratchInsideWorkspace');
+  }
+  final dir = await Directory(temp).createTemp('harness-hook-');
+  try {
+    final scratch = await Directory(p.join(dir.path, 'scratch')).create();
+    final runner = await Directory(p.join(dir.path, 'runner')).create();
+    final launch = sandbox.backend.wrap(
+      sandbox.policy.withScratch(scratch.path, runnerDirectory: runner.path),
+      executable,
+      arguments,
+    );
+    final job = _Job(newId(), runner, (_, _) {}, null);
+    await job.launch(
+      launch.executable,
+      launch.arguments,
+      workspace,
+      {
+        ...environment,
+        for (final name in ['HOME', 'TMPDIR', 'TMP', 'TEMP'])
+          name: scratch.path,
+        if (Platform.isWindows) 'USERPROFILE': scratch.path,
+      },
+      timeoutMs,
+      false,
+      cancellation,
+      stdinText: input,
+    );
+    return await job.done;
+  } finally {
+    await dir.delete(recursive: true);
+  }
+}
+
 class _Capture {
   final File file;
-  late final RandomAccessFile sink;
+  final RandomAccessFile? sink;
   int bytes = 0;
   List<int> tail = [];
-  _Capture(this.file) {
-    sink = file.openSync(mode: FileMode.write);
-  }
+  _Capture(this.file, {bool spool = true})
+    : sink = spool ? file.openSync(mode: FileMode.write) : null;
   Future<void> drain(Stream<List<int>> stream) async {
     try {
       await for (final chunk in stream) {
         final keep = math.min(chunk.length, 8 * 1024 * 1024 - bytes);
-        if (keep > 0) sink.writeFromSync(chunk, 0, keep);
+        if (keep > 0) sink?.writeFromSync(chunk, 0, keep);
         bytes += chunk.length;
         tail = [...tail, ...chunk];
         if (tail.length > 16384) tail = tail.sublist(tail.length - 16384);
       }
     } finally {
-      sink.closeSync();
+      sink?.closeSync();
     }
   }
 }
@@ -615,15 +663,19 @@ class _Job {
     Map<String, String> env,
     int timeout,
     bool background,
-    Cancellation cancellation,
-  ) async {
+    Cancellation cancellation, {
+    String? stdinText,
+  }) async {
     final windows = Platform.isWindows,
         marker = File(p.join(dir.absolute.path, 'status'));
-    out = _Capture(File(p.join(dir.path, 'stdout')));
+    out = _Capture(File(p.join(dir.path, 'stdout')), spool: stdinText == null);
     try {
-      err = _Capture(File(p.join(dir.path, 'stderr')));
+      err = _Capture(
+        File(p.join(dir.path, 'stderr')),
+        spool: stdinText == null,
+      );
     } catch (_) {
-      out.sink.closeSync();
+      out.sink?.closeSync();
       rethrow;
     }
     try {
@@ -640,15 +692,17 @@ class _Job {
                 ...args,
               ],
         workingDirectory: cwd,
-        environment: windows ? env : const {'PATH': '/usr/bin:/bin'},
+        environment: windows || stdinText != null
+            ? env
+            : const {'PATH': '/usr/bin:/bin'},
         includeParentEnvironment: false,
         mode: windows
             ? ProcessStartMode.normal
             : ProcessStartMode.detachedWithStdio,
       );
     } catch (_) {
-      out.sink.closeSync();
-      err.sink.closeSync();
+      out.sink?.closeSync();
+      err.sink?.closeSync();
       rethrow;
     }
     started = true;
@@ -683,7 +737,7 @@ class _Job {
       drain(out, process.stdout),
       drain(err, process.stderr),
     ]);
-    final inputClosed = _sendEnvironment(windows ? const {} : env);
+    final inputClosed = _sendInput(windows ? const {} : env, stdinText);
     final timer = Timer(
       Duration(milliseconds: timeout),
       () => stop('timedOut'),
@@ -770,10 +824,14 @@ class _Job {
     unawaited(monitor());
   }
 
-  Future<void> _sendEnvironment(Map<String, String> env) async {
+  Future<void> _sendInput(Map<String, String> env, String? stdinText) async {
     final input = process.stdin;
     try {
-      for (final entry in env.entries) {
+      if (stdinText != null) input.add(utf8.encode(stdinText));
+      for (final entry
+          in stdinText == null
+              ? env.entries
+              : const <MapEntry<String, String>>[]) {
         if (!_validEnvironmentName(entry.key)) continue;
         final quoted = entry.value.replaceAll("'", "'\\''");
         input.write("export ${entry.key}='$quoted'\n");

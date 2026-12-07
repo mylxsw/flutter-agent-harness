@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
+import 'hooks.dart';
 import 'model.dart';
 import 'mcp_evidence.dart';
 import 'credential_redaction.dart';
@@ -680,6 +681,11 @@ class DurableSession {
     bool resume = false,
     List<ImageContent> images = const [],
     bool logDeltas = true,
+    SessionHooks? hooks,
+    String Function(String)? validateAnswer,
+    int? maxTurns,
+    bool nonInteractive = false,
+    bool strictLimits = false,
     void Function(Json)? onDelta,
     int? costLimit,
     addCost,
@@ -842,7 +848,9 @@ class DurableSession {
           if (f.existsSync()) f.deleteSync();
           continue;
         }
-        if (p.basename(f.path).startsWith('tier-$turn-') && gate != null) {
+        if (p.basename(f.path).startsWith('tier-$turn-') &&
+            gate != null &&
+            !nonInteractive) {
           final data = jsonDecode(f.readAsStringSync());
           writer.record({
             'type': 'tierChanged',
@@ -1119,6 +1127,11 @@ class DurableSession {
             );
       final continuations = FileContinuations(directory, redact: redactJournal);
       final status = await Run(
+        hooks: hooks,
+        validateAnswer: validateAnswer,
+        maxTurns: maxTurns,
+        nonInteractive: nonInteractive,
+        strictLimits: strictLimits,
         redactInputEvidence: redactInputEvidence,
         redactCredentialEvidence: redactJournal,
         steering: steering,

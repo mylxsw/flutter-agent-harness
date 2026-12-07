@@ -11,6 +11,7 @@ dependencies:
   markdown: ^7.3.1
   nocterm: ^0.9.0
   path: ^1.9.1
+  json_schema: ^5.2.2
 dev_dependencies:
   test: ^1.26.0
 executables:
