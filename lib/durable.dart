@@ -6,7 +6,11 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
 import 'model.dart';
+import 'mcp_evidence.dart';
+import 'credential_redaction.dart';
 import 'questions.dart';
+import 'input_channel.dart';
+import 'input_policy.dart';
 import 'inputs.dart';
 import 'budget.dart';
 import 'context.dart';
@@ -44,12 +48,47 @@ class DurableSession {
   final SessionStore? store;
   final Directory? suppliedWorkspace;
   final String Function(String)? redactJournal;
+  final InputPolicySource Function()? offlineInputPolicy;
   DurableSession(
     this.directory, {
     this.store,
     this.suppliedWorkspace,
     this.redactJournal,
+    this.offlineInputPolicy,
   });
+  Json Function(Json)? _liveInput;
+  final _protectedInputs = <String, String>{};
+  final _inputCredentials = <String>{};
+
+  bool hasInputCredential(String text) => _inputCredentials.any(text.contains);
+
+  bool hasInputCredentialScalar(Object? value) =>
+      matchesCredentialScalar(value, _inputCredentials);
+
+  ({String text, String evidence, String requestId})? get queuedInput {
+    final inbox = InputInbox(directory, liveText: _protectedInputs);
+    final row = inbox.queued;
+    if (row == null) return null;
+    return (
+      text: inbox.liveText(row),
+      evidence: row['text'] as String,
+      requestId: row['requestId'] as String,
+    );
+  }
+
+  /// Deliver local steering without writing its original text to a spool.
+  Json steer(String text, {String? requestId}) {
+    final receive = _liveInput;
+    if (receive == null) throw StateError('No active turn to steer');
+    return receive({
+      'kind': 'steer',
+      'source': InputInbox.terminalSteering,
+      'requestId': requestId ?? newId(),
+      'interrupt': true,
+      'text': text,
+    });
+  }
+
   Transcript get transcript => Transcript.fold(Session.history(directory));
   Workspace files(Transcript state) {
     final path = state.workspace,
@@ -73,7 +112,10 @@ class DurableSession {
   }) {
     final run = state.requests[request];
     if (run == null) return null;
-    if (run['message'] != task)
+    final identity = run['requestInputSha256'];
+    if (identity is String
+        ? identity != sha256.convert(utf8.encode(task)).toString()
+        : run['message'] != task)
       throw FormatException('Request id $request was used for different input');
     final id = run['runId'] as String;
     final finish = state.finishes[id];
@@ -238,7 +280,8 @@ class DurableSession {
           'ask_user': askUser,
           'history_search': historySearch(() => state.events),
         }.entries)
-          if (e.value.metaFor(e.key).visibility == ToolVisibility.model)
+          if (e.value.metaFor(e.key).visibility == ToolVisibility.model &&
+              e.value.discoverableBy(gate.role))
             e.key: e.value.modelSchema,
       };
       Json? latest;
@@ -259,6 +302,11 @@ class DurableSession {
         Cancellation(),
         force: compact,
         inspect: !compact,
+        protectEvidence: (document) => protectMcpCompaction(
+          document,
+          gate.tools['mcp_invoke']?.credentialValues?.call() ?? const [],
+          redact: redactJournal,
+        ),
       );
       final total = planner.calibratedSize(history, schemas),
           usable = window - (window / 10).ceil() - reserve;
@@ -280,6 +328,16 @@ class DurableSession {
       };
     } finally {
       writer?.close();
+    }
+  }
+
+  // The answering client and active writer can both clean up this receipt's
+  // mailbox file. A successful removal by either process is sufficient.
+  void _removeAnswerRequest(File file) {
+    try {
+      file.deleteSync();
+    } on PathNotFoundException {
+      // The other process already removed it.
     }
   }
 
@@ -337,7 +395,7 @@ class DurableSession {
           await Future<void>.delayed(const Duration(milliseconds: 50));
         }
       } finally {
-        if (file.existsSync()) file.deleteSync();
+        _removeAnswerRequest(file);
       }
       throw SessionBusy();
     }
@@ -427,8 +485,7 @@ class DurableSession {
   /// recover, another process holds the session, or an effect is
   /// unresolved.
   Future<bool> recover({void Function(Json)? onInputStatus}) async {
-    if (transcript.interrupted.isEmpty || SessionWriter.active(directory))
-      return false;
+    if (SessionWriter.active(directory)) return false;
     final SessionWriter writer;
     try {
       writer = await SessionWriter.open(directory, redact: redactJournal);
@@ -437,16 +494,19 @@ class DurableSession {
     }
     try {
       final state = transcript;
-      if (state.interrupted.isEmpty || state.unresolved.isNotEmpty)
-        return false;
+      if (state.unresolved.isNotEmpty) return false;
+      final inbox = InputInbox(
+        directory,
+        onStatus: onInputStatus,
+        liveText: _protectedInputs,
+      );
+      final before = writer.length;
+      inbox.discardUnavailableFollowUps(writer);
       for (final interrupted in state.interrupted) {
-        InputInbox(
-          directory,
-          onStatus: onInputStatus,
-        ).discardForTurn(writer, interrupted['runId'], 'interrupted');
+        inbox.discardForTurn(writer, interrupted['runId'], 'interrupted');
       }
       for (final event in state.recoveryRecords()) writer.record(event);
-      return true;
+      return writer.length != before;
     } finally {
       writer.close();
     }
@@ -523,6 +583,7 @@ class DurableSession {
     DateTime? deadline,
     Json? prices,
     Set<String> disabled = const {},
+    String Function(String, void Function(String))? redactInputEvidence,
     Duration? questionTimeout,
     Future<Json?> Function(Json)? promptQuestion,
     int? contextWindow,
@@ -581,9 +642,17 @@ class DurableSession {
     var turn = newId();
     final token = cancel ?? Cancellation();
     Timer? timer;
+    InputChannel? inputChannel;
     HarnessPolicy? gate;
     var active = false;
     final seen = <String>{};
+    Future<void> closeInputs() async {
+      _liveInput = null;
+      final channel = inputChannel;
+      inputChannel = null;
+      await channel?.close();
+    }
+
     void recordCancel(String id) {
       if (!active || !seen.add(id)) return;
       writer.record({
@@ -598,6 +667,19 @@ class DurableSession {
     final steering = Steering();
     final inbox = InputInbox(
       directory,
+      liveText: _protectedInputs,
+      redactText: (text) {
+        final mcp = gate?.tools['mcp_invoke'];
+        _inputCredentials.addAll(mcp?.credentialValues?.call() ?? const []);
+        final evidence =
+            redactInputEvidence?.call(text, _inputCredentials.add) ?? text;
+        final redacted = redactJournal?.call(evidence) ?? evidence;
+        if (mcp != null && isCredentialText(redacted)) {
+          _inputCredentials.add(redacted);
+          return redactedCredential;
+        }
+        return maskKnownCredentials(redacted, _inputCredentials);
+      },
       onStatus: onEvent,
       onReceive: (e) {
         if (e['interrupt'] == true) steering.interrupt(e['inputId']);
@@ -605,7 +687,6 @@ class DurableSession {
       },
     );
     void poll() {
-      if (client != null) inbox.poll(writer, turn);
       if (!controls.existsSync()) return;
       for (final f in controls.listSync().whereType<File>()) {
         if (p.basename(f.path).startsWith('answer-')) {
@@ -626,7 +707,7 @@ class DurableSession {
           } on FileSystemException {
             /* The client withdrew its request. */
           }
-          if (f.existsSync()) f.deleteSync();
+          _removeAnswerRequest(f);
           continue;
         }
         if (p.basename(f.path).startsWith('revoke-') && gate != null) {
@@ -664,6 +745,16 @@ class DurableSession {
           duplicateResume(state, false) ??
           duplicate(state, request, task, active: false);
       if (prior != null) return prior;
+      final inputReceipt = state.events
+          .where(
+            (e) => e['type'] == 'inputReceived' && e['requestId'] == request,
+          )
+          .lastOrNull;
+      inbox.discardUnavailableFollowUps(writer);
+      if (inputReceipt?['inputTextSha256'] != null &&
+          inbox.liveText(inputReceipt!) != task) {
+        throw const FormatException('Request id reused with different input');
+      }
       final workspace = files(state);
       guard(state, workspace);
       if (state.workspace == null)
@@ -813,6 +904,33 @@ class DurableSession {
         );
       }
       gate?.rules?.history();
+      InputPolicy.bind(
+        directory,
+        workspace.root,
+        writer,
+        offlineInputPolicy,
+        hasCredentials:
+            redactJournal != null ||
+            gate?.tools.values.any((tool) => tool.credentialValues != null) ==
+                true,
+      );
+      if (client != null) {
+        _liveInput = (input) {
+          if (!active || token.cancelled) {
+            throw StateError('No active turn to steer');
+          }
+          return inbox.record(writer, input, turn);
+        };
+        inputChannel = await inbox.listen((input) {
+          if (_liveInput == null ||
+              !active ||
+              token.cancelled ||
+              input['target'] != null && input['target'] != turn) {
+            throw const FormatException('Input addressed to an inactive turn');
+          }
+          inbox.record(writer, input, turn);
+        });
+      }
       final rows = state.events.where((e) => e['runId'] == turn);
       final extensions = rows
           .where((e) => e['type'] == 'budgetExtended')
@@ -874,17 +992,16 @@ class DurableSession {
             );
       final continuations = FileContinuations(directory, redact: redactJournal);
       final status = await Run(
+        redactInputEvidence: redactInputEvidence,
+        redactCredentialEvidence: redactJournal,
         steering: steering,
         questionTimeout: questionTimeout,
-        inputReceipt: state.events
-            .where(
-              (e) => e['type'] == 'inputReceived' && e['requestId'] == request,
-            )
-            .lastOrNull,
+        inputReceipt: inputReceipt,
+        evidenceCredentials: _inputCredentials,
         onFinished: client == null
             ? null
-            : (status) {
-                inbox.poll(writer, turn);
+            : (status) async {
+                await closeInputs();
                 inbox.discardForTurn(
                   writer,
                   turn,
@@ -991,7 +1108,12 @@ class DurableSession {
           return decision;
         },
         cancellation: token,
-        observe: onEvent,
+        observe: (event) {
+          if (event['type'] == 'runStarted' && inputReceipt != null) {
+            inbox.consume(inputReceipt);
+          }
+          onEvent?.call(event);
+        },
         beforeEffect: (_) => poll(),
         afterEffect: afterEffect,
       ).execute(task, runId: turn);
@@ -1003,9 +1125,11 @@ class DurableSession {
         answer: end.finishes[turn]?['answer'],
       );
     } finally {
+      _liveInput = null;
       active = false;
       timer?.cancel();
       try {
+        if (inputChannel != null) await closeInputs();
         if (controls.existsSync()) {
           for (final f in controls.listSync()) {
             if (p.basename(f.path).startsWith('cancel-$turn-')) f.deleteSync();
@@ -1051,9 +1175,15 @@ class DurableSession {
       final workspace = files(state);
       final command = call['name'] == 'run_command';
       final spawn = state.spawnFor(callId);
+      final external = call['capability'] != null;
       final evidence = command
           ? commandObservation(spawn)
+          : external
+          ? {'outcome': 'unknown'}
           : observation(call, workspace);
+      if (external && terminate) {
+        throw StateError('External process identity cannot be verified');
+      }
       if (command && terminate) {
         if (Platform.isWindows)
           throw StateError('Process identity cannot be verified on Windows');

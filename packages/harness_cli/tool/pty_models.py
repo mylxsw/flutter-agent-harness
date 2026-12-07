@@ -164,7 +164,8 @@ class Fixture:
     def requests(self):
         if not self.log.exists():
             return []
-        return [json.loads(l) for l in self.log.read_text().splitlines() if l]
+        committed, _, _ = self.log.read_bytes().rpartition(b"\n")
+        return [json.loads(line) for line in committed.splitlines() if line]
 
     def chats(self):
         return [r for r in self.requests()

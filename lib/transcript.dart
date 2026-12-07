@@ -135,7 +135,9 @@ class Transcript {
             'name',
             'arguments',
             'providerId',
+            'parentToolCallId',
             'argumentsError',
+            'argumentsRedacted',
           ])
             if (e.containsKey(k)) k: e[k],
         },
@@ -279,8 +281,11 @@ class Transcript {
         final payload = {
           'name': call['name'],
           'arguments': call['arguments'],
+          if (call['argumentsRedacted'] == true) 'argumentsRedacted': true,
           'providerId': call['providerId'] ?? call['toolCallId'],
           'toolCallId': call['toolCallId'],
+          if (call['parentToolCallId'] != null)
+            'parentToolCallId': call['parentToolCallId'],
         };
         messages.add(payload);
         results.add({'role': 'tool', ...payload, 'result': result['result']});

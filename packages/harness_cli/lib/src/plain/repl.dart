@@ -1,3 +1,4 @@
+import '../app/approval_preview.dart';
 import '../app/interactions.dart';
 import '../app/redaction.dart';
 import '../app/render.dart';
@@ -140,13 +141,18 @@ class Repl extends AgentController implements AgentView {
   }
 
   Future<int> loop() async {
+    DurableSession? recovered;
     while (!exiting) {
       try {
         // A session that stopped mid-turn is recovered before the prompt,
         // so an approval left open comes back as a pause right away.
-        if (session != null && session!.transcript.interrupted.isNotEmpty) {
+        final current = session;
+        if (current != null &&
+            (current != recovered ||
+                current.transcript.interrupted.isNotEmpty)) {
           try {
-            await session!.recover(onInputStatus: event);
+            await current.recover(onInputStatus: event);
+            recovered = current;
           } on Object catch (e) {
             line('Error: $e');
           }

@@ -57,18 +57,32 @@ void main() {
           run.stdin.writeln('1');
           await run.stdin.flush();
         }
+        final code = await run.exitCode.timeout(const Duration(seconds: 12));
+        final stdout = await output, stderr = await errors;
         expect(
-          await run.exitCode.timeout(const Duration(seconds: 12)),
+          code,
           0,
-          reason: await errors,
+          reason: 'Sender stdout:\n$stdout\nSender stderr:\n$stderr',
         );
-        expect(await output, contains('Answer: yes'));
+        expect(stdout, contains('Answer: yes'));
         final rows = Session.history(Directory('$store/$id')).toList();
         expect(rows.where((r) => r['type'] == 'runPaused'), isEmpty);
         expect(
           rows.where((r) => r['type'] == 'questionAnswered'),
           hasLength(1),
         );
+        expect(
+          rows.singleWhere((r) => r['type'] == 'runFinished')['status'],
+          'completed',
+        );
+        if (remote) {
+          expect(
+            Directory('$store/$id/control').listSync().where(
+              (entry) => entry.uri.pathSegments.last.startsWith('answer-'),
+            ),
+            isEmpty,
+          );
+        }
       },
     );
   }

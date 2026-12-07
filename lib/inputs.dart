@@ -1,6 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
+import 'credential_redaction.dart';
+import 'input_channel.dart';
+import 'input_policy.dart';
 import 'runtime.dart';
 import 'session.dart';
 
@@ -9,7 +14,17 @@ class InputInbox {
 
   final Directory session;
   final void Function(Json)? onReceive, onStatus;
-  InputInbox(this.session, {this.onReceive, this.onStatus});
+  final String Function(String)? redactText;
+  final Map<String, String> _liveText;
+  InputInbox(
+    this.session, {
+    this.onReceive,
+    this.onStatus,
+    this.redactText,
+    Map<String, String>? liveText,
+  }) : _liveText = liveText ?? {};
+
+  String _identity(String text) => sha256.convert(utf8.encode(text)).toString();
   Directory get directory => Directory(p.join(session.path, 'control'));
   List<Json> get rows => Session.history(session).toList();
   Json? received(List<Json> events, Json input) {
@@ -29,7 +44,11 @@ class InputInbox {
         'pin',
         'interrupt',
       ]) {
-        if (existing[key] != input[key])
+        final same = key == 'text' && existing['inputTextSha256'] is String
+            ? input[key] is String &&
+                  existing['inputTextSha256'] == _identity(input[key])
+            : existing[key] == input[key];
+        if (!same)
           throw FormatException('Request id reused with different input');
       }
     }
@@ -37,23 +56,56 @@ class InputInbox {
   }
 
   Json record(SessionWriter writer, Json input, String? turn) {
+    if (input['text'] is! String ||
+        input['requestId'] is! String ||
+        !const {'steer', 'queue', 'context'}.contains(input['kind'])) {
+      throw const FormatException('Invalid input receipt');
+    }
     final existing = received(rows, input);
     if (existing != null) return existing;
+    final text = input['text'] as String;
+    if (utf8.encode(text).length > 65536)
+      throw FormatException('Input too large (limit 65536 bytes)');
+    final id = newId();
+    final evidence = redactText?.call(text) ?? text;
+    final protected = evidence != text;
+    if (turn == null && (protected || isCredentialText(text))) {
+      throw const FormatException(
+        'Protected input requires an active session receiver',
+      );
+    }
+    final fields = {
+      for (final key in [
+        'kind',
+        'requestId',
+        'source',
+        'visibility',
+        'pin',
+        'interrupt',
+      ])
+        if (input.containsKey(key)) key: input[key],
+    };
     final row = writer.record({
-      ...input,
+      ...fields,
+      'text': evidence,
+      if (protected) 'inputTextSha256': _identity(text),
       'type': 'inputReceived',
-      'inputId': newId(),
+      'inputId': id,
       if (turn != null) 'runId': turn,
       'origin': {
         'kind': input['kind'] == 'context' ? 'host' : 'user',
         'client': 'cli',
       },
     });
+    if (protected) _liveText[id] = text;
     onReceive?.call(row);
     return row;
   }
 
-  Future<Json> send(Json input) async {
+  Future<Json> send(
+    Json input, {
+    bool Function(String)? requiresLiveReceiver,
+  }) async {
     if (utf8.encode(input['text'] as String).length > 65536)
       throw FormatException('Input too large (limit 65536 bytes)');
     final previous = received(rows, input);
@@ -63,7 +115,26 @@ class InputInbox {
       try {
         if (input['kind'] == 'steer')
           throw StateError('No active turn to steer');
-        return record(writer, input, null);
+        final retry = received(rows, input);
+        if (retry != null) return retry;
+        if (requiresLiveReceiver?.call(input['text'] as String) == true) {
+          throw const FormatException(
+            'Protected input requires an active session receiver',
+          );
+        }
+        return InputPolicy.admitOffline<Json>(
+          session,
+          rows,
+          Platform.environment,
+          (credentials) {
+            if (credentials.any((input['text'] as String).contains)) {
+              throw const FormatException(
+                'Protected input requires an active session receiver',
+              );
+            }
+            return record(writer, input, null);
+          },
+        );
       } finally {
         writer.close();
       }
@@ -71,79 +142,68 @@ class InputInbox {
       final turn = rows
           .where((r) => r['type'] == 'runStarted')
           .lastOrNull?['runId'];
-      directory.createSync();
-      final name = newId();
-      final draft = File(p.join(directory.path, '$name.tmp'));
-      draft.writeAsStringSync(
-        jsonEncode({...input, if (input['kind'] == 'steer') 'target': turn}),
-        flush: true,
-      );
-      final file = draft.renameSync(p.join(directory.path, 'input-$name.json'));
       final watch = Stopwatch()..start();
       while (true) {
         final result = received(rows, input);
         if (result != null) return result;
         if (watch.elapsed > const Duration(seconds: 10) ||
             !SessionWriter.active(session)) {
-          try {
-            file.renameSync('${file.path}.withdrawn').deleteSync();
-          } on FileSystemException {
-            if (received(rows, input) != null) continue;
-          }
           throw SessionBusy();
+        }
+        try {
+          await InputChannel.send(_endpoint, {
+            ...input,
+            if (input['kind'] == 'steer' && turn != null) 'target': turn,
+          });
+        } on Exception {
+          // The active writer may still be opening the channel. Even when a
+          // response is lost, the journal reconciles a committed receipt.
         }
         await Future<void>.delayed(const Duration(milliseconds: 50));
       }
     }
   }
 
-  void poll(SessionWriter writer, String turn) {
-    if (!directory.existsSync()) return;
-    for (final file in directory.listSync().whereType<File>()) {
-      final name = p.basename(file.path);
-      if (!name.startsWith('input-') || !name.endsWith('.json')) continue;
-      late File claimed;
-      try {
-        claimed = file.renameSync('${file.path}.claimed');
-      } on FileSystemException {
-        continue;
-      }
-      try {
-        final input = jsonDecode(claimed.readAsStringSync()) as Json;
-        if (input['target'] == null || input['target'] == turn)
-          record(writer, input, turn);
-      } on FormatException {
-        /* A conflicting receipt remains available to the sender. */
-      } finally {
-        claimed.deleteSync();
-      }
-    }
-  }
+  File get _endpoint => File(p.join(directory.path, 'input.endpoint'));
+
+  Future<InputChannel> listen(void Function(Json) receive) =>
+      InputChannel.open(_endpoint, receive);
 
   List<Json> apply(SessionWriter writer, String turn) {
-    poll(writer, turn);
     final history = rows;
     final applied = history
         .where((r) => ['inputApplied', 'inputDiscarded'].contains(r['type']))
         .map((r) => r['inputId'])
         .toSet();
-    return [
-      for (final input in history.where(
-        (e) =>
-            e['type'] == 'inputReceived' &&
-            !applied.contains(e['inputId']) &&
-            (e['kind'] == 'steer' && e['runId'] == turn ||
-                e['kind'] == 'context' && e['visibility'] != 'host'),
-      ))
-        renderInput(
-          _update(writer, {
-            ...input,
-            'type': 'inputApplied',
-            'runId': turn,
-            'boundary': {'kind': 'beforeModelRequest'},
-          }),
-        ),
-    ];
+    final messages = <Json>[];
+    for (final input in history.where(
+      (e) =>
+          e['type'] == 'inputReceived' &&
+          !applied.contains(e['inputId']) &&
+          (e['kind'] == 'steer' && e['runId'] == turn ||
+              e['kind'] == 'context' && e['visibility'] != 'host'),
+    )) {
+      final raw = _liveText.remove(input['inputId']);
+      if (raw == null && input['inputTextSha256'] != null) {
+        _update(writer, {
+          'type': 'inputDiscarded',
+          'runId': turn,
+          'inputId': input['inputId'],
+          'kind': input['kind'],
+          'reason': 'protectedInputUnavailable',
+          'protectedInput': true,
+        });
+        continue;
+      }
+      final row = _update(writer, {
+        ...input,
+        'type': 'inputApplied',
+        'runId': turn,
+        'boundary': {'kind': 'beforeModelRequest'},
+      });
+      messages.add(renderInput(raw == null ? row : {...row, 'text': raw}));
+    }
+    return messages;
   }
 
   void discardForTurn(
@@ -172,6 +232,7 @@ class InputInbox {
                   e['runId'] == turn &&
                   (!keepFollowUps || e['source'] == terminalSteering)),
     )) {
+      _liveText.remove(input['inputId']);
       _update(writer, {
         'type': 'inputDiscarded',
         'runId': turn,
@@ -179,6 +240,7 @@ class InputInbox {
         'kind': input['kind'],
         if (input['source'] != null) 'source': input['source'],
         'reason': reason,
+        if (input['inputTextSha256'] != null) 'protectedInput': true,
       });
     }
   }
@@ -219,12 +281,8 @@ class InputInbox {
     }
   }
 
-  Json? get queued {
+  Iterable<Json> get _pending {
     final history = rows;
-    final requests = history
-        .where((r) => r['type'] == 'runStarted')
-        .map((r) => r['requestId'])
-        .toSet();
     final consumed = history
         .where(
           (e) => [
@@ -235,23 +293,53 @@ class InputInbox {
         )
         .map((e) => e['inputId'])
         .toSet();
-    final pending = history.where(
+    final requests = history
+        .where((e) => e['type'] == 'runStarted')
+        .map((e) => e['requestId'])
+        .toSet();
+    return history.where(
       (e) =>
           e['type'] == 'inputReceived' &&
           !consumed.contains(e['inputId']) &&
           !requests.contains(e['requestId']),
     );
-    final promoted = pending.where((e) => e['kind'] == 'steer').firstOrNull;
-    if (promoted != null) return promoted;
-    return pending
-        .where(
-          (e) =>
-              e['type'] == 'inputReceived' &&
-              e['kind'] == 'queue' &&
-              !requests.contains(e['requestId']),
-        )
-        .firstOrNull;
   }
+
+  void discardUnavailableFollowUps(SessionWriter writer) {
+    for (final row in _pending.where(
+      (e) =>
+          (e['kind'] == 'queue' || e['kind'] == 'steer') &&
+          e['inputTextSha256'] != null &&
+          !_liveText.containsKey(e['inputId']),
+    )) {
+      _update(writer, {
+        'type': 'inputDiscarded',
+        'runId': row['runId'],
+        'inputId': row['inputId'],
+        'kind': row['kind'],
+        if (row['source'] != null) 'source': row['source'],
+        'reason': 'protectedInputUnavailable',
+        'protectedInput': true,
+      });
+    }
+  }
+
+  Json? get queued {
+    final pending = _pending.where(
+      (e) =>
+          e['inputTextSha256'] == null || _liveText.containsKey(e['inputId']),
+    );
+    return pending.where((e) => e['kind'] == 'steer').firstOrNull ??
+        pending.where((e) => e['kind'] == 'queue').firstOrNull;
+  }
+
+  String liveText(Json receipt) =>
+      _liveText[receipt['inputId']] ??
+      (receipt['inputTextSha256'] == null
+          ? receipt['text'] as String
+          : throw StateError('Protected input is unavailable'));
+
+  void consume(Json receipt) => _liveText.remove(receipt['inputId']);
 }
 
 Json renderInput(Json e) => {

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'continuations.dart';
+import 'mcp_evidence.dart';
 import 'policy_host.dart' show sessionGrants;
 import 'runtime.dart';
 import 'transcript.dart';
@@ -150,9 +151,23 @@ class SessionWriter implements EventLog {
       },
       _ => value,
     };
-    journal.writeStringSync(
-      '${jsonEncode(redact == null ? event : sanitized(event))}\n',
+    final evidence = redactMcpEvidence(
+      event,
+      known: (value) => redact != null && redact!(value) != value,
     );
+    final row = redact == null ? evidence : sanitized(evidence) as Json;
+    if (event['requestInputSha256'] case final String identity
+        when event['type'] == 'runStarted' &&
+            RegExp(r'^[0-9a-f]{64}$').hasMatch(identity)) {
+      row['requestInputSha256'] = identity;
+    }
+    if (event['inputTextSha256'] case final String identity
+        when (event['type'] == 'inputReceived' ||
+                event['type'] == 'inputApplied') &&
+            RegExp(r'^[0-9a-f]{64}$').hasMatch(identity)) {
+      row['inputTextSha256'] = identity;
+    }
+    journal.writeStringSync('${jsonEncode(row)}\n');
     journal.flushSync();
     length++;
   }
