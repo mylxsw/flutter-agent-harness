@@ -212,6 +212,8 @@ void main() {
       ...words,
     ],
     environment: {...getFixtureEnvironment(), 'HARNESS_LANG': language},
+    stdoutEncoding: utf8,
+    stderrEncoding: utf8,
   );
 
   test(
