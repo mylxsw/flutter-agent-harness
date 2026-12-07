@@ -833,8 +833,10 @@ void main() {
       expect(t.terminalState, containsText('workspace'));
       expect(t.terminalState, containsText('sample.txt'));
       await t.sendKey(LogicalKey.keyR);
-      await t.pump();
-      await t.sendKey(LogicalKey.keyY);
+      await waitFor(t, () => screen.picker?.kind == PickerKind.confirm);
+      expect(agent.rules.list(), hasLength(1));
+      await t.sendArrowDown();
+      await t.sendEnter();
       await waitFor(t, () => agent.rules.list().isEmpty);
     }),
   );
@@ -1031,6 +1033,19 @@ void main() {
         await tester.sendArrowDown();
         await tester.sendEnter();
         await tester.pump();
+        expect(agent.tier, 'semi_auto');
+
+        await tester.enterText('/tier');
+        await tester.sendEnter();
+        await waitFor(tester, () => screen.picker?.kind == PickerKind.list);
+        await tester.sendKey(LogicalKey.end);
+        await tester.sendEnter();
+        await waitFor(tester, () => screen.picker?.kind == PickerKind.confirm);
+        expect(agent.tier, 'semi_auto');
+        expect(tester.terminalState, containsText('❯ n  Keep current setting'));
+        await tester.sendEnter();
+        await tester.pump();
+        expect(screen.picker, isNull);
         expect(agent.tier, 'semi_auto');
       },
     ),
@@ -1314,7 +1329,7 @@ void main() {
     }),
   );
   test(
-    'Shift+Tab cycles the tier and YOLO still asks',
+    'Shift+Tab confirms YOLO with arrows and Enter or the existing shortcuts',
     () => testNocterm('tier keys', (t) async {
       await t.pumpComponent(HarnessApp(screen, (_) {}));
       const backTab = KeyboardEvent(
@@ -1325,11 +1340,37 @@ void main() {
       await t.pump();
       expect(agent.tier, 'semi_auto');
       expect(t.terminalState, containsText('writes without asking'));
+
+      Future<void> openConfirmation() async {
+        await t.sendKeyEvent(backTab);
+        await waitFor(t, () => screen.picker?.kind == PickerKind.confirm);
+        expect(agent.tier, 'semi_auto');
+        expect(t.terminalState, containsText('❯ n  Keep current setting'));
+      }
+
+      for (final key in [LogicalKey.keyN, LogicalKey.escape]) {
+        await openConfirmation();
+        await t.sendArrowDown();
+        await t.sendKey(key);
+        await waitFor(t, () => screen.picker == null);
+        expect(agent.tier, 'semi_auto');
+      }
+
+      await openConfirmation();
+      await t.sendArrowDown();
+      expect(t.terminalState, containsText('❯ y  Confirm'));
+      await t.sendEnter();
+      await t.pump();
+      expect(screen.picker, isNull);
+      expect(agent.tier, 'yolo');
+
       await t.sendKeyEvent(backTab);
-      await waitFor(t, () => screen.picker?.kind == PickerKind.confirm);
-      await t.sendEscape();
-      await waitFor(t, () => screen.picker == null);
-      expect(agent.tier, 'semi_auto');
+      await t.pump();
+      expect(agent.tier, 'safe');
+      await t.sendKeyEvent(backTab);
+      await openConfirmation();
+      await t.sendKey(LogicalKey.keyY);
+      await waitFor(t, () => agent.tier == 'yolo');
     }),
   );
 }
