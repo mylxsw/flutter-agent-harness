@@ -10,15 +10,25 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from pty_models import Fixture, LineTerminal, ScreenTerminal, press, settle, submit
+from pty_models import DOWN, UP, Fixture, LineTerminal, ScreenTerminal, press, see_row, settle, submit
+
+
+ENTER, ESC, SHIFT_TAB = b"\r", b"\x1b", b"\x1b[Z"
 
 
 class Cli:
-    def __init__(self, args, env, plain):
+    def __init__(self, args, env, plain, *, cols=None, ready=None):
         self.plain = plain
         self.terminal = (LineTerminal if plain else ScreenTerminal)(args, env)
+        if cols is not None:
+            if not plain:
+                self.terminal.screen = type(self.terminal.screen)(cols=cols)
+            self.terminal.resize(cols)
         try:
-            self.ready()
+            if ready is None:
+                self.ready()
+            else:
+                self.see(ready)
         except BaseException:
             self.terminal.close()
             raise
@@ -47,6 +57,42 @@ class Cli:
         else:
             for key in keys:
                 press(self.terminal, key)
+
+    def keys(self, *keys):
+        for key in keys:
+            press(self.terminal, key)
+
+    def picker(self, current, *, zh=False, capture=False):
+        tier_labels = ["safe", "semi_auto", "YOLO"]
+        summaries = ([
+            "写文件、执行命令前先问你",
+            "写文件免确认，运行命令需确认",
+            "写文件和执行命令都不再询问",
+        ] if zh else [
+            "Ask before writes and commands",
+            "Allow writes, confirm commands",
+            "Allow writes and commands",
+        ])
+        title = "权限档" if zh else "Permission tier"
+        marker = f"● {tier_labels[current]}"
+        prompt = f"{'选择' if zh else 'Choose'} [{current + 1}]: "
+        if self.plain:
+            self.see(title)
+            for label, summary in zip(tier_labels, summaries):
+                self.see(f"{marker if label == tier_labels[current] else label}  {summary}")
+            self.see(prompt)
+        else:
+            for label, summary in zip(tier_labels, summaries):
+                see_row(self.terminal, label, summary)
+            see_row(self.terminal, "❯", marker)
+        if capture and os.environ.get("HARNESS_PTY_EVIDENCE"):
+            frame = (self.terminal.everything.decode(errors="replace")
+                     if self.plain else self.terminal.screen.text())
+            rows = [row.strip() for row in frame.splitlines()
+                    if any(summary in row for summary in summaries)]
+            print(title, *rows[-3:], sep="\n", flush=True)
+            if self.plain:
+                print(prompt, flush=True)
 
     def exit(self):
         self.send("/exit")
@@ -128,6 +174,7 @@ def exercise(exe, base, fixture, plain):
 
     def wire(cli, message, *, tool=None, decision=None, check_pending=None):
         before = len(fixture.chats())
+        earlier = {row["runId"] for row in runs(store, message)}
         cli.send(message)
         if decision:
             cli.see("approve> " if plain else "Allow once")
@@ -141,6 +188,7 @@ def exercise(exe, base, fixture, plain):
             cli.terminal.await_event(store, "runFinished",
                                      lambda row: row.get("runId") in {
                                          run["runId"] for run in runs(store, message)
+                                         if run["runId"] not in earlier
                                      })
             settle(cli.terminal, 0.25)
         requests = fixture.chats()[before:]
@@ -164,50 +212,147 @@ def exercise(exe, base, fixture, plain):
             cli.see("/permissions")
             cli.ready()
             cli.send("/permissions")
-        cli.see("Current tier: safe")
-        cli.see("No active rules or grants.")
-        cli.choose(line="2", keys=[b"2"])
-        cli.see("Permission tier")
-        cli.choose(line="3", keys=[b"3"])
-        cli.see("Change permission tier to yolo?" if plain else "Allow writes and commands without asking?")
-        cli.choose(line="n", keys=[b"\x1b"])
+        cli.picker(0, capture=True)
+        cli.keys(ENTER)  # Default Enter leaves safe selected.
         cli.ready()
         cli.send("/permissions")
-        cli.see("Current tier: safe")
-        cli.choose(line="2", keys=[b"2"])
-        cli.see("Permission tier")
-        cli.choose(line="2", keys=[b"2"])
-        cli.see("Change permission tier to semi_auto?")
-        cli.choose(line="y", keys=[b"y"])
+        cli.picker(0)
+        print(f"{mode}: default Enter kept safe", flush=True)
+        cli.keys(DOWN, DOWN, ENTER)
+        cli.see("Permission tier: yolo")  # One Enter, no confirmation.
         cli.ready()
         cli.send("/permissions")
-        cli.see("Current tier: semi_auto")
-        cli.choose(line="2", keys=[b"2"])
-        cli.see("Permission tier")
-        cli.choose(line="1", keys=[b"1"])
-        cli.see("Change permission tier to safe?")
-        cli.choose(line="y", keys=[b"y"])
-        cli.ready()
-        result = wire(cli, "write permission fixture", tool=True, decision=("a", [b"2"]))
-        assert (subdir / "allowed.txt").read_text() == "synthetic edit", result
-        cli.send("/permissions")
-        cli.see("workspace allow write_file" if plain else "session allow write_file")
-        cli.choose(line="3", keys=[b"4"])
-        cli.see("Revoke this permission?")
-        cli.choose(line="n", keys=[b"\x1b"])
+        cli.picker(2, capture=True)
+        cli.keys(UP, ESC)
         cli.ready()
         cli.send("/permissions")
-        cli.see("workspace allow write_file" if plain else "session allow write_file")
-        cli.choose(line="3", keys=[b"4"])
-        cli.see("Revoke this permission?")
-        cli.choose(line="y", keys=[b"y"])
-        cli.see("Revoked")
-        cli.ready()
-        cli.send("/permissions")
-        cli.see("No active rules or grants.")
-        cli.choose(line="q", keys=[b"\x1b"])
+        cli.picker(2)
+        print(f"{mode}: YOLO applied with one Enter; Esc kept YOLO", flush=True)
+        cli.keys(UP, ENTER)
+        cli.see("Permission tier: semi_auto")
         cli.ready()
 
+        if not plain:
+            for keys in [(ENTER,), (ESC,), (b"n",)]:
+                cli.keys(SHIFT_TAB)
+                cli.see("Allow writes and commands without asking?")
+                see_row(cli.terminal, "❯ n", "Keep current setting")
+                cli.keys(*keys)
+            cli.keys(SHIFT_TAB)
+            cli.see("Allow writes and commands without asking?")
+            cli.keys(DOWN)
+            see_row(cli.terminal, "❯ y", "Confirm")
+            cli.keys(ENTER)
+            cli.send("/permissions")
+            cli.picker(2)
+            cli.keys(UP, UP, ENTER)
+            cli.see("Permission tier: safe")
+            for keys in [(ESC,), (b"y",)]:
+                cli.send("/tier")
+                cli.see("Permission tier")
+                cli.keys(b"3")
+                cli.see("Allow writes and commands without asking?")
+                cli.keys(*keys)
+            cli.send("/permissions")
+            cli.picker(2)
+            cli.keys(ESC)
+            print("full-screen: Shift+Tab and /tier YOLO confirmation passed", flush=True)
+
+        cli.send('/permissions "safe"')
+        cli.see("Permission tier: safe")
+        cli.ready()
+        cli.send("/permissions yolo")
+        cli.see("Permission tier: yolo")
+        cli.ready()
+        cli.send("/permissions")
+        cli.picker(2)
+        cli.keys(ESC)
+        cli.ready()
+        cli.send("/permissions safe")
+        cli.see("Permission tier: safe")
+        cli.ready()
+        cli.send("/permissions invalid")
+        cli.see("Choose --tier safe, semi_auto or yolo")
+        cli.ready()
+        cli.send("/permissions")
+        cli.picker(0)
+        cli.keys(ESC)
+        cli.ready()
+
+        written = subdir / "allowed.txt"
+        command_file = subdir / "command.txt"
+        def absent(path):
+            assert not path.exists(), path.name
+
+        deny = ("n", [ESC])
+        wire(cli, "write permission fixture", tool=True, decision=deny,
+             check_pending=lambda: absent(written))
+        absent(written)
+        wire(cli, "run permission fixture", tool=True, decision=deny,
+             check_pending=lambda: absent(command_file))
+        absent(command_file)
+        wire(cli, "write permission fixture", tool=True, decision=("a", [b"2"]),
+             check_pending=lambda: absent(written))
+        assert written.read_text() == "synthetic edit"
+        result = wire(cli, "run permission fixture", tool=True, decision=("y", [b"1"]),
+                      check_pending=lambda: absent(command_file))
+        assert result["exitCode"] == 0 and command_file.exists(), result
+        command_file.unlink()
+
+        def open_saved_from_permissions():
+            cli.send("/permissions")
+            cli.see("Saved permissions")
+            cli.choose(line="r", keys=[b"r"])
+
+        for cancel in [(ENTER,), (ESC,), (b"n",), None]:
+            if cancel == (b"n",) and not plain:
+                cli.send("/rules list")
+            else:
+                open_saved_from_permissions()
+            if plain:
+                cli.see("workspace allow write_file")
+                cli.see("allowed.txt")
+            else:
+                see_row(cli.terminal, "session", "write_file", "allowed.txt")
+            cli.choose(line="1", keys=[b"r"])
+            cli.see("Revoke this permission?")
+            if plain:
+                cli.see("Choose [N]: ")
+            else:
+                see_row(cli.terminal, "❯ n", "Keep current setting")
+            if cancel == (b"n",) and plain:
+                cli.send("n")
+            else:
+                cli.keys(*(cancel if cancel is not None else (DOWN, ENTER)))
+            if cancel is None:
+                cli.see("Revoked")
+            cli.ready()
+        cli.send("/rules list")
+        cli.see("No active rules or grants." if plain else "No entries yet.")
+        if not plain:
+            cli.keys(ESC)
+        cli.ready()
+        print(f"{mode}: saved grant survived Enter, Esc and n; Down+Enter revoked it", flush=True)
+
+        cli.send("/permissions")
+        cli.picker(0)
+        cli.keys(DOWN, ENTER)
+        cli.see("Permission tier: semi_auto")
+        cli.ready()
+        written.unlink()
+        wire(cli, "write permission fixture", tool=True)
+        assert written.read_text() == "synthetic edit"
+        wire(cli, "run permission fixture", tool=True, decision=deny,
+             check_pending=lambda: absent(command_file))
+        absent(command_file)
+        result = wire(cli, "run permission fixture", tool=True, decision=("y", [b"1"]),
+                      check_pending=lambda: absent(command_file))
+        assert result["exitCode"] == 0 and command_file.exists(), result
+        print(f"{mode}: safe write/command approval, semi write/command policy and denial passed", flush=True)
+
+        cli.send("/tier safe")
+        cli.see("Tier: safe")
+        cli.ready()
         print(f"{mode}: Skills metadata, precedence, consent and request contents", flush=True)
         cli.send("/skills")
         cli.see("folded fixture description")
@@ -284,6 +429,56 @@ def exercise(exe, base, fixture, plain):
         cli.close()
 
 
+def narrow_picker(exe, base, plain):
+    base = base / "narrow"
+    workspace = base / "work"
+    workspace.mkdir(parents=True)
+    args = [exe, "--workspace", str(workspace), "--store", str(base / "store"),
+            "--config", str(base / "config.json"), "--model", "scripted:test",
+            *(["--plain"] if plain else [])]
+    home = base / "home"
+    home.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HARNESS_")}
+    for lang in ("en", "zh"):
+        env.update(HOME=str(home), HARNESS_LANG=lang)
+        cli = Cli(args, env, plain, cols=54,
+                  ready="描述要做的事" if not plain and lang == "zh" else None)
+        try:
+            print(f"{'plain' if plain else 'full-screen'}: {lang}, 54 columns", flush=True)
+            cli.send("/permissions")
+            cli.picker(0, zh=lang == "zh", capture=True)
+            cli.keys(DOWN, DOWN, ENTER)
+            cli.see("权限档：yolo" if lang == "zh" else "Permission tier: yolo")
+            cli.exit()
+        finally:
+            cli.close()
+
+
+def piped_picker(exe, base):
+    workspace = base / "piped-work"
+    workspace.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HARNESS_")}
+    result = subprocess.run(
+        [exe, "--plain", "--model", "scripted:test", "--workspace", str(workspace),
+         "--store", str(base / "piped-store"), "--config", str(base / "piped.json")],
+        input="/permissions yolo\n/tier\n/permissions\n2\n2\ny\n/tier\n/exit\n", text=True,
+        env={**env, "HARNESS_LANG": "en"}, capture_output=True, check=True, timeout=20,
+    )
+    expected = (
+        "Usage: /permissions",
+        "Tier: safe (write: ask, exec: ask)",
+        "Current tier: safe",
+        "Change permission tier to semi_auto?",
+        "Tier: semi_auto (write: allow, exec: ask)",
+    )
+    offset = 0
+    for text in expected:
+        found = result.stdout.find(text, offset)
+        assert found >= 0, result.stdout
+        offset = found + len(text)
+    print("Piped input: inline YOLO rejected, existing numbered menu and confirmation passed", flush=True)
+
+
 def runs(store, message):
     for journal in store.glob("*/events.jsonl"):
         for line in journal.read_bytes().split(b"\n")[:-1]:
@@ -320,6 +515,8 @@ def main():
                 except subprocess.TimeoutExpired:
                     fixture.process.terminate()
                     fixture.process.wait(timeout=10)
+            narrow_picker(exe, base, plain)
+        piped_picker(exe, Path(tmp))
     print("Project controls PTY passed in plain and full-screen modes.")
 
 

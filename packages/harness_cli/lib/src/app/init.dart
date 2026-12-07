@@ -40,12 +40,15 @@ abstract class SetupUi {
     String? ctrlT,
     bool secret = false,
   });
+
+  /// [arrowKeys] enables arrow navigation and Esc in the plain terminal.
   Future<String?> pick(
     String title,
     List<Choice> choices, {
     String? initial,
     String hint = '',
     String subtitle = '',
+    bool arrowKeys = false,
   });
 
   /// Chooses one of [models], or a typed ID turned into a spec by [custom].
@@ -114,9 +117,15 @@ class LineSetupUi implements SetupUi {
     String? initial,
     String hint = '',
     String subtitle = '',
+    bool arrowKeys = false,
   }) async {
     final numbered = <Choice>[];
-    say('$title${hint.isEmpty ? '' : '  ($hint)'}');
+    final arrowHint = l(
+      '↑↓ or number · Enter select · Esc cancel',
+      '↑↓ 或编号 · Enter 选择 · Esc 取消',
+    );
+    final help = hint.isEmpty && arrowKeys ? arrowHint : hint;
+    say('$title${help.isEmpty ? '' : '  ($help)'}');
     if (subtitle.isNotEmpty) say('  $subtitle');
     for (final c in choices) {
       if (c.heading) {
@@ -128,10 +137,26 @@ class LineSetupUi implements SetupUi {
         );
       }
     }
-    final i = numbered.indexWhere((c) => c.value == initial);
-    final fallback = '${i < 0 ? 1 : i + 1}';
+    if (arrowKeys && numbered.isEmpty) return null;
+    var selected = numbered.indexWhere((c) => c.value == initial);
+    if (selected < 0) selected = 0;
+    final choose = l('Choose', '选择');
+    String choiceKey() =>
+        numbered[selected].key?.toUpperCase() ?? '${selected + 1}';
+    String prompt() => '$choose [${choiceKey()}]: ';
     while (true) {
-      final answer = await text(l('Choose', '选择'), fallback: fallback);
+      final answer = arrowKeys
+          ? await input.session(() async {
+              t.write(prompt());
+              final line = (await input.read(
+                onMove: (step) {
+                  selected = (selected + step).clamp(0, numbered.length - 1);
+                  t.write('\r\x1b[2K${prompt()}');
+                },
+              ))?.trim();
+              return line == '' ? choiceKey() : line;
+            })
+          : await text(choose, fallback: '${selected + 1}');
       if (answer == null) return null;
       final n = int.tryParse(answer);
       if (n != null && n >= 1 && n <= numbered.length)

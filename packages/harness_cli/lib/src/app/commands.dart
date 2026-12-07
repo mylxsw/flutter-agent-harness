@@ -2,7 +2,7 @@ part of 'controller.dart';
 
 String tierSummary(String tier, Lang l) => switch (tier) {
   'safe' => l('Ask before writes and commands', '写文件、执行命令前先问你'),
-  'semi_auto' => l('Allow writes, ask before commands', '写文件不再询问，执行命令前先问你'),
+  'semi_auto' => l('Allow writes, confirm commands', '写文件免确认，运行命令需确认'),
   _ => l('Allow writes and commands', '写文件和执行命令都不再询问'),
 };
 
@@ -55,24 +55,97 @@ extension AgentCommands on AgentController {
   );
   List<Json> get activePermissions => [...rules.list(), ...sessionGrants(rows)];
 
+  List<Choice> get permissionTiers => [
+    for (final value in ['safe', 'semi_auto', 'yolo'])
+      Choice(value, value, detail: tierSummary(value, l)),
+  ];
+
+  void applyPermissionTier(String value, {bool fromTierPicker = false}) {
+    final next = parseTier(value);
+    if (!fromTierPicker && next == tier) return;
+    tier = next;
+    final label = fromTierPicker && tier == 'semi_auto' ? 'semi' : tier;
+    line(
+      l(
+        'Permission tier: $label — ${tierSummary(tier, l)}. Applies from the next message.',
+        '权限档：$label，${tierSummary(tier, l)}。从下一条消息起生效。',
+      ),
+    );
+  }
+
   Future<void> permissions(
-    SetupUi? ui, {
-    Future<bool> Function()? confirmRevoke,
-    Future<void> Function()? chooseTier,
-  }) async {
+    SetupUi ui, {
+    Future<void> Function()? showRules,
+  }) => ui.session(() async {
+    final next = await ui.pick(
+      l('Permission tier', '权限档'),
+      [
+        for (final choice in permissionTiers)
+          Choice(
+            '${tier == choice.value ? '● ' : '  '}${choice.value == 'yolo' ? 'YOLO' : choice.value}',
+            choice.value,
+            detail: choice.detail,
+          ),
+        if (activePermissions.isNotEmpty)
+          Choice(l('Saved permissions', '已保存的授权'), 'rules', key: 'r'),
+      ],
+      initial: tier,
+      arrowKeys: true,
+    );
+    if (next == 'rules') {
+      await (showRules?.call() ?? pickSavedPermission(ui));
+    } else if (next != null) {
+      applyPermissionTier(next);
+    }
+  });
+
+  List<Choice> savedPermissionChoices(List<Json> saved) => [
+    for (final rule in saved)
+      Choice(
+        '${rule.containsKey('ruleId') ? 'workspace' : 'session'} ${rule['effect'] ?? 'allow'} ${rule['tool']}',
+        '/rules revoke ${rule['ruleId'] ?? rule['grantId']}',
+        detail:
+            "${resourceLabel(rule['scope'] ?? {})}  ${(rule['ruleId'] ?? rule['grantId']).toString().split('-').first}",
+      ),
+  ];
+
+  Future<bool> confirmPermission(SetupUi ui, String title) async =>
+      await ui.pick(title, [
+        Choice(l('Keep current setting', '保持不变'), 'no', key: 'n'),
+        Choice(l('Confirm', '确认'), 'yes', key: 'y'),
+      ], arrowKeys: config.host.terminal.inputIsTerminal) ==
+      'yes';
+
+  Future<void> revokePickedPermission(SetupUi ui, String action) async {
+    if (await confirmPermission(ui, l('Revoke this permission?', '撤销这条授权？'))) {
+      await slash(action);
+    }
+  }
+
+  Future<void> pickSavedPermission(SetupUi ui) async {
+    final selected = await ui.pick(
+      l('Saved permissions', '已保存的授权'),
+      [
+        ...savedPermissionChoices(activePermissions),
+        Choice(l('Close', '关闭'), 'close', key: 'q'),
+      ],
+      initial: 'close',
+      arrowKeys: true,
+    );
+    if (selected != null && selected != 'close') {
+      await revokePickedPermission(ui, selected);
+    }
+  }
+
+  // Preserve the prompts that callers can answer via piped input.
+  Future<void> pipedPermissions(SetupUi? ui) async {
     if (ui == null) {
       await slash('/tier');
       await slash('/rules list');
       line('Manage permissions with /tier TIER or /rules revoke ID.');
       return;
     }
-    Future<bool> ask(String title) async =>
-        await ui.pick(title, [
-          Choice(l('Keep current setting', '保持不变'), 'no', key: 'n'),
-          Choice(l('Confirm', '确认'), 'yes', key: 'y'),
-        ]) ==
-        'yes';
-    final action = await ui.session<String?>(() async {
+    await ui.session(() async {
       final saved = activePermissions;
       final selected = await ui.pick(
         l('Permissions', '权限'),
@@ -86,39 +159,29 @@ extension AgentCommands on AgentController {
               '',
               heading: true,
             ),
-          for (final rule in saved)
-            Choice(
-              '${rule.containsKey('ruleId') ? 'workspace' : 'session'} ${rule['effect'] ?? 'allow'} ${rule['tool']}',
-              '/rules revoke ${rule['ruleId'] ?? rule['grantId']}',
-              detail:
-                  "${resourceLabel(rule['scope'] ?? {})}  ${(rule['ruleId'] ?? rule['grantId']).toString().split('-').first}",
-            ),
+          ...savedPermissionChoices(saved),
         ],
         subtitle: l('Current tier: $tier', '当前权限档：$tier'),
         initial: 'close',
       );
-      if (selected == null || selected == 'close') return null;
+      if (selected == null || selected == 'close') return;
       if (selected == 'tier') {
-        if (chooseTier != null) {
-          await chooseTier();
-          return null;
-        }
-        final next = await ui.pick(l('Permission tier', '权限档'), [
-          for (final value in ['safe', 'semi_auto', 'yolo'])
-            Choice(value, value, detail: tierSummary(value, l)),
-        ], initial: tier);
-        if (next == null || next == tier) return null;
-        final confirmed = await ask(
-          l('Change permission tier to $next?', '将权限档改为 $next？'),
+        final next = await ui.pick(
+          l('Permission tier', '权限档'),
+          permissionTiers,
+          initial: tier,
         );
-        return confirmed ? '/tier $next' : null;
+        if (next == null || next == tier) return;
+        if (await confirmPermission(
+          ui,
+          l('Change permission tier to $next?', '将权限档改为 $next？'),
+        )) {
+          await slash('/tier $next');
+        }
+      } else {
+        await revokePickedPermission(ui, selected);
       }
-      final confirmed =
-          await (confirmRevoke?.call() ??
-              ask(l('Revoke this permission?', '撤销这条授权？')));
-      return confirmed ? selected : null;
     });
-    if (action != null) await slash(action);
   }
 
   void showSkills() {
@@ -296,7 +359,16 @@ extension AgentCommands on AgentController {
         select(spec);
         line('Active model: $modelName. Applies from the next message.');
       case '/permissions':
-        await permissions(setupUi?.call());
+        final interactive = config.host.terminal.inputIsTerminal;
+        final ui = setupUi?.call();
+        if (arg != null) {
+          if (!interactive) throw const FormatException('Usage: /permissions');
+          applyPermissionTier(arg);
+        } else if (ui != null && interactive) {
+          await permissions(ui);
+        } else {
+          await pipedPermissions(ui);
+        }
       case '/skills':
         showSkills();
       case '/memory':

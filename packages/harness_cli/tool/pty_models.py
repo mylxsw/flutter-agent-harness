@@ -44,8 +44,12 @@ class Screen:
         if self.c >= self.cols:
             self.c = 0
             self.newline()
+        width = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
         self.grid[self.r][self.c] = ch
-        self.c += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        if width == 2 and self.c + 1 < self.cols:
+            # A continuation occupies a terminal column, not a text space.
+            self.grid[self.r][self.c + 1] = ""
+        self.c += width
 
     def newline(self):
         if self.r == self.rows - 1:

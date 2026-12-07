@@ -164,6 +164,13 @@ class ModelFixture {
         'write_file',
         {'path': 'allowed.txt', 'content': 'synthetic edit'},
       ),
+      'run permission fixture' when last['role'] == 'user' => (
+        'run_command',
+        {
+          'executable': 'touch',
+          'args': ['command.txt'],
+        },
+      ),
       _ => ('', <String, String>{}),
     };
     return {
