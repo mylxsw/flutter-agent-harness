@@ -11,6 +11,7 @@ import 'config.dart';
 import 'controller.dart';
 import 'host.dart';
 import 'interactions.dart';
+import 'redaction.dart';
 import 'workspace_info.dart';
 
 Directory commandWorkspace(Settings config) {
@@ -100,6 +101,7 @@ Future<int> runExec(
     if (config.upgrade())
       view.notice('Upgraded the configuration to schema 2.\n');
     controller.initialize(banner: false);
+    view.responseRedactor = StreamRedactor(config.secrets);
     final session = controller.ensure();
     view.sessionId = p.basename(session.directory.path);
     view.emit('session_started', {'model': controller.modelName});
@@ -241,6 +243,7 @@ final class _ExecView implements AgentView {
   final Terminal terminal;
   final bool json;
   String Function(String) redact = _unchanged;
+  StreamRedactor? responseRedactor;
   String? sessionId, turnId;
   bool streamAnswer = true, emittedDelta = false;
 
@@ -256,6 +259,7 @@ final class _ExecView implements AgentView {
   }
 
   void complete(Object? answer) {
+    finishStream();
     if (!json && emittedDelta) terminal.write('\n');
     emit('turn_finished', {
       'status': 'completed',
@@ -285,6 +289,11 @@ final class _ExecView implements AgentView {
   @override
   void delta(String text) {
     if (!streamAnswer || text.isEmpty) return;
+    _writeDelta(responseRedactor?.add(text) ?? text);
+  }
+
+  void _writeDelta(String text) {
+    if (text.isEmpty) return;
     emittedDelta = true;
     if (json) {
       emit('assistant_delta', {'text': redact(text)});
@@ -328,7 +337,7 @@ final class _ExecView implements AgentView {
   @override
   void usageReport(String message) {}
   @override
-  void finishStream() {}
+  void finishStream() => _writeDelta(responseRedactor?.flush() ?? '');
   @override
   void turnEnded() {}
   @override

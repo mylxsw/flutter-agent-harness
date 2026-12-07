@@ -40,6 +40,21 @@ final class _Answer extends ClientFactory implements ModelClient {
   }
 }
 
+final class _SplitAnswer extends _Answer {
+  const _SplitAnswer() : super('');
+
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    yield TextDelta('prefix private-fi');
+    yield TextDelta('xture-value suffix');
+    yield AttemptCompleted('endTurn', 'answer');
+  }
+}
+
 final class _Recovery extends _Answer {
   final bool repair;
   const _Recovery({required this.repair}) : super('Recovered');
@@ -314,6 +329,39 @@ fi
       hasLength(1),
     );
   }, skip: Platform.isWindows);
+
+  test('both output modes redact a credential spanning model deltas', () async {
+    config.writeAsStringSync(
+      jsonEncode({
+        'schemaVersion': 2,
+        'connections': {
+          'fixture': {
+            'protocol': 'openai',
+            'baseUrl': 'https://example.invalid/v1',
+            'apiKeyEnv': 'FIXTURE_TOKEN',
+          },
+        },
+      }),
+    );
+    final json = await run([
+      'exec',
+      '--json',
+      'answer',
+    ], clients: const _SplitAnswer());
+    expect(json.code, 0);
+    final rows = events(json.out);
+    expect(
+      rows
+          .where((e) => e['type'] == 'assistant_delta')
+          .map((e) => e['text'])
+          .join(),
+      'prefix [redacted] suffix',
+    );
+    expect(rows.last['answer'], 'prefix [redacted] suffix');
+    final plain = await run(['exec', 'answer'], clients: const _SplitAnswer());
+    expect(plain.code, 0);
+    expect(plain.out, 'prefix [redacted] suffix\n');
+  });
 
   test('reads a multiline stdin prompt and streams only NDJSON', () async {
     final result = await run(['exec', '--json'], input: ['line 1', 'line 2']);
