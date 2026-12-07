@@ -509,16 +509,9 @@ class Run {
       }
     }
 
-    Future<void> endHooks(String status, Json details) async {
-      Json terminalState() => cancellation.cancelled
-          ? {'status': 'cancelled'}
-          : {'status': status, ...details};
-      await notify(hooks?.onTurnFinished, 'turnFinished', terminalState());
-      await notify(
-        hooks?.onTaskStateChanged,
-        'taskStateChanged',
-        terminalState(),
-      );
+    Future<void> endHooks(Json outcome) async {
+      await notify(hooks?.onTurnFinished, 'turnFinished', outcome);
+      await notify(hooks?.onTaskStateChanged, 'taskStateChanged', outcome);
     }
 
     Future<HookDecision> guard(
@@ -536,13 +529,16 @@ class Run {
 
     Future<String> finish(String status, [Json details = const {}]) async {
       await shutdown?.call();
-      if (hooks != null) await endHooks(status, details);
       if (cancellation.cancelled) {
         status = 'cancelled';
         details = const {};
       }
+      // Once terminal observers see an outcome, every consumer must see the
+      // same status even if a signal interrupts observer cleanup.
+      final outcome = {'status': status, ...details};
+      if (hooks != null) await endHooks(outcome);
       if (onFinished != null) await onFinished!(status);
-      emit('runFinished', {'status': status, ...details});
+      emit('runFinished', outcome);
       return status;
     }
 
@@ -554,11 +550,15 @@ class Run {
       if (nonInteractive)
         return finish('failed', {'reason': reason, ...details});
       await (onPause ?? shutdown)?.call();
-      if (hooks != null) await endHooks('paused', {'reason': reason});
-      if (hooks != null && cancellation.cancelled) {
-        if (onFinished != null) await onFinished!('cancelled');
-        emit('runFinished', {'status': 'cancelled'});
-        return 'cancelled';
+      if (hooks != null) {
+        if (cancellation.cancelled) {
+          const outcome = {'status': 'cancelled'};
+          await endHooks(outcome);
+          if (onFinished != null) await onFinished!('cancelled');
+          emit('runFinished', outcome);
+          return 'cancelled';
+        }
+        await endHooks({'status': 'paused', 'reason': reason});
       }
       emit('runPaused', {
         'reason': reason,

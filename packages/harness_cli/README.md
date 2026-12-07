@@ -191,7 +191,8 @@ Each command receives a separate temporary home and scratch directory.
 `command` names an executable and `args` supplies its argv. `matcher` defaults
 to `*` or accepts tool names separated by `|`. Each command has its own timeout.
 After an interruption, Stop and the final Notification each have up to one
-second to report cancellation.
+second to report cancellation. An interrupt during a terminal hook can stop
+its command while the published turn outcome stays fixed.
 
 A hook receives one redacted JSON event on stdin. Its stdout can be empty or
 contain one JSON object with `decision`, `reason` and `message`. Use

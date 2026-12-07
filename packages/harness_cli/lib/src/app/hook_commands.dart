@@ -372,12 +372,13 @@ SessionHooks? configuredHooks({
     Json event,
     Cancellation turn,
   ) async {
-    if (event['status'] != 'cancelled') {
+    if (event['status'] != 'cancelled' &&
+        (!turn.cancelled || event['status'] == 'running')) {
       await invoke(kind, event, turn);
       return;
     }
     // Active tools and hooks stop on the turn token. Terminal observers get a
-    // short, independent window to record the interruption.
+    // short, independent window to deliver the committed outcome.
     final cleanup = Cancellation();
     final deadline = Timer(const Duration(seconds: 1), cleanup.cancel);
     try {

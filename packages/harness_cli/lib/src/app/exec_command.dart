@@ -44,6 +44,7 @@ Future<int> runExec(
   final cancel = Cancellation();
   final signals = terminal.interrupts.listen((_) => cancel.cancel());
   AgentController? controller;
+  var outcomeReceived = false;
   try {
     if (flags.containsKey('--resume') ||
         flags.containsKey('--continue') && flags.containsKey('--session') ||
@@ -109,6 +110,7 @@ Future<int> runExec(
           ? null
           : (answer) => _validatedOutput(schema, config, answer),
     );
+    outcomeReceived = true;
     await controller.close();
     controller = null;
     final transcript = session.transcript;
@@ -116,7 +118,7 @@ Future<int> runExec(
     final pause = transcript.pause;
     final reason = end?['reason'] ?? pause?['reason'];
     final code = switch (outcome.status) {
-      _ when cancel.cancelled || outcome.status == 'cancelled' => 3,
+      'cancelled' => 3,
       'denied' => 2,
       _ when end?['limit'] != null => 4,
       'paused'
@@ -145,7 +147,8 @@ Future<int> runExec(
     }
     return 0;
   } catch (e) {
-    if (cancel.cancelled) return view.fail(3, 'Interrupted.');
+    if (!outcomeReceived && cancel.cancelled)
+      return view.fail(3, 'Interrupted.');
     final message = e is FormatException
         ? e.message
         : e is TypeError

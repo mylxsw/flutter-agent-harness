@@ -110,6 +110,32 @@ void main() {
     },
   );
 
+  test(
+    'late cancellation cannot replace a published terminal outcome',
+    () async {
+      final cancellation = Cancellation();
+      final log = MemoryLog();
+      final observed = <String>[];
+      final status = await Run(
+        cancellation: cancellation,
+        hooks: SessionHooks(
+          onTurnFinished: (event, _) => observed.add(event['status'] as String),
+          onTaskStateChanged: (event, token) {
+            observed.add(event['status'] as String);
+            if (event['status'] == 'completed') token.cancel();
+          },
+        ),
+        log: log,
+        model: (_, _) async => Reply.answer('done'),
+      ).execute('complete the turn');
+      expect(cancellation.cancelled, isTrue);
+      expect(status, 'completed');
+      expect(observed, ['running', 'completed', 'completed']);
+      expect(log.events.last, containsPair('status', 'completed'));
+      expect(log.events.last, containsPair('answer', 'done'));
+    },
+  );
+
   test('a denying beforeTurn skips the model and tools', () async {
     final log = await run(
       SessionHooks(beforeTurn: (_, _) => const HookDecision.deny('reason')),
