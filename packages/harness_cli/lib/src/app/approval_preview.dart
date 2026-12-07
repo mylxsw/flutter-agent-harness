@@ -122,6 +122,12 @@ List<String>? mcpApprovalPreview(
 
 String resourceLabel(Map resource) {
   if (resource['path'] is String) return resource['path'];
+  if (resource['kind'] == 'shell') {
+    final command = _literal(resource['command']);
+    return resource['cwd'] == '.'
+        ? command
+        : '$command (cwd ${_literal(resource['cwd'])})';
+  }
   if (resource['kind'] == 'capability' && resource['id'] is String) {
     return resource['id'];
   }

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_agent_harness/command.dart';
 import 'package:flutter_agent_harness/runtime.dart';
+import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:flutter_agent_harness/workspace.dart';
 import 'package:test/test.dart';
 
@@ -31,6 +32,14 @@ void main() {
   test(
     'workspace checks reject escapes and blocked environment overrides before spawning',
     () {
+      final fallback = CommandTools(
+        commands.workspace,
+        commands.spool,
+        sandbox: SandboxVerification.detect(
+          SandboxPolicy(commands.workspace.root),
+          candidate: const UnsandboxedFallback(),
+        ),
+      );
       for (final (args, reason) in [
         ({'cwd': '..'}, 'outsideWorkspace'),
         (
@@ -60,7 +69,7 @@ void main() {
         ({'executable': '/bin/sh'}, 'invalidExecutable'),
       ]) {
         expect(
-          () => commands.resolve({'executable': 'dart', ...args}),
+          () => fallback.resolve({'executable': 'dart', ...args}),
           throwsA(isA<ToolFailure>().having((e) => e.reason, 'reason', reason)),
         );
       }

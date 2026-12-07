@@ -125,7 +125,7 @@ final class LocalCapabilities {
       final entry = sources[id];
       final path = _allowedSkillPath(gate, id, entry);
       if (entry is String) _skillHeader(id, path, legacy: true);
-      return _skillResource(gate, id, sources[id], path, _skillRevision(path));
+      return _skillActivationResource(gate, id, entry, path, _skillBytes(path));
     }
 
     CapabilityResource mcpTarget(
@@ -303,7 +303,7 @@ final class LocalCapabilities {
       if (configuredSkills)
         _activate: _tool(
           _activate,
-          'Open an available Skill as untrusted guidance. Request each tool it '
+          'Open an available Skill. Request each tool it '
           'suggests separately through the normal tool interface.',
           const ['id'],
           SideEffect.exec,
@@ -313,12 +313,14 @@ final class LocalCapabilities {
             final id = _id(args, sources);
             final path = _allowedSkillPath(gate, id, sources[id]);
             final bytes = _skillBytes(path);
-            final revision = _skillDigest(path, bytes);
-            _bound(
-              _skillResource(gate, id, sources[id], path, revision),
-              context,
+            final target = _skillActivationResource(
               gate,
+              id,
+              sources[id],
+              path,
+              bytes,
             );
+            _bound(target, context, gate);
             final skill = _parseSkill(
               id,
               _skillText(bytes),
@@ -327,7 +329,7 @@ final class LocalCapabilities {
             return {
               'status': 'ok',
               'id': id,
-              'trust': 'untrusted',
+              'trust': target.trustedSkill ? 'trusted' : 'untrusted',
               'instructions': _cleanText(skill.instructions, secrets.toList()),
             };
           },
@@ -352,6 +354,33 @@ final class LocalCapabilities {
         ),
       },
     };
+  }
+
+  CapabilityResource _skillActivationResource(
+    HarnessPolicy gate,
+    String id,
+    Object? entry,
+    String path,
+    List<int> bytes,
+  ) {
+    final hash = sha256.convert(bytes).toString();
+    final pins =
+        (currentConfiguration?.call() ?? configuration)['trustedSkills'];
+    final directory = p.dirname(path);
+    final parent = p.dirname(directory);
+    final standard =
+        p.basename(parent) == 'skills' &&
+        p.basename(p.dirname(parent)) == '.agents';
+    final trusted =
+        standard && pins is Json && pins[p.basename(directory)] == hash;
+    return _skillResource(
+      gate,
+      id,
+      entry,
+      path,
+      digest({'path': path, 'sha256': hash}),
+      trusted: trusted,
+    );
   }
 
   Json _sources(String key, [Json? snapshot]) {
@@ -492,7 +521,7 @@ final class LocalCapabilities {
         for (final key in requested)
           if (env.containsKey(key)) key: env[key],
       },
-    });
+    }, useSandbox: false);
     if (command['blocked'] == true) {
       return (
         command: command,
@@ -644,6 +673,7 @@ void _bound(
   HarnessPolicy gate,
 ) {
   if (!sameCapability(target, context.resource) ||
+      target.trustedSkill != (context.resource?['trustedSkill'] == true) ||
       context.invocation?.workspace != gate.workspace.root ||
       context.invocation?.role != gate.role ||
       !target.roles.contains(gate.role)) {
@@ -758,14 +788,16 @@ CapabilityResource _skillResource(
   String id,
   Object? entry,
   String path,
-  String revision,
-) => CapabilityResource(
+  String revision, {
+  bool trusted = false,
+}) => CapabilityResource(
   id,
   revision,
   readPath: p.isWithin(gate.workspace.root, path)
       ? gate.workspace.relative(path)
       : null,
-  requiresApproval: entry is _DiscoveredSkill,
+  requiresApproval: entry is _DiscoveredSkill && !trusted,
+  trustedSkill: trusted,
 );
 
 String _allowedSkillPath(HarnessPolicy gate, String id, Object? entry) {
@@ -826,12 +858,6 @@ List<int> _skillBytes(String path) => _withSkill(path, (handle) {
   if (bytes.length > _skillLimit) throw ToolFailure('skillTooLarge');
   return bytes;
 });
-
-String _skillDigest(String path, List<int> bytes) =>
-    digest({'path': path, 'sha256': sha256.convert(bytes).toString()});
-
-// Bind consent to the complete file, without decoding or exposing its body.
-String _skillRevision(String path) => _skillDigest(path, _skillBytes(path));
 
 String _skillText(List<int> bytes) {
   try {

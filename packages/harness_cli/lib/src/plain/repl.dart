@@ -80,6 +80,9 @@ class Repl extends AgentController implements AgentView {
         if (e['name'] == 'run_command') {
           command = [args['executable'], ...args['args'] ?? []].join(' ');
           previousProgress = -5000;
+        } else if (e['name'] == 'run_shell') {
+          command = jsonEncode(args['command']);
+          previousProgress = -5000;
         }
         line("  > ${e['name']} ${target(args)}");
       case 'compactionStarted':

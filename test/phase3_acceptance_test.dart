@@ -54,14 +54,17 @@ void main() {
         original.replaceFirst('a - b', 'a + b'),
       );
       expect(fix.exitCode, 0);
-      expect(
-        'OS-level isolation is unavailable'.allMatches(fix.stderr).length,
-        1,
-      );
       Iterable<Map> events(String text) => const LineSplitter()
           .convert(text)
           .where((line) => line.startsWith('{'))
           .map((line) => jsonDecode(line) as Map);
+      final isolation = events(fix.stdout).singleWhere(
+        (e) => e['type'] == 'configSnapshot',
+      )['command']['osIsolation'];
+      expect(
+        'OS-level isolation is unavailable'.allMatches(fix.stderr).length,
+        isolation['available'] == true ? 0 : 1,
+      );
       final steps = events(
         fix.stdout,
       ).where((e) => e['type'] == 'toolFinished').toList();

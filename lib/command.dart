@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'runtime.dart';
 import 'workspace.dart';
 import 'policy.dart';
+import 'sandbox.dart';
 
 String get isolationWarning =>
     'Warning: OS-level isolation is unavailable on ${Platform.operatingSystem}; run_command runs with only workspace and application-level guards.';
@@ -51,22 +52,57 @@ const _windows = {
   'PROCESSOR_ARCHITECTURE',
 };
 
+bool isCommandTool(Object? name) =>
+    name == 'run_command' || name == 'run_shell';
+
+typedef JobEventSink =
+    void Function(ToolContext context, String type, Json data);
+
 typedef CommandOutputFilter =
     Stream<List<int>> Function(Stream<List<int>> input);
+
+class CommandJobs {
+  final _jobs = <String, _Job>{};
+
+  bool owns(Object? id) => _jobs[id]?.started == true;
+
+  Future<void> shutdown([String reason = 'sessionClosed']) async {
+    await Future.wait([
+      for (final job in _jobs.values.toList()) job.stop(reason),
+    ]);
+  }
+}
 
 class CommandTools {
   final CommandOutputFilter? filterOutput;
   final Workspace workspace;
   final Directory spool;
   final Set<String> blocklist, passEnv;
-  final jobs = <String, _Job>{};
+  final CommandJobs sessionJobs;
+  Map<String, _Job> get jobs => sessionJobs._jobs;
+  final JobEventSink? recordBackgroundEvent;
+  final Iterable<String> privatePaths;
+  final SandboxVerification? _sandboxOverride;
+  late final SandboxVerification sandbox =
+      _sandboxOverride ??
+      SandboxVerification.detect(
+        SandboxPolicy(
+          workspace.root,
+          privatePaths: [spool.path, ...privatePaths],
+        ),
+      );
   CommandTools(
     this.workspace,
     this.spool, {
     this.filterOutput,
+    this.recordBackgroundEvent,
+    this.privatePaths = const [],
+    SandboxVerification? sandbox,
+    CommandJobs? sessionJobs,
     this.blocklist = defaultBlocklist,
     this.passEnv = const {},
-  });
+  }) : _sandboxOverride = sandbox,
+       sessionJobs = sessionJobs ?? CommandJobs();
   Map<String, String> get environment => Map.fromEntries(
     Platform.environment.entries.where(
       (e) =>
@@ -75,7 +111,8 @@ class CommandTools {
           Platform.isWindows && _windows.contains(e.key.toUpperCase()),
     ),
   );
-  Json resolve(Json input) {
+  Json resolve(Json input, {bool useSandbox = true}) {
+    final verified = useSandbox && sandbox.verified;
     final name = input['executable'],
         args = input['args'] ?? [],
         cwd = input['cwd'] ?? '.',
@@ -99,22 +136,7 @@ class CommandTools {
     } catch (_) {
       throw ToolFailure('outsideWorkspace');
     }
-    for (final arg in args.cast<String>()) {
-      final value =
-          (arg.startsWith('--') && arg.contains('=')
-                  ? arg.substring(arg.indexOf('=') + 1)
-                  : arg)
-              .replaceAll('\\', '/');
-      final relative = p.posix.normalize(
-        p.posix.join(workspace.relative(directory), value),
-      );
-      if (value.startsWith('~') ||
-          p.windows.rootPrefix(value).isNotEmpty ||
-          p.posix.isAbsolute(value) ||
-          relative == '..' ||
-          relative.startsWith('../'))
-        throw ToolFailure('argumentEscapesWorkspace');
-    }
+    if (!verified) _guardArguments(args.cast<String>(), directory);
     for (final key in env.keys) {
       if (!RegExp(r'^[a-zA-Z_][a-zA-Z0-9_]*$').hasMatch(key) ||
           env[key] is! String ||
@@ -126,12 +148,7 @@ class CommandTools {
       ).hasMatch(key))
         throw ToolFailure('blockedEnv');
     }
-    final timeout = input['timeoutMs'] ?? 600000;
-    if (timeout is! int ||
-        timeout < 1000 ||
-        timeout > 3600000 ||
-        input.containsKey('background') && input['background'] is! bool)
-      throw ToolFailure('invalidArguments');
+    _validateExecutionOptions(input);
     var blocked = blocklist.contains(
       p.basenameWithoutExtension(name).toLowerCase(),
     );
@@ -181,6 +198,7 @@ class CommandTools {
       throw ToolFailure('unsafeBatchArgument');
     return {
       'kind': 'command',
+      'isolation': verified ? sandbox.backend.mechanism : 'none',
       'executable': name,
       'resolved': resolved,
       'argsPrefix': args,
@@ -193,6 +211,101 @@ class CommandTools {
       'blocked': blocked,
       'overrides': env.isNotEmpty,
       'batch': batch,
+    };
+  }
+
+  void _guardArguments(Iterable<String> args, String directory) {
+    for (final arg in args) {
+      final value =
+          (arg.startsWith('--') && arg.contains('=')
+                  ? arg.substring(arg.indexOf('=') + 1)
+                  : arg)
+              .replaceAll('\\', '/');
+      final relative = p.posix.normalize(
+        p.posix.join(workspace.relative(directory), value),
+      );
+      if (value.startsWith('~') ||
+          p.windows.rootPrefix(value).isNotEmpty ||
+          p.posix.isAbsolute(value) ||
+          relative == '..' ||
+          relative.startsWith('../'))
+        throw ToolFailure('argumentEscapesWorkspace');
+    }
+  }
+
+  void _validateExecutionOptions(Json input) {
+    final timeout = input['timeoutMs'] ?? 600000;
+    if (timeout is! int ||
+        timeout < 1000 ||
+        timeout > 3600000 ||
+        input.containsKey('background') && input['background'] is! bool ||
+        input.containsKey('network') && input['network'] is! bool) {
+      throw ToolFailure('invalidArguments');
+    }
+  }
+
+  Json resolveShell(Json input) {
+    final command = input['command'], cwd = input['cwd'] ?? '.';
+    if (command is! String ||
+        command.trim().isEmpty ||
+        command.contains('\x00') ||
+        cwd is! String ||
+        cwd.contains('\x00')) {
+      throw ToolFailure('invalidArguments');
+    }
+    _validateExecutionOptions(input);
+    final String directory;
+    if (sandbox.verified) {
+      try {
+        directory = Directory(
+          p.join(workspace.root, cwd),
+        ).resolveSymbolicLinksSync();
+        if (!Directory(directory).existsSync()) throw StateError('missing');
+      } catch (_) {
+        throw ToolFailure('invalidWorkingDirectory');
+      }
+    } else {
+      try {
+        directory = workspace.resolve(cwd);
+        if (!Directory(directory).existsSync()) throw StateError('missing');
+      } catch (_) {
+        throw ToolFailure('outsideWorkspace');
+      }
+      // In fallback the shell accepts only literal words and simple pipe and
+      // redirection operators. The guards cannot authorize expansions.
+      if (!RegExp(r'^[a-zA-Z0-9_./ ,+=@%|<>-]+$').hasMatch(command)) {
+        throw ToolFailure('unsupportedFallbackShellSyntax');
+      }
+      final words = command
+          .split(RegExp(r'[ |<>]+'))
+          .where((word) => word.isNotEmpty);
+      _guardArguments(words, directory);
+      for (final word in words) {
+        final value = word.startsWith('--') && word.contains('=')
+            ? word.substring(word.indexOf('=') + 1)
+            : word;
+        try {
+          workspace.resolve(
+            p.posix.normalize(
+              p.posix.join(workspace.relative(directory), value),
+            ),
+          );
+        } catch (_) {
+          throw ToolFailure('argumentEscapesWorkspace');
+        }
+      }
+    }
+    final outside =
+        !p.equals(directory, workspace.root) &&
+        !p.isWithin(workspace.root, directory);
+    return {
+      'kind': 'shell',
+      'command': command,
+      'cwd': outside ? directory : workspace.relative(directory),
+      'outsideWorkspace': outside,
+      'network': input['network'] == true,
+      'sandbox': sandbox.verified,
+      'isolation': sandbox.backend.mechanism,
     };
   }
 
@@ -211,7 +324,7 @@ class CommandTools {
           'args' => 'array',
           'env' => 'object',
           'timeoutMs' || 'offset' || 'limit' || 'waitMs' => 'integer',
-          'background' => 'boolean',
+          'background' || 'network' => 'boolean',
           _ => 'string',
         };
         schema['properties'][n] = {
@@ -229,7 +342,11 @@ class CommandTools {
           '1.0.0',
           SideEffect.values.byName(effect),
           idempotent: effect == 'read',
-          resourceKind: name == 'run_command' ? 'command' : 'job',
+          resourceKind: switch (name) {
+            'run_command' => 'command',
+            'run_shell' => 'shell',
+            _ => 'job',
+          },
         ),
       );
     }
@@ -243,29 +360,57 @@ class CommandTools {
         'exec',
         run,
       ),
+      'run_shell': command(
+        'run_shell',
+        'Run a shell command with pipes and redirection. Network defaults off; '
+            'network access and a working directory outside the workspace require confirmation.',
+        ['command', 'cwd', 'timeoutMs', 'background', 'network'],
+        ['command'],
+        'exec',
+        runShell,
+      ),
+      'job_list': command(
+        'job_list',
+        'List jobs in this session',
+        [],
+        [],
+        'read',
+        (_, _) async => {
+          'status': 'ok',
+          'jobs': [for (final job in jobs.values) job.status({})],
+        },
+      ),
       'job_status': command(
         'job_status',
         'Inspect command output',
         ['jobId', 'waitMs', 'stream', 'offset', 'limit'],
         ['jobId'],
         'read',
-        (a, _) async {
+        (a, context) async {
           final job = jobs[a['jobId']];
           if (job == null) throw ToolFailure('unknownJob');
           final wait = a['waitMs'] ?? 0;
           if (wait is! int || wait < 0 || wait > 60000)
             throw ToolFailure('invalidArguments');
-          if (wait > 0)
-            await Future.any([
-              job.done,
-              Future<void>.delayed(Duration(milliseconds: wait)),
-            ]);
+          if (wait > 0) {
+            final elapsed = Completer<void>();
+            final timer = Timer(Duration(milliseconds: wait), elapsed.complete);
+            try {
+              await Future.any([
+                job.done,
+                elapsed.future,
+                context.cancellation.signal,
+              ]);
+            } finally {
+              timer.cancel();
+            }
+          }
           return job.status(a);
         },
       ),
       'job_cancel': command(
         'job_cancel',
-        'Cancel this turn\'s job',
+        'Cancel a job in this session',
         ['jobId'],
         ['jobId'],
         'exec',
@@ -282,25 +427,101 @@ class CommandTools {
   Future<Json> run(Json a, ToolContext ctx) async {
     final r = ctx.resource ?? resolve(a);
     if (r['blocked'] == true) throw ToolFailure('blocklisted');
-    final id = newId(),
-        dir = Directory(p.join(spool.path, id))..createSync(recursive: true);
-    final job = _Job(id, dir, ctx, filterOutput);
-    jobs[id] = job;
-    await job.launch(
+    return _run(
+      a,
+      ctx,
       r['resolved'],
       List<String>.from(r['argsPrefix']),
       workspace.resolve(r['cwd']),
-      {...environment, ...Map<String, String>.from(a['env'] ?? {})},
-      ctx.effectiveTimeoutMs ?? a['timeoutMs'] ?? 600000,
-      a['background'] == true,
+      Map<String, String>.from(a['env'] ?? {}),
     );
-    if (a['background'] == true) return {'status': 'running', 'jobId': id};
+  }
+
+  Future<Json> runShell(Json a, ToolContext ctx) {
+    final r = ctx.resource ?? resolveShell(a);
+    final bash = File('/bin/bash').existsSync();
+    final executable = Platform.isWindows
+        ? p.join(
+            Platform.environment['SystemRoot'] ?? r'C:\Windows',
+            'System32',
+            'WindowsPowerShell',
+            'v1.0',
+            'powershell.exe',
+          )
+        : bash
+        ? '/bin/bash'
+        : '/bin/sh';
+    return _run(
+      a,
+      ctx,
+      executable,
+      Platform.isWindows
+          ? ['-NoProfile', '-Command', r['command']]
+          : [bash ? '-lc' : '-c', r['command']],
+      r['outsideWorkspace'] == true ? r['cwd'] : workspace.resolve(r['cwd']),
+      const {},
+      network: r['network'] == true,
+    );
+  }
+
+  Future<Json> _run(
+    Json a,
+    ToolContext ctx,
+    String executable,
+    List<String> arguments,
+    String cwd,
+    Map<String, String> overrides, {
+    bool network = false,
+  }) async {
+    final launch = sandbox.backend.wrap(
+      sandbox.policy.withNetwork(network),
+      executable,
+      arguments,
+    );
+    final id = newId(),
+        dir = Directory(p.join(spool.path, id))..createSync(recursive: true);
+    final background = a['background'] == true;
+    final job = _Job(id, dir, (type, data) {
+      if (background && recordBackgroundEvent != null) {
+        recordBackgroundEvent!(ctx, type, data);
+      } else {
+        ctx.emit(type, data);
+      }
+    }, filterOutput);
+    jobs[id] = job;
+    try {
+      await job.launch(
+        launch.executable,
+        launch.arguments,
+        cwd,
+        {
+          ...environment,
+          ...overrides,
+          if (sandbox.verified) ...{
+            'TMPDIR': workspace.root,
+            'TMP': workspace.root,
+            'TEMP': workspace.root,
+          },
+        },
+        (background ? null : ctx.effectiveTimeoutMs) ??
+            a['timeoutMs'] ??
+            600000,
+        background,
+        ctx.cancellation,
+      );
+    } catch (_) {
+      jobs.remove(id);
+      rethrow;
+    }
+    if (background && !ctx.cancellation.cancelled) {
+      return {'status': 'running', 'jobId': id};
+    }
+    if (ctx.cancellation.cancelled) await job.stop('cancelled');
     return job.done;
   }
 
-  Future<void> shutdown([String reason = 'turnEnded']) async {
-    for (final job in jobs.values) await job.stop(reason);
-  }
+  Future<void> shutdown([String reason = 'sessionClosed']) =>
+      sessionJobs.shutdown(reason);
 }
 
 class _Capture {
@@ -329,7 +550,7 @@ class _Capture {
 class _Job {
   final String id;
   final Directory dir;
-  final ToolContext ctx;
+  final void Function(String, Json) emit;
   final elapsed = Stopwatch()..start();
   late Process process;
   int? group;
@@ -341,7 +562,7 @@ class _Job {
   final _done = Completer<Json>();
   Future<Json> get done => _done.future;
   final CommandOutputFilter? filterOutput;
-  _Job(this.id, this.dir, this.ctx, this.filterOutput);
+  _Job(this.id, this.dir, this.emit, this.filterOutput);
   Future<void> launch(
     String exe,
     List<String> args,
@@ -349,6 +570,7 @@ class _Job {
     Map<String, String> env,
     int timeout,
     bool background,
+    Cancellation cancellation,
   ) async {
     final windows = Platform.isWindows,
         marker = File(p.join(dir.absolute.path, 'status'));
@@ -392,7 +614,7 @@ class _Job {
         group = candidate;
       File('${marker.path}.ready').createSync();
     }
-    ctx.emit('jobSpawned', {
+    emit('jobSpawned', {
       'jobId': id,
       'pid': process.pid,
       'processGroup': group,
@@ -423,7 +645,7 @@ class _Job {
     );
     final progress = Timer.periodic(const Duration(seconds: 1), (_) {
       if (elapsed.elapsedMilliseconds >= 2000)
-        ctx.emit('jobProgress', {
+        emit('jobProgress', {
           'jobId': id,
           'elapsedMs': elapsed.elapsedMilliseconds,
           'lastLine': _lastLine(out.tail),
@@ -431,7 +653,7 @@ class _Job {
           'stderrBytes': err.bytes,
         });
     });
-    ctx.cancellation.signal.then((_) => stop('cancelled'));
+    if (!background) cancellation.signal.then((_) => stop('cancelled'));
     Future<void> monitor() async {
       try {
         int? code;
@@ -465,7 +687,7 @@ class _Job {
             'remaining': remaining,
           },
         };
-        ctx.emit('jobFinished', result!);
+        emit('jobFinished', result!);
         final truncated = out.bytes > 16384 || err.bytes > 16384;
         _done.complete({
           ...result!,

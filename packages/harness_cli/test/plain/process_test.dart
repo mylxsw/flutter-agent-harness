@@ -5,6 +5,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 import 'package:harness_cli/src/app/providers.dart';
@@ -257,6 +258,13 @@ foreach ($rule in $rules) {
     },
   );
   test('switches model and tier for subsequent turns', () async {
+    final verified = SandboxVerification.detect(
+      SandboxPolicy(
+        work.resolveSymbolicLinksSync(),
+        privatePaths: [config.path, store.directory.path],
+      ),
+    ).verified;
+    final write = verified ? 'allow' : 'ask';
     final output = await run(
       [...repl(), '--tier', 'yolo'],
       [
@@ -266,6 +274,7 @@ foreach ($rule in $rules) {
         ('you> ', '/tier semi_auto'),
         ('you> ', '/tier'),
         ('you> ', 'write note.txt ready'),
+        if (!verified) ('approve> ', 'y'),
         ('you> ', '/exit'),
       ],
     );
@@ -275,12 +284,12 @@ foreach ($rule in $rules) {
       stringContainsInOrder([
         'Usage: /permissions',
         'Tier: yolo (write: allow, exec: allow)',
-        'Tier: semi_auto (write: allow, exec: ask). Applies from the next message.',
-        'Tier: semi_auto (write: allow, exec: ask)\n',
+        'Tier: semi_auto (write: $write, exec: ask). Applies from the next message.',
+        'Tier: semi_auto (write: $write, exec: ask)\n',
       ]),
     );
     expect(File('${work.path}/note.txt').readAsStringSync(), 'ready');
-    expect(output, isNot(contains('approve> ')));
+    expect('approve> '.allMatches(output), hasLength(verified ? 0 : 1));
   });
   if (!Platform.isWindows)
     test('interrupt cancels streaming and preserves the session', () async {

@@ -9,6 +9,7 @@ final class CapabilityResource {
 
   /// Whether this host-admitted source always requires activation consent.
   final bool requiresApproval;
+  final bool trustedSkill;
 
   /// For a capability that starts a process, this is the command target
   /// returned by the host command resolver. It is used for policy matching
@@ -24,6 +25,7 @@ final class CapabilityResource {
     Set<String> roles = const {'coding'},
     this.readPath,
     this.requiresApproval = false,
+    this.trustedSkill = false,
     Map<String, dynamic>? command,
     this.launchPreview,
   }) : roles = Set.unmodifiable(roles),
@@ -33,6 +35,7 @@ final class CapabilityResource {
     'kind': 'capability',
     'id': id,
     'revision': revision,
+    if (trustedSkill) 'trustedSkill': true,
   };
 }
 

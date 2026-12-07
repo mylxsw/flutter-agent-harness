@@ -7,6 +7,7 @@ import 'package:flutter_agent_harness/policy.dart';
 import 'package:flutter_agent_harness/policy_host.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:flutter_agent_harness/workspace.dart';
 import 'package:path/path.dart' as p;
 
@@ -47,7 +48,15 @@ Future<bool> policyAction(
   String need(String k) => o[k] ?? (throw FormatException('Missing $k'));
   void output(Json j) => print(jsonEncode(j));
   if (action == 'capabilities') {
-    output(capabilities);
+    final workspace = Workspace(
+      Directory(o['--workspace'] ?? Directory.current.path),
+    );
+    output({
+      ...capabilities,
+      'osIsolation': SandboxVerification.detect(
+        SandboxPolicy(workspace.root),
+      ).toJson(),
+    });
     return true;
   }
   if (!['config', 'policy', 'rules', 'tier'].contains(action)) return false;
@@ -164,7 +173,8 @@ Future<bool> policyAction(
     policyOptions(o),
     workspace,
     store?.directory,
-    dir ?? Directory.systemTemp,
+    dir ??
+        Directory(p.join(Directory.systemTemp.path, 'harness-policy-preview')),
     history,
     (_) {},
   );

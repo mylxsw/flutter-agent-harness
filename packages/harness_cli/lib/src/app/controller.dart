@@ -7,7 +7,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'host.dart' show IoTerminal;
 import 'package:path/path.dart' as p;
-import 'package:flutter_agent_harness/command.dart';
 import 'package:flutter_agent_harness/credential_redaction.dart';
 import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/model.dart';
@@ -18,6 +17,7 @@ import 'package:flutter_agent_harness/policy_host.dart';
 import 'package:flutter_agent_harness/rules.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:flutter_agent_harness/transcript.dart';
 import 'package:flutter_agent_harness/workspace.dart';
 import 'package:flutter_agent_harness/http_transport.dart';
@@ -79,6 +79,24 @@ class AgentController {
   final Directory workspace;
   late final store = SessionStore(config.store);
   late final LocalCapabilities capabilities;
+  late final sandbox = SandboxVerification.detect(
+    SandboxPolicy(
+      workspace.path,
+      privatePaths: [config.file.path, config.store.path],
+    ),
+  );
+  String? get sandboxWarning => sandbox.verified
+      ? null
+      : l(
+          'OS sandbox unavailable. Each shell command requires approval.',
+          '系统沙箱不可用。每条 Shell 命令都需要确认。',
+        );
+  String get sandboxStatus =>
+      sandboxWarning ??
+      l(
+        'OS sandbox: ${sandbox.backend.mechanism}',
+        '系统沙箱：${sandbox.backend.mechanism}',
+      );
   DurableSession? session;
   late Json profile;
   late String tier;
@@ -219,6 +237,18 @@ class AgentController {
 
   DurableSession ensure() => session ?? bind(store.create(workspace));
 
+  Future<void> closeSession() async {
+    await session?.close();
+    session = null;
+  }
+
+  Future<void> switchSession(Directory directory) async {
+    if (session?.directory.path == directory.path) return;
+    await closeSession();
+    bind(directory);
+    recoveryNotice();
+  }
+
   /// The connection the active model is called through, if any.
   String? get using => profile['connection'] ?? profile['provider'];
 
@@ -327,7 +357,7 @@ class AgentController {
     }
   }
 
-  void open(String id) {
+  Directory findSession(String id) {
     final matches = sessions
         .where((d) => p.basename(d.path).startsWith(id))
         .toList();
@@ -349,8 +379,7 @@ class AgentController {
             ? 'Unknown session $id.'
             : 'Ambiguous session: ${matches.map((d) => p.basename(d.path)).join(', ')}',
       );
-    bind(matches.single);
-    recoveryNotice();
+    return matches.single;
   }
 
   void recoveryNotice() {
@@ -379,7 +408,8 @@ class AgentController {
     select(spec, startup: true);
     tier = parseTier(flags['--tier'] ?? profile['tier']);
     if (flags['--session'] != null) {
-      open(flags['--session']!);
+      bind(findSession(flags['--session']!));
+      recoveryNotice();
     } else if (flags.containsKey('--resume') && !banner) {
       resumePicker = sessions.isNotEmpty;
       if (!resumePicker)
@@ -398,7 +428,7 @@ class AgentController {
     }
     if (banner)
       line(
-        'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${session!.transcript.starts.length} turns)'}\n  model      $modelName\n  tier       $tier\n  store      ${store.directory.path}\n  note       $isolationWarning\nType a message, or /help.',
+        'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${session!.transcript.starts.length} turns)'}\n  model      $modelName\n  tier       $tier\n  store      ${store.directory.path}\n  note       $sandboxStatus\nType a message, or /help.',
       );
     if (client == null && banner) line(catalog.keyRequired(using));
     for (final d in sessions) {
@@ -438,6 +468,7 @@ class AgentController {
   };
   PolicyOptions get policy => PolicyOptions(
     tier: tier,
+    sandbox: sandbox,
     capabilities: capabilities.tools,
     decideWithReason: view.approve,
     filterOutput: config.secrets.isEmpty

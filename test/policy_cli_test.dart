@@ -35,7 +35,10 @@ void main() {
             jsonDecode(result.stdout)['verdict'],
             tool == 'read_file' ||
                     tier == 'yolo' ||
-                    (tier == 'semi_auto' && tool == 'edit_file')
+                    (tier == 'semi_auto' &&
+                        tool == 'edit_file' &&
+                        jsonDecode(result.stdout)['resource']['sandbox'] ==
+                            true)
                 ? 'allow'
                 : 'ask',
           );

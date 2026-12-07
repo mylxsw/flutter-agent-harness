@@ -279,11 +279,16 @@ extension _Panels on _HarnessState {
     final left = <TextSpan>[
       span('● ', color: palette.tier(tier)),
       span(tierName(tier), color: palette.tier(tier), bold: tier == 'yolo'),
-      if (tier != 'safe' && width >= 70)
+      if (!agent.sandbox.verified)
+        span(l('  no sandbox', '  无沙箱'), color: palette.amber)
+      else if (tier != 'safe' && width >= 70)
         span(
           tier == 'yolo'
-              ? l('  no approvals', '  全部自动执行')
-              : l('  writes without asking', '  写文件不再询问'),
+              ? l('  auto-approve offline', '  离线自动批准')
+              : l(
+                  '  auto-approve writes and offline shell',
+                  '  自动批准写入和离线 Shell',
+                ),
           color: palette.dim,
         ),
       span(' ⇧Tab', color: palette.faint),
@@ -733,6 +738,21 @@ extension _Panels on _HarnessState {
         ]),
       );
     }
+    if (e['resource'] case final Map shell when e['name'] == 'run_shell') {
+      if (shell['network'] == true) {
+        rows.add(Text(l('  Network access requested', '  请求联网')));
+      }
+      if (shell['outsideWorkspace'] == true) {
+        rows.add(
+          Text(
+            l('  Working directory is outside the workspace', '  工作目录位于工作区外'),
+          ),
+        );
+      }
+      if (shell['sandbox'] != true) {
+        rows.add(Text('  ${ui.agent.sandboxWarning ?? ''}'));
+      }
+    }
     final arguments = mcpApprovalPreview(
       e,
       ui.agent.redactApprovalValue,
@@ -752,7 +772,8 @@ extension _Panels on _HarnessState {
     final question = switch (e['name']) {
       'edit_file' ||
       'write_file' => l('Allow changing $resource?', '允许修改 $resource？'),
-      'run_command' => l('Allow running this command?', '允许运行这个命令？'),
+      'run_command' ||
+      'run_shell' => l('Allow running this command?', '允许运行这个命令？'),
       _ => l('Allow $name on $resource?', '允许 $name 访问 $resource？'),
     };
     rows

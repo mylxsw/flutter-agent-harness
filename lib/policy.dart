@@ -150,12 +150,24 @@ Json evaluate(
   final blocked =
       resource['blocked'] == true ||
       resource['kind'] == 'command' && blocklist.contains(executable);
+  final shell = resource['kind'] == 'shell';
+  final shellConsent =
+      shell &&
+      (resource['sandbox'] != true ||
+          resource['network'] == true ||
+          resource['outsideWorkspace'] == true);
+  final unverifiedWrite =
+      tier == 'semi_auto' &&
+      sideEffect == 'write' &&
+      resource['sandbox'] != true;
   final verdict = blocked || deny != null
       ? 'deny'
+      : shellConsent || unverifiedWrite && winner == null
+      ? 'ask'
       : winner != null ||
             sideEffect == 'read' ||
             tier == 'yolo' ||
-            tier == 'semi_auto' && sideEffect == 'write'
+            tier == 'semi_auto' && (sideEffect == 'write' || shell)
       ? 'allow'
       : 'ask';
   return {
@@ -166,13 +178,25 @@ Json evaluate(
           ? 'blocklisted'
           : deny != null
           ? 'ruleDeny'
+          : shellConsent
+          ? resource['sandbox'] != true
+                ? 'sandboxUnavailable'
+                : 'shellElevation'
+          : unverifiedWrite && winner == null
+          ? 'sandboxUnavailable'
           : winner == null
           ? 'tierDefault'
           : winner.containsKey('grantId')
           ? 'sessionGrant'
           : 'ruleAllow',
-      if (!blocked && winner?['ruleId'] != null) 'ruleId': winner!['ruleId'],
-      if (!blocked && winner?['grantId'] != null) 'grantId': winner!['grantId'],
+      if (!blocked &&
+          (!shellConsent || deny != null) &&
+          winner?['ruleId'] != null)
+        'ruleId': winner!['ruleId'],
+      if (!blocked &&
+          (!shellConsent || deny != null) &&
+          winner?['grantId'] != null)
+        'grantId': winner!['grantId'],
     },
     'matches': [
       for (final r in hits)
@@ -197,4 +221,4 @@ Json ruleScope(Json resource) => resource['kind'] == 'command'
         ])
           key: resource[key],
       }
-    : Map.of(resource);
+    : (Map.of(resource)..remove('sandbox'));

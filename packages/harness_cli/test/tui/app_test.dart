@@ -502,6 +502,10 @@ void main() {
       await t.pumpComponent(HarnessApp(screen, (_) {}));
       await t.enterText('edit note.txt draft ready');
       await t.sendEnter();
+      if (!agent.sandbox.verified) {
+        await waitFor(t, () => screen.picker?.kind == PickerKind.approval);
+        await t.enterText('1');
+      }
       await waitFor(t, () => agent.active == null);
       expect(t.terminalState, containsText('✓ edit_file'));
       expect(t.terminalState, containsText('+1 −1'));
@@ -1402,7 +1406,14 @@ void main() {
       await t.sendKeyEvent(backTab);
       await t.pump();
       expect(agent.tier, 'semi_auto');
-      expect(t.terminalState, containsText('writes without asking'));
+      expect(
+        t.terminalState,
+        containsText(
+          agent.sandbox.verified
+              ? 'auto-approve writes and offline shell'
+              : 'no sandbox',
+        ),
+      );
 
       Future<void> openConfirmation() async {
         await t.sendKeyEvent(backTab);

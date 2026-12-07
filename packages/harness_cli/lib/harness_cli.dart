@@ -138,6 +138,8 @@ class Harness {
               host.terminal.writeError(
                 'TUI unavailable; using plain mode. Pass --plain to skip this check.\n',
               );
+            } finally {
+              await controller.closeSession();
             }
           }
           input = Input.of(host.terminal);
@@ -149,7 +151,12 @@ class Harness {
             );
             if (spec == 'scripted') flags['--model'] = spec!;
           }
-          return await Repl(config, input, workspace).run();
+          final repl = Repl(config, input, workspace);
+          try {
+            return await repl.run();
+          } finally {
+            await repl.closeSession();
+          }
         default:
           throw const FormatException('Unknown command. See harness --help.');
       }
