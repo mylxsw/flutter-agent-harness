@@ -80,7 +80,6 @@ class TuiUnavailable implements Exception {}
 Future<int> runTui(AgentController agent) async {
   final ui = ConversationScreen(agent);
   agent.view = ui;
-  agent.usageLines = false;
   agent.initialize(banner: false);
   ui.intro.add(WelcomeBlock.of(agent));
   final note = agent.startupNote;
@@ -128,8 +127,11 @@ Future<int> runTui(AgentController agent) async {
     if (echo != null) stdin.echoMode = echo;
   }
   final session = agent.session;
-  final (incoming, outgoing) = agent.usage();
   final l = agent.l;
+  final totals = agent.reportedUsage();
+  final tokens = totals.tokens == null
+      ? l('usage unavailable', '用量暂无数据')
+      : '${totals.complete ? '' : '≥'}${totals.tokens} ${l('tokens', 'token')}';
   final summary = agent.setupCancelled
       ? l(
           'Nothing changed. Run harness again, or harness init, when you are ready.',
@@ -138,8 +140,8 @@ Future<int> runTui(AgentController agent) async {
       : session == null
       ? l('Bye.', '再见。')
       : l(
-          'Session ${path.basename(session.directory.path).substring(0, 8)} saved (${session.transcript.starts.length} turns, ${incoming + outgoing} tokens). Resume with: harness -c, or pick one with harness --resume',
-          '会话 ${path.basename(session.directory.path).substring(0, 8)} 已保存（${session.transcript.starts.length} 轮，${incoming + outgoing} tok）。接着干：harness -c；选择会话：harness --resume',
+          'Session ${path.basename(session.directory.path).substring(0, 8)} saved (${session.transcript.starts.length} turns, $tokens). Resume with: harness -c, or pick one with harness --resume',
+          '会话 ${path.basename(session.directory.path).substring(0, 8)} 已保存（${session.transcript.starts.length} 轮，$tokens）。接着干：harness -c；选择会话：harness --resume',
         );
   agent.config.host.terminal.write('${ui.clean(summary)}\n');
   return code;

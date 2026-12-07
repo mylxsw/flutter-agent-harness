@@ -149,7 +149,7 @@ extension _Prompts on Repl {
       await turn('', resume: true);
       return;
     }
-    final (usedIn, usedOut) = usage(pauseId);
+    final used = reportedUsage(pauseId).label(l);
     final phrase = switch (reason) {
       'tokenBudget' => 'token budget reached',
       'costBudget' => 'cost budget reached',
@@ -160,7 +160,7 @@ extension _Prompts on Repl {
       _ => reason,
     };
     line(
-      '  ! turn paused: $phrase\n    used ${usedIn + usedOut} tokens this turn\n    ${reason == 'tokenBudget'
+      '  ! turn paused: $phrase\n    $used\n    ${reason == 'tokenBudget'
           ? '[t] add tokens'
           : reason == 'costBudget'
           ? '[c] add budget'
@@ -192,8 +192,9 @@ extension _Prompts on Repl {
     }
     final parts = answer.trim().split(RegExp(r'\s+'));
     if (answer == 'x') {
-      await s.cancelPaused(newId(), onInputStatus: event);
+      final turn = await s.cancelPaused(newId(), onInputStatus: event);
       line('Turn cancelled.');
+      if (turn != null) showTurnUsageFooter(turn);
       return;
     }
     if (reason == 'tokenBudget' && parts.first == 't') {

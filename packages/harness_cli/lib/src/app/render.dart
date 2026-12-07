@@ -28,7 +28,7 @@ class Screen {
       _ when clean.startsWith('    -') => '31',
       _ when clean.startsWith('  !') => '1;33',
       _ when clean.startsWith('error:') => '31',
-      _ when clean.startsWith('  usage:') => '2',
+      _ when clean.startsWith('  usage:') || clean.startsWith('  用量：') => '2',
       _ when clean.startsWith('  >') || clean.startsWith('  <') => '36',
       _ => '',
     };

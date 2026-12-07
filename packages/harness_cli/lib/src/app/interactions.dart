@@ -3,6 +3,8 @@ import 'package:flutter_agent_harness/runtime.dart';
 abstract interface class AgentView {
   void info(String title, Json fields);
   void notice(String message);
+  void usageFooter(String message);
+  void usageReport(String message);
   void finishStream();
   void turnEnded();
   void cancelled(int completedSteps);

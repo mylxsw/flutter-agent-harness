@@ -13,6 +13,7 @@ import '../app/history.dart';
 import '../app/slash.dart';
 import '../app/text_width.dart';
 import '../app/tool_summary.dart';
+import '../app/usage.dart';
 import '../app/welcome.dart';
 import '../app/workspace_info.dart';
 
@@ -34,24 +35,22 @@ class _HarnessState extends State<HarnessApp> {
   final elapsed = Stopwatch();
   Timer? animation;
   String? pauseReason;
-  int tokens = 0, contextTokens = 0;
+  late UsageTotals totals;
+  ModelAttemptUsage? contextAttempt;
   void readStatus() {
     pauseReason = ui.agent.session?.transcript.pause?['reason'];
-    final (incoming, outgoing) = ui.agent.usage();
-    tokens = incoming + outgoing;
-    contextTokens = 0;
-    for (final row in ui.agent.rows.reversed) {
-      if (row['type'] == 'modelResponded' && row['usage'] is Map) {
-        final u = row['usage'] as Map;
-        contextTokens =
-            (u['inputTokens'] as int? ?? 0) + (u['outputTokens'] as int? ?? 0);
-        break;
-      }
-      if (row['type'] == 'compactionCommitted' && row['estimateAfter'] is int) {
-        contextTokens = row['estimateAfter'];
-        break;
-      }
-    }
+    final rows = ui.agent.rows;
+    final attempts = modelUsage(rows);
+    totals = UsageTotals(attempts);
+    // Compaction requests use their own temporary prompt. After a commit,
+    // an older request no longer describes the conversation's context.
+    final compacted = rows.lastIndexWhere(
+      (row) => row['type'] == 'compactionCommitted',
+    );
+    contextAttempt =
+        (compacted < 0 ? attempts : modelUsage(rows.skip(compacted + 1)))
+            .where((attempt) => !attempt.compaction)
+            .lastOrNull;
   }
 
   final composer = TextEditingController(), answer = TextEditingController();

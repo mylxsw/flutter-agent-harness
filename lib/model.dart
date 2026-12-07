@@ -77,6 +77,11 @@ class UsageReported extends ModelDelta {
   UsageReported(this.usage);
 }
 
+class ResponseModelReported extends ModelDelta {
+  final String model;
+  ResponseModelReported(this.model);
+}
+
 class AttemptCompleted extends ModelDelta {
   final String reason, raw;
   final Object? continuation;
@@ -91,10 +96,19 @@ class _Call {
 }
 
 class ResponseAssembler {
+  final void Function(Json)? onAccounting;
+  ResponseAssembler({this.onAccounting});
+
   final text = StringBuffer();
   final _calls = <int, _Call>{};
   final usage = <String, dynamic>{};
+  String? responseModel;
   AttemptCompleted? terminal;
+  Json accounting({bool partial = false}) => {
+    if (responseModel != null) 'responseModel': responseModel,
+    if (usage.isNotEmpty)
+      'usage': {...usage, 'source': 'provider', if (partial) 'partial': true},
+  };
   void add(ModelDelta event) {
     if (terminal != null)
       throw FormatException('Unexpected data after terminal event');
@@ -110,7 +124,21 @@ class ResponseAssembler {
         );
         call.arguments.write(event.arguments);
       case UsageReported():
-        usage.addAll(event.usage);
+        // Streaming usage frames carry cumulative values. An omitted field
+        // cannot erase a value reported earlier by the same attempt.
+        var changed = false;
+        for (final entry in event.usage.entries) {
+          if (entry.value case final int count when count >= 0) {
+            changed |= usage[entry.key] != count;
+            usage[entry.key] = count;
+          }
+        }
+        if (changed) onAccounting?.call(accounting());
+      case ResponseModelReported():
+        if (event.model.trim().isNotEmpty && event.model != responseModel) {
+          responseModel = event.model;
+          onAccounting?.call(accounting());
+        }
       case AttemptCompleted():
         terminal = event;
     }

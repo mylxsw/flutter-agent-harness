@@ -68,6 +68,57 @@ void main() {
       ]),
     );
   });
+  test(
+    'compaction counts toward session usage, separate from context',
+    () async {
+      config.writeAsStringSync(
+        jsonEncode({
+          'schemaVersion': 1,
+          'defaultProfile': 'roomy',
+          'profiles': {
+            for (final (name, window) in [('roomy', 64000), ('small', 5000)])
+              name: {
+                'provider': provider,
+                'model': 'fixture',
+                'apiKeyEnv': 'MY_TEST_KEY',
+                'contextWindow': window,
+                'maxOutputTokens': 256,
+              },
+          },
+        }),
+      );
+      File('${work.path}/big.txt').writeAsStringSync('abcd' * 1700);
+      final terminal = await drive([], [
+        ('you> ', 'read big.txt'),
+        ('you> ', 'read big.txt'),
+        ('you> ', '/model small'),
+        ('you> ', '/compact now'),
+        ('you> ', '/usage'),
+        ('you> ', '/exit'),
+      ]);
+      final events = Session.history(store.list().single);
+      final responses = events.where((e) => e['type'] == 'modelResponded');
+      expect(responses.where((e) => e['purpose'] == 'compaction'), isNotEmpty);
+      final (incoming, outgoing) = responses.fold(
+        (0, 0),
+        (sum, row) => (
+          sum.$1 + (row['usage']['inputTokens'] as int),
+          sum.$2 + (row['usage']['outputTokens'] as int),
+        ),
+      );
+      final lastRequestInput =
+          responses.lastWhere(
+                (e) => e['purpose'] == 'turn',
+              )['usage']['inputTokens']
+              as int;
+      final output = terminal.writes.join();
+      expect('usage:'.allMatches(output), hasLength(3));
+      expect(output, contains('Reported totals  $incoming in / $outgoing out'));
+      expect(output, contains('ctx $lastRequestInput/64000'));
+      expect(output, matches(r'Current context +[0-9]+/5000 .* estimated'));
+      expect(incoming, greaterThan(lastRequestInput));
+    },
+  );
   test('typed-ahead approval and EOF cannot grant an edit', () async {
     final t = await drive(
       ['--model', 'scripted:test'],

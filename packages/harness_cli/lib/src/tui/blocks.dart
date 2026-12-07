@@ -34,6 +34,7 @@ extension _Blocks on _HarnessState {
     final previous = i == 0 ? null : ui.blocks[i - 1];
     final tight =
         i == 0 ||
+        b.kind == BlockKind.usage ||
         b is ToolBlock && previous is ToolBlock ||
         b.kind == BlockKind.notice && previous?.kind == BlockKind.notice;
     final child = block(b, width);
@@ -112,6 +113,8 @@ extension _Blocks on _HarnessState {
           error ? '✗ $text' : text,
           style: TextStyle(color: error ? palette.red : palette.dim),
         );
+      case BlockKind.usage:
+        return Text(ui.clean(b.text), style: TextStyle(color: palette.dim));
       case BlockKind.interrupt:
         return line([
           span('■ ', color: palette.amber),

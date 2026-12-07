@@ -1,4 +1,5 @@
 import 'dart:convert';
+
 import '../runtime.dart';
 import '../model.dart';
 import '../http_transport.dart';
@@ -173,11 +174,25 @@ class GeminiClient extends WireClient {
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
     var index = 0, signed = false;
     final parts = <Json>[];
+    final usage = <String, int>{};
     String? reason;
     await for (final frame in frames) {
-      if (frame['error'] != null) throw mappedError(frame['error']);
-      final usage = frame['usageMetadata'];
-      if (usage != null)
+      if (frame['modelVersion'] case final String model) {
+        yield ResponseModelReported(model);
+      }
+      if (frame['usageMetadata'] case final Json reported) {
+        // Frames may report different cumulative counters. Merge the raw
+        // components before combining candidate output and thoughts.
+        for (final key in const [
+          'promptTokenCount',
+          'cachedContentTokenCount',
+          'candidatesTokenCount',
+          'thoughtsTokenCount',
+        ]) {
+          if (reported[key] case final int count when count >= 0) {
+            usage[key] = count;
+          }
+        }
         yield UsageReported({
           'inputTokens': usage['promptTokenCount'],
           if (usage['cachedContentTokenCount'] != null)
@@ -190,6 +205,8 @@ class GeminiClient extends WireClient {
                 (usage['candidatesTokenCount'] ?? 0) +
                 (usage['thoughtsTokenCount'] ?? 0),
         });
+      }
+      if (frame['error'] != null) throw mappedError(frame['error']);
       for (final c in (frame['candidates'] as List? ?? []).where(
         (c) => (c['index'] ?? 0) == 0,
       )) {

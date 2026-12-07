@@ -31,6 +31,10 @@ class Repl extends AgentController implements AgentView {
   @override
   void notice(String message) => screen.write(message);
   @override
+  void usageFooter(String message) => line('  $message');
+  @override
+  void usageReport(String message) => line(message);
+  @override
   void cancelled(int completedSteps) => line('Turn cancelled.');
   @override
   void nonStreamedAnswer(String text) => line(text);

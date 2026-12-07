@@ -241,6 +241,7 @@ class Run {
   final EventLog log;
   final Model? model;
   final ModelClient? client;
+  final Json? modelIdentity;
   final Steering? steering;
   final bool logDeltas;
   final void Function(Json)? onDelta;
@@ -292,6 +293,7 @@ class Run {
     required this.log,
     this.model,
     this.client,
+    this.modelIdentity,
     this.steering,
     this.onDelta,
     this.logDeltas = true,
@@ -394,6 +396,9 @@ class Run {
             ? protectedText(value)
             : maskKnownCredentials(value, proseSecrets);
       }
+      if (sanitized['responseModel'] case final String name) {
+        sanitized['responseModel'] = protectedText(name);
+      }
       final result = sanitized['result'];
       if (result is Json && result['feedback'] is String) {
         result['feedback'] = protectedText(result['feedback']);
@@ -432,6 +437,7 @@ class Run {
         type == 'runStarted' ||
                 type == 'modelResponded' ||
                 type == 'runFinished' ||
+                event.containsKey('responseModel') ||
                 event['name'] == 'mcp_invoke' ||
                 event.containsKey('feedback') ||
                 event['result'] is Json &&
@@ -848,6 +854,7 @@ class Run {
           'purpose': 'turn',
           if (recovery != null) 'continuations': {'flattened': true},
           'provider': {'adapter': native.adapter},
+          if (modelIdentity?.isNotEmpty == true) 'model': modelIdentity,
         },
       };
       var view = history;
@@ -943,7 +950,21 @@ class Run {
           },
       });
       late Reply reply;
-      final assembler = ResponseAssembler();
+      final assembler = ResponseAssembler(
+        onAccounting: (data) =>
+            emit('modelUsageReported', {'attemptId': attemptId, ...data}),
+      );
+      Json interruptedEvidence({bool estimateMissing = false}) => {
+        ...assembler.accounting(partial: true),
+        if (estimateMissing && assembler.usage.isEmpty)
+          'usage': {
+            'inputTokens': inputEstimate,
+            'outputTokens': tokens(assembler.text.toString()),
+            'source': 'estimated',
+            'partial': true,
+          },
+        'partial': {'textChars': assembler.text.length},
+      };
       final attemptCancel = Cancellation();
       steering?.attempt = attemptCancel;
       if (steering?.inputId != null) attemptCancel.cancel();
@@ -1038,7 +1059,7 @@ class Run {
                   ? 'superseded'
                   : 'deadline',
               if (steering?.inputId != null) 'inputId': steering!.inputId,
-              'partial': {'textChars': assembler.text.length},
+              ...interruptedEvidence(),
             });
           ledger?.settle(attemptId, inputEstimate);
           if (!cancellation.cancelled && steering?.inputId != null) {
@@ -1065,6 +1086,7 @@ class Run {
             ...metadata,
             'error': error.toJson(),
             'disposition': 'retry',
+            ...interruptedEvidence(estimateMissing: true),
           });
           recovery = error;
           attempt++;
@@ -1080,6 +1102,7 @@ class Run {
             'error': error.toJson(),
             'disposition': retry ? 'retry' : 'pause',
             if (planner != null) 'nextCalibration': planner!.calibration,
+            ...interruptedEvidence(estimateMissing: true),
           });
           if (!retry) return pause('contextOverflow');
           forceReduce = true;
@@ -1106,13 +1129,7 @@ class Run {
               : error.retryable
               ? 'pause'
               : 'fail',
-          'partial': {'textChars': assembler.text.length},
-          'usage': {
-            'inputTokens': inputEstimate,
-            'outputTokens': tokens(assembler.text.toString()),
-            'source': 'estimated',
-            'partial': true,
-          },
+          ...interruptedEvidence(estimateMissing: true),
         });
         if (!retry)
           return error.retryable
@@ -1177,10 +1194,7 @@ class Run {
           'content': assembler.text.toString(),
           'stopReason': assembler.terminal!.reason,
           'rawStopReason': assembler.terminal!.raw,
-          'usage': {
-            ...assembler.usage,
-            'source': assembler.usage.isEmpty ? 'estimated' : 'provider',
-          },
+          ...assembler.accounting(),
           'calls': responseCalls,
         },
       });

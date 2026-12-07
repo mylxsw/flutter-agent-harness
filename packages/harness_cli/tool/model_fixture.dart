@@ -17,6 +17,7 @@
 //   /echo      a list that echoes the presented key in names and IDs
 //              (synthetic key [echoKey])
 //   /terminal  fixed chat replies, SSE, and a read-only tool call for PTY tests
+//   /terminal-gemini  streamed Gemini usage split across frames
 //
 // Chat (`POST …/chat/completions`) answers "Hello from MODEL via PREFIX"
 // when the prefix's key is right, else 401. A model named with "typo" is
@@ -27,6 +28,30 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
+List<Map<String, Object>> geminiUsageFrames(String model, String answer) => [
+  {
+    'modelVersion': '$model-resolved',
+    'candidates': [
+      {
+        'content': {
+          'parts': [
+            {'text': answer},
+          ],
+        },
+        'finishReason': 'STOP',
+      },
+    ],
+    'usageMetadata': {
+      'promptTokenCount': 200,
+      'candidatesTokenCount': 10,
+      'cachedContentTokenCount': 0,
+    },
+  },
+  {
+    'usageMetadata': {'thoughtsTokenCount': 5},
+  },
+];
 
 class ModelFixture {
   final HttpServer server;
@@ -125,10 +150,21 @@ class ModelFixture {
   }
 
   void _terminalReply(HttpResponse response, Map body) {
-    final last = (body['messages'] as List).last as Map;
-    final answer = last['role'] == 'tool'
-        ? 'Fixture read complete'
-        : 'Fixture reply';
+    final messages = body['messages'] as List;
+    final last = messages.last as Map;
+    final resumedUsage = messages.any(
+      (m) => m['role'] == 'user' && m['content'] == 'pause usage',
+    );
+    final toolResult = last['role'] == 'tool';
+    final answer = toolResult ? 'Fixture read complete' : 'Fixture reply';
+    final usage = {
+      'prompt_tokens': resumedUsage
+          ? (toolResult ? 200 : 10000)
+          : (toolResult ? 180 : 120),
+      'completion_tokens': resumedUsage ? (toolResult ? 15 : 7) : 12,
+      'prompt_tokens_details': {'cached_tokens': 0, 'cache_write_tokens': 9},
+      'completion_tokens_details': {'reasoning_tokens': 3},
+    };
     if (body['stream'] == true) {
       response.headers.contentType = ContentType('text', 'event-stream');
       for (final (delta, reason) in [
@@ -144,14 +180,22 @@ class ModelFixture {
           })}\n\n',
         );
       }
+      response.write(
+        'data: ${jsonEncode({'choices': [], 'usage': usage})}\n\n',
+      );
       response.write('data: [DONE]\n\n');
       return;
     }
 
-    final read = last['content'] == 'read fixture';
+    final read =
+        last['content'] == 'read fixture' || last['content'] == 'pause usage';
     response.headers.contentType = ContentType.json;
     response.write(
       jsonEncode({
+        'model': resumedUsage
+            ? (toolResult ? 'backend-B' : 'backend-A')
+            : '${body['model']}-resolved',
+        'usage': usage,
         'choices': [
           {
             'message': {
@@ -207,6 +251,16 @@ class ModelFixture {
         req.headers.value('authorization')?.replaceFirst('Bearer ', '');
     final authorized = expected == null || presented == expected;
     try {
+      if (req.method == 'POST' &&
+          prefix == 'terminal-gemini' &&
+          rest.endsWith(':streamGenerateContent')) {
+        final model = rest.split('/').last.split(':').first;
+        res.headers.contentType = ContentType('text', 'event-stream');
+        for (final frame in geminiUsageFrames(model, 'Gemini fixture reply')) {
+          res.write('data: ${jsonEncode(frame)}\n\n');
+        }
+        return;
+      }
       if (req.method == 'POST' && rest.endsWith('chat/completions')) {
         if (!authorized) {
           json({
