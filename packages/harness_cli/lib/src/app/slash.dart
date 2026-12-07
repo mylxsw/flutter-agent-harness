@@ -3,7 +3,7 @@ import 'l10n.dart';
 const slashUsage = {
   '/model': '/model [MODEL|ALIAS]',
   '/connect': '/connect [NAME]',
-  '/permissions': '/permissions',
+  '/permissions': '/permissions [TIER]',
   '/skills': '/skills',
   '/memory': '/memory [show | refresh]',
   '/tier': '/tier [safe|semi_auto|yolo]',
@@ -27,7 +27,10 @@ const slashUsage = {
 String slashHelp(String command, Lang l) => switch (command) {
   '/model' => l('Switch model', '切换模型'),
   '/connect' => l('Add a connection or replace its API key', '添加连接或更换 API 密钥'),
-  '/permissions' => l('Manage permissions', '管理权限'),
+  '/permissions' => l(
+    'Choose a tier or review saved permissions',
+    '选择权限档或查看已保存的授权',
+  ),
   '/skills' => l('List available skills', '查看可用 Skills'),
   '/memory' => l('Edit or refresh project memory', '编辑或刷新项目记忆'),
   '/tier' => l('Permission tier', '权限档'),
@@ -72,7 +75,11 @@ List<String> parseSlash(String input) {
     );
   }
   final valid = switch (cmd) {
-    '/model' || '/provider' || '/tier' || '/connect' => words.length <= 2,
+    '/model' ||
+    '/provider' ||
+    '/tier' ||
+    '/connect' ||
+    '/permissions' => words.length <= 2,
     '/memory' =>
       words.length == 1 ||
           words.length == 2 &&

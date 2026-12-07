@@ -45,7 +45,7 @@ const commands = '''/help                         Show commands.
 /model [MODEL|ALIAS]          List or switch models (words match by name).
 /provider [NAME]              List connections or switch to one.
 /connect [NAME]               Add a connection or replace its API key.
-/permissions                  Inspect and manage permissions.
+/permissions [TIER]           Choose a tier or review saved permissions.
 /skills                       List available skills and sources.
 /memory [show|refresh]        Edit, show or refresh project memory.
 /tier [safe|semi_auto|yolo]   Inspect or change permission tier.

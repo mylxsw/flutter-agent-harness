@@ -178,6 +178,7 @@ class Input {
   String _pending = '';
   int _sessions = 0;
   _LineEdit? _edit;
+  Timer? _escapeTimer;
 
   Input(Stream<String> lines) : modes = null {
     subscription = lines.listen(
@@ -223,8 +224,15 @@ class Input {
       // Held, unechoed, until a prompt reads it.
       final edit = _edit;
       if (edit == null) return;
+      _escapeTimer?.cancel();
       _pending = edit.take(_pending, modes!.write);
-      if (edit.result.isCompleted) _edit = null;
+      if (edit.result.isCompleted) {
+        _edit = null;
+      } else if (edit.waitingForEscape) {
+        // Escape also starts the arrow key sequences. Wait briefly for the
+        // rest of the sequence before treating it as a cancel key.
+        _escapeTimer = Timer(const Duration(milliseconds: 50), interrupt);
+      }
       return;
     }
     // The terminal's own line editing already echoed this.
@@ -255,12 +263,13 @@ class Input {
   }
 
   /// One line for a prompt. With [mask], each key shows as a dot.
-  Future<String?> read({bool mask = false}) {
+  /// With [onMove], up/down send -1/+1 on an empty line, and Esc cancels.
+  Future<String?> read({bool mask = false, void Function(int)? onMove}) {
     if (modes == null) return next();
     if (queue.isNotEmpty) return Future.value(queue.removeAt(0));
     if (closed) return Future.value(null);
     return session(() {
-      final edit = _edit = _LineEdit(mask);
+      final edit = _edit = _LineEdit(mask, onMove);
       _pump();
       return edit.result.future;
     });
@@ -286,6 +295,7 @@ class Input {
   }
 
   void interrupt() {
+    _escapeTimer?.cancel();
     final next = waiting;
     waiting = null;
     next?.complete(null);
@@ -312,13 +322,16 @@ class Input {
 
 /// A line being typed in raw mode: printable keys, Backspace, Ctrl+U,
 /// Enter, and Ctrl+D or Ctrl+C on an empty line. Escape sequences (arrow
-/// keys, paste markers) are skipped.
+/// keys, paste markers) are skipped unless the picker handles arrows and Esc.
 class _LineEdit {
   final bool mask;
+  final void Function(int)? onMove;
   final chars = <String>[];
   final result = Completer<String?>();
   int _escape = 0;
-  _LineEdit(this.mask);
+  _LineEdit(this.mask, this.onMove);
+
+  bool get waitingForEscape => onMove != null && _escape == 1;
 
   /// Consumes [text] up to the end of the line; returns the rest.
   String take(String text, void Function(String) write) {
@@ -333,14 +346,20 @@ class _LineEdit {
       final r = runes[i];
       if (_escape == 1) {
         _escape = r == 0x5b ? 2 : (r == 0x4f ? 3 : 0);
+        if (_escape == 0 && onMove != null) {
+          write('\n');
+          result.complete(null);
+          break;
+        }
         continue;
       }
-      if (_escape == 2) {
-        if (r >= 0x40 && r <= 0x7e) _escape = 0;
-        continue;
-      }
-      if (_escape == 3) {
-        _escape = 0;
+      if (_escape == 2 || _escape == 3) {
+        if (_escape == 3 || r >= 0x40 && r <= 0x7e) {
+          _escape = 0;
+          if (chars.isEmpty && onMove != null && (r == 0x41 || r == 0x42)) {
+            onMove!(r == 0x41 ? -1 : 1);
+          }
+        }
         continue;
       }
       switch (r) {

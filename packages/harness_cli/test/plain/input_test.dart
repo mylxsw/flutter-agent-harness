@@ -56,6 +56,31 @@ void main() {
     expect(modes.events, ['raw', 'restored']);
   });
 
+  test('picker arrows work across input chunks and preserve Enter', () async {
+    final moves = <int>[];
+    final answer = input.read(onMove: moves.add);
+    keys.add('\x1b');
+    await settle();
+    keys.add('[B\x1bOA\r');
+    expect(await answer, '');
+    expect(moves, [1, -1]);
+    expect(modes.events, ['raw', 'restored']);
+  });
+
+  test('picker Escape cancels even when Enter arrives with it', () async {
+    final answer = input.read(onMove: (_) => fail('Expected Escape'));
+    keys.add('\x1b\r');
+    expect(await answer, isNull);
+    expect(modes.events, ['raw', 'restored']);
+  });
+
+  test('bare Escape cancels a picker and restores the terminal', () async {
+    final answer = input.read(onMove: (_) => fail('Expected Escape'));
+    keys.add('\x1b');
+    expect(await answer, isNull);
+    expect(modes.events, ['raw', 'restored']);
+  });
+
   test('Ctrl+C cancels the prompt and gives the terminal back', () async {
     final answer = input.session(() => input.read(mask: true));
     keys.add(key.substring(0, 10));

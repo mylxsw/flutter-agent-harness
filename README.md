@@ -29,11 +29,13 @@ The [local task graph guide](docs/task-graphs.md) shows how to run a graph, veri
 
 ## Project controls
 
-Use `/permissions` to see the current tier and active rules or grants, select
-another tier, or revoke a permission. Changes made through this menu ask for
-confirmation. The entry combines the tier picker from
-[Codex](https://github.com/openai/codex/blob/main/codex-rs/tui/src/slash_command.rs)
-with the rule-management entry point of [Claude Code](https://code.claude.com/docs/en/commands).
+In a terminal, `/permissions` lists `safe`, `semi_auto` and `YOLO` with the
+current tier selected. Use ↑/↓ and Enter to apply a tier for the next message,
+or Esc to cancel. You can also name a tier directly, for example
+`/permissions semi_auto`. Open **Saved permissions** to review or revoke a rule
+or grant. Revocation asks for confirmation. `/rules` still lists saved
+permissions, and Shift+Tab still asks before switching to YOLO.
+
 Use `/skills` to inspect standard and configured Skills before activation.
 See the [local capability guide](docs/local-capabilities.md) for precedence and consent.
 

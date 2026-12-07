@@ -73,7 +73,7 @@ String keyHelp(Lang l) {
 }
 
 extension ConversationActions on ConversationScreen {
-  Future<void> command(String message, {bool confirmTierChange = false}) async {
+  Future<void> command(String message) async {
     if (agent.active != null) {
       final words = parseSlash(message);
       if (![
@@ -113,21 +113,18 @@ extension ConversationActions on ConversationScreen {
       case '/permissions':
         await agent.permissions(
           TuiSetupUi(this),
-          confirmRevoke: () => confirm(false),
-          chooseTier: () => command('/tier', confirmTierChange: true),
+          showRules: () => command('/rules'),
         );
         return;
       case '/tier':
         title = l('Permission tier', '权限档');
-        for (final t in ['safe', 'semi_auto', 'yolo']) {
+        for (final Choice(:value, :detail) in agent.permissionTiers) {
+          final t = value;
           options.add(
             Option(
               "${agent.tier == t ? '● ' : '  '}${tierName(t)}",
               '/tier $t',
-              cells: [
-                "${agent.tier == t ? '● ' : '  '}${tierName(t)}",
-                tierSummary(t, l),
-              ],
+              cells: ["${agent.tier == t ? '● ' : '  '}${tierName(t)}", detail],
             ),
           );
         }
@@ -302,17 +299,8 @@ extension ConversationActions on ConversationScreen {
     if (selected.startsWith('/rules revoke ') && !await confirm(false)) return;
     if (selected.startsWith('/tier ')) {
       final next = selected.substring(6);
-      if (confirmTierChange && next == agent.tier) return;
-      if (next == 'yolo' || confirmTierChange) {
-        if (!await confirm(next == 'yolo', tier: next)) return;
-      }
-      agent.tier = next;
-      notice(
-        l(
-          'Permission tier: ${tierName(agent.tier)} — ${tierSummary(agent.tier, l)}. Applies from the next message.',
-          '权限档：${tierName(agent.tier)}，${tierSummary(agent.tier, l)}。从下一条消息起生效。',
-        ),
-      );
+      if (next == 'yolo' && !await confirm(true)) return;
+      agent.applyPermissionTier(next, fromTierPicker: true);
       return;
     }
     await agent.slash(selected);
@@ -389,13 +377,11 @@ extension ConversationActions on ConversationScreen {
     notice(l('Opened branch session $id.', '已打开分支会话 $id。'));
   }
 
-  Future<bool> confirm(bool yolo, {String? tier}) async =>
+  Future<bool> confirm(bool yolo) async =>
       await choose(
         Picker(
           yolo
               ? l('Allow writes and commands without asking?', '写文件和执行命令都不再询问？')
-              : tier != null
-              ? l('Change permission tier to $tier?', '将权限档改为 $tier？')
               : l('Revoke this permission?', '撤销这条授权？'),
           [
             Option(l('Keep current setting', '保持不变'), 'no', key: 'n'),
@@ -1377,6 +1363,7 @@ class TuiSetupUi implements SetupUi {
     String? initial,
     String hint = '',
     String subtitle = '',
+    bool arrowKeys = false,
   }) => screen.choose(
     Picker(
       title,
@@ -1388,13 +1375,20 @@ class TuiSetupUi implements SetupUi {
                   c.label,
                   c.value,
                   key: c.key,
-                  cells: [c.label, c.detail],
+                  cells: arrowKeys && c.detail.isEmpty
+                      ? []
+                      : [c.label, c.detail],
                 ),
       ],
       initial: initial,
       subtitle: subtitle,
       hint: hint.isEmpty
-          ? l('Enter choose · Esc cancel', 'Enter 确认 · Esc 取消')
+          ? arrowKeys
+                ? l(
+                    '↑↓ move · Enter select · Esc cancel',
+                    '↑↓ 移动 · Enter 选择 · Esc 取消',
+                  )
+                : l('Enter choose · Esc cancel', 'Enter 确认 · Esc 取消')
           : hint,
     ),
   );
