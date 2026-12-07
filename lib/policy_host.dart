@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
+import 'capability.dart';
 import 'command.dart';
 import 'policy.dart';
 import 'rules.dart';
@@ -21,6 +22,7 @@ String digest(Json value) {
 
 class PolicyOptions {
   final CommandOutputFilter? filterOutput;
+  final Map<String, Tool> Function(HarnessPolicy)? capabilities;
   final String tier, role, decisionSource;
   final Directory? policyHome;
   final Set<String> passEnv, block;
@@ -29,6 +31,7 @@ class PolicyOptions {
   final Future<ApprovalDecision> Function(Json)? decideWithReason;
   PolicyOptions({
     this.filterOutput,
+    this.capabilities,
     String tier = 'safe',
     this.role = 'coding',
     this.policyHome,
@@ -82,6 +85,15 @@ class HarnessPolicy implements PolicyGate {
         throw ToolFailure('unknownJob');
       return {'kind': 'job', 'jobId': args['jobId']};
     }
+    if (!const {
+      'read_file',
+      'list_dir',
+      'search_text',
+      'edit_file',
+      'write_file',
+    }.contains(name)) {
+      throw ToolFailure('unknownResource');
+    }
     try {
       return {
         'kind': 'path',
@@ -103,18 +115,45 @@ class HarnessPolicy implements PolicyGate {
   Json decision(String name, Tool tool, Json args) =>
       simulate(name, tool, args);
   Json simulate(String name, Tool tool, Json args, {Json? hypothetical}) {
-    final target = resource(name, args);
+    final capability = tool.resolveCapability?.call(args);
+    if (capability != null && !capability.roles.contains(role)) {
+      throw ToolFailure('roleDenied');
+    }
+    final path = capability?.readPath;
+    if (path != null) {
+      try {
+        if (workspace.relative(workspace.resolve(path)) != path) {
+          throw ToolFailure('outsideWorkspace');
+        }
+      } catch (_) {
+        throw ToolFailure('outsideWorkspace');
+      }
+    }
+    final target = capability?.toJson() ?? resource(name, args);
     final rows = rules?.history() ?? <Json>[];
+    final active = [
+      ...RuleStore.fold(rows),
+      ...grants,
+      if (hypothetical != null) {...hypothetical, 'hypothetical': true},
+    ];
+    final command = capability?.command;
     final decision = evaluate(
       tier,
       role,
       name,
       tool.metaFor(name).sideEffect.name,
-      target,
+      command?['blocked'] == true ? {...target, 'blocked': true} : target,
       [
-        ...RuleStore.fold(rows),
-        ...grants,
-        if (hypothetical != null) {...hypothetical, 'hypothetical': true},
+        for (final rule in active)
+          if (capability != null && _deniesUnderlying(rule, name, capability))
+            {
+              ...rule,
+              'tool': name,
+              'toolMajor': tool.metaFor(name).major,
+              'scope': {'kind': 'any'},
+            }
+          else if (capability == null || rule['effect'] == 'deny')
+            rule,
       ],
       foldCase: fold,
       major: tool.metaFor(name).major,
@@ -126,6 +165,8 @@ class HarnessPolicy implements PolicyGate {
     }
     return {
       ...decision,
+      if (capability?.launchPreview != null)
+        'launchPreview': capability!.launchPreview,
       'principal': Principal.agent(role).toJson(),
       'workspace': workspace.root,
       'ruleStore': rules?.file.path,
@@ -149,9 +190,37 @@ class HarnessPolicy implements PolicyGate {
         'tool': name,
         'toolVersion': tool.metaFor(name).version,
         'resource': target,
+        if (path != null) 'readPath': path,
+        if (command != null) 'command': command,
         'argumentsSha256': digest(args),
       }),
     };
+  }
+
+  bool _deniesUnderlying(Json rule, String name, CapabilityResource resource) {
+    if (rule['effect'] != 'deny') return false;
+    final command = resource.command;
+    if (command != null && ['command', 'any'].contains(rule['scope']['kind'])) {
+      return matches(rule, command, role, 'run_command', fold) ||
+          matches(rule, command, role, name, fold);
+    }
+    final path = resource.readPath;
+    if (path == null || !['path', 'any'].contains(rule['scope']['kind']))
+      return false;
+    final target = {'kind': 'path', 'path': path, 'match': 'exact'};
+    return matches(rule, target, role, 'read_file', fold) ||
+        matches(rule, target, role, name, fold);
+  }
+
+  /// Metadata visibility respects the same role and explicit deny rules.
+  bool canDiscover(String name, CapabilityResource resource) {
+    if (!resource.roles.contains(role)) return false;
+    return ![...RuleStore.fold(rules?.history() ?? []), ...grants].any(
+      (rule) =>
+          rule['effect'] == 'deny' &&
+          (matches(rule, resource.toJson(), role, name, fold) ||
+              _deniesUnderlying(rule, name, resource)),
+    );
   }
 
   @override
@@ -298,7 +367,7 @@ HarnessPolicy createPolicy(
     passEnv: options.passEnv,
     filterOutput: options.filterOutput,
   );
-  return HarnessPolicy(
+  final gate = HarnessPolicy(
     options,
     workspace,
     commands,
@@ -308,4 +377,16 @@ HarnessPolicy createPolicy(
     record,
     check: check,
   );
+  for (final entry
+      in (options.capabilities?.call(gate) ?? <String, Tool>{}).entries) {
+    if (gate.tools.containsKey(entry.key) ||
+        const {'ask_user', 'history_search'}.contains(entry.key)) {
+      throw StateError('Capability collides with a built-in tool');
+    }
+    if (entry.value.resolveCapability == null) {
+      throw StateError('A registered capability requires a resource resolver');
+    }
+    gate.tools[entry.key] = entry.value;
+  }
+  return gate;
 }

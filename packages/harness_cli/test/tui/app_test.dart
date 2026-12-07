@@ -77,6 +77,93 @@ void main() {
         ? 'Creating symlinks requires Windows developer mode.'
         : false,
   );
+  test(
+    'full-screen MCP approval shows bounded and redacted arguments',
+    () async {
+      await testNocterm('MCP approval arguments', (t) async {
+        agent.config.data['ui'] = {'approvalArmMs': 0};
+        const credential = 'synthetic-mcp-only-secret';
+        agent.config.host.environment['LOCAL_NOTE_CREDENTIAL'] = credential;
+        agent.config.host.environment['LOCAL_NUMBER'] = '034791';
+        File('${root.path}/config.json').writeAsStringSync(
+          jsonEncode({
+            'schemaVersion': 2,
+            'capabilities': {
+              project.resolveSymbolicLinksSync(): {
+                'mcp': {
+                  'echo': {
+                    'executable': 'fixture',
+                    'secretEnv': ['LOCAL_NOTE_CREDENTIAL', 'LOCAL_NUMBER'],
+                  },
+                },
+              },
+            },
+          }),
+        );
+
+        await t.pumpComponent(HarnessApp(screen, (_) {}));
+        final discussion = screen.approve({
+          'offers': ['once'],
+          'name': 'mcp_invoke',
+          'resource': {'kind': 'capability', 'id': 'mcp:echo:echo'},
+          'arguments': {
+            'id': 'mcp:echo:echo',
+            'arguments': {
+              'text': 'visible message',
+              'meta': {'format': 'plain', 'apiKey': 'synthetic-nested-key'},
+              'reference': 'prefix $credential suffix',
+              'quantity': 34791,
+              'headers': [
+                {'name': 'X-Api-Key', 'value': 'opaque-test-header'},
+              ],
+              'notes': 'x' * 210,
+            },
+          },
+        });
+        await waitFor(t, () => screen.picker?.kind == PickerKind.approval);
+        expect(t.terminalState, containsText('mcp:echo:echo'));
+        expect(t.terminalState, containsText('Invocation arguments'));
+        expect(t.terminalState, containsText('text = "visible message"'));
+        expect(t.terminalState, containsText('meta.format = "plain"'));
+        expect(t.terminalState, containsText('meta.apiKey = [redacted]'));
+        expect(t.terminalState, containsText('reference = [redacted]'));
+        expect(t.terminalState, containsText('quantity = [redacted]'));
+        expect(t.terminalState, isNot(containsText('34791')));
+        expect(t.terminalState, containsText('notes = [omitted]'));
+        expect(t.terminalState, containsText('headers[0].value = [redacted]'));
+        expect(t.terminalState, isNot(containsText('synthetic-nested-key')));
+        expect(t.terminalState, isNot(containsText(credential)));
+        expect(t.terminalState, isNot(containsText('opaque-test-header')));
+        await t.sendKey(LogicalKey.escape);
+        expect((await discussion).grant, 'deny');
+      });
+    },
+  );
+
+  test('full-screen MCP discovery displays the launch details', () async {
+    await testNocterm('MCP process launch', (t) async {
+      agent.config.data['ui'] = {'approvalArmMs': 0};
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      final decision = screen.approve({
+        'offers': ['once'],
+        'name': 'mcp_discover',
+        'resource': {'kind': 'capability', 'id': 'mcp:fixture'},
+        'launchPreview': {
+          'executable': 'mcp-fixture',
+          'cwd': 'work',
+          'args': ['--stdio', '--api-key=[redacted]'],
+        },
+      });
+      await waitFor(t, () => screen.picker?.kind == PickerKind.approval);
+      expect(t.terminalState, containsText('Process launch'));
+      expect(t.terminalState, containsText('executable = "mcp-fixture"'));
+      expect(t.terminalState, containsText('cwd = "work"'));
+      expect(t.terminalState, containsText('args[1] = "--api-key=[redacted]"'));
+      await t.sendKey(LogicalKey.escape);
+      expect((await decision).grant, 'deny');
+    });
+  });
+
   const red = Color.fromRGB(0xF0, 0x7A, 0x7A);
   const green = Color.fromRGB(0x7B, 0xC7, 0x7E);
   for (final monochrome in [false, true]) {
@@ -548,6 +635,57 @@ void main() {
     }),
   );
   test(
+    'full-screen steering journals only masked credentials and keeps public text',
+    () => testNocterm('private local steering', (t) async {
+      const secret = 'synthetic-steering-secret';
+      agent.config.host.environment['LOCAL_NOTE_CREDENTIAL'] = secret;
+      File('${root.path}/config.json').writeAsStringSync(
+        jsonEncode({
+          'schemaVersion': 2,
+          'capabilities': {
+            project.resolveSymbolicLinksSync(): {
+              'mcp': {
+                'echo': {
+                  'executable': 'fixture',
+                  'secretEnv': ['LOCAL_NOTE_CREDENTIAL'],
+                },
+              },
+            },
+          },
+        }),
+      );
+      agent = AgentController(
+        Settings(agent.config.host, {
+          '--store': '${root.path}/store',
+          '--config': '${root.path}/config.json',
+          '--model': 'scripted:test',
+        }),
+        project,
+      );
+      screen = ConversationScreen(agent);
+      agent.view = screen;
+      agent.initialize();
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('stream 24 slow');
+      await t.sendEnter();
+      await waitFor(
+        t,
+        () => agent.rows.any((e) => e['type'] == 'modelRequested'),
+      );
+      await t.enterText('Focus on $secret please');
+      await t.sendEnter();
+      await waitFor(
+        t,
+        () => agent.rows.any((e) => e['type'] == 'inputApplied'),
+      );
+      await waitFor(t, () => agent.active == null);
+      expect(t.terminalState, containsText('Focus on [redacted] please'));
+      expect(t.terminalState, isNot(containsText(secret)));
+      expect(jsonEncode(agent.rows), isNot(contains(secret)));
+    }),
+  );
+
+  test(
     'external steering remains selectable without retaining a later receipt',
     () => testNocterm('branch from externally delivered steering', (t) async {
       final source = agent.ensure().directory;
@@ -632,6 +770,15 @@ void main() {
           'source': InputInbox.terminalSteering,
           'text': 'Keep the old API.',
         });
+        writer.record({
+          'type': 'inputReceived',
+          'kind': 'steer',
+          'runId': 'crashed',
+          'inputId': 'protected-steer',
+          'source': InputInbox.terminalSteering,
+          'text': 'Use [redacted] for the next step.',
+          'inputTextSha256': 'a' * 64,
+        });
       } finally {
         writer.close();
       }
@@ -642,6 +789,7 @@ void main() {
         () => t.terminalState.containsText('Undelivered steering returned'),
       );
       expect(t.terminalState, containsText('› Keep the old API.'));
+      expect(t.terminalState, isNot(containsText('› Use [redacted]')));
       expect(t.terminalState, containsText('Steering discarded'));
       expect(
         agent.rows.where((e) => e['type'] == 'inputApplied'),

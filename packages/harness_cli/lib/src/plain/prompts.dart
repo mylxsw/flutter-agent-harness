@@ -15,8 +15,24 @@ extension _Prompts on Repl {
         ? 'exact path ${resource['path']}'
         : 'executable ${resource['resolved']}, arguments starting with ${jsonEncode(resource['argsPrefix'])}, cwd ${resource['cwd']}';
     line(
-      "  ! approval required\n    role      ${event['role']}\n    tool      ${event['name']}\n    target    ${jsonEncode(resource)}\n    tier      $tier\n    [y] once",
+      "  ! approval required\n    role      ${event['role']}\n    tool      ${event['name']}\n    target    ${jsonEncode(resource)}\n    tier      $tier",
     );
+    final arguments = mcpApprovalPreview(
+      event,
+      redactApprovalValue,
+      knownScalar: isApprovalCredentialScalar,
+    );
+    if (arguments != null) {
+      line(
+        event['name'] == 'mcp_discover'
+            ? '    Process launch'
+            : '    Invocation arguments',
+      );
+      for (final row in arguments) {
+        line('      $row');
+      }
+    }
+    line('    [y] once');
     if (offers.contains('session'))
       line('    [s] session  allow $scope for this session');
     if (offers.contains('workspace'))

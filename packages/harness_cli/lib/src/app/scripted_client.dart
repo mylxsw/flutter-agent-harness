@@ -1,6 +1,45 @@
 import 'dart:convert';
+import 'package:flutter_agent_harness/credential_redaction.dart';
 import 'package:flutter_agent_harness/model.dart';
 import 'package:flutter_agent_harness/runtime.dart';
+
+final _mcpCall = RegExp(r'^mcp\s+call\s+\S+\s+\S+\s+');
+final _jsonPayload = RegExp(r'^[{\["]');
+const _invalidPayload = '[invalid JSON payload omitted]';
+
+bool _looksLikeJson(String payload) =>
+    _jsonPayload.hasMatch(payload.trimLeft());
+
+/// Redact parsed scripted tool input, including rejected payload shapes.
+/// A malformed JSON payload contributes only a diagnostic to evidence.
+String redactScriptedMcpInput(
+  String message,
+  void Function(String) found,
+  bool Function(String) known, {
+  bool Function(Object?)? knownScalar,
+}) {
+  final call = _mcpCall.firstMatch(message);
+  if (call == null) return message;
+  final raw = message.substring(call.end);
+  final Object? payload;
+  try {
+    payload = jsonDecode(raw);
+  } on FormatException {
+    return _looksLikeJson(raw)
+        ? message.substring(0, call.end) + _invalidPayload
+        : message;
+  }
+  final masked = redactCredentialPayload(
+    payload,
+    known: known,
+    knownScalar: knownScalar,
+    found: found,
+  );
+  final serialized = jsonEncode(masked);
+  return serialized == jsonEncode(payload)
+      ? message
+      : message.substring(0, call.end) + serialized;
+}
 
 class ScriptedClient implements ModelClient, StreamingMode {
   final Future<void> Function()? gate;
@@ -28,6 +67,19 @@ class ScriptedClient implements ModelClient, StreamingMode {
     Json args = {};
     var emittedChunks = false;
     var answer = 'You said: $message';
+    final command = _mcpCall.firstMatch(message);
+    if (command != null) {
+      final raw = message.substring(command.end);
+      if (_looksLikeJson(raw)) {
+        try {
+          jsonDecode(raw);
+        } on FormatException {
+          yield TextDelta('Expected a JSON object.');
+          yield AttemptCompleted('endTurn', 'answer');
+          return;
+        }
+      }
+    }
     if (history.last['origin'] == 'compaction') {
       answer = jsonEncode({
         'goal': 'Continue the task',
@@ -116,6 +168,80 @@ class ScriptedClient implements ModelClient, StreamingMode {
             answer = result['status'] == 'ok'
                 ? 'exit ${result['exitCode']}: ${result['stdout'].toString().trimRight().split('\n').last}'
                 : '${result['status']}';
+          }
+        case 'capabilities' when schemas.containsKey('capability_discover'):
+          if (result == null) {
+            tool = 'capability_discover';
+          } else {
+            answer = jsonEncode(result);
+          }
+        case 'skill'
+            when words.length >= 2 && schemas.containsKey('skill_activate'):
+          if (result == null) {
+            tool = 'skill_activate';
+            args = {'id': 'skills:${words[1]}'};
+          } else if (results.length == 1 &&
+              result['status'] == 'ok' &&
+              words.length >= 5 &&
+              words[2] == 'write') {
+            tool = 'read_file';
+            args = {'path': words[3]};
+          } else if (results.length == 2 &&
+              result['version'] is String &&
+              words.length >= 5 &&
+              words[2] == 'write') {
+            tool = 'write_file';
+            args = {
+              'path': words[3],
+              'content': words.skip(4).join(' '),
+              'expectedVersion': result['version'],
+            };
+          } else {
+            answer = jsonEncode(result);
+          }
+        case 'mcp'
+            when words.length >= 3 && schemas.containsKey('mcp_discover'):
+          final source = 'mcp:${words[2]}';
+          if (words[1] == 'list' && result == null) {
+            tool = 'mcp_discover';
+            args = {'id': source};
+          } else if (words[1] == 'call' &&
+              words.length >= 5 &&
+              result == null) {
+            final id = '$source:${words[3]}';
+            final descriptor = history
+                .take(index)
+                .where(
+                  (row) =>
+                      row['role'] == 'tool' && row['name'] == 'mcp_discover',
+                )
+                .expand(
+                  (row) =>
+                      (row['result']?['tools'] as List?)?.cast<Json>() ??
+                      const <Json>[],
+                )
+                .where((row) => row['id'] == id)
+                .lastOrNull;
+            if (descriptor == null) {
+              answer = 'Run mcp list ${words[2]} first.';
+            } else {
+              try {
+                final arguments = jsonDecode(
+                  message.substring(_mcpCall.firstMatch(message)!.end),
+                );
+                if (arguments is! Json) throw const FormatException();
+                tool = 'mcp_invoke';
+                args = {
+                  'id': id,
+                  'revision': descriptor['revision'],
+                  'arguments': arguments,
+                };
+              } on FormatException {
+                answer = 'Expected a JSON object.';
+              }
+            }
+          } else if (result != null) {
+            answer = jsonEncode(result);
           }
         case 'ask' when words.length > 1:
           final parts = message.substring(4).split('|');

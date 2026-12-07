@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_agent_harness/durable.dart';
+import 'package:flutter_agent_harness/credential_redaction.dart';
 import 'providers.dart';
 import 'constraints.dart';
 import 'package:flutter_agent_harness/runtime.dart';
@@ -12,6 +13,22 @@ import 'package:flutter_agent_harness/inputs.dart';
 import 'package:flutter_agent_harness/questions.dart';
 import 'policy_cli.dart';
 import 'package:flutter_agent_harness/command.dart';
+
+// The inactive sender has no access to the receiving CLI's capability
+// configuration or in-memory credentials. Hand structured calls to it live.
+final _structuredMcpInput = RegExp(
+  r'^\s*mcp\s+call\s+\S+\s+\S+\s+(?:[{\["]|-?\d|true\b|false\b|null\b)',
+);
+
+bool _requiresLiveInput(String text) {
+  if (_structuredMcpInput.hasMatch(text)) return true;
+  try {
+    final payload = jsonDecode(text);
+    return jsonEncode(redactCredentialPayload(payload)) != jsonEncode(payload);
+  } on FormatException {
+    return false;
+  }
+}
 
 Future<void> main(List<String> args) async {
   try {
@@ -208,7 +225,7 @@ Future<void> main(List<String> args) async {
           'source': need('--source'),
           'pin': options.containsKey('--pin'),
         },
-      });
+      }, requiresLiveReceiver: _requiresLiveInput);
       print(
         kind == 'steer'
             ? 'Steer accepted as input ${row['inputId']} for turn ${row['runId']}'
@@ -626,11 +643,11 @@ Future<void> main(List<String> args) async {
               );
             exitCode = result.code;
             if (result.code != 0 || client == null) break;
-            final next = inbox.queued;
+            final next = session.queuedInput;
             if (next == null) break;
             resume = false;
-            request = next['requestId'];
-            task = next['text'];
+            request = next.requestId;
+            task = next.text;
           }
         } finally {
           await signal?.cancel();

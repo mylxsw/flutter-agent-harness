@@ -1,14 +1,17 @@
+import 'scripted_client.dart';
 import 'interactions.dart';
 import 'slash.dart';
 import 'redaction.dart';
-import 'package:flutter_agent_harness/inputs.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:flutter_agent_harness/command.dart';
+import 'package:flutter_agent_harness/credential_redaction.dart';
 import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/model.dart';
+import 'package:flutter_agent_harness/local_capabilities.dart';
+import 'package:flutter_agent_harness/input_policy.dart';
 import 'package:flutter_agent_harness/policy.dart';
 import 'package:flutter_agent_harness/policy_host.dart';
 import 'package:flutter_agent_harness/rules.dart';
@@ -62,6 +65,7 @@ class AgentController {
 
   final Directory workspace;
   late final store = SessionStore(config.store);
+  late final LocalCapabilities capabilities;
   DurableSession? session;
   late Json profile;
   late String tier;
@@ -99,6 +103,7 @@ class AgentController {
   late AgentView view;
   AgentController(this.config, Directory workspace)
     : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
+    capabilities = _localCapabilities();
     // Session identity requires the canonical path to be recorded verbatim.
     if (config.redact(this.workspace.path) != this.workspace.path) {
       throw const FormatException(
@@ -106,6 +111,136 @@ class AgentController {
       );
     }
   }
+  String redactApprovalValue(String value) =>
+      capabilities.secrets.any(value.contains) ||
+          session?.hasInputCredential(value) == true
+      ? '[redacted]'
+      : config.redact(value);
+
+  bool isApprovalCredentialScalar(Object? value) =>
+      session?.hasInputCredentialScalar(value) == true ||
+      matchesCredentialScalar(value, [
+        ...config.secrets,
+        ...capabilities.secrets,
+      ]);
+
+  bool canRecallPrompt(String text) =>
+      !isCredentialText(text) &&
+      redactApprovalValue(text) == text &&
+      (profile['provider'] != 'scripted' ||
+          redactScriptedMcpInput(
+                text,
+                (_) {},
+                (value) => redactApprovalValue(value) != value,
+                knownScalar: isApprovalCredentialScalar,
+              ) ==
+              text);
+
+  LocalCapabilities _localCapabilities() {
+    final workspaces = config.data['capabilities'];
+    final initial = workspaces is Json ? workspaces[workspace.path] : null;
+    if (initial != null && initial is! Json) {
+      throw const FormatException(
+        'Expected an object for workspace capabilities.',
+      );
+    }
+    var trusted = true;
+    if (config.file.existsSync()) {
+      try {
+        _trustedCapabilityFile();
+      } on FormatException {
+        if (initial != null) rethrow;
+        // A project settings file can configure a regular CLI session.
+        // Only an operator-owned settings file can register capabilities.
+        trusted = false;
+      }
+    }
+    return LocalCapabilities(
+      initial as Json? ?? const {},
+      currentConfiguration: trusted ? _readCapabilitySettings : null,
+      environment: env,
+      redact: config.redact,
+    );
+  }
+
+  File _trustedCapabilityFile() {
+    final configured = p.normalize(p.absolute(config.file.path));
+    final resolved = config.file.resolveSymbolicLinksSync();
+    if ([configured, resolved].any(
+      (path) =>
+          p.equals(workspace.path, path) || p.isWithin(workspace.path, path),
+    )) {
+      throw const FormatException(
+        'Capability configuration must be outside the workspace.',
+      );
+    }
+    return File(resolved);
+  }
+
+  Json _readCapabilitySettings() {
+    if (!config.file.existsSync()) return const {};
+    try {
+      // A settings link can change after startup. Resolve it again before
+      // admitting any source or reopening an approval.
+      return _workspaceCapabilities(
+        jsonDecode(_trustedCapabilityFile().readAsStringSync()),
+      );
+    } on FormatException {
+      throw ToolFailure('capabilityConfigurationUnavailable');
+    } on FileSystemException {
+      throw ToolFailure('capabilityConfigurationUnavailable');
+    }
+  }
+
+  Json _workspaceCapabilities(Object? settings) {
+    if (settings is! Json) throw const FormatException();
+    final workspaces = settings['capabilities'];
+    if (workspaces == null) return const {};
+    if (settings['schemaVersion'] != 2 || workspaces is! Json) {
+      throw const FormatException();
+    }
+    final source = workspaces[workspace.path];
+    if (source == null) return const {};
+    if (source is! Json) throw const FormatException();
+    return source;
+  }
+
+  InputPolicySource _offlineInputPolicy() {
+    final settings = InputSettingsSnapshot.read(config.file, workspace.path);
+    final document = settings.document;
+    final environment = Map<String, String>.unmodifiable(env);
+    final current = LocalCapabilities(
+      _workspaceCapabilities(document),
+      environment: environment,
+    );
+    // Startup sources and connection keys can still be in use after edits to
+    // the file. Include their declarations without rereading the settings.
+    final startup = LocalCapabilities(
+      capabilities.configuration,
+      environment: environment,
+    );
+    final savedConnections = document['schemaVersion'] == 1
+        ? document['profiles']
+        : document['connections'];
+    if (savedConnections != null && savedConnections is! Json) {
+      throw const FormatException();
+    }
+    return (
+      settings: settings,
+      environmentNames: {
+        ...startup.credentialEnvironment,
+        ...current.credentialEnvironment,
+        for (final connection in [
+          ...config.connections.values,
+          ...(savedConnections as Json? ?? const {}).values,
+        ])
+          if (connection case {'apiKeyEnv': final String name}) name,
+      },
+      environment: environment,
+      credentials: {...config.secrets, ...startup.secrets},
+    );
+  }
+
   Map<String, String> get env => config.host.environment;
   List<Json> get rows => session?.transcript.events ?? [];
   void write(String text) => view.notice(text);
@@ -123,6 +258,7 @@ class AgentController {
       store: store,
       suppliedWorkspace: workspace,
       redactJournal: config.redact,
+      offlineInputPolicy: _offlineInputPolicy,
     );
   }
 
@@ -321,6 +457,7 @@ class AgentController {
   };
   PolicyOptions get policy => PolicyOptions(
     tier: tier,
+    capabilities: capabilities.tools,
     decideWithReason: view.approve,
     filterOutput: config.secrets.isEmpty
         ? null
@@ -349,13 +486,7 @@ class AgentController {
     if (s == null || active == null || active!.cancelled) {
       throw StateError('No active turn to steer');
     }
-    await InputInbox(s.directory).send({
-      'kind': 'steer',
-      'source': InputInbox.terminalSteering,
-      'requestId': newId(),
-      'interrupt': true,
-      'text': message,
-    });
+    s.steer(message);
   }
 
   Future<void> turn(
@@ -376,7 +507,7 @@ class AgentController {
     final s = ensure();
     active = Cancellation();
     var streamed = false;
-    Json? queued;
+    ({String text, String evidence, String requestId})? queued;
     try {
       final outcome = await s.submit(
         requestId ?? newId(),
@@ -384,6 +515,14 @@ class AgentController {
         null,
         (_) async => false,
         client: client,
+        redactInputEvidence: client is ScriptedClient
+            ? (text, found) => redactScriptedMcpInput(
+                text,
+                found,
+                (value) => redactApprovalValue(value) != value,
+                knownScalar: isApprovalCredentialScalar,
+              )
+            : null,
         logDeltas: config.secrets.isEmpty,
         cancel: active,
         policy: policy,
@@ -437,7 +576,7 @@ class AgentController {
         }
       } else if (!streamed && outcome.answer != null)
         line(outcome.answer!);
-      if (outcome.code == 0) queued = InputInbox(s.directory).queued;
+      if (outcome.code == 0) queued = s.queuedInput;
       final (a, b) = usage(outcome.turnId);
       final (x, y) = usage();
       final prices = profile['prices'];
@@ -455,8 +594,8 @@ class AgentController {
       view.turnEnded();
     }
     if (queued != null) {
-      line("you (queued)> ${queued['text']}");
-      await turn(queued['text'], requestId: queued['requestId']);
+      line("you (queued)> ${queued.evidence}");
+      await turn(queued.text, requestId: queued.requestId);
     }
   }
 

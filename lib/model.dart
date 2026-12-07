@@ -145,12 +145,7 @@ class ResponseAssembler {
           call.name,
           decoded is Json ? decoded : {},
           providerId: call.id,
-          argumentsError: error == null
-              ? null
-              : {
-                  'code': error,
-                  'raw': String.fromCharCodes(raw.runes.take(2048)),
-                },
+          argumentsError: error == null ? null : {'code': error},
         ),
       );
     }

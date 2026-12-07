@@ -215,6 +215,7 @@ class ContextPlanner {
     Cancellation cancel, {
     bool force = false,
     bool inspect = false,
+    Json Function(Json)? protectEvidence,
   }) async {
     final events = rows();
     final results = {
@@ -382,12 +383,18 @@ class ContextPlanner {
         final range = messages
             .where((m) => (m['sourceSequence'] ?? 0) <= cut)
             .toList();
+        final summaryInput = {
+          'messages': [
+            for (final item in range) Map.of(item)..remove('continuation'),
+          ],
+        };
+        final safeRange =
+            (protectEvidence?.call(summaryInput) ?? summaryInput)['messages'];
         final summaryRequest = [
           {
             'role': 'user',
             'origin': 'compaction',
-            'text':
-                '$instruction\n${jsonEncode([for (final item in range) Map.of(item)..remove('continuation')])}',
+            'text': '$instruction\n${jsonEncode(safeRange)}',
           },
         ];
         final inputEstimate = estimate(summaryRequest, {});
@@ -477,7 +484,7 @@ class ContextPlanner {
             );
             emit('compactionFailed', {
               'compactionId': id,
-              'reason': cancel.cancelled ? 'cancelled' : e.toString(),
+              'reason': cancel.cancelled ? 'cancelled' : 'invalidSummary',
               if (!cancel.cancelled) 'fallback': 'mechanical',
             });
             if (cancel.cancelled) return messages;
@@ -495,6 +502,8 @@ class ContextPlanner {
             );
           }
         }
+        final documents = {'summary': summary, 'taskState': taskState};
+        final safeDocuments = protectEvidence?.call(documents) ?? documents;
         commit = {
           'compactionId': id,
           'fromSequence': 1,
@@ -504,8 +513,7 @@ class ContextPlanner {
                 utf8.encode(covered.map((e) => '${jsonEncode(e)}\n').join()),
               )
               .toString(),
-          'summary': summary,
-          'taskState': taskState,
+          ...safeDocuments,
           'method': method,
           'pinned': pinned,
         };

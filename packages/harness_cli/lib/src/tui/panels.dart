@@ -718,6 +718,22 @@ extension _Panels on _HarnessState {
         ]),
       );
     }
+    final arguments = mcpApprovalPreview(
+      e,
+      ui.agent.redactApprovalValue,
+      knownScalar: ui.agent.isApprovalCredentialScalar,
+      maxLines: (height - rows.length - picker.options.length - 5).clamp(1, 10),
+      width: width - 4,
+    );
+    if (arguments != null) {
+      final heading = e['name'] == 'mcp_discover'
+          ? l('Process launch', '进程启动')
+          : l('Invocation arguments', '调用参数');
+      rows.add(Text('  $heading'));
+      for (final row in arguments) {
+        rows.add(Text('    ${fitCells(row, width - 4)}'));
+      }
+    }
     final question = switch (e['name']) {
       'edit_file' ||
       'write_file' => l('Allow changing $resource?', '允许修改 $resource？'),

@@ -265,6 +265,9 @@ class Picker {
 
 String resourceLabel(Map resource) {
   if (resource['path'] is String) return resource['path'];
+  if (resource['kind'] == 'capability' && resource['id'] is String) {
+    return resource['id'];
+  }
   final args = [
     resource['resolved'] ?? resource['executable'],
     ...(resource['argsPrefix'] ?? []),
@@ -501,7 +504,9 @@ class ConversationScreen implements AgentView {
         final block = _steering[row['inputId']];
         if (block != null) {
           block.label = l('Steering discarded', '引导已丢弃');
-          if (!replaying && row['source'] == InputInbox.terminalSteering) {
+          if (!replaying &&
+              row['source'] == InputInbox.terminalSteering &&
+              row['protectedInput'] != true) {
             steeringDrafts.add(block.text);
           }
         }

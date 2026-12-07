@@ -1,6 +1,10 @@
 import 'dart:async';
 import 'dart:math';
 import 'dart:convert';
+import 'capability.dart';
+import 'credential_redaction.dart';
+import 'package:crypto/crypto.dart';
+import 'mcp_evidence.dart';
 import 'model.dart';
 import 'budget.dart';
 import 'context.dart';
@@ -88,6 +92,12 @@ class ToolFailure implements Exception {
 
 class Conflict implements Exception {}
 
+/// The tool may have performed an effect. Stop the turn without retrying.
+final class EffectOutcomeUnknown implements Exception {
+  final String reason;
+  const EffectOutcomeUnknown(this.reason);
+}
+
 enum SideEffect { read, write, exec }
 
 enum ToolVisibility { model, host }
@@ -127,11 +137,17 @@ class ToolContext {
   final void Function(String, Json) emit;
   final Json? resource;
   final int? effectiveTimeoutMs;
+  final CapabilityInvocation? invocation;
+
+  /// Metadata from the model-visible tool registry for this run.
+  final List<Json> toolInventory;
   ToolContext(
     this.cancellation,
     this.emit, [
     this.resource,
     this.effectiveTimeoutMs,
+    this.invocation,
+    this.toolInventory = const [],
   ]);
 }
 
@@ -162,6 +178,14 @@ class Tool {
       );
   final String Function(Json)? diff, proposedVersion;
   final void Function(Json)? validate;
+  final CapabilityResource Function(Json)? resolveCapability;
+
+  /// Roles that may receive metadata for a scoped tool. Omission keeps
+  /// scoped metadata out of discovery without changing invocation checks.
+  final Set<String>? discoveryRoles;
+  final Iterable<String> Function()? credentialValues;
+  bool discoverableBy(String? role) =>
+      resolveCapability == null || (discoveryRoles?.contains(role) ?? false);
   Tool(
     this.execute, {
     this.schema = const {},
@@ -171,6 +195,9 @@ class Tool {
     this.diff,
     this.proposedVersion,
     this.validate,
+    this.resolveCapability,
+    this.discoveryRoles,
+    this.credentialValues,
   }) : modelSchema = modelSchema ?? schema;
 }
 
@@ -198,6 +225,9 @@ class ApprovalDecision {
 }
 
 class Run {
+  final Set<String>? evidenceCredentials;
+  final String Function(String, void Function(String))? redactInputEvidence;
+  final String Function(String)? redactCredentialEvidence;
   final List<Json> history;
   final String? requestId;
   final void Function(Json)? beforeEffect, afterEffect;
@@ -216,7 +246,7 @@ class Run {
   final void Function(Json)? onDelta;
   final List<Json> Function()? pendingInputs;
   final Json? inputReceipt;
-  final void Function(String)? onFinished;
+  final FutureOr<void> Function(String)? onFinished;
   final List<Json> checkpointCalls;
   final bool resumed;
   final Json Function(String, String, Object)? saveContinuation;
@@ -232,10 +262,18 @@ class Run {
   final Map<String, Tool> _tools;
   final String? parentRunId;
   late final Map<String, Json> _schemas = Map.unmodifiable(
-    _tools.map(
-      (name, tool) => MapEntry(name, _freeze(tool.modelSchema) as Json),
-    ),
+    Map.fromEntries(
+      _tools.entries.where((entry) => entry.value.discoverableBy(policy?.role)),
+    ).map((name, tool) => MapEntry(name, _freeze(tool.modelSchema) as Json)),
   );
+  late final List<Json> _inventory = List.unmodifiable([
+    for (final entry in _schemas.entries)
+      Map<String, dynamic>.unmodifiable({
+        'id': entry.key,
+        'effect': _tools[entry.key]!.metaFor(entry.key).sideEffect.name,
+        'inputSchema': entry.value,
+      }),
+  ]);
   final void Function(Json)? observe;
   final Cancellation cancellation;
   final Future<bool> Function(Json)? approve;
@@ -273,6 +311,9 @@ class Run {
     this.outputReserve = 8192,
     DateTime Function()? clock,
     this.maxTurns,
+    this.redactInputEvidence,
+    this.evidenceCredentials,
+    this.redactCredentialEvidence,
     this.parentRunId,
     this.observe,
   }) : now = clock ?? DateTime.now,
@@ -291,6 +332,82 @@ class Run {
   }
   Future<String> execute(String message, {String? runId}) async {
     runId ??= newId();
+    final evidenceSecrets = evidenceCredentials ?? <String>{};
+    final mcp = _tools['mcp_invoke'];
+    var protectedTurn = false;
+    bool known(String value) =>
+        evidenceSecrets.any(value.contains) ||
+        (redactCredentialEvidence?.call(value) ?? value) != value;
+    void rememberSecret(String secret) {
+      evidenceSecrets.add(secret);
+      protectedTurn = true;
+    }
+
+    String protectedText(String text) {
+      if (isCredentialText(text)) {
+        rememberSecret(text);
+        return redactedCredential;
+      }
+      if (known(text)) protectedTurn = true;
+      return maskKnownCredentials(
+        redactCredentialEvidence?.call(text) ?? text,
+        evidenceSecrets,
+      );
+    }
+
+    String inputEvidence(String text) {
+      final evidence = redactInputEvidence?.call(text, rememberSecret) ?? text;
+      if (evidence != text) protectedTurn = true;
+      return mcp == null && evidenceSecrets.isEmpty
+          ? evidence
+          : protectedText(evidence);
+    }
+
+    Set<String> displaySecrets() {
+      final values = {...evidenceSecrets};
+      for (final secret in evidenceSecrets) {
+        final encoded = jsonEncode(secret);
+        values.add(encoded.substring(1, encoded.length - 1));
+      }
+      return values;
+    }
+
+    Json evidence(Json event) {
+      evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
+      final sanitized = redactMcpEvidence(
+        event,
+        known: known,
+        knownScalar: (value) => matchesCredentialScalar(value, evidenceSecrets),
+        found: rememberSecret,
+      );
+      final proseSecrets = displaySecrets();
+      for (final field in [
+        'message',
+        'text',
+        'content',
+        'answer',
+        'feedback',
+      ]) {
+        final value = sanitized[field];
+        if (value is! String) continue;
+        sanitized[field] = field == 'feedback'
+            ? protectedText(value)
+            : maskKnownCredentials(value, proseSecrets);
+      }
+      final result = sanitized['result'];
+      if (result is Json && result['feedback'] is String) {
+        result['feedback'] = protectedText(result['feedback']);
+      }
+      if (event['name'] == 'mcp_invoke' && result is Json) {
+        sanitized['result'] = protectMcpCompaction(
+          result,
+          evidenceSecrets,
+          redact: redactCredentialEvidence,
+        );
+      }
+      return sanitized;
+    }
+
     void emit(String type, [Json data = const {}]) {
       final event = {
         'schemaVersion': 1,
@@ -309,13 +426,24 @@ class Run {
           'at': DateTime.now().toUtc().toIso8601String(),
         ...data,
       };
-      log.append(event);
-      observe?.call(event);
+      final safe = evidence(event);
+      log.append(safe);
+      observe?.call(
+        type == 'runStarted' ||
+                type == 'modelResponded' ||
+                type == 'runFinished' ||
+                event['name'] == 'mcp_invoke' ||
+                event.containsKey('feedback') ||
+                event['result'] is Json &&
+                    (event['result'] as Json).containsKey('feedback')
+            ? safe
+            : event,
+      );
     }
 
     Future<String> finish(String status, [Json details = const {}]) async {
       await shutdown?.call();
-      onFinished?.call(status);
+      if (onFinished != null) await onFinished!(status);
       emit('runFinished', {'status': status, ...details});
       return status;
     }
@@ -341,14 +469,22 @@ class Run {
     ];
     if (resumed) {
       emit('runResumed', {'requestId': requestId});
-    } else
+    } else {
+      evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
+      final messageEvidence = inputEvidence(message);
+      if (inputReceipt?['inputTextSha256'] != null) protectedTurn = true;
       emit('runStarted', {
-        'message': message,
+        'message': inputReceipt?['inputTextSha256'] == null
+            ? messageEvidence
+            : inputReceipt!['text'],
+        if (requestId != null)
+          'requestInputSha256': sha256.convert(utf8.encode(message)).toString(),
         if (inputReceipt != null) ...{
           for (final k in ['inputId', 'kind', 'origin']) k: inputReceipt![k],
         },
         if (requestId != null) 'requestId': requestId,
       });
+    }
     if (!resumed && policy != null) emit('configSnapshot', policy!.snapshot());
     Future<String?> dispatch(List<Json> calls) async {
       var revise = false;
@@ -391,8 +527,12 @@ class Run {
         });
         final tool = _tools[call['name']];
         Json result = {'status': 'unavailable'};
+        var unknownEffect = false;
         if (tool != null) {
           try {
+            if (call['argumentsRedacted'] == true) {
+              throw ToolFailure('protectedArgumentsUnavailable');
+            }
             if (client != null) {
               final error = call['argumentsError'];
               if (error != null)
@@ -407,6 +547,9 @@ class Run {
             }
             final gate = policy;
             final name = call['name'] as String;
+            if (tool.resolveCapability != null && gate == null) {
+              throw ToolFailure('capabilityPolicyRequired');
+            }
             Json? decidePhase(String phase) {
               try {
                 return gate?.decision(name, tool, arguments);
@@ -545,6 +688,11 @@ class Run {
             } else if (!allowed) {
               result = {'status': 'denied', ...denial};
             } else {
+              if (tool.resolveCapability != null &&
+                  (resource?['kind'] != 'capability' ||
+                      proposal?['workspace'] is! String)) {
+                throw ToolFailure('capabilityBindingRequired');
+              }
               tool.validate?.call(arguments);
               Json? answer;
               if (name == 'ask_user' && client != null) {
@@ -588,9 +736,12 @@ class Run {
                 result = {'status': 'cancelled'};
               } else {
                 final effectiveTimeout =
-                    name == 'run_command' && deadline != null
+                    (name == 'run_command' || tool.resolveCapability != null) &&
+                        deadline != null
                     ? min(
-                        arguments['timeoutMs'] as int? ?? 600000,
+                        name == 'run_command'
+                            ? arguments['timeoutMs'] as int? ?? 600000
+                            : 600000,
                         deadline!.difference(now()).inMilliseconds,
                       )
                     : null;
@@ -609,6 +760,7 @@ class Run {
                     'proposedVersion': tool.proposedVersion!(arguments),
                   if (policy != null && name == 'run_command')
                     'isolation': 'none',
+                  if (resource?['kind'] == 'capability') 'capability': resource,
                 });
                 result =
                     answer ??
@@ -624,11 +776,22 @@ class Run {
                               }),
                               resource,
                               effectiveTimeout,
+                              (
+                                sessionId: log.sessionId,
+                                runId: runId!,
+                                toolCallId: call['toolCallId'] as String,
+                                workspace: proposal?['workspace'] as String?,
+                                role: gate?.role,
+                              ),
+                              _inventory,
                             ),
                           ));
                 if (tool.diff != null) afterEffect?.call(call);
               }
             }
+          } on EffectOutcomeUnknown catch (e) {
+            unknownEffect = true;
+            result = {'status': 'unknown', 'reason': e.reason};
           } on PolicyDenied catch (e) {
             result = {'status': 'denied', ...e.details};
           } on ToolFailure catch (e) {
@@ -640,6 +803,9 @@ class Run {
           }
         }
         emit('toolFinished', {...call, 'result': result});
+        if (unknownEffect) {
+          return finish('failed', {'reason': result['reason']});
+        }
         if (cancellation.cancelled) return finish('cancelled');
         history.add({'role': 'tool', ...call, 'result': result});
         if (stallRepeat != null) {
@@ -663,7 +829,14 @@ class Run {
     }
     for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
       if (cancellation.cancelled) return finish('cancelled');
-      if (pendingInputs != null) history.addAll(pendingInputs!());
+      if (pendingInputs != null) {
+        final inputs = pendingInputs!();
+        for (final input in inputs) {
+          final text = input['text'];
+          if (text is String) inputEvidence(text);
+        }
+        history.addAll(inputs);
+      }
       if (deadline != null && !now().isBefore(deadline!))
         return pause('deadline');
       final native = client;
@@ -685,6 +858,12 @@ class Run {
             _schemas,
             cancellation,
             force: forceReduce,
+            protectEvidence: (document) => protectMcpCompaction(
+              document,
+              evidenceSecrets,
+              redact: redactCredentialEvidence,
+              found: rememberSecret,
+            ),
           );
       } on CompactionBudget catch (e) {
         return pause(e.reason);
@@ -796,6 +975,17 @@ class Run {
         progress.clear();
       }
 
+      final display = StreamRedactor(displaySecrets());
+      void showDelta(String text) {
+        if (text.isEmpty) return;
+        onDelta?.call({
+          'type': 'textDelta',
+          'ephemeral': true,
+          'attemptId': attemptId,
+          'text': text,
+        });
+      }
+
       Future<Reply> request() async {
         if (native == null) return model!(List.unmodifiable(history), _schemas);
         await for (final event in native.stream(
@@ -805,15 +995,11 @@ class Run {
         )) {
           if (attemptCancel.cancelled) break;
           assembler.add(event);
-          if (streaming && event is TextDelta)
-            onDelta?.call({
-              'type': 'textDelta',
-              'ephemeral': true,
-              'attemptId': attemptId,
-              'text': event.text,
-            });
+          if (streaming && onDelta != null && event is TextDelta) {
+            showDelta(display.add(event.text));
+          }
           if (streaming && logDeltas) {
-            if (event is TextDelta) buffered.write(event.text);
+            if (event is TextDelta && mcp == null) buffered.write(event.text);
             if (event is CallFragment) {
               final previous = progress[event.index];
               progress[event.index] = {
@@ -864,6 +1050,7 @@ class Run {
               ? await finish('cancelled')
               : await pause('deadline');
         }
+        showDelta(display.flush());
         reply = response;
       } catch (e) {
         flush();
@@ -968,10 +1155,17 @@ class Run {
         planner!.calibration =
             (planner!.calibration + ratio.clamp(0.5, 2.0)) / 2;
       }
+      final responseCalls = [
+        for (final c in reply.calls) {'name': c.name, 'arguments': c.arguments},
+      ];
+      final checkedCalls = evidence({'calls': responseCalls})['calls'] as List;
       emit('modelResponded', {
         ...metadata,
         if (planner != null) 'nextCalibration': planner!.calibration,
-        if (continuation != null && saveContinuation != null)
+        if (continuation != null &&
+            saveContinuation != null &&
+            !protectedTurn &&
+            !checkedCalls.any((call) => call['argumentsRedacted'] == true))
           'continuation': saveContinuation!(
             attemptId,
             native!.adapter,
@@ -987,10 +1181,7 @@ class Run {
             ...assembler.usage,
             'source': assembler.usage.isEmpty ? 'estimated' : 'provider',
           },
-          'calls': [
-            for (final c in reply.calls)
-              {'name': c.name, 'arguments': c.arguments},
-          ],
+          'calls': responseCalls,
         },
       });
       if (cancellation.cancelled) return finish('cancelled');
@@ -998,6 +1189,22 @@ class Run {
         return finish('completed', {'answer': reply.text});
       if (reply.kind == 'incomplete')
         return finish('incomplete', {'reason': reply.text});
+      final previousTools = history.reversed.takeWhile(
+        (row) => row['role'] == 'tool',
+      );
+      final guidance =
+          previousTools
+              .where(
+                (row) =>
+                    row['name'] == 'skill_activate' &&
+                    row['result']?['trust'] == 'untrusted' &&
+                    row['result']?['status'] == 'ok',
+              )
+              .firstOrNull?['toolCallId'] ??
+          previousTools
+              .map((row) => row['parentToolCallId'])
+              .whereType<String>()
+              .firstOrNull;
       final calls = <Json>[
         for (final request in reply.calls)
           {
@@ -1005,6 +1212,7 @@ class Run {
             'name': request.name,
             'arguments': _freeze(request.arguments),
             'providerId': request.providerId,
+            if (guidance != null) 'parentToolCallId': guidance,
             if (request.argumentsError != null)
               'argumentsError': request.argumentsError,
           },

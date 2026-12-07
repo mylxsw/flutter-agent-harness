@@ -23,6 +23,8 @@ dart compile exe packages/harness_cli/bin/harness.dart -o harness
 
 See the [terminal agent guide](packages/harness_cli/README.md) for keys, permissions and session commands.
 
+The [local capability guide](docs/local-capabilities.md) covers Skill activation and stdio MCP discovery in the CLI.
+
 The [local task graph guide](docs/task-graphs.md) shows how to run a graph, verify its artifact handoffs and recover after interruption.
 
 ## Durable CLI sessions
