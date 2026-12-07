@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 import 'capability.dart';
+import 'credential_redaction.dart';
 import 'model.dart';
 import 'policy_host.dart';
 import 'runtime.dart';
@@ -55,16 +56,32 @@ final class LocalCapabilities {
   });
 
   Iterable<String> get secrets sync* {
-    for (final source in _sources(
-      'mcp',
-      configuration,
-    ).values.where(_validMcp).cast<Json>()) {
-      for (final key in (source['passEnv'] as List? ?? []).cast<String>()) {
-        final value = environment[key];
-        if (value != null && value.isNotEmpty) yield value;
+    final snapshots = [configuration];
+    try {
+      final current = currentConfiguration?.call();
+      if (current != null) snapshots.add(current);
+    } on ToolFailure {
+      // Keep masking previously configured credentials if settings cannot be opened.
+    }
+    for (final snapshot in snapshots) {
+      for (final source in _sources(
+        'mcp',
+        snapshot,
+      ).values.where(_validMcp).cast<Json>()) {
+        for (final key in _credentialKeys(source)) {
+          final value = environment[key];
+          if (value != null && value.isNotEmpty) yield value;
+        }
       }
     }
   }
+
+  static Set<String> _credentialKeys(Json config) => {
+    ...(config['secretEnv'] as List? ?? []).cast<String>(),
+    ...(config['passEnv'] as List? ?? []).cast<String>().where(
+      isCredentialName,
+    ),
+  };
 
   Map<String, Tool> tools(HarnessPolicy gate) {
     if (!_roles.contains(gate.role)) return {};
@@ -199,12 +216,17 @@ final class LocalCapabilities {
             'arguments': payload,
           });
           final content = mcpTextResult(result);
+          final responseSecrets = {...secrets};
+          redactCredentialPayload(payload, found: responseSecrets.add);
           if (result['isError'] == true) {
             return {'status': 'rejected', 'reason': 'mcpToolError'};
           }
           return {
             'status': 'ok',
-            'content': [for (final text in content) _cleanText(text, secrets)],
+            'content': [
+              for (final text in content)
+                _cleanText(text, responseSecrets.toList()),
+            ],
           };
         },
       );
@@ -346,6 +368,8 @@ final class LocalCapabilities {
         }
         return resolve(args);
       },
+      discoveryRoles: _roles,
+      credentialValues: name == _invoke ? () => secrets : null,
       start: start,
     );
   }
@@ -366,7 +390,11 @@ final class LocalCapabilities {
   _Launch _launch(HarnessPolicy gate, Object? entry) {
     if (!_validMcp(entry)) throw ToolFailure('malformedMcpSource');
     final config = entry as Json;
-    final requested = (config['passEnv'] as List? ?? []).cast<String>();
+    final credentials = _credentialKeys(config);
+    final requested = {
+      ...(config['passEnv'] as List? ?? []).cast<String>(),
+      ...credentials,
+    }.toList();
     final env = <String, String>{
       for (final key in [
         'SYSTEMROOT',
@@ -423,7 +451,7 @@ final class LocalCapabilities {
       command: command,
       environment: env,
       secrets: [
-        for (final key in requested)
+        for (final key in credentials)
           if (env[key]?.isNotEmpty == true) env[key]!,
       ]..sort((a, b) => b.length.compareTo(a.length)),
       revision: digest({
@@ -434,6 +462,7 @@ final class LocalCapabilities {
         'files': files,
         'environment': env,
         'passEnv': requested,
+        'secretEnv': credentials.toList()..sort(),
       }),
     );
   }
@@ -449,9 +478,8 @@ final class LocalCapabilities {
   Json _visibleDescriptor(Json tool, List<String> secrets) {
     // Only prose can be rewritten. An identifier, schema key or enum
     // literally carrying a known credential makes the descriptor unusable.
-    final credentials = secrets.where((value) => value.length >= 8).toList();
     String structural(String value) {
-      if (_cleanText(value, credentials) != value) {
+      if (_cleanText(value, const []) != value || secrets.any(value.contains)) {
         throw ToolFailure('mcpUnsafeDescriptor');
       }
       return value;
@@ -460,7 +488,7 @@ final class LocalCapabilities {
     Object? schema(Object? value) => switch (value) {
       Json node => {
         for (final entry in node.entries)
-          structural(entry.key): (entry.key == 'properties'
+          entry.key: (entry.key == 'properties'
               ? {
                   for (final prop in (entry.value as Json).entries)
                     structural(prop.key): schema(prop.value),
@@ -468,6 +496,8 @@ final class LocalCapabilities {
               : {'description', 'title'}.contains(entry.key) &&
                     entry.value is String
               ? _cleanText(entry.value as String, secrets)
+              : entry.key == 'type'
+              ? entry.value
               : schema(entry.value)),
       },
       List list => list.map(schema).toList(),
@@ -476,9 +506,9 @@ final class LocalCapabilities {
     };
 
     return {
-      'id': structural(tool['id']),
+      'id': tool['id'],
       'name': structural(tool['name']),
-      'revision': structural(tool['revision']),
+      'revision': tool['revision'],
       'effect': tool['effect'],
       'description': _cleanText(tool['description'], secrets),
       'inputSchema': schema(tool['inputSchema']),
@@ -490,11 +520,7 @@ final class LocalCapabilities {
     String display(String value) {
       if (value.length > 192) return '[omitted]';
       if (launch.secrets.contains(value) ||
-          _cleanText(
-                value,
-                launch.secrets.where((v) => v.length >= 8).toList(),
-              ) !=
-              value) {
+          _cleanText(value, launch.secrets) != value) {
         return '[redacted]';
       }
       return value;
@@ -567,16 +593,24 @@ String _mcpSource(Json args, Json servers, {required bool invocation}) {
 bool _validMcp(Object? entry) {
   if (entry is! Json ||
       entry.keys.any(
-        (key) => !{'executable', 'args', 'cwd', 'passEnv'}.contains(key),
+        (key) => !{
+          'executable',
+          'args',
+          'cwd',
+          'passEnv',
+          'secretEnv',
+        }.contains(key),
       ) ||
       entry['executable'] is! String ||
       (entry['cwd'] ?? '.') is! String)
     return false;
-  final args = entry['args'] ?? [], keys = entry['passEnv'] ?? [];
+  final args = entry['args'] ?? [];
+  final ordinary = entry['passEnv'] ?? [], secret = entry['secretEnv'] ?? [];
+  if (ordinary is! List || secret is! List) return false;
+  final keys = [...ordinary, ...secret];
   return args is List &&
       args.length <= 32 &&
       args.every((arg) => arg is String && arg.length <= 1024) &&
-      keys is List &&
       keys.length <= 32 &&
       keys.every(
         (key) =>

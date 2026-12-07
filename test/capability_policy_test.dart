@@ -280,6 +280,78 @@ void main() {
     },
   );
 
+  test(
+    'scoped metadata is listed only for explicitly admitted roles',
+    () async {
+      final gate = makePolicy();
+      Tool scoped(String role, {bool listed = true}) => Tool(
+        (_) => {'status': 'ok'},
+        resolveCapability: (_) =>
+            CapabilityResource('native:scoped', '1', roles: {role}),
+        discoveryRoles: listed ? {role} : null,
+        schema: {'type': 'object'},
+      );
+      final tools = {
+        ...gate.tools,
+        'coding_only': scoped('coding'),
+        'review_only': scoped('reviewer'),
+        'undeclared': scoped('coding', listed: false),
+      };
+      final log = MemoryLog();
+      await Run(
+        log: log,
+        tools: tools,
+        policy: gate,
+        model: (history, schemas) async {
+          expect(schemas, contains('coding_only'));
+          expect(schemas, isNot(contains('review_only')));
+          expect(schemas, isNot(contains('undeclared')));
+          if (history.last['role'] == 'tool') {
+            final names = (history.last['result']['host'] as List).map(
+              (entry) => entry['id'],
+            );
+            expect(names, contains('coding_only'));
+            expect(names, isNot(contains('review_only')));
+            expect(names, isNot(contains('undeclared')));
+            return Reply.answer('done');
+          }
+          return Reply.call('capability_discover', {});
+        },
+      ).execute('List available capabilities.');
+    },
+  );
+
+  test(
+    'redacted approval checkpoints cannot dispatch a substituted payload',
+    () async {
+      final log = MemoryLog();
+      await Run(
+        log: log,
+        tools: {
+          'mcp_invoke': Tool((_) => fail('redacted call must never dispatch')),
+        },
+        checkpointCalls: [
+          {
+            'name': 'mcp_invoke',
+            'toolCallId': 'pending',
+            'argumentsRedacted': true,
+            'arguments': {
+              'arguments': {'token': '[redacted]'},
+            },
+          },
+        ],
+        model: (_, _) async => Reply.answer('done'),
+      ).execute('Resume.');
+      expect(
+        log.events.singleWhere(
+          (row) => row['type'] == 'toolFinished',
+        )['result'],
+        {'status': 'rejected', 'reason': 'protectedArgumentsUnavailable'},
+      );
+      expect(log.events.where((row) => row['type'] == 'toolStarted'), isEmpty);
+    },
+  );
+
   test('unknown policy resource kinds and collisions fail closed', () async {
     final tool = Tool((_) => fail('untyped extension ran'));
     final gate = makePolicy(tier: 'yolo');

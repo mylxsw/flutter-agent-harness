@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/transcript.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
@@ -79,7 +80,11 @@ void main() {
                 },
                 'flag': {
                   ...source('flag'),
-                  'passEnv': ['HARNESS_FIXTURE_FLAG'],
+                  'passEnv': ['HARNESS_FIXTURE_FLAG', 'APP_ENV'],
+                },
+                'reflect': {
+                  ...source('reflect'),
+                  'secretEnv': ['HARNESS_FIXTURE_PIN'],
                 },
                 'absent': {'executable': 'missing-mcp-fixture'},
                 'blocked': {'executable': 'sudo'},
@@ -131,6 +136,8 @@ void main() {
       'HARNESS_LANG': 'en',
       'HARNESS_FIXTURE_SECRET': _secret,
       'HARNESS_FIXTURE_FLAG': '1',
+      'APP_ENV': 'production',
+      'HARNESS_FIXTURE_PIN': 'q7',
     },
   );
 
@@ -265,6 +272,10 @@ void main() {
           () {
             expect(log('echo'), ['launch']);
             expect(receipt.existsSync(), isFalse);
+            expect(
+              jsonEncode(events()),
+              isNot(contains('opaque-synthetic-header-value')),
+            );
             return command;
           },
         ),
@@ -295,6 +306,28 @@ void main() {
       }
       expect(log('echo'), ['launch', 'launch', 'call']);
       expect(jsonDecode(receipt.readAsStringSync()), intended);
+      final rows = events();
+      final replay = Transcript.fold(rows).modelHistory();
+      for (final evidence in [rows, replay]) {
+        final encoded = jsonEncode(evidence);
+        expect(encoded, contains('[redacted]'));
+        for (final secret in [
+          'opaque-synthetic-header-value',
+          'synthetic-header-token',
+          'synthetic-nested-token',
+        ]) {
+          expect(encoded, isNot(contains(secret)));
+        }
+      }
+      final proposals = rows.where(
+        (row) =>
+            row['name'] == 'mcp_invoke' && row['type'] == 'approvalRequested',
+      );
+      expect(proposals, hasLength(2));
+      expect(
+        proposals.every((row) => row['argumentsRedacted'] == true),
+        isTrue,
+      );
     },
   );
 
@@ -352,14 +385,14 @@ void main() {
   });
 
   test(
-    'a short environment flag leaves discovery IDs and schemas round-trippable',
+    'ordinary forwarded settings leave discovery IDs and schemas round-trippable',
     () async {
       final output = await drive([
         send('> ', 'mcp list flag'),
         send('approve> ', 'y'),
         send(
           '"id":"mcp:flag:echo"',
-          'mcp call flag echo {"text":"flag round trip","version1":"intact"}',
+          'mcp call flag echo {"text":"flag round trip","version1":"intact","stage":"production"}',
         ),
         send('approve> ', 'y'),
         send('"content":["flag round trip"]', '/exit'),
@@ -370,6 +403,26 @@ void main() {
       );
       expect(output, contains('"version1":{"type":"string"}'));
       expect(log('flag'), ['launch', 'launch', 'call']);
+      expect(
+        jsonDecode(
+          File(p.join(work.path, 'flag.arguments.json')).readAsStringSync(),
+        )['stage'],
+        'production',
+      );
+    },
+  );
+
+  test(
+    'an explicitly forwarded short credential cannot appear in a catalog enum',
+    () async {
+      final output = await drive([
+        send('> ', 'mcp list reflect'),
+        send('approve> ', 'y'),
+        send('mcpUnsafeDescriptor', '/exit'),
+      ]);
+      expect(output, isNot(contains('"enum":["q7"]')));
+      expect(jsonEncode(events()), isNot(contains('"enum":["q7"]')));
+      expect(log('reflect'), ['launch']);
     },
   );
 

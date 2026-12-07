@@ -101,9 +101,6 @@ class AgentController {
   late AgentView view;
   AgentController(this.config, Directory workspace)
     : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
-    config.secrets.addAll(
-      capabilities.secrets.where((value) => value.length >= 8),
-    );
     // Session identity requires the canonical path to be recorded verbatim.
     if (config.redact(this.workspace.path) != this.workspace.path) {
       throw const FormatException(
@@ -111,6 +108,11 @@ class AgentController {
       );
     }
   }
+  String redactApprovalValue(String value) =>
+      capabilities.secrets.contains(value)
+      ? '[redacted]'
+      : config.redact(value);
+
   LocalCapabilities _localCapabilities() {
     final workspaces = config.data['capabilities'];
     final initial = workspaces is Json ? workspaces[workspace.path] : null;

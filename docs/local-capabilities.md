@@ -22,7 +22,8 @@ underscores, starting with a letter or digit.
           "executable": "notes-server",
           "args": ["--stdio"],
           "cwd": ".",
-          "passEnv": ["NOTES_API_TOKEN"]
+          "passEnv": ["APP_ENV"],
+          "secretEnv": ["NOTES_API_TOKEN"]
         }
       }
     }
@@ -31,8 +32,10 @@ underscores, starting with a letter or digit.
 ```
 
 Put credential values in the local environment. `passEnv` names the variables a
-particular server receives. The CLI omits their values from discovery and
-redacts them from tool output. Keep secrets out of command arguments and Skill
+particular server receives as ordinary settings. Use `secretEnv` for credentials
+regardless of length. Credential-named entries in `passEnv` are also treated
+as sensitive. Harness masks credentials in textual results and rejects catalog
+data that exposes a credential in a schema key or enum. Keep secrets out of command arguments and Skill
 files. MCP stderr and raw RPC errors are omitted from results and journals.
 
 The Skill header starts and ends with `---` and contains a `name` matching its
@@ -46,7 +49,9 @@ revision tokens. `mcp_invoke` uses one ID, its revision token and an argument
 object. The invocation approval covers starting a fresh process and making that
 call. Both CLI approval prompts show a bounded preview of the pending arguments.
 The preview labels sensitive values as `[redacted]` and fields cut by display
-limits as `[omitted]`.
+limits as `[omitted]`. The durable journal masks recognizable credential
+arguments in approval and replay evidence. If a resumed call needs an argument
+that was masked, make a fresh request through the normal approval flow.
 
 Harness checks the live descriptor and launch identity before sending any tool
 request. Removing a source or changing its allowed environment invalidates a

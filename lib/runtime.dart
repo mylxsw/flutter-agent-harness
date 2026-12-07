@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 import 'dart:convert';
 import 'capability.dart';
+import 'mcp_evidence.dart';
 import 'model.dart';
 import 'budget.dart';
 import 'context.dart';
@@ -176,6 +177,13 @@ class Tool {
   final String Function(Json)? diff, proposedVersion;
   final void Function(Json)? validate;
   final CapabilityResource Function(Json)? resolveCapability;
+
+  /// Roles that may receive metadata for a scoped tool. Omission keeps
+  /// scoped metadata out of discovery without changing invocation checks.
+  final Set<String>? discoveryRoles;
+  final Iterable<String> Function()? credentialValues;
+  bool discoverableBy(String? role) =>
+      resolveCapability == null || (discoveryRoles?.contains(role) ?? false);
   Tool(
     this.execute, {
     this.schema = const {},
@@ -186,6 +194,8 @@ class Tool {
     this.proposedVersion,
     this.validate,
     this.resolveCapability,
+    this.discoveryRoles,
+    this.credentialValues,
   }) : modelSchema = modelSchema ?? schema;
 }
 
@@ -247,18 +257,17 @@ class Run {
   final Map<String, Tool> _tools;
   final String? parentRunId;
   late final Map<String, Json> _schemas = Map.unmodifiable(
-    _tools.map(
-      (name, tool) => MapEntry(name, _freeze(tool.modelSchema) as Json),
-    ),
+    Map.fromEntries(
+      _tools.entries.where((entry) => entry.value.discoverableBy(policy?.role)),
+    ).map((name, tool) => MapEntry(name, _freeze(tool.modelSchema) as Json)),
   );
   late final List<Json> _inventory = List.unmodifiable([
-    for (final entry in _tools.entries)
-      _freeze({
-            'id': entry.key,
-            'effect': entry.value.metaFor(entry.key).sideEffect.name,
-            'inputSchema': _schemas[entry.key],
-          })
-          as Json,
+    for (final entry in _schemas.entries)
+      Map<String, dynamic>.unmodifiable({
+        'id': entry.key,
+        'effect': _tools[entry.key]!.metaFor(entry.key).sideEffect.name,
+        'inputSchema': entry.value,
+      }),
   ]);
   final void Function(Json)? observe;
   final Cancellation cancellation;
@@ -315,6 +324,32 @@ class Run {
   }
   Future<String> execute(String message, {String? runId}) async {
     runId ??= newId();
+    final evidenceSecrets = <String>{};
+    final mcp = _tools['mcp_invoke'];
+    var protectedTurn = false;
+    bool known(String value) => evidenceSecrets.contains(value);
+    Json evidence(Json event) {
+      evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
+      final sanitized = redactMcpEvidence(
+        event,
+        known: known,
+        found: (secret) {
+          evidenceSecrets.add(secret);
+          protectedTurn = true;
+        },
+      );
+      for (final field in ['text', 'content', 'answer']) {
+        final value = sanitized[field];
+        if (value is! String) continue;
+        var safe = value;
+        for (final secret in evidenceSecrets) {
+          safe = safe.replaceAll(secret, '[redacted]');
+        }
+        sanitized[field] = safe;
+      }
+      return sanitized;
+    }
+
     void emit(String type, [Json data = const {}]) {
       final event = {
         'schemaVersion': 1,
@@ -333,7 +368,7 @@ class Run {
           'at': DateTime.now().toUtc().toIso8601String(),
         ...data,
       };
-      log.append(event);
+      log.append(evidence(event));
       observe?.call(event);
     }
 
@@ -418,6 +453,9 @@ class Run {
         var unknownEffect = false;
         if (tool != null) {
           try {
+            if (call['argumentsRedacted'] == true) {
+              throw ToolFailure('protectedArgumentsUnavailable');
+            }
             if (client != null) {
               final error = call['argumentsError'];
               if (error != null)
@@ -864,7 +902,7 @@ class Run {
               'text': event.text,
             });
           if (streaming && logDeltas) {
-            if (event is TextDelta) buffered.write(event.text);
+            if (event is TextDelta && mcp == null) buffered.write(event.text);
             if (event is CallFragment) {
               final previous = progress[event.index];
               progress[event.index] = {
@@ -1019,10 +1057,17 @@ class Run {
         planner!.calibration =
             (planner!.calibration + ratio.clamp(0.5, 2.0)) / 2;
       }
+      final responseCalls = [
+        for (final c in reply.calls) {'name': c.name, 'arguments': c.arguments},
+      ];
+      final checkedCalls = evidence({'calls': responseCalls})['calls'] as List;
       emit('modelResponded', {
         ...metadata,
         if (planner != null) 'nextCalibration': planner!.calibration,
-        if (continuation != null && saveContinuation != null)
+        if (continuation != null &&
+            saveContinuation != null &&
+            !protectedTurn &&
+            !checkedCalls.any((call) => call['argumentsRedacted'] == true))
           'continuation': saveContinuation!(
             attemptId,
             native!.adapter,
@@ -1038,10 +1083,7 @@ class Run {
             ...assembler.usage,
             'source': assembler.usage.isEmpty ? 'estimated' : 'provider',
           },
-          'calls': [
-            for (final c in reply.calls)
-              {'name': c.name, 'arguments': c.arguments},
-          ],
+          'calls': responseCalls,
         },
       });
       if (cancellation.cancelled) return finish('cancelled');

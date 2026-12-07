@@ -720,7 +720,7 @@ extension _Panels on _HarnessState {
     }
     final arguments = mcpApprovalPreview(
       e,
-      ui.agent.config.redact,
+      ui.agent.redactApprovalValue,
       maxLines: (height - rows.length - picker.options.length - 5).clamp(1, 10),
       width: width - 4,
     );

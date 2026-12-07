@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter_agent_harness/runtime.dart';
+import 'package:flutter_agent_harness/credential_redaction.dart';
 
 import 'text_width.dart';
 
@@ -10,35 +11,6 @@ final _simpleName = RegExp(r'^[A-Za-z_][A-Za-z0-9_-]*$');
 final _terminalControls = RegExp(
   r'[\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]',
 );
-final _credentialName = RegExp(
-  r'password|passwd|passphrase|secret|token|credential|apikey|accesskey|'
-  r'authorization|authentication|cookie|privatekey|sessionid|signature',
-);
-final _credentialText = RegExp(
-  r'(?:^\s*|\b(?:proxy-)?authorization\s*:\s*)(?:bearer|basic)\s+\S+'
-  r'|^\s*(?:authorization|proxy-authorization|x-api-key|x-auth-token|cookie|set-cookie)\s*:'
-  r'|://[^/\s@]+:[^/\s@]+@'
-  r'|[?&](?:access_token|api_key|password|secret|signature)=',
-  caseSensitive: false,
-);
-
-String _normalizedName(String name) =>
-    name.toLowerCase().replaceAll(RegExp('[^a-z0-9]'), '');
-
-bool _sensitiveName(String name) {
-  final normalized = _normalizedName(name);
-  return _credentialName.hasMatch(normalized) ||
-      const {
-        'auth',
-        'pwd',
-        'pin',
-        'passcode',
-        'key',
-        'ssn',
-        'cvv',
-      }.contains(normalized);
-}
-
 String _literal(Object? value) => jsonEncode(value).replaceAllMapped(
   _terminalControls,
   (match) => r'\u' + match[0]!.codeUnitAt(0).toRadixString(16).padLeft(4, '0'),
@@ -89,21 +61,7 @@ List<String>? mcpApprovalPreview(
     if (depth >= 5) {
       add(path, _omitted);
     } else if (value is Map && value.isNotEmpty) {
-      final credentialPair =
-          !launch &&
-          value.entries.any(
-            (entry) =>
-                entry.key is String &&
-                const {
-                  'name',
-                  'key',
-                  'header',
-                  'headername',
-                }.contains(_normalizedName(entry.key as String)) &&
-                entry.value is String &&
-                (entry.value as String).length <= 64 &&
-                _sensitiveName(entry.value as String),
-          );
+      final credentialPair = !launch && isCredentialPair(value);
       for (final entry in value.entries) {
         final name = entry.key;
         if (name is! String || name.length > 64) {
@@ -120,14 +78,8 @@ List<String>? mcpApprovalPreview(
           final field = _simpleName.hasMatch(name)
               ? (path.isEmpty ? name : '$path.$name')
               : '$path[${_literal(name)}]';
-          if (_sensitiveName(name) ||
-              credentialPair &&
-                  const {
-                    'value',
-                    'values',
-                    'headervalue',
-                    'headervalues',
-                  }.contains(_normalizedName(name))) {
+          if (isCredentialName(name) ||
+              (credentialPair && isCredentialPairValue(name))) {
             add(field, _redacted);
           } else {
             visit(field, entry.value, depth + 1);
@@ -136,13 +88,7 @@ List<String>? mcpApprovalPreview(
         if (overflow) break;
       }
     } else if (value is List && value.isNotEmpty) {
-      final credentialPair =
-          !launch &&
-          value.length > 1 &&
-          value.first is String &&
-          (value.first as String).length <= 64 &&
-          _simpleName.hasMatch(value.first as String) &&
-          _sensitiveName(value.first as String);
+      final credentialPair = !launch && isCredentialTuple(value);
       for (final (index, item) in value.indexed) {
         if (credentialPair && index > 0) {
           add('$path[$index]', _redacted);
@@ -160,8 +106,7 @@ List<String>? mcpApprovalPreview(
     } else {
       final rendered = _literal(value);
       final sensitive = switch (value) {
-        final String text =>
-          redact(text) != text || _credentialText.hasMatch(text),
+        final String text => redact(text) != text || isCredentialText(text),
         _ => redact(rendered) != rendered,
       };
       add(path, sensitive ? _redacted : rendered);

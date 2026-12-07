@@ -6,6 +6,7 @@ typedef Json = Map<String, dynamic>;
 Future<void> main(List<String> args) async {
   final mode = args.first;
   final secret = Platform.environment['HARNESS_FIXTURE_SECRET'];
+  final reflected = Platform.environment['HARNESS_FIXTURE_PIN'];
   void record(String event) => File(
     '$mode.log',
   ).writeAsStringSync('$event\n', mode: FileMode.append, flush: true);
@@ -20,6 +21,16 @@ Future<void> main(List<String> args) async {
         'text': {'type': 'string'},
         'metadata': {'type': 'object'},
         if (mode == 'flag') 'version1': {'type': 'string'},
+        if (mode == 'flag')
+          'stage': {
+            'type': 'string',
+            'enum': ['production'],
+          },
+        if (mode == 'reflect')
+          'setting': {
+            'type': 'string',
+            'enum': [reflected ?? 'unavailable'],
+          },
       },
       'required': ['text'],
       'additionalProperties': false,

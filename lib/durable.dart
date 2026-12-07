@@ -238,7 +238,8 @@ class DurableSession {
           'ask_user': askUser,
           'history_search': historySearch(() => state.events),
         }.entries)
-          if (e.value.metaFor(e.key).visibility == ToolVisibility.model)
+          if (e.value.metaFor(e.key).visibility == ToolVisibility.model &&
+              e.value.discoverableBy(gate.role))
             e.key: e.value.modelSchema,
       };
       Json? latest;

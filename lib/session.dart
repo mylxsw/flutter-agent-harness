@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'continuations.dart';
+import 'mcp_evidence.dart';
 import 'policy_host.dart' show sessionGrants;
 import 'runtime.dart';
 import 'transcript.dart';
@@ -150,8 +151,12 @@ class SessionWriter implements EventLog {
       },
       _ => value,
     };
+    final evidence = redactMcpEvidence(
+      event,
+      known: (value) => redact != null && redact!(value) != value,
+    );
     journal.writeStringSync(
-      '${jsonEncode(redact == null ? event : sanitized(event))}\n',
+      '${jsonEncode(redact == null ? evidence : sanitized(evidence))}\n',
     );
     journal.flushSync();
     length++;
