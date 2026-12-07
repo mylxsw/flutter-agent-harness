@@ -27,6 +27,9 @@ class PolicyOptions {
   final String tier, role, decisionSource;
   final Directory? policyHome;
   final SandboxVerification? sandbox;
+
+  /// Require shell and local subprocess tools to honor the selected sandbox.
+  final bool enforceSandbox;
   final Iterable<String> privatePaths;
   final Set<String> passEnv, block;
   final Json model;
@@ -39,6 +42,7 @@ class PolicyOptions {
     this.role = 'coding',
     this.policyHome,
     this.sandbox,
+    this.enforceSandbox = false,
     this.privatePaths = const [],
     this.passEnv = const {},
     this.block = const {},
@@ -180,6 +184,23 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
       major: tool.metaFor(name).major,
       blocklist: commands.blocklist,
     );
+    if (options.enforceSandbox &&
+        decision['verdict'] != 'deny' &&
+        commands.sandbox.policy.mode != SandboxMode.dangerFullAccess) {
+      final reason = switch ((tool.metaFor(name).sideEffect, target['kind'])) {
+        (SideEffect.write, _)
+            when commands.sandbox.policy.mode == SandboxMode.readOnly =>
+          'readOnly',
+        (_, 'command' || 'shell') when !commands.sandbox.verified =>
+          'sandboxUnavailable',
+        _ when command != null => 'unsandboxedCapability',
+        _ => null,
+      };
+      if (reason != null) {
+        decision['verdict'] = 'deny';
+        decision['deciding'] = {'code': reason};
+      }
+    }
     if (capability?.requiresApproval == true &&
         decision['verdict'] == 'allow') {
       decision['verdict'] = 'ask';

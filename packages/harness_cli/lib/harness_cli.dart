@@ -1,13 +1,13 @@
 import 'src/app/args.dart';
+import 'src/app/exec_command.dart';
+import 'src/app/hook_commands.dart';
 import 'src/app/mode.dart';
 import 'src/tui/run_tui.dart';
 import 'dart:convert';
 import 'dart:io';
-import 'package:path/path.dart' as p;
 import 'src/app/host.dart';
 import 'src/app/graph_command.dart';
 import 'src/app/memory_command.dart';
-import 'src/app/workspace_info.dart';
 import 'src/app/init.dart';
 import 'src/app/config.dart';
 import 'src/app/manage.dart';
@@ -39,6 +39,8 @@ class Harness {
       if (flags.containsKey('--help') || flags.containsKey('-h')) {
         host.terminal.write(
           'harness [--plain] [--workspace DIR] [--store DIR] [--config FILE] [--model CONNECTION/MODEL | --model ALIAS | --profile ALIAS] [--tier TIER] [--image FILE] [-c | --resume | --session ID]\n'
+          'harness exec | -p [--json] [--schema FILE] [--sandbox read_only|workspace_write|danger_full_access] [--max-turns N] [--budget-usd USD] [--tier TIER] [--session ID | -c] [PROMPT]\n'
+          'harness hooks list | hooks trust FINGERPRINT\n'
           'harness init [--provider NAME --model MODEL --name ALIAS --api-key-env VAR --base-url URL --stream on|off --tier TIER --default --force --non-interactive]\n'
           'harness connect list [--json] | connect add NAME --base-url URL [--protocol P] [--key-env VAR] [--models A,B] [--no-discovery] | connect remove NAME\n'
           'harness mcp list | add NAME URL|COMMAND [ARGS] [--key-env VAR] | test NAME | remove NAME | trust NAME FINGERPRINT\n'
@@ -48,6 +50,24 @@ class Harness {
           'harness config set default CONNECTION/MODEL|ALIAS | providers | config path | config show\n',
         );
         return 0;
+      }
+      if (positional.firstOrNull == 'exec' || flags.containsKey('-p')) {
+        return await runExec(
+          host,
+          flags,
+          positional.firstOrNull == 'exec' && !flags.containsKey('-p')
+              ? positional.skip(1).toList()
+              : positional,
+          images,
+        );
+      }
+      if (const [
+        '--schema',
+        '--sandbox',
+        '--max-turns',
+        '--budget-usd',
+      ].any(flags.containsKey)) {
+        throw const FormatException('Use exec or -p with execution options.');
       }
       if (images.isNotEmpty &&
           (positional.isNotEmpty || flags.containsKey('--resume'))) {
@@ -69,6 +89,14 @@ class Harness {
               1)
         throw const FormatException('Conflicting options. See harness --help.');
       config = Settings(host, flags);
+      if (positional.firstOrNull == 'hooks') {
+        manageHooks(
+          config,
+          commandWorkspace(config),
+          positional.skip(1).toList(),
+        );
+        return 0;
+      }
       if (positional.firstOrNull == 'mcp') {
         final workspace = Directory(
           config.paths.absolute(flags['--workspace'] ?? host.cwd.path),
@@ -107,17 +135,7 @@ class Harness {
           final setup = await _runSetup(config, input);
           return setup.terminated ? 143 : 0;
         case '':
-          final workspace = Directory(
-            Directory(
-              config.paths.absolute(flags['--workspace'] ?? host.cwd.path),
-            ).resolveSymbolicLinksSync(),
-          );
-          final root = canonicalStorePath(config.store);
-          if (p.equals(workspace.path, root) ||
-              p.isWithin(workspace.path, root))
-            throw FormatException(
-              'The session store $root is inside the workspace ${workspace.path}. Pass --store DIR.',
-            );
+          final workspace = commandWorkspace(config);
           final tui = useTui(
             host.terminal.inputIsTerminal,
             host.terminal.outputIsTerminal,
@@ -184,6 +202,14 @@ class Harness {
           : e is TypeError
           ? 'Invalid configuration field type.'
           : e.toString();
+      final options = args.takeWhile((arg) => arg != '--');
+      if (options.contains('--json') &&
+          (options.contains('-p') || options.firstOrNull == 'exec')) {
+        return execArgumentError(
+          host.terminal,
+          config?.redact(message) ?? message,
+        );
+      }
       host.terminal.writeError(
         'error: ${config?.redact(message) ?? message}\n',
       );

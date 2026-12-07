@@ -5,6 +5,7 @@
   final flags = <String, String>{}, positional = <String>[];
   const switches = {
     '--plain',
+    '-p',
     '--resume',
     '--continue',
     '--color',
@@ -26,6 +27,10 @@
     '--store',
     '--model',
     '--tier',
+    '--schema',
+    '--sandbox',
+    '--max-turns',
+    '--budget-usd',
     '--session',
     '--profile',
     '--provider',
@@ -50,7 +55,10 @@
   const memoryValues = {'--id', '--revision', '--request'};
   for (var i = 0; i < args.length; i++) {
     final original = args[i], key = original.split('=').first;
-    if (original == '--' && positional.take(2).join(' ') == 'mcp add') {
+    if (original == '--' &&
+        (positional.take(2).join(' ') == 'mcp add' ||
+            positional.firstOrNull == 'exec' ||
+            flags.containsKey('-p'))) {
       positional.addAll(args.skip(i + 1));
       break;
     }

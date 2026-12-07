@@ -162,7 +162,8 @@ Json evaluate(
   final shell = resource['kind'] == 'shell';
   final shellConsent =
       shell &&
-      (resource['sandbox'] != true ||
+      (resource['sandbox'] != true &&
+              !(resource['unsandboxedByRequest'] == true && tier == 'yolo') ||
           resource['network'] == true ||
           resource['outsideWorkspace'] == true);
   final unverifiedWrite =

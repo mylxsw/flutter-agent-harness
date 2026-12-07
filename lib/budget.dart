@@ -78,6 +78,7 @@ class BudgetLedger {
       }
     }
   }
+  bool get costOverrun => costLimit != null && spent > costLimit!;
   String? get exhausted => remaining != null && remaining! <= 0
       ? 'tokenBudget'
       : costLimit != null && spent >= costLimit!

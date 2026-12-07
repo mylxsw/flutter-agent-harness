@@ -115,6 +115,98 @@ harness --model corp/some-new-id
 
 For non-interactive initialization, pass a saved connection name or provide the environment reference explicitly with `harness init --non-interactive --provider … --model … --api-key-env VAR`. Use `--name` to create an alias.
 
+## Non-interactive execution
+
+```sh
+harness exec --json 'Read README.md and summarize it'
+printf '%s\n' 'Return raw JSON with a status field' | harness -p --schema result.schema.json
+harness exec -c --tier semi_auto --sandbox workspace_write --max-turns 6 --budget-usd 0.25 'Check the tests'
+```
+
+Pass the prompt as arguments or pipe it to stdin. Use `--` before prompt
+arguments that start with a dash. `--session ID` selects a session in the
+current workspace. `-c` selects the latest one. Both forms save the conversation
+to the same session store as the interactive CLI.
+
+With `--json`, stdout is newline-delimited JSON. Filter on `type` for
+`session_started`, `turn_started`, `assistant_delta`, `tool_started`,
+`tool_finished`, `usage`, `turn_finished` and `error`. Tool events share
+a `toolCallId`. A denied tool can have a finish event without a start event.
+Warnings, hook messages and error diagnostics go to stderr.
+
+`--schema FILE` validates the final answer as JSON against a local JSON Schema.
+Ask the model for raw JSON. Harness publishes the answer only after validation.
+With `--json`, the successful `turn_finished.answer` contains the parsed value.
+
+Exec uses the configured permission tier unless `--tier safe|semi_auto|yolo`
+overrides it. Any operation that needs an approval ends the invocation with
+exit 2. `--sandbox` defaults to `workspace_write`. Use `read_only` to reject
+built-in writes and run shell commands with a read-only OS sandbox.
+Restricted modes require a verified OS sandbox for subprocess tools.
+`danger_full_access` disables OS isolation while retaining the Harness tool
+policy and workspace guards.
+
+`--max-turns` bounds model and tool iterations. `--budget-usd` takes a decimal
+amount with up to six fractional digits. The selected model needs USD pricing
+from the catalog or model settings. The offline scripted models use a fixed
+test rate of $1 per million input or output tokens. Harness reserves estimated
+cost before a request and checks actual usage when the provider reports it.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | Runtime, argument or schema validation failure |
+| 2 | Approval required, policy denial or pre-hook denial |
+| 3 | Interrupted by SIGINT or SIGTERM |
+| 4 | Model turn or budget limit reached |
+
+## Session hooks
+
+Set `hooks` in your schema 2 user configuration to run commands at session
+events in both interactive and exec modes. This example formats a fixed
+workspace path after a tool invocation returns.
+
+```json
+{
+  "schemaVersion": 2,
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "command": "dart",
+        "args": ["format", "lib/main.dart"],
+        "timeoutMs": 5000
+      }
+    ]
+  }
+}
+```
+
+`PreToolUse` runs before approval and execution. `PostToolUse` runs after a tool
+has started and returned a result. `Stop` runs when a turn finishes or pauses.
+`Notification` runs when the turn starts, finishes or pauses. Commands run
+from the workspace with the selected OS sandbox and a small environment.
+`command` names an executable and `args` supplies its argv. `matcher` defaults
+to `*` or accepts tool names separated by `|`. Each command has its own timeout.
+
+A hook receives one redacted JSON event on stdin. Its stdout can be empty or
+contain one JSON object with `decision`, `reason` and `message`. Use
+`{"decision":"deny","reason":"Run the formatter first"}` to block a tool,
+or use `"decision":"modify"` with an `arguments` object to replace the tool
+arguments. Harness checks the modified arguments against the tool schema, policy
+and sandbox before approval or execution. Pre-hook failures deny the call.
+Post-tool, stop and notification failures produce diagnostics.
+
+Projects can use the same `hooks` object in `.harness/hooks.json`. Run
+`harness hooks list` to see its commands and fingerprint, then use
+`harness hooks trust FINGERPRINT` to authorize that file for the current
+workspace. Trust is stored in the user configuration outside the workspace.
+Changing the project hook file requires a new fingerprint. Review the
+executables and scripts referenced by a project hook before trusting it.
+
+Dart hosts can pass `SessionHooks` from `lib/hooks.dart` to `Run` or
+`DurableSession.submit` to receive lifecycle callbacks in-process.
+
 ### Configuration file
 
 Schema 2 keeps connections, per-model settings, aliases and favorites apart. This example uses explicit environment references and a local endpoint. Enter keys through the hidden prompt.
