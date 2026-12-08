@@ -308,10 +308,10 @@ final class TaskStore {
 }
 
 /// Discard an interrupted final append. Complete rows always end in a newline.
-Iterable<Json> readTaskRows(File file) sync* {
+Iterable<Json> readTaskRows(File file, {bool repair = true}) sync* {
   final bytes = file.readAsBytesSync();
   final end = bytes.lastIndexOf(10) + 1;
-  if (end != bytes.length) {
+  if (repair && end != bytes.length) {
     final handle = file.openSync(mode: FileMode.append);
     try {
       handle.truncateSync(end);

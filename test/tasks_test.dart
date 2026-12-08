@@ -4,8 +4,13 @@ import 'dart:io';
 
 import 'package:flutter_agent_harness/budget.dart';
 import 'package:flutter_agent_harness/engine.dart';
+import 'package:flutter_agent_harness/durable.dart';
+import 'package:flutter_agent_harness/policy_host.dart';
+import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/workspace.dart';
 import 'package:flutter_agent_harness/model.dart';
-import 'package:flutter_agent_harness/runtime.dart' show ToolFailure, newId;
+import 'package:flutter_agent_harness/runtime.dart'
+    show PolicyGate, ToolFailure, newId;
 import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
@@ -43,6 +48,7 @@ void main() {
       ...taskToolNames,
     },
     bool externalApprovals = false,
+    PolicyGate? gate,
     void Function(Json)? observe,
   }) => TaskScope(
     sessionId: session,
@@ -55,6 +61,7 @@ void main() {
       sandbox: SandboxMode.workspaceWrite,
       tools: tools,
       event: observe,
+      policy: gate,
       externalApprovals: externalApprovals,
       outputReserve: 32,
     ),
@@ -271,6 +278,217 @@ void main() {
     },
   );
 
+  for (final kind in ['tokenBudget', 'costBudget']) {
+    test(
+      'reopened session accounts for delegated $kind claims and settlements once',
+      () async {
+        const prices = {'inputPerMillion': 1, 'outputPerMillion': 1};
+        final sessions = SessionStore(store);
+        final directory = sessions.create(workspace);
+        DurableSession open() =>
+            DurableSession(directory, store: sessions, engine: engine);
+        var durable = open();
+        await durable.setBudget(
+          newId(),
+          kind == 'tokenBudget' ? 300 : null,
+          kind == 'costBudget' ? 300 : null,
+          prices,
+        );
+
+        final started = Completer<void>(), finish = Completer<void>();
+        final child = _Counted(200, (_, _, cancel) async* {
+          started.complete();
+          await Future.any([finish.future, cancel.signal]);
+          yield UsageReported({'inputTokens': 190, 'outputTokens': 10});
+          yield TextDelta('done');
+          yield AttemptCompleted('endTurn', 'stop');
+        });
+        TaskEnvironment environment(
+          Set<String> tools,
+          PolicyGate? gate,
+          DateTime? deadline,
+        ) => TaskEnvironment(
+          workspace: workspace.resolveSymbolicLinksSync(),
+          model: () => child,
+          tier: 'safe',
+          sandbox: SandboxMode.readOnly,
+          tools: const {'read_file'},
+          outputReserve: 10,
+        );
+        Future<TurnOutcome> send(ModelClient client) => durable.submit(
+          newId(),
+          'run',
+          null,
+          (_) async => false,
+          client: client,
+          outputReserve: 10,
+          prices: prices,
+          taskEnvironment: environment,
+          strictLimits: true,
+        );
+        try {
+          final first = await send(
+            _Counted(40, (history, _, _) async* {
+              yield UsageReported({'inputTokens': 10, 'outputTokens': 10});
+              if (history.last['role'] != 'tool') {
+                yield call('task_dispatch', {
+                  'target': 'subagent:reviewer',
+                  'title': 'detached',
+                  'prompt': 'review',
+                  'workspaceMode': 'inherit_readonly',
+                });
+              } else {
+                yield TextDelta('dispatched');
+                yield AttemptCompleted('endTurn', 'stop');
+              }
+            }),
+          );
+          expect(first.status, 'completed');
+          await started.future.timeout(const Duration(seconds: 5));
+          await durable.close();
+          durable = open();
+          void checkUsage(int expected) {
+            final used = Orchestrator.sessionUsage(
+              runtime.tasks.directory,
+              Session.history(directory),
+            );
+            expect(used, (tokens: expected, costMicros: expected));
+          }
+
+          checkUsage(250);
+          var attempted = false;
+          final second = _Counted(80, (_, _, _) async* {
+            attempted = true;
+            yield TextDelta('unexpected');
+            yield AttemptCompleted('endTurn', 'stop');
+          });
+          final blocked = await send(second);
+          expect(blocked.status, 'incomplete');
+          expect(durable.transcript.finishes[blocked.turnId]?['limit'], kind);
+          expect(attempted, isFalse);
+          finish.complete();
+          final owner = p.basename(directory.path);
+          final id = runtime.listSession(owner).single['taskId'] as String;
+          await runtime
+              .wait(owner, {
+                'taskIds': [id],
+              }, Cancellation())
+              .timeout(const Duration(seconds: 5));
+          checkUsage(240);
+
+          await durable.close();
+          await engine.close();
+          engine = HarnessEngine(taskDirectory: store);
+          runtime = engine.orchestrator!;
+          durable = open();
+          checkUsage(240);
+          final reopened = await send(second);
+          expect(reopened.status, 'incomplete');
+          expect(durable.transcript.finishes[reopened.turnId]?['limit'], kind);
+          expect(attempted, isFalse);
+        } finally {
+          if (!finish.isCompleted) finish.complete();
+          await durable.close();
+        }
+      },
+    );
+  }
+
+  test(
+    'child approval is rejected when parent preflight tightens a still-asking tier',
+    () async {
+      void git(List<String> args) {
+        final result = Process.runSync(
+          '/usr/bin/git',
+          args,
+          workingDirectory: workspace.path,
+        );
+        expect(result.exitCode, 0, reason: result.stderr.toString());
+      }
+
+      git(['init', '-q']);
+      git([
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@localhost',
+        'commit',
+        '--allow-empty',
+        '-qm',
+        'base',
+      ]);
+      final proposed = Completer<Json>();
+      var checked = false;
+      late final HarnessPolicy gate;
+      gate = createPolicy(
+        PolicyOptions(tier: 'semi_auto'),
+        Workspace(workspace),
+        null,
+        store,
+        const [],
+        (_) {},
+        check: (_) async {
+          checked = true;
+          gate.tier = 'safe';
+        },
+      );
+      final model = _Model((history, _, _) async* {
+        if (history.last['role'] != 'tool') {
+          yield call('write_file', {
+            'path': 'denied.txt',
+            'content': 'rejected',
+          });
+        } else {
+          yield TextDelta(jsonEncode(history.last['result']));
+          yield AttemptCompleted('endTurn', 'stop');
+        }
+      });
+      final owner = scope(
+        () => model,
+        gate: gate,
+        externalApprovals: true,
+        observe: (event) {
+          if (event['type'] == 'approvalRequested') proposed.complete(event);
+        },
+      );
+      final child = runtime.dispatch(
+        owner,
+        request(
+          'write',
+          target: 'subagent:coder',
+          extra: {'workspaceMode': 'worktree'},
+        ),
+      );
+      final approval = await proposed.future.timeout(
+        const Duration(seconds: 5),
+      );
+      expect(gate.tier, 'semi_auto');
+      final origin = approval['origin'] as Json;
+      expect(
+        engine.approvals.submit(
+          approvalId: approval['approvalId'],
+          payloadDigest: approval['payloadDigest'],
+          origin: (
+            sessionId: origin['sessionId'],
+            runId: origin['runId'],
+            toolCallId: origin['toolCallId'],
+          ),
+          response: (grant: 'once', reason: null),
+        ),
+        ApprovalReceipt.applied,
+      );
+      await Future<void>.delayed(Duration.zero);
+      final outcome = await settled(child);
+      expect(checked, isTrue);
+      expect(
+        jsonDecode(outcome['output']),
+        containsPair('cause', 'tierTightened'),
+      );
+      expect(outcome['artifacts']['changedFiles'], isEmpty);
+    },
+    skip: !Platform.isMacOS,
+  );
+
   test(
     'shared token and USD reservations survive replay and reject competing spend',
     () async {
@@ -351,3 +569,15 @@ class _Model implements ModelClient {
 
 CallFragment call(String name, Json args) =>
     CallFragment(0, jsonEncode(args), name: name, id: newId());
+
+class _Counted extends _Model implements TokenCounter {
+  _Counted(this.count, super.script);
+  final int count;
+
+  @override
+  Future<int> countInput(
+    List<Json> messages,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async => count;
+}

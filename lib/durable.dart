@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
@@ -23,6 +22,7 @@ import 'policy_host.dart';
 import 'command.dart';
 import 'session.dart';
 import 'transcript.dart';
+import 'src/graph_files.dart' show lockGraphDirectory, closeGraphLock;
 import 'workspace.dart';
 
 Json _attemptModel(PolicyOptions? options) => {
@@ -794,6 +794,7 @@ class DurableSession {
     final turnEnded = _turnEnded = Completer<void>();
     var turn = newId();
     Orchestrator? budgetRuntime;
+    int? standaloneBudgetLock;
     final token = _turnToken = cancel ?? Cancellation();
     Timer? timer;
     InputChannel? inputChannel;
@@ -1048,6 +1049,7 @@ class DurableSession {
           recordBackgroundEvent: (context, type, data) =>
               _recordJobEvent(writer, context, type, data),
           check: (call) async {
+            if (!active) return;
             poll();
             if (Platform.environment['HARNESS_TEST_HOLD_BEFORE'] ==
                 'execution') {
@@ -1055,11 +1057,11 @@ class DurableSession {
               final marker = File(
                 p.join(controls.path, 'held-${call['toolCallId']}'),
               )..createSync();
-              while (marker.existsSync() && !token.cancelled) {
+              while (active && marker.existsSync() && !token.cancelled) {
                 await Future<void>.delayed(const Duration(milliseconds: 50));
               }
             }
-            poll();
+            if (active) poll();
           },
         );
       }
@@ -1101,43 +1103,61 @@ class DurableSession {
                 e['type'] == 'constraintsDeclared' && e['scope'] == 'session',
           )
           .lastOrNull;
-      final otherTurns = state.events.where(
-        (e) => e['runId'] != turn && e['type'] == 'budgetSettled',
-      );
-      int? bound(int? child, int? parent, String field) {
-        if (parent == null) return child;
-        final remaining =
-            parent -
-            otherTurns.fold<int>(
-              0,
-              (sum, e) => sum + (e['actual'][field] as int? ?? 0),
-            );
-        return child == null ? remaining : min(child, remaining);
+      final taskRuntime = budgetRuntime = taskEnvironment == null
+          ? null
+          : orchestrator ?? engine?.orchestrator;
+      final taskDirectory =
+          taskRuntime?.tasks.directory ??
+          (store == null
+              ? null
+              : Directory(p.join(store!.directory.path, 'tasks')));
+      if (client != null &&
+          sessionLimit != null &&
+          taskRuntime == null &&
+          taskDirectory != null &&
+          (Platform.isMacOS || Platform.isLinux)) {
+        // Standalone calls must not race a different process reserving in a
+        // tree. Never admit budgeted work from a stale cross-process snapshot.
+        taskDirectory.createSync(recursive: true);
+        standaloneBudgetLock = lockGraphDirectory(taskDirectory.path);
+      }
+      BudgetCeiling sessionRemaining() {
+        final history = Session.history(directory).toList();
+        final caps = history
+            .where(
+              (row) =>
+                  row['type'] == 'constraintsDeclared' &&
+                  row['scope'] == 'session',
+            )
+            .lastOrNull;
+        if (caps == null) return (tokens: null, costMicros: null);
+        final used = Orchestrator.sessionUsage(taskDirectory, history);
+        final tokenCap = caps['tokenBudget'] as int?;
+        final costCap = caps['costMicros'] as int?;
+        return (
+          tokens: tokenCap == null ? null : tokenCap - used.tokens,
+          costMicros: costCap == null ? null : costCap - used.costMicros,
+        );
       }
 
-      final tokenLimit = bound(
-        tokenBudget == null ? null : tokenBudget + extensions,
-        sessionLimit?['tokenBudget'],
-        'tokens',
-      );
+      final tokenLimit = tokenBudget == null ? null : tokenBudget + extensions;
       final extendedCost = costLimit == null
           ? null
           : costLimit +
                 rows
                     .where((e) => e['type'] == 'budgetExtended')
                     .fold<int>(0, (n, e) => n + (e['costMicros'] as int? ?? 0));
-      final effectiveCost = bound(
-        extendedCost,
-        sessionLimit?['costMicros'],
-        'costMicros',
-      );
       void record(String type, Json data) {
         final e = writer.record({'type': type, 'runId': turn, ...data});
         onEvent?.call(e);
       }
 
       final ledger =
-          client == null || tokenLimit == null && effectiveCost == null
+          client == null ||
+              tokenLimit == null &&
+                  extendedCost == null &&
+                  sessionLimit == null &&
+                  taskRuntime == null
           ? null
           : BudgetLedger(
               'turn:$turn',
@@ -1148,7 +1168,10 @@ class DurableSession {
                   ? null
                   : 'session:${writer.sessionId}',
               prices: prices ?? sessionLimit?['prices'],
-              costLimit: effectiveCost,
+              costLimit: extendedCost,
+              sessionRemaining: sessionLimit != null || taskRuntime != null
+                  ? sessionRemaining
+                  : null,
             );
       final baseTools = {
         ...?gate?.tools,
@@ -1159,9 +1182,6 @@ class DurableSession {
             'history_search': historySearch(() => transcript.events),
         },
       };
-      final taskRuntime = budgetRuntime = taskEnvironment == null
-          ? null
-          : orchestrator ?? engine?.orchestrator;
       final scope = taskRuntime == null || taskEnvironment == null
           ? null
           : TaskScope(
@@ -1330,8 +1350,12 @@ class DurableSession {
         _turnToken = null;
         _turnEnded = null;
         turnEnded.complete();
-        writer.close();
-        budgetRuntime?.releaseBudget(turn);
+        try {
+          writer.close();
+        } finally {
+          budgetRuntime?.releaseBudget(turn);
+          if (standaloneBudgetLock case final lock?) closeGraphLock(lock);
+        }
       }
     }
   }

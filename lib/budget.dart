@@ -36,9 +36,13 @@ Map<String, int> estimateParts(
 int estimate(List<Json> history, Map<String, Json> schemas) =>
     estimateParts(history, schemas).values.fold(0, (sum, n) => sum + n);
 
+typedef BudgetCeiling = ({int? tokens, int? costMicros});
+typedef BudgetUsage = ({int tokens, int costMicros});
+
 class BudgetLedger {
   int? tokenLimit, costLimit;
   BudgetLedger? shared;
+  BudgetCeiling Function()? sessionRemaining;
   final Json? prices;
   final _heldCosts = <String, int>{};
   int spent = 0;
@@ -62,6 +66,7 @@ class BudgetLedger {
     this.costLimit,
     this.prices,
     this.shared,
+    this.sessionRemaining,
   }) {
     for (final e in history) {
       final id = e['reservationId'];
@@ -80,16 +85,34 @@ class BudgetLedger {
       }
     }
   }
-  bool get costOverrun => costLimit != null && spent > costLimit!;
-  String? get exhausted => shared?.exhausted ?? _exhausted;
-  String? get _exhausted => remaining != null && remaining! <= 0
+  bool get costOverrun =>
+      (shared?.costOverrun ?? false) ||
+      (sessionRemaining?.call().costMicros ?? 0) < 0 ||
+      costLimit != null && spent > costLimit!;
+  String? get exhausted {
+    final remaining = sessionRemaining?.call();
+    if (remaining?.tokens case final amount? when amount <= 0)
+      return 'tokenBudget';
+    if (remaining?.costMicros case final amount? when amount <= 0)
+      return 'costBudget';
+    return shared?.exhausted ?? _exhausted;
+  }
+
+  String? get _exhausted => _remaining != null && _remaining! <= 0
       ? 'tokenBudget'
       : costLimit != null && spent >= costLimit!
       ? 'costBudget'
       : null;
   int get reserved => _reserved.values.fold(0, (a, b) => a + b);
-  int? get remaining =>
+  int? get _remaining =>
       tokenLimit == null ? null : tokenLimit! - settled - reserved;
+  int? get remaining {
+    final sharedTokens = shared?.remaining ?? sessionRemaining?.call().tokens;
+    final local = _remaining;
+    if (local == null) return sharedTokens;
+    return sharedTokens == null || local < sharedTokens ? local : sharedTokens;
+  }
+
   bool reserve(
     String id,
     int claim, {
@@ -106,7 +129,14 @@ class BudgetLedger {
       return false;
     }
     shortfall = 'tokenBudget';
-    if (remaining != null && claim > remaining!) return false;
+    if (_remaining != null && claim > _remaining!) return false;
+    final session = sessionRemaining?.call();
+    if (session?.costMicros case final amount?
+        when prices == null || projected > amount) {
+      shortfall = 'costBudget';
+      return false;
+    }
+    if (session?.tokens case final amount? when claim > amount) return false;
     if (shared case final parent?) {
       if (!parent.reserve(id, claim, output: output, purpose: purpose)) {
         shortfall = parent.shortfall;
