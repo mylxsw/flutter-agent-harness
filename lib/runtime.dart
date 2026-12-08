@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 import 'dart:convert';
 import 'capability.dart';
+import 'approval_coordinator.dart';
 import 'credential_redaction.dart';
 import 'package:crypto/crypto.dart';
 import 'mcp_evidence.dart';
@@ -76,8 +77,25 @@ class Reply {
 
 class Cancellation {
   final _signal = Completer<void>();
+  final _listeners = <void Function()>{};
   void cancel() {
-    if (!_signal.isCompleted) _signal.complete();
+    if (_signal.isCompleted) return;
+    _signal.complete();
+    final listeners = _listeners.toList();
+    _listeners.clear();
+    for (final listener in listeners) {
+      listener();
+    }
+  }
+
+  /// Registers a synchronous cancellation observer. Returns its removal callback.
+  void Function() onCancel(void Function() listener) {
+    if (cancelled) {
+      listener();
+    } else {
+      _listeners.add(listener);
+    }
+    return () => _listeners.remove(listener);
   }
 
   bool get cancelled => _signal.isCompleted;
@@ -375,6 +393,9 @@ class Run {
     String message, {
     String? runId,
     List<ImageContent> images = const [],
+    ApprovalCoordinator? approvals,
+    bool externalApprovals = false,
+    Duration approvalTtl = const Duration(minutes: 15),
   }) async {
     final blocks = [for (final image in images) image.toJson()];
     runId ??= newId();
@@ -822,6 +843,7 @@ class Run {
                   'remainingEditPaths': remainingEditPaths.toList(),
                 'runId': runId,
                 if (diff != null) 'diff': diff,
+                if (approvals != null && gate == null) 'offers': offers,
                 if (gate != null) ...{
                   'offers': offers,
                   'role': gate.role,
@@ -831,15 +853,78 @@ class Run {
                   ...proposal!,
                 },
               };
-              emit('approvalRequested', request);
-              final answer = await Future.any([
-                decideWithReason?.call(request) ??
-                    (decide?.call(request) ??
-                            (approve?.call(request) ?? Future.value(false))
-                                .then((yes) => yes ? 'once' : 'deny'))
-                        .then(ApprovalDecision.new),
-                cancellation.signal.then((_) => const ApprovalDecision('deny')),
-              ]);
+              Future<ApprovalDecision> answerLocally(Json proposal) =>
+                  decideWithReason?.call(proposal) ??
+                  (decide?.call(proposal) ??
+                          (approve?.call(proposal) ?? Future.value(false)).then(
+                            (yes) => yes ? 'once' : 'deny',
+                          ))
+                      .then(ApprovalDecision.new);
+
+              ApprovalRequest? ticket;
+              final ApprovalDecision answer;
+              if (approvals == null) {
+                emit('approvalRequested', request);
+                answer = await Future.any([
+                  answerLocally(request),
+                  cancellation.signal.then(
+                    (_) => const ApprovalDecision('deny'),
+                  ),
+                ]);
+              } else {
+                final timeout = now().add(approvalTtl);
+                final expiresAt =
+                    deadline != null && deadline!.isBefore(timeout)
+                    ? deadline!
+                    : timeout;
+                final approval = ticket = approvals.open(
+                  origin: (
+                    sessionId: log.sessionId,
+                    runId: runId!,
+                    toolCallId: call['toolCallId'] as String,
+                  ),
+                  payload: request,
+                  offers: offers.cast<String>(),
+                  expiresAt: expiresAt,
+                );
+                final stop = cancellation.onCancel(
+                  () => approvals.cancel(approval),
+                );
+                final visible = {...request, ...approval.envelope};
+                try {
+                  emit('approvalRequested', visible);
+                  final response = !externalApprovals
+                      ? Future.sync(() => answerLocally(visible)).then((
+                          decision,
+                        ) {
+                          approvals.submit(
+                            approvalId: approval.approvalId,
+                            payloadDigest: approval.payloadDigest,
+                            origin: approval.origin,
+                            response: (
+                              grant: offers.contains(decision.grant)
+                                  ? decision.grant
+                                  : 'deny',
+                              reason: decision.reason,
+                            ),
+                          );
+                          return approval.result;
+                        })
+                      : null;
+                  final decision = response == null
+                      ? await approval.result
+                      : await Future.any([approval.result, response]);
+                  answer = ApprovalDecision(
+                    decision?.grant ?? 'deny',
+                    reason: decision?.reason,
+                  );
+                } finally {
+                  stop();
+                  if (approval.status == ApprovalStatus.pending) {
+                    approvals.cancel(approval);
+                  }
+                }
+              }
               if (!cancellation.cancelled &&
                   deadline != null &&
                   !now().isBefore(deadline!))
@@ -860,6 +945,8 @@ class Run {
                   });
                 emit('approvalDecided', {
                   ...call,
+                  if (ticket != null) ...ticket.envelope,
+                  if (ticket != null) 'approvalStatus': ticket.status.name,
                   'approved': allowed,
                   if (gate != null && allowed) 'grant': answer.grant,
                   ...denial,

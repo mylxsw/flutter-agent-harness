@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
+import 'engine.dart' show HarnessEngine;
 import 'hooks.dart';
 import 'model.dart';
 import 'mcp_evidence.dart';
@@ -52,12 +53,14 @@ class TurnOutcome {
 
 class DurableSession {
   final Directory directory;
+  final HarnessEngine? engine;
   final SessionStore? store;
   final Directory? suppliedWorkspace;
   final String Function(String)? redactJournal;
   final InputPolicySource Function()? offlineInputPolicy;
   DurableSession(
     this.directory, {
+    this.engine,
     this.store,
     this.suppliedWorkspace,
     this.redactJournal,
@@ -1126,7 +1129,7 @@ class DurableSession {
               costLimit: effectiveCost,
             );
       final continuations = FileContinuations(directory, redact: redactJournal);
-      final status = await Run(
+      final run = Run(
         hooks: hooks,
         validateAnswer: validateAnswer,
         maxTurns: maxTurns,
@@ -1254,7 +1257,10 @@ class DurableSession {
         },
         beforeEffect: (_) => poll(),
         afterEffect: afterEffect,
-      ).execute(task, runId: turn, images: images);
+      );
+      final status =
+          await (engine?.execute(run, task, runId: turn, images: images) ??
+              run.execute(task, runId: turn, images: images));
       final end = transcript;
       return TurnOutcome(
         turn,

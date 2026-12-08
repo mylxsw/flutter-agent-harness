@@ -264,7 +264,7 @@ class Picker {
   }
 }
 
-class ConversationScreen implements AgentView {
+class ConversationScreen implements AgentView, RemotePromptView {
   final AgentController agent;
   final blocks = <Block>[];
 
@@ -334,11 +334,19 @@ class ConversationScreen implements AgentView {
 
   @override
   void turnEnded() {
+    dismissRemotePrompt();
+    settleRunning();
+    changed?.call();
+  }
+
+  @override
+  bool get acceptsRemoteResponse => true;
+
+  @override
+  void dismissRemotePrompt() {
     for (final p in overlays.where((p) => p.runtimePrompt)) {
       if (!p.answer.isCompleted) p.answer.complete(null);
     }
-    settleRunning();
-    changed?.call();
   }
 
   /// Calls still marked running when a turn ends were never executed.
@@ -365,6 +373,7 @@ class ConversationScreen implements AgentView {
   /// True while [replay] rebuilds blocks from the journal. Live turns get
   /// their interrupt marker from the controller instead.
   bool replaying = false;
+  int _replayedThrough = 0;
 
   final _steering = <Object?, UserBlock>{};
   final steeringDrafts = <String>[];
@@ -380,10 +389,13 @@ class ConversationScreen implements AgentView {
     failure = null;
     redactor.flush();
     replaying = true;
+    _replayedThrough = 0;
     try {
       final pending = <Object?, List<Json>>{};
       final standalone = <Json>[];
       for (final row in agent.rows) {
+        if (row['sequence'] case final int sequence)
+          _replayedThrough = sequence;
         event(row);
         final run = row['runId'];
         final type = row['type'];
@@ -489,6 +501,11 @@ class ConversationScreen implements AgentView {
 
   @override
   void event(Json row) {
+    if (!replaying &&
+        agent.connectSession != null &&
+        row['sequence'] is int &&
+        (row['sequence'] as int) <= _replayedThrough)
+      return;
     final id = row['toolCallId']?.toString() ?? '';
     switch (row['type']) {
       case 'runFinished' when replaying && row['status'] == 'cancelled':

@@ -14,3 +14,8 @@ abstract interface class AgentView {
   Future<ApprovalDecision> approve(Json event);
   Future<Json?> ask(Json question);
 }
+
+abstract interface class RemotePromptView {
+  bool get acceptsRemoteResponse;
+  void dismissRemotePrompt();
+}

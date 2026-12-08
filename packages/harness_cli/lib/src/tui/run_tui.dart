@@ -127,6 +127,7 @@ Future<int> runTui(AgentController agent) async {
   final note = agent.startupNote;
   if (note != null) ui.intro.add(Block(BlockKind.notice, note));
   ui.replay();
+  await agent.attached;
   final title = homePath(agent.workspace.path, agent.env);
   final host = agent.config.host.terminal;
   final backend = _Backend(host is IoTerminal ? host : null);

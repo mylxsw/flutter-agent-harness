@@ -31,6 +31,13 @@ Directory commandWorkspace(Settings config) {
   return workspace;
 }
 
+int execFailure(
+  Terminal terminal,
+  Map<String, String> flags,
+  int code,
+  String message,
+) => _ExecView(terminal, json: flags.containsKey('--json')).fail(code, message);
+
 int execArgumentError(Terminal terminal, String message) =>
     _ExecView(terminal, json: true).fail(1, message);
 
@@ -77,7 +84,7 @@ Future<int> runExec(
     view.streamAnswer = schema == null;
     final budgetMicros = _budgetMicros(flags['--budget-usd']);
     final prompt = words.isEmpty
-        ? await _stdin(terminal, cancel)
+        ? await readExecInput(terminal, cancel)
         : words.join(' ');
     if (cancel.cancelled) return view.fail(3, 'Interrupted.');
     if (prompt.trim().isEmpty) {
@@ -223,7 +230,7 @@ String _validatedOutput(JsonSchema schema, Settings config, String answer) {
   return output;
 }
 
-Future<String> _stdin(Terminal terminal, Cancellation cancel) async {
+Future<String> readExecInput(Terminal terminal, Cancellation cancel) async {
   final real = terminal is IoTerminal;
   final iterator = StreamIterator(real ? terminal.text : terminal.lines);
   final prompt = StringBuffer();

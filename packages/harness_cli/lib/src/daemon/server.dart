@@ -1,0 +1,642 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_agent_harness/engine.dart';
+import 'package:flutter_agent_harness/session.dart';
+import 'package:path/path.dart' as p;
+
+import '../app/config.dart';
+import '../app/controller.dart';
+import '../app/exec_command.dart';
+import '../app/host.dart';
+import '../app/interactions.dart';
+import '../app/redaction.dart';
+import '../app/workspace_info.dart';
+import 'feed.dart';
+import 'transport.dart';
+
+Future<void> serveDaemon(String store, HarnessHost host) async {
+  final listener = await DaemonListener.bind(store);
+  if (listener == null) return;
+  final daemon = _Daemon(listener, store, host);
+  final signals = <StreamSubscription<ProcessSignal>>[];
+  if (!Platform.isWindows) {
+    for (final signal in [ProcessSignal.sigterm, ProcessSignal.sigint]) {
+      signals.add(signal.watch().listen((_) => daemon.stop()));
+    }
+  }
+  try {
+    listener.server.listen((request) => unawaited(daemon.handle(request)));
+    await daemon.stopped.future;
+  } finally {
+    try {
+      await daemon.close();
+    } finally {
+      for (final signal in signals) {
+        await signal.cancel();
+      }
+      await listener.close();
+    }
+  }
+}
+
+final class _Daemon {
+  _Daemon(this.listener, this.store, this.host);
+
+  final DaemonListener listener;
+  final String store;
+  final HarnessHost host;
+  final stopped = Completer<void>();
+  final engine = HarnessEngine(externalApprovals: true);
+  final sessions = <String, _Session>{};
+  final executions = <String, _Execution>{};
+
+  void stop() {
+    if (!stopped.isCompleted) stopped.complete();
+  }
+
+  Future<void> close() async {
+    final outstanding = executions.values.toList();
+    for (final execution in outstanding) {
+      execution.terminal.interrupt();
+    }
+    await Future.wait([
+      ...sessions.values.map((session) => session.close()),
+      ...outstanding.map((execution) => execution.close()),
+    ]);
+  }
+
+  Future<void> handle(HttpRequest request) async {
+    final response = request.response;
+    try {
+      final body = <int>[];
+      await for (final chunk in request.timeout(const Duration(seconds: 10))) {
+        if (body.length + chunk.length > maxRequestBytes) {
+          response.statusCode = HttpStatus.requestEntityTooLarge;
+          await response.close();
+          return;
+        }
+        body.addAll(chunk);
+      }
+      if (!listener.authenticate(request, body)) {
+        response.statusCode = HttpStatus.unauthorized;
+        await response.close();
+        return;
+      }
+      if (request.method == 'GET' && request.uri.path == '/events') {
+        final query = request.uri.queryParameters;
+        final feed = switch (query) {
+          {'sessionId': final String id} => _session(id).feed,
+          {'execId': final String id} => _execution(id).feed,
+          _ => throw const DaemonError(
+            'Expected a session or exec identifier.',
+          ),
+        };
+        final after = query['after'] ?? request.headers.value('last-event-id');
+        await feed.attach(response, int.tryParse(after ?? ''));
+        return;
+      }
+      if (request.method != 'POST' || request.uri.path != '/rpc') {
+        response.statusCode = HttpStatus.notFound;
+        await response.close();
+        return;
+      }
+      final (reply, stopping) = await _rpc(body);
+      if (reply == null) {
+        response.statusCode = HttpStatus.noContent;
+      } else {
+        response.headers.contentType = ContentType.json;
+        response.write(jsonEncode(reply));
+      }
+      await response.close();
+      if (stopping) stop();
+    } on DaemonError {
+      response.statusCode = HttpStatus.badRequest;
+      await _closeResponse(response);
+    } on Exception {
+      await _closeResponse(response);
+    }
+  }
+
+  Future<void> _closeResponse(HttpResponse response) async {
+    try {
+      await response.close();
+    } on IOException {
+      // A disconnected client does not own the turn.
+    }
+  }
+
+  Json _rpcError(int code, String message, [Object? id]) => {
+    'jsonrpc': '2.0',
+    'id': id,
+    'error': {'code': code, 'message': message},
+  };
+
+  Future<(Object?, bool)> _rpc(List<int> body) async {
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(utf8.decode(body));
+    } on FormatException {
+      return (_rpcError(-32700, 'Parse error'), false);
+    }
+    if (decoded is List) {
+      if (decoded.isEmpty || decoded.length > 64) {
+        return (_rpcError(-32600, 'Invalid batch size'), false);
+      }
+      final replies = await Future.wait(decoded.map(_request));
+      final messages = [for (final (reply, _) in replies) ?reply];
+      return (
+        messages.isEmpty ? null : messages,
+        replies.any((entry) => entry.$2),
+      );
+    }
+    return _request(decoded);
+  }
+
+  Future<(Json?, bool)> _request(Object? request) async {
+    if (request is! Json ||
+        request['jsonrpc'] != '2.0' ||
+        request['method'] is! String ||
+        (request['id'] != null &&
+            request['id'] is! String &&
+            request['id'] is! num)) {
+      return (_rpcError(-32600, 'Invalid request'), false);
+    }
+    final id = request['id'];
+    final notification = !request.containsKey('id');
+    (Json?, bool) error(int code, String message) =>
+        (notification ? null : _rpcError(code, message, id), false);
+    final params = request['params'] ?? <String, dynamic>{};
+    if (params is! Json) return error(-32602, 'Expected named params');
+    try {
+      final result = await _dispatch(request['method'] as String, params);
+      final stopping = request['method'] == 'daemon.stop';
+      return (
+        notification ? null : {'jsonrpc': '2.0', 'id': id, 'result': result},
+        stopping,
+      );
+    } on DaemonError catch (e) {
+      return error(e.code, e.message);
+    } on TypeError {
+      return error(-32602, 'Invalid params');
+    } on FormatException {
+      return error(-32602, 'Invalid session or command configuration');
+    } catch (_) {
+      return error(-32603, 'Harness daemon operation failed');
+    }
+  }
+
+  _Session _session(String id) {
+    // Directory names are generated by SessionStore. Check identity before
+    // opening an existing session and never follow a symlink from an RPC ID.
+    if (!RegExp(r'^[a-zA-Z0-9_-]{1,100}$').hasMatch(id)) {
+      throw const DaemonError('Invalid session ID.', -32602);
+    }
+    return sessions.putIfAbsent(id, () {
+      final path = p.join(store, id);
+      if (FileSystemEntity.typeSync(path, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        throw const DaemonError('Unknown session.', -32602);
+      }
+      final history = Session.history(Directory(path));
+      final workspace = history.firstOrNull?['workspace'];
+      if (workspace is! String || history.first['sessionId'] != id) {
+        throw const DaemonError('Invalid session.', -32602);
+      }
+      return _Session(id, workspace, engine);
+    });
+  }
+
+  _Execution _execution(String id) {
+    if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(id)) {
+      throw const DaemonError('Invalid exec ID.', -32602);
+    }
+    return executions.putIfAbsent(id, () {
+      final execution = _Execution();
+      execution.feed.onEmpty = () => _releaseExecution(id);
+      return execution;
+    });
+  }
+
+  void _releaseExecution(String id) {
+    final execution = executions[id];
+    if (execution == null || execution.running) return;
+    executions.remove(id);
+    unawaited(execution.close());
+  }
+
+  Future<dynamic> _dispatch(String method, Json params) async {
+    if (stopped.isCompleted && method != 'daemon.ping') {
+      throw const DaemonError('Harness daemon is stopping.');
+    }
+    switch (method) {
+      case 'daemon.ping':
+        return {'version': protocolVersion, 'pid': pid};
+      case 'daemon.stop':
+        return {'stopping': true};
+      case 'session.turn':
+        final session = _session(params['sessionId'] as String);
+        final workdir = params['cwd'] as String;
+        final flags = {
+          '--store': store,
+          '--workspace': session.workspace,
+          '--config': params['config'] as String,
+          '--model': params['model'] as String,
+          '--tier': params['tier'] as String,
+        };
+        final workHost = HarnessHost(
+          host.terminal,
+          host.os,
+          host.environment,
+          Directory(workdir),
+          clients: host.clients,
+        );
+        return session.turn(Settings(workHost, flags), params);
+      case 'session.cancel':
+        final session = _session(params['sessionId'] as String);
+        final requestId = params['requestId'] as String;
+        if (session.feed.requestId != requestId || session.cancellation == null)
+          return false;
+        session.cancellation!.cancel();
+        return true;
+      case 'session.steer':
+        await _session(
+          params['sessionId'] as String,
+        ).controller?.steer(params['text'] as String);
+        return true;
+      case 'approval.submit':
+        final origin = params['origin'] as Json;
+        final sessionId = origin['sessionId'] as String;
+        if (sessionId != params['sessionId']) {
+          throw const DaemonError('Approval session mismatch.', -32602);
+        }
+        final response = engine.approvals.submit(
+          approvalId: params['approvalId'] as String,
+          payloadDigest: params['payloadDigest'] as String,
+          origin: (
+            sessionId: sessionId,
+            runId: origin['runId'] as String,
+            toolCallId: origin['toolCallId'] as String,
+          ),
+          response: (
+            grant: params['grant'] as String,
+            reason: params['reason'] as String?,
+          ),
+        );
+        return {'receipt': response.name};
+      case 'question.submit':
+        final session = _session(params['sessionId'] as String);
+        return session.answer(
+          params['questionId'] as String,
+          params['answer'] as Json,
+        );
+      case 'exec.run':
+        final execution = _execution(params['execId'] as String);
+        final flags = Map<String, String>.from(params['flags'] as Json);
+        final execHost = HarnessHost(
+          execution.terminal,
+          host.os,
+          host.environment,
+          Directory(params['cwd'] as String),
+          clients: host.clients,
+        );
+        final config = Settings(execHost, flags);
+        if (canonicalStorePath(config.store) != store) {
+          throw const DaemonError('Exec store mismatch.', -32602);
+        }
+        flags['--store'] = store;
+        try {
+          return await execution.run(
+            execHost,
+            flags,
+            List<String>.from(params['words']),
+            List<String>.from(params['images']),
+          );
+        } finally {
+          if (!execution.feed.attached)
+            _releaseExecution(params['execId'] as String);
+        }
+      case 'exec.cancel':
+        executions[params['execId'] as String]?.terminal.interrupt();
+        return true;
+      case 'exec.release':
+        _releaseExecution(params['execId'] as String);
+        return true;
+      default:
+        throw const DaemonError('Method not found', -32601);
+    }
+  }
+}
+
+final class _Session implements AgentView {
+  _Session(this.id, this.workspace, this.engine);
+
+  final String id, workspace;
+  final HarnessEngine engine;
+  final feed = EventFeed();
+  AgentController? controller;
+  Cancellation? cancellation;
+  Future<Json>? _work;
+  Completer<Json?>? _question;
+  String? _questionId;
+  StreamRedactor? _deltaRedactor;
+
+  String redact(String text) => controller?.redactApprovalValue(text) ?? text;
+
+  Future<Json> turn(Settings config, Json params) {
+    if (_work != null)
+      throw const DaemonError(
+        'A turn is already running in this session.',
+        -32001,
+      );
+    final text = params['text'] as String;
+    final requestId = params['requestId'] as String;
+    final images = List<String>.from(params['images']);
+    final resume = params['resume'] as bool;
+    final addTokens = params['addTokens'] as int?;
+    final addCost = params['addCost'] as int?;
+    final old = controller;
+    final token = cancellation = Cancellation();
+    return _work = Future.microtask(() async {
+      AgentController? agent;
+      Json? result;
+      feed.requestId = requestId;
+      feed.send('started', {'requestId': requestId});
+      try {
+        // Keep the session object across turns so background jobs survive.
+        // Reload caller settings and capabilities for each new turn.
+        agent = AgentController(config, Directory(workspace), engine: engine)
+          ..view = this;
+        agent.initialize(banner: false, sessionNotices: false);
+        if (old != null) {
+          agent.session = old.session;
+        } else {
+          agent.bind(
+            Directory(p.join(config.store.path, id)),
+            // The durable session survives controller and credential reloads.
+            journalRedactor: (text) => controller!.config.redact(text),
+            readOfflineInputPolicy: () => controller!.offlineInputPolicy(),
+          );
+        }
+        controller = agent;
+        await old?.capabilities.close();
+        agent.pendingImagePaths = images;
+        _deltaRedactor = StreamRedactor(config.secrets);
+        final outcome = await agent.turn(
+          text,
+          requestId: requestId,
+          resume: resume,
+          addTokens: addTokens,
+          addCost: addCost,
+          cancellation: token,
+        );
+        result = {
+          'turnId': outcome.turnId,
+          'status': outcome.status,
+          'code': outcome.code,
+          'answer': outcome.answer == null ? null : redact(outcome.answer!),
+          'duplicate': outcome.duplicate,
+        };
+      } catch (error) {
+        if (!identical(controller, agent)) await agent?.capabilities.close();
+        final message = error is FormatException
+            ? config.redact(error.message)
+            : 'Harness could not run the session turn.';
+        throw DaemonError(message);
+      } finally {
+        _question = null;
+        _questionId = null;
+        _deltaRedactor = null;
+        cancellation = null;
+        feed.send('ended', {'requestId': requestId});
+        feed.requestId = null;
+        feed.clearHistory();
+        _work = null;
+      }
+      return {...result, 'cursor': feed.cursor};
+    });
+  }
+
+  bool answer(String questionId, Json answer) {
+    final question = _question;
+    if (_questionId != questionId ||
+        question == null ||
+        question.isCompleted ||
+        cancellation?.cancelled != false) {
+      return false;
+    }
+    final proposal = feed.prompt?['value'] as Json?;
+    final options = proposal?['options'] as List? ?? const [];
+    final valid = switch (answer) {
+      {'decline': true} => answer.length == 1,
+      {'choice': final String choice} =>
+        answer.length == 1 && options.any((option) => option['id'] == choice),
+      {'text': final String text} =>
+        answer.length == 1 && options.isEmpty && text.trim().isNotEmpty,
+      _ => false,
+    };
+    if (!valid) return false;
+    question.complete(answer);
+    return true;
+  }
+
+  Future<void> close() async {
+    cancellation?.cancel();
+    try {
+      await _work;
+    } on Exception {
+      // Turn failure already reached its caller.
+    }
+    await controller?.close();
+  }
+
+  @override
+  void info(String title, Json fields) =>
+      feed.send('info', {'title': title, 'value': _safe(fields)});
+  @override
+  void notice(String message) => feed.send('notice', {'text': redact(message)});
+  @override
+  void usageFooter(String message) =>
+      feed.send('usageFooter', {'text': redact(message)});
+  @override
+  void usageReport(String message) =>
+      feed.send('usageReport', {'text': redact(message)});
+  @override
+  void delta(String text) {
+    final safe = _deltaRedactor?.add(text) ?? redact(text);
+    if (safe.isNotEmpty) feed.send('delta', {'text': safe});
+  }
+
+  @override
+  void finishStream() {
+    _flushDelta();
+    feed.send('finishStream');
+  }
+
+  void _flushDelta() {
+    final tail = _deltaRedactor?.flush() ?? '';
+    if (tail.isNotEmpty) feed.send('delta', {'text': tail});
+  }
+
+  @override
+  void turnEnded() {}
+  @override
+  void cancelled(int completedSteps) =>
+      feed.send('cancelled', {'steps': completedSteps});
+  @override
+  void nonStreamedAnswer(String text) =>
+      feed.send('answer', {'text': redact(text)});
+
+  Object? _safe(Object? value) => switch (value) {
+    String text => redact(text),
+    List values => values.map(_safe).toList(),
+    Map<String, dynamic> fields => fields.map(
+      (key, value) => MapEntry(key, _safe(value)),
+    ),
+    _ => value,
+  };
+
+  @override
+  void event(Json event) {
+    if (const {
+      'modelResponded',
+      'modelAttemptFailed',
+      'modelAttemptAborted',
+      'toolProposed',
+    }.contains(event['type']))
+      _flushDelta();
+    final safe = _safe({...event}..remove('images')) as Json;
+    for (final key in [
+      'type',
+      'runId',
+      'sessionId',
+      'toolCallId',
+      'questionId',
+    ]) {
+      if (event.containsKey(key)) safe[key] = event[key];
+    }
+    if (event['approvalId'] is String) {
+      for (final key in [
+        'approvalId',
+        'payloadDigest',
+        'expiresAt',
+        'origin',
+      ]) {
+        safe[key] = event[key];
+      }
+      if (event.containsKey('offers')) safe['offers'] = event['offers'];
+    }
+    feed.send('event', {'value': safe});
+    if (event['type'] == 'approvalRequested' && event['approvalId'] is String) {
+      feed.prompt = {'kind': 'approval', 'value': safe};
+      feed.send('approval', {'value': safe});
+    }
+    if (feed.prompt != null &&
+        (event['type'] == 'approvalDecided' ||
+            event['type'] == 'toolFinished' ||
+            event['type'] == 'questionClosed')) {
+      feed.prompt = null;
+      if (event['type'] == 'questionClosed' &&
+          _question?.isCompleted == false) {
+        _question!.complete(null);
+      }
+      feed.send('dismiss');
+    }
+  }
+
+  @override
+  Future<ApprovalDecision> approve(Json event) =>
+      throw StateError('The engine owns daemon approvals.');
+
+  @override
+  Future<Json?> ask(Json question) async {
+    _questionId = question['questionId'] as String;
+    final pending = _question = Completer<Json?>();
+    final safe = _safe(question) as Json;
+    safe['questionId'] = _questionId;
+    if (question['options'] case final List options) {
+      safe['options'] = [
+        for (final option in options)
+          {'id': option['id'], 'label': redact(option['label'] as String)},
+      ];
+    }
+    feed.prompt = {'kind': 'question', 'value': safe};
+    feed.send('question', {'value': safe});
+    try {
+      return await Future.any([
+        pending.future,
+        cancellation!.signal.then((_) => null),
+      ]);
+    } finally {
+      feed.prompt = null;
+      feed.send('dismiss');
+    }
+  }
+}
+
+final class _Execution {
+  final feed = EventFeed();
+  late final terminal = _ExecTerminal(feed);
+  Future<Json>? work;
+  bool running = false;
+  Future<void>? _closing;
+
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
+    await work;
+    await terminal.close();
+  }
+
+  Future<Json> run(
+    HarnessHost host,
+    Map<String, String> flags,
+    List<String> words,
+    List<String> images,
+  ) {
+    if (work != null)
+      throw const DaemonError('Exec request already submitted.', -32001);
+    running = true;
+    return work = Future.sync(() async {
+      try {
+        final code = await runExec(host, flags, words, images);
+        return {'code': code, 'cursor': feed.cursor};
+      } finally {
+        running = false;
+      }
+    });
+  }
+}
+
+final class _ExecTerminal implements Terminal {
+  _ExecTerminal(this.feed);
+  final EventFeed feed;
+  bool _interrupted = false;
+  late final StreamController<void> _interrupts =
+      StreamController<void>.broadcast(
+        onListen: () {
+          if (_interrupted) scheduleMicrotask(() => _interrupts.add(null));
+        },
+      );
+  @override
+  bool get inputIsTerminal => false;
+  @override
+  bool get outputIsTerminal => false;
+  @override
+  bool get supportsAnsi => false;
+  @override
+  Stream<String> get lines => const Stream.empty();
+  @override
+  Stream<void> get interrupts => _interrupts.stream;
+  @override
+  void write(String text) => feed.send('stdout', {'text': text});
+  @override
+  void writeError(String text) => feed.send('stderr', {'text': text});
+  void interrupt() {
+    _interrupted = true;
+    if (_interrupts.hasListener) _interrupts.add(null);
+  }
+
+  Future<void> close() => _interrupts.close();
+}

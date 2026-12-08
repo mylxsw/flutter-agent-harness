@@ -36,7 +36,25 @@ void main() {
     config = File('${root.path}/config.json');
     store = SessionStore(Directory('${root.path}/store'));
   });
-  tearDown(() => root.deleteSync(recursive: true));
+  tearDown(() async {
+    final descriptor = File(p.join(store.directory.path, 'daemon.json'));
+    if (descriptor.existsSync()) {
+      final stop = await Process.run(executable, [
+        'daemon',
+        'stop',
+        '--store',
+        store.directory.path,
+      ]);
+      expect(stop.exitCode, 0, reason: stop.stderr.toString());
+      final until = Stopwatch()..start();
+      while (descriptor.existsSync() &&
+          until.elapsed < const Duration(seconds: 10)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(descriptor.existsSync(), isFalse);
+    }
+    root.deleteSync(recursive: true);
+  });
 
   Future<String> run(
     List<String> args,
@@ -178,7 +196,7 @@ foreach ($rule in $rules) {
         isNot(matches(r'_API_KEY|UNRELATED_TOKEN|fixture-key|gw-key')),
       );
       final use = await run(
-        ['--workspace', work.path],
+        ['--standalone', '--workspace', work.path],
         [
           ('you> ', 'first chat'),
           ('Hello from acme/coder-large via gw', '/connect'),
@@ -197,7 +215,7 @@ foreach ($rule in $rules) {
       );
       expect(use, contains('tool calls ✓'));
       final restart = await run(
-        ['--workspace', work.path, '--model', 'corp/corp-a'],
+        ['--standalone', '--workspace', work.path, '--model', 'corp/corp-a'],
         [
           ('you> ', 'after restart'),
           ('Hello from corp-a via nolist', '/config'),
@@ -329,7 +347,7 @@ foreach ($rule in $rules) {
     );
     test('second interrupt exits 130 and the journal reopens', () async {
       await run(
-        [...repl(), '--tier', 'yolo'],
+        [...repl(), '--standalone', '--tier', 'yolo'],
         [
           ('you> ', 'run sleep 30'),
           (r'$ sleep 30', '<interrupt>'),
@@ -348,7 +366,7 @@ foreach ($rule in $rules) {
         (r) => r['type'] == 'toolStarted',
       )['toolCallId'];
       await run(
-        [...repl(), '--resume'],
+        [...repl(), '--standalone', '--resume'],
         [('you> ', '/resolve $call --terminate'), ('you> ', '/exit')],
       );
     });

@@ -9,6 +9,7 @@ import 'host.dart' show IoTerminal;
 import 'package:path/path.dart' as p;
 import 'package:flutter_agent_harness/credential_redaction.dart';
 import 'package:flutter_agent_harness/durable.dart';
+import 'package:flutter_agent_harness/engine.dart' show HarnessEngine;
 import 'package:flutter_agent_harness/model.dart';
 import 'package:flutter_agent_harness/local_capabilities.dart';
 import 'package:flutter_agent_harness/input_policy.dart';
@@ -33,6 +34,7 @@ import 'workspace_info.dart';
 import 'workspace_capabilities.dart';
 import 'mcp_command.dart';
 import 'hook_commands.dart';
+import 'remote_session.dart';
 
 part 'commands.dart';
 
@@ -140,6 +142,15 @@ Json resolveModelSelection(
 class AgentController {
   final Settings config;
   final ExecOptions? execution;
+  final HarnessEngine? engine;
+  final ConnectSession? connectSession;
+  RemoteSession? _remote;
+  Object? _remotePrompt;
+  String? _remoteRequestId, _submittingRequestId;
+  Cancellation? _submittingCancellation;
+  void Function()? _removeRemoteCancel;
+
+  Future<void> get attached => _remote?.ready ?? Future.value();
 
   final Directory workspace;
   late final store = SessionStore(config.store);
@@ -211,8 +222,13 @@ class AgentController {
     redact: redactApprovalValue,
     knownScalar: isApprovalCredentialScalar,
   );
-  AgentController(this.config, Directory workspace, {this.execution})
-    : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
+  AgentController(
+    this.config,
+    Directory workspace, {
+    this.execution,
+    this.engine,
+    this.connectSession,
+  }) : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
     capabilities = workspaceLocalCapabilities(
       config,
       this.workspace.path,
@@ -254,7 +270,7 @@ class AgentController {
               ) ==
               text);
 
-  InputPolicySource _offlineInputPolicy() {
+  InputPolicySource offlineInputPolicy() {
     final settings = InputSettingsSnapshot.read(config.file, workspace.path);
     final document = settings.document;
     final environment = Map<String, String>.unmodifiable(env);
@@ -303,20 +319,28 @@ class AgentController {
       .list()
       .where((dir) => Session.history(dir).first['workspace'] == workspace.path)
       .toList();
-  DurableSession bind(Directory d) {
+  DurableSession bind(
+    Directory d, {
+    String Function(String)? journalRedactor,
+    InputPolicySource Function()? readOfflineInputPolicy,
+  }) {
     deferredPause = false;
-    return session = DurableSession(
+    final bound = session = DurableSession(
       d,
+      engine: engine,
       store: store,
       suppliedWorkspace: workspace,
-      redactJournal: config.redact,
-      offlineInputPolicy: _offlineInputPolicy,
+      redactJournal: journalRedactor ?? config.redact,
+      offlineInputPolicy: readOfflineInputPolicy ?? offlineInputPolicy,
     );
+    _attachRemote(bound);
+    return bound;
   }
 
   DurableSession ensure() => session ?? bind(store.create(workspace));
 
   Future<void> closeSession() async {
+    _detachRemote();
     await session?.close();
     session = null;
   }
@@ -333,6 +357,7 @@ class AgentController {
     if (session?.directory.path == directory.path) return;
     await closeSession();
     bind(directory);
+    await attached;
     recoveryNotice();
   }
 
@@ -438,7 +463,10 @@ class AgentController {
 
   void recoveryNotice() {
     final state = session?.transcript;
-    if (state == null || state.pause != null) return;
+    if (state == null ||
+        state.pause != null ||
+        SessionWriter.active(session!.directory))
+      return;
     final interrupted = state.unfinished.lastOrNull;
     if (interrupted != null)
       line(
@@ -446,7 +474,7 @@ class AgentController {
       );
   }
 
-  void initialize({bool banner = true}) {
+  void initialize({bool banner = true, bool sessionNotices = true}) {
     final flags = config.flags;
     for (final warning in config.warnings) line(warning);
     final spec = configuredModelSpec(config);
@@ -493,6 +521,7 @@ class AgentController {
         'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${session!.transcript.starts.length} turns)'}\n  model      $modelName\n  tier       $tier\n  store      ${store.directory.path}\n  note       $sandboxStatus\nType a message, or /help.',
       );
     if (client == null && banner) line(catalog.keyRequired(using));
+    if (!sessionNotices) return;
     for (final d in sessions) {
       final state = Transcript.fold(Session.history(d));
       if (state.pause != null && session?.directory.path != d.path)
@@ -617,7 +646,11 @@ class AgentController {
     if (s == null || active == null || active!.cancelled) {
       throw StateError('No active turn to steer');
     }
-    s.steer(message);
+    if (_remote case final remote?) {
+      await remote.call('session.steer', {'text': message});
+    } else {
+      s.steer(message);
+    }
   }
 
   Future<TurnOutcome> turn(
@@ -630,6 +663,18 @@ class AgentController {
     int? addCost,
   }) async {
     lastTurnStatus = null;
+    if (connectSession != null) {
+      final bound = ensure();
+      if (_remote == null) _attachRemote(bound);
+      return _remoteTurn(
+        message,
+        requestId ?? newId(),
+        cancellation,
+        resume: resume,
+        addTokens: addTokens,
+        addCost: addCost,
+      );
+    }
     if (client == null) {
       final built = catalog.build(profile);
       if (built is WireClient) {
@@ -772,6 +817,200 @@ class AgentController {
       await turn(queued.text, requestId: queued.requestId);
     }
     return outcome;
+  }
+
+  void _attachRemote(DurableSession bound) {
+    if (connectSession == null) return;
+    late final RemoteSession remote;
+    remote = connectSession!(
+      p.basename(bound.directory.path),
+      (event) {
+        if (identical(_remote, remote)) _remoteEvent(remote, event);
+      },
+      (error) {
+        if (!identical(_remote, remote)) return;
+        _detachRemote();
+        line('Harness daemon disconnected. Send a message to reconnect.');
+      },
+    );
+    _remote = remote;
+    // Attaching is also initiated when a session is selected, with no turn.
+    unawaited(remote.ready.then<void>((_) {}, onError: (Object _) {}));
+  }
+
+  void _detachRemote() {
+    final remote = _remote;
+    if (remote == null) return;
+    _remote = null;
+    _remoteEnded();
+    remote.close();
+  }
+
+  void _remoteEnded() {
+    _removeRemoteCancel?.call();
+    _removeRemoteCancel = null;
+    _remoteRequestId = null;
+    active = null;
+    _dismissRemotePrompt();
+    view.turnEnded();
+  }
+
+  void _dismissRemotePrompt() {
+    if (_remotePrompt == null) return;
+    _remotePrompt = null;
+    if (view case final RemotePromptView promptView)
+      promptView.dismissRemotePrompt();
+  }
+
+  void _remoteActive(RemoteSession remote, String requestId) {
+    if (_remoteRequestId == requestId) return;
+    _removeRemoteCancel?.call();
+    _remoteRequestId = requestId;
+    final token = active =
+        (requestId == _submittingRequestId ? _submittingCancellation : null) ??
+        Cancellation();
+    _removeRemoteCancel = token.onCancel(() {
+      unawaited(
+        remote
+            .call('session.cancel', {'requestId': requestId})
+            .then<void>((_) {}, onError: (Object _) {}),
+      );
+    });
+  }
+
+  Future<TurnOutcome> _remoteTurn(
+    String text,
+    String requestId,
+    Cancellation? cancellation, {
+    required bool resume,
+    int? addTokens,
+    int? addCost,
+  }) async {
+    final remote = _remote!;
+    await remote.ready;
+    if (active != null || _submittingRequestId != null) {
+      throw StateError('A turn is already running in this session.');
+    }
+    _submittingRequestId = requestId;
+    _submittingCancellation = cancellation;
+    try {
+      final result =
+          await remote.call('session.turn', {
+                'text': text,
+                'requestId': requestId,
+                'resume': resume,
+                'cwd': config.host.cwd.absolute.path,
+                'config': config.file.absolute.path,
+                'model': profile['provider'] == 'scripted'
+                    ? (demo ? 'scripted' : 'scripted:test')
+                    : profile['profile'] ?? modelName,
+                'tier': tier,
+                'images': pendingImagePaths,
+                'addTokens': addTokens,
+                'addCost': addCost,
+              })
+              as Json;
+      await remote.through(result['cursor'] as int);
+      lastTurnStatus = result['status'] as String;
+      return TurnOutcome(
+        result['turnId'] as String,
+        lastTurnStatus!,
+        result['code'] as int,
+        answer: result['answer'] as String?,
+        duplicate: result['duplicate'] as bool,
+      );
+    } finally {
+      _submittingRequestId = null;
+      _submittingCancellation = null;
+    }
+  }
+
+  void _remoteEvent(RemoteSession remote, Json event) {
+    switch (event['kind']) {
+      case 'ready':
+        if (event['requestId'] case final String id) _remoteActive(remote, id);
+        if (event['prompt'] case final Json prompt)
+          _remoteEvent(remote, prompt);
+      case 'started':
+        _remoteActive(remote, event['requestId'] as String);
+      case 'ended':
+        if (_remoteRequestId == event['requestId']) _remoteEnded();
+      case 'dismiss':
+        _dismissRemotePrompt();
+      case 'approval' || 'question':
+        final value = event['value'] as Json;
+        final question = event['kind'] == 'question';
+        final id = value[question ? 'questionId' : 'approvalId'];
+        if (_remotePrompt == id) return;
+        _dismissRemotePrompt();
+        _remotePrompt = id;
+        unawaited(_respondToRemotePrompt(remote, id, value, question));
+      case 'event':
+        final value = event['value'] as Json;
+        if (value['type'] == 'runStarted' &&
+            value['requestId'] == _submittingRequestId) {
+          pendingImagePaths = const [];
+        }
+        view.event(value);
+      case 'delta':
+        view.delta(event['text'] as String);
+      case 'finishStream':
+        view.finishStream();
+      case 'notice':
+        view.notice(event['text'] as String);
+      case 'info':
+        view.info(event['title'] as String, event['value'] as Json);
+      case 'usageFooter':
+        view.usageFooter(event['text'] as String);
+      case 'usageReport':
+        view.usageReport(event['text'] as String);
+      case 'answer':
+        view.nonStreamedAnswer(event['text'] as String);
+      case 'cancelled':
+        view.cancelled(event['steps'] as int);
+    }
+  }
+
+  Future<void> _respondToRemotePrompt(
+    RemoteSession remote,
+    Object? id,
+    Json value,
+    bool question,
+  ) async {
+    bool pending() =>
+        identical(_remote, remote) &&
+        _remotePrompt == id &&
+        (view is! RemotePromptView ||
+            (view as RemotePromptView).acceptsRemoteResponse);
+    try {
+      if (question) {
+        final answer = await view.ask(value);
+        if (pending() && answer != null) {
+          await remote.call('question.submit', {
+            'questionId': id,
+            'answer': answer,
+          });
+        }
+      } else {
+        final decision = await view.approve(value);
+        if (pending()) {
+          final receipt =
+              await remote.call('approval.submit', {
+                    'approvalId': id,
+                    'payloadDigest': value['payloadDigest'],
+                    'origin': value['origin'],
+                    'grant': decision.grant,
+                    'reason': decision.reason,
+                  })
+                  as Json;
+          if (receipt['receipt'] == 'conflict') {
+            line('Another client already decided this approval.');
+          }
+        }
+      }
+    } catch (e) {
+      if (pending()) line('Could not submit response: $e');
+    }
   }
 
   int? micros(num? n) => n == null ? null : (n * 1000000).round();

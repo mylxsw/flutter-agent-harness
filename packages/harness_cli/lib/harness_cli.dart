@@ -16,17 +16,19 @@ import 'src/app/mcp_command.dart';
 import 'src/app/providers.dart';
 import 'src/app/controller.dart';
 import 'src/plain/repl.dart';
+import 'src/daemon/client.dart';
 export 'src/app/host.dart';
 export 'src/app/providers.dart' show ClientFactory;
 export 'src/tui/run_tui.dart' show TuiUnavailable;
 
 Future<int> runHarness(List<String> args) =>
-    Harness(HarnessHost.io()).run(args);
+    Harness(HarnessHost.io(), daemon: true).run(args);
 
 class Harness {
   final HarnessHost host;
   final Future<int> Function(AgentController) tuiRunner;
-  Harness(this.host, {this.tuiRunner = runTui});
+  final bool daemon;
+  Harness(this.host, {this.tuiRunner = runTui, this.daemon = false});
   Future<int> run(List<String> args) async {
     Input? input;
     Settings? config;
@@ -39,8 +41,9 @@ class Harness {
       }
       if (flags.containsKey('--help') || flags.containsKey('-h')) {
         host.terminal.write(
-          'harness [--plain] [--workspace DIR] [--store DIR] [--config FILE] [--model CONNECTION/MODEL | --model ALIAS | --profile ALIAS] [--tier TIER] [--image FILE] [-c | --resume | --session ID]\n'
-          'harness exec | -p [--json] [--schema FILE] [--sandbox read_only|workspace_write|danger_full_access] [--max-turns N] [--budget-usd USD] [--tier TIER] [--session ID | -c] [PROMPT]\n'
+          'harness [--plain] [--standalone] [--workspace DIR] [--store DIR] [--config FILE] [--model CONNECTION/MODEL | --model ALIAS | --profile ALIAS] [--tier TIER] [--image FILE] [-c | --resume | --session ID]\n'
+          'harness exec | -p [--local] [--json] [--schema FILE] [--sandbox read_only|workspace_write|danger_full_access] [--max-turns N] [--budget-usd USD] [--tier TIER] [--session ID | -c] [PROMPT]\n'
+          'harness daemon serve|status|stop [--store DIR]\n'
           'harness doctor [--json] [--workspace DIR] [--config FILE] [--store DIR] [--model MODEL | --profile ALIAS]\n'
           'harness hooks list | hooks trust FINGERPRINT\n'
           'harness init [--provider NAME --model MODEL --name ALIAS --api-key-env VAR --base-url URL --stream on|off --tier TIER --default --force --non-interactive]\n'
@@ -53,15 +56,21 @@ class Harness {
         );
         return 0;
       }
+      if (positional.firstOrNull == 'daemon') {
+        return await daemonCommand(host, flags, positional.skip(1).toList());
+      }
+      final standalone = flags.containsKey('--standalone');
       if (positional.firstOrNull == 'exec' || flags.containsKey('-p')) {
-        return await runExec(
-          host,
-          flags,
-          positional.firstOrNull == 'exec' && !flags.containsKey('-p')
-              ? positional.skip(1).toList()
-              : positional,
-          images,
-        );
+        final words =
+            positional.firstOrNull == 'exec' && !flags.containsKey('-p')
+            ? positional.skip(1).toList()
+            : positional;
+        return await (daemon && !standalone && !flags.containsKey('--local')
+            ? runDaemonExec(host, flags, words, images)
+            : runExec(host, flags, words, images));
+      }
+      if (flags.containsKey('--local')) {
+        throw const FormatException('Use --local with exec or -p.');
       }
       if (positional.firstOrNull == 'doctor') {
         return await runDoctor(
@@ -146,6 +155,7 @@ class Harness {
           return setup.terminated ? 143 : 0;
         case '':
           final workspace = commandWorkspace(config);
+          final remote = daemon && !standalone ? daemonSessions(config) : null;
           final tui = useTui(
             host.terminal.inputIsTerminal,
             host.terminal.outputIsTerminal,
@@ -168,15 +178,16 @@ class Harness {
           final firstRun = tui && !hasModel(config);
           if (firstRun) flags['--model'] = 'scripted';
           if (tui) {
-            final controller = AgentController(config, workspace)
-              ..pendingImagePaths = images
-              ..setupPending = firstRun
-              ..startupNote = firstRun
-                  ? config.lang(
-                      'No model is configured yet. Choose a connection to get started.',
-                      '还没有可用的模型。请先选择一个连接。',
-                    )
-                  : upgraded;
+            final controller =
+                AgentController(config, workspace, connectSession: remote)
+                  ..pendingImagePaths = images
+                  ..setupPending = firstRun
+                  ..startupNote = firstRun
+                      ? config.lang(
+                          'No model is configured yet. Choose a connection to get started.',
+                          '还没有可用的模型。请先选择一个连接。',
+                        )
+                      : upgraded;
             try {
               return await tuiRunner(controller);
             } on TuiUnavailable {
@@ -195,7 +206,7 @@ class Harness {
             if (setup.terminated) return 143;
             if (setup.model == 'scripted') flags['--model'] = 'scripted';
           }
-          final repl = Repl(config, input, workspace)
+          final repl = Repl(config, input, workspace, connectSession: remote)
             ..pendingImagePaths = images;
           try {
             return await repl.run();

@@ -69,6 +69,7 @@ void main() {
     }
 
     final normal = await run([
+      '--standalone',
       '--plain',
       '--model',
       'scripted:test',
