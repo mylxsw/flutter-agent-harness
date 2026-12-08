@@ -85,7 +85,12 @@ observation is active. `nextPollAt` is a UTC ISO 8601 timestamp and
 built. An absent or null countdown means there is no pending scheduled
 poll in the snapshot. Push-only observations may have no countdown.
 
-Schedules are store-scoped and available on macOS and Linux. Records include
+Schedules are store-scoped and available on macOS and Linux.
+`schedule.add` accepts the named parameters above. An omitted or empty `flags`
+object is accepted. A nonempty `flags` object or a value of another type
+returns `-32602` before the daemon registers a schedule.
+
+Records include
 `id, workspace, everySeconds, maxRuns, runs, paused, nextFireAt` and after a
 claim also `lastFireAt, lastStatus, lastExitCode, lastSessionId`. Times are UTC ISO 8601.
 `nextFireAt` is null after pause or exhaustion. The manager claims each fire

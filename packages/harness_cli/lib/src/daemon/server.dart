@@ -675,6 +675,15 @@ final class _Daemon {
       case 'schedule.list':
         return _scheduleManager().list();
       case 'schedule.add':
+        if (params.containsKey('flags')) {
+          final rawFlags = params['flags'];
+          if (rawFlags is! Json || rawFlags.isNotEmpty) {
+            throw const DaemonError(
+              'schedule.add requires named options and accepts only an empty flags object.',
+              -32602,
+            );
+          }
+        }
         final flags = _scheduleFlags(params);
         final config = Settings(host, flags);
         final validated = validateExecOptions(config);
