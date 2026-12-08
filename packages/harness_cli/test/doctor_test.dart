@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter_agent_harness/rules.dart';
 import 'package:harness_cli/harness_cli.dart';
 import 'package:harness_cli/src/app/providers.dart';
 import 'package:harness_cli/src/app/workspace_capabilities.dart';
@@ -322,6 +323,34 @@ void main() {
       ); // No request to the project endpoint.
     },
   );
+
+  test('reports denied and malformed MCP sources without connecting', () async {
+    configure(
+      extra: {
+        'mcpServers': {
+          'denied': serverConfig(),
+          'invalid': {'command': false},
+        },
+      },
+    );
+    RuleStore(
+      Directory('${store.path}/policy'),
+      work.resolveSymbolicLinksSync(),
+    ).add({
+      'role': 'coding',
+      'effect': 'deny',
+      'tool': 'mcp_discover',
+      'toolMajor': 1,
+      'scope': {'kind': 'any'},
+    }, 'doctor-deny');
+    final result = await run(['doctor', '--json']);
+    expect(result.code, 2);
+    expect(status(result.output, 'mcp.1'), 'error');
+    expect(status(result.output, 'mcp.2'), 'error');
+    expect(result.output, contains('MCP discovery is blocked by policy.'));
+    expect(result.output, contains('Invalid active MCP configuration.'));
+    expect(mcpRequests, isEmpty);
+  });
 
   test(
     'reports malformed config and unusable directory as structured errors',
