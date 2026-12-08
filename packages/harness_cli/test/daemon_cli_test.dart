@@ -8,6 +8,8 @@ import 'dart:io';
 import 'package:flutter_agent_harness/inputs.dart';
 import 'package:flutter_agent_harness/rules.dart';
 import 'package:flutter_agent_harness/runtime.dart' show Json, newId;
+import 'package:flutter_agent_harness/sandbox.dart'
+    show sandboxUnavailableNotice;
 import 'package:flutter_agent_harness/session.dart';
 import 'package:harness_cli/src/daemon/transport.dart';
 import 'package:path/path.dart' as p;
@@ -168,6 +170,198 @@ void main() {
         containsAll([false, true]),
       );
     },
+  );
+
+  test(
+    'RPC exec.run rejects invalid flags before creating a session',
+    () async {
+      final endpoint = DaemonEndpoint(store.path);
+      final daemon = await Process.start(binary, [
+        'daemon',
+        'serve',
+        '--store',
+        store.path,
+      ]);
+      final errors = daemon.stderr.transform(utf8.decoder).join();
+      final output = daemon.stdout.drain<void>();
+      DaemonConnection? connection;
+      try {
+        await _until(() => endpoint.file('daemon.json').existsSync());
+        final client = connection = await endpoint.ensureRunning(start: false);
+        final sessions = SessionStore(store);
+        final edit = File(p.join(workspace.path, 'rpc-exec.txt'));
+        final execId = newId();
+        Future<dynamic> run(String id, Object flags) =>
+            client.call('exec.run', {
+              'execId': id,
+              'cwd': workspace.path,
+              'flags': flags,
+              'words': ['write rpc-exec.txt accepted'],
+              'images': <String>[],
+            });
+        final flags = {
+          '--config': config,
+          '--store': store.path,
+          '--workspace': workspace.path,
+          '--model': 'scripted:test',
+          '--permission-mode': 'acceptEdits',
+          '--max-turns': '3',
+          '--json': 'true',
+        };
+        for (final invalid in [
+          {...flags, '--tier': 'safe'},
+          {...flags, '--sandbox': 'read_only'},
+          {...flags, '--no-sandbox': 'false'},
+          {...flags, '--sandbox': true},
+          {...flags, '--json': ''},
+          {...flags, '--sandbox': 'true', '--no-sandbox': 'true'},
+          for (final mode in ['safe', 'semi_auto', 'yolo', 'Plan'])
+            {...flags, '--permission-mode': mode},
+          <String>[],
+        ]) {
+          await expectLater(
+            run(execId, invalid),
+            throwsA(isA<DaemonError>().having((e) => e.code, 'code', -32602)),
+          );
+          expect(sessions.list(), isEmpty);
+          expect(edit.existsSync(), isFalse);
+        }
+
+        expect(
+          await run(execId, {...flags, '--sandbox': 'true'}),
+          containsPair('code', 0),
+        );
+        expect(edit.readAsStringSync(), 'accepted');
+        expect(
+          await run(newId(), {
+            ...flags,
+            '--permission-mode': 'plan',
+            '--no-sandbox': 'true',
+            '--continue': 'true',
+          }),
+          containsPair('code', 2),
+        );
+        final history = Session.history(sessions.list().single);
+        final snapshots = history.where((e) => e['type'] == 'configSnapshot');
+        expect(snapshots.map((e) => e['policy']['permissionMode']), [
+          'acceptEdits',
+          'plan',
+        ]);
+        expect(snapshots.map((e) => e['command']['osIsolation']['enabled']), [
+          true,
+          false,
+        ]);
+      } finally {
+        if (connection == null) {
+          daemon.kill();
+        } else {
+          try {
+            await connection.call('daemon.stop');
+          } finally {
+            connection.close();
+          }
+        }
+        final code = await daemon.exitCode.timeout(const Duration(seconds: 10));
+        await output;
+        if (connection != null) expect(code, 0, reason: await errors);
+      }
+    },
+  );
+
+  for (final (choice, lifetime) in [('s', 'session'), ('a', 'workspace')]) {
+    test('plain shell approval shows and retains the $lifetime scope', () async {
+      final cli = await start(['--no-sandbox']);
+      const command = 'printf "%s" \'shell scope\'';
+      const scope = {
+        'kind': 'shell',
+        'command': command,
+        'cwd': '.',
+        'network': false,
+      };
+      final preview =
+          'exact shell command ${jsonEncode(command)}, cwd ".", network false';
+      await cli.waitFor('you> ');
+      await cli.send('shell $command');
+      await cli.waitFor('approve> ');
+      expect(
+        cli.output.toString(),
+        contains('[s] session  allow $preview for this session'),
+      );
+      expect(
+        cli.output.toString(),
+        contains(
+          '[a] always   allow $preview in ${workspace.resolveSymbolicLinksSync()} until revoked',
+        ),
+      );
+      await cli.send(choice);
+      await cli.waitFor('you> ', occurrences: 2);
+      await cli.send('/sandbox');
+      await cli.waitFor('you> ', occurrences: 3);
+      await cli.send('shell $command');
+      await cli.waitFor('you> ', occurrences: 4);
+      await cli.exit();
+
+      final history = Session.history(SessionStore(store).list().single);
+      final approval = history.singleWhere(
+        (e) => e['type'] == 'approvalRequested',
+      );
+      final saved = lifetime == 'session'
+          ? history.singleWhere((e) => e['type'] == 'grantRecorded')
+          : RuleStore(
+              Directory(p.join(store.path, 'policy')),
+              workspace.resolveSymbolicLinksSync(),
+            ).list().single;
+      expect(approval['offeredScope'], scope);
+      expect(saved['scope'], scope);
+      expect(
+        history
+            .where((e) => e['type'] == 'toolFinished')
+            .map((e) => e['result']['stdout']),
+        ['shell scope', 'shell scope'],
+      );
+      expect(
+        history
+            .where((e) => e['type'] == 'configSnapshot')
+            .map((e) => e['command']['osIsolation']['enabled']),
+        [false, true],
+      );
+    }, skip: Platform.isWindows ? 'Requires POSIX shell' : false);
+  }
+
+  test(
+    'daemon plain reports sandbox fallback only at startup and re-enable',
+    () async {
+      final makeReadOnly = await Process.run('chmod', ['u-w', workspace.path]);
+      expect(makeReadOnly.exitCode, 0, reason: makeReadOnly.stderr.toString());
+      try {
+        final cli = await start(['--sandbox']);
+        int notices() =>
+            sandboxUnavailableNotice.allMatches(cli.output.toString()).length;
+        await cli.waitFor('you> ');
+        expect(notices(), 1);
+        for (final count in [2, 3]) {
+          await cli.send('hello $count');
+          await cli.waitFor('you> ', occurrences: count);
+          expect(notices(), 1);
+        }
+        await cli.send('/sandbox');
+        await cli.waitFor('OS sandbox: disabled');
+        await cli.waitFor('you> ', occurrences: 4);
+        expect(notices(), 1);
+        await cli.send('/sandbox');
+        await cli.waitFor('you> ', occurrences: 5);
+        expect(notices(), 2);
+        await cli.send('after re-enable');
+        await cli.waitFor('you> ', occurrences: 6);
+        await cli.exit();
+        expect(notices(), 2);
+        expect(cli.output.toString(), contains('You said: after re-enable'));
+      } finally {
+        final restore = await Process.run('chmod', ['u+w', workspace.path]);
+        expect(restore.exitCode, 0, reason: restore.stderr.toString());
+      }
+    },
+    skip: Platform.isMacOS ? false : 'Requires the macOS sandbox probe',
   );
 
   test(
@@ -840,8 +1034,8 @@ final class _Cli {
   final output = StringBuffer(), diagnostics = StringBuffer();
   late final StreamSubscription<String> _stdout, _stderr;
 
-  Future<void> waitFor(String text) => _until(
-    () => output.toString().contains(text),
+  Future<void> waitFor(String text, {int occurrences = 1}) => _until(
+    () => text.allMatches(output.toString()).length >= occurrences,
     describe: () =>
         'Expected $text. Output: $output\nDiagnostics: $diagnostics',
   );

@@ -24,6 +24,46 @@ import 'external_agents.dart';
 import 'feed.dart';
 import 'transport.dart';
 
+Map<String, String> _execFlags(Json rawFlags) {
+  const switches = {
+    '-p',
+    '--plain',
+    '--standalone',
+    '--local',
+    '--color',
+    '--no-color',
+    '--continue',
+    '--json',
+    '--sandbox',
+    '--no-sandbox',
+  };
+  const options = {
+    '--config',
+    '--workspace',
+    '--store',
+    '--model',
+    '--profile',
+    '--permission-mode',
+    '--schema',
+    '--max-turns',
+    '--budget-usd',
+    '--session',
+  };
+  final flags = <String, String>{};
+  for (final MapEntry(:key, :value) in rawFlags.entries) {
+    if (!(switches.contains(key) && value == 'true' ||
+        options.contains(key) && value is String)) {
+      throw const DaemonError('Invalid exec flags.', -32602);
+    }
+    flags[key] = value as String;
+  }
+  if (flags.containsKey('--sandbox') && flags.containsKey('--no-sandbox')) {
+    throw const DaemonError('Choose either --sandbox or --no-sandbox.', -32602);
+  }
+  if (flags['--permission-mode'] case final mode?) parsePermissionMode(mode);
+  return flags;
+}
+
 Future<void> serveDaemon(String store, HarnessHost host) async {
   final listener = await DaemonListener.bind(store);
   if (listener == null) return;
@@ -810,31 +850,28 @@ final class _Daemon {
             ) ??
             false;
       case 'exec.run':
-        final execution = _execution(params['execId'] as String);
-        final flags = Map<String, String>.from(params['flags'] as Json);
-        final execHost = HarnessHost(
-          execution.terminal,
-          host.os,
-          host.environment,
-          Directory(params['cwd'] as String),
-          clients: host.clients,
-        );
-        final config = Settings(execHost, flags);
-        if (canonicalStorePath(config.store) != store) {
-          throw const DaemonError('Exec store mismatch.', -32602);
-        }
-        flags['--store'] = store;
+        final id = params['execId'] as String;
+        final flags = _execFlags(params['flags'] as Json);
+        final cwd = Directory(params['cwd'] as String);
+        final words = List<String>.from(params['words']);
+        final images = List<String>.from(params['images']);
+        final execution = _execution(id);
         try {
-          return await execution.run(
-            execHost,
-            flags,
-            List<String>.from(params['words']),
-            List<String>.from(params['images']),
-            engine,
+          final execHost = HarnessHost(
+            execution.terminal,
+            host.os,
+            host.environment,
+            cwd,
+            clients: host.clients,
           );
+          final config = Settings(execHost, flags);
+          if (canonicalStorePath(config.store) != store) {
+            throw const DaemonError('Exec store mismatch.', -32602);
+          }
+          flags['--store'] = store;
+          return await execution.run(execHost, flags, words, images, engine);
         } finally {
-          if (!execution.feed.attached)
-            _releaseExecution(params['execId'] as String);
+          if (!execution.feed.attached) _releaseExecution(id);
         }
       case 'exec.cancel':
         executions[params['execId'] as String]?.terminal.interrupt();

@@ -598,10 +598,10 @@ class AgentController {
         recoveryNotice();
       }
     }
-    if (execution != null || !banner) {
+    if (sessionNotices && (execution != null || !banner)) {
       if (sandboxWarning case final warning?) line(warning);
-      if (execution != null) return;
     }
+    if (execution != null) return;
     if (banner)
       line(
         'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${session!.transcript.starts.length} turns)'}\n  model      $modelName\n  permissions $permissionMode\n  store      ${store.directory.path}\n  note       $sandboxStatus\nType a message, or /help.',

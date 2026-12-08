@@ -80,6 +80,9 @@ is a boolean override for the config's `sandbox.enabled`. The same policy
 decisions and approval scopes apply whether the OS sandbox is active,
 disabled, or unavailable. `exec.run` accepts the CLI flags
 `--permission-mode`, `--sandbox`, and `--no-sandbox` in its flags map.
+Permission mode values use the same names as `session.turn`. Pass a switch as
+the string `"true"`, or omit it. Unknown flags, invalid switch values, and
+combining `--sandbox` with `--no-sandbox` return `-32602` before execution.
 
 Task records include `taskId, sessionId, taskTitle, target, state, sequence`
 and may contain `approval`, `input`, `artifacts`, `output`, `answer` or an

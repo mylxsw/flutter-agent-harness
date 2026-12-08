@@ -53,9 +53,9 @@ array of checks. Both formats return the same exit status.
 | 2 | A check failed or the arguments are invalid. Check the indicated configuration, directory or connection. |
 
 Doctor runs the same Seatbelt or bubblewrap self-test as a session. When
-the host cannot sandbox commands, interactive shell calls require approval
-and default non-interactive execution disables subprocess tools. A missing
-ripgrep uses the built-in Dart search fallback. The daemon row is reserved
+an enabled OS sandbox is unavailable, Harness reports the fallback and
+continues in the selected permission mode. A missing ripgrep uses the
+built-in Dart search fallback. The daemon row is reserved
 for Phase 2 and has status `skipped`. Skipped rows do not change the exit code.
 
 Doctor checks directory writability with temporary files. It leaves the config
