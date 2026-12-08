@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/runtime.dart';
+import 'package:flutter_agent_harness/engine.dart' show HarnessEngine;
 import 'package:flutter_agent_harness/policy.dart' show parseTier;
 import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:json_schema/json_schema.dart';
@@ -93,8 +94,9 @@ Future<int> runExec(
   HarnessHost host,
   Map<String, String> flags,
   List<String> words,
-  List<String> images,
-) async {
+  List<String> images, {
+  HarnessEngine? engine,
+}) async {
   final terminal = host.terminal;
   final view = _ExecView(terminal, json: flags.containsKey('--json'));
   final cancel = Cancellation();
@@ -111,9 +113,10 @@ Future<int> runExec(
         : words.join(' ');
     if (cancel.cancelled) return view.fail(3, 'Interrupted.');
     requireExecPrompt(prompt);
-    controller = AgentController(config, workspace, execution: execution)
-      ..view = view
-      ..pendingImagePaths = images;
+    controller =
+        AgentController(config, workspace, execution: execution, engine: engine)
+          ..view = view
+          ..pendingImagePaths = images;
     if (config.upgrade())
       view.notice('Upgraded the configuration to schema 2.\n');
     controller.initialize(banner: false);

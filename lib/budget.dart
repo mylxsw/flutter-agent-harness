@@ -37,7 +37,8 @@ int estimate(List<Json> history, Map<String, Json> schemas) =>
     estimateParts(history, schemas).values.fold(0, (sum, n) => sum + n);
 
 class BudgetLedger {
-  final int? tokenLimit, costLimit;
+  int? tokenLimit, costLimit;
+  BudgetLedger? shared;
   final Json? prices;
   final _heldCosts = <String, int>{};
   int spent = 0;
@@ -60,6 +61,7 @@ class BudgetLedger {
     this.parentScope,
     this.costLimit,
     this.prices,
+    this.shared,
   }) {
     for (final e in history) {
       final id = e['reservationId'];
@@ -70,7 +72,7 @@ class BudgetLedger {
         case 'budgetSettled':
           _heldCosts.remove(id);
           spent += e['actual']['costMicros'] as int? ?? 0;
-          if (_reserved.remove(id) != null)
+          if (_reserved.remove(id) != null || e['carryForward'] == true)
             settled += e['actual']['tokens'] as int;
         case 'budgetReleased':
           _heldCosts.remove(id);
@@ -79,7 +81,8 @@ class BudgetLedger {
     }
   }
   bool get costOverrun => costLimit != null && spent > costLimit!;
-  String? get exhausted => remaining != null && remaining! <= 0
+  String? get exhausted => shared?.exhausted ?? _exhausted;
+  String? get _exhausted => remaining != null && remaining! <= 0
       ? 'tokenBudget'
       : costLimit != null && spent >= costLimit!
       ? 'costBudget'
@@ -104,6 +107,12 @@ class BudgetLedger {
     }
     shortfall = 'tokenBudget';
     if (remaining != null && claim > remaining!) return false;
+    if (shared case final parent?) {
+      if (!parent.reserve(id, claim, output: output, purpose: purpose)) {
+        shortfall = parent.shortfall;
+        return false;
+      }
+    }
     emit('budgetReserved', {
       'attemptId': id,
       'reservationId': id,
@@ -118,26 +127,29 @@ class BudgetLedger {
     return true;
   }
 
-  void settle(String id, int actual, {int output = 0}) {
+  void settle(String id, int actual, {int output = 0, int? costMicros}) {
     final claim = _reserved[id] ?? (throw StateError('Unknown reservation'));
+    final actualCost = costMicros ?? cost(actual - output, output);
     emit('budgetSettled', {
       'reservationId': id,
       'actual': {
         'tokens': actual,
-        if (prices != null) 'costMicros': cost(actual - output, output),
+        if (prices != null) 'costMicros': actualCost,
       },
       'overrun': actual > claim ? actual - claim : 0,
       'bound': 'estimate',
     });
+    shared?.settle(id, actual, output: output, costMicros: costMicros);
     _reserved.remove(id);
     settled += actual;
-    spent += cost(actual - output, output);
+    spent += actualCost;
     _heldCosts.remove(id);
   }
 
   void release(String id, String reason) {
     if (!_reserved.containsKey(id)) throw StateError('Unknown reservation');
     _heldCosts.remove(id);
+    shared?.release(id, reason);
     emit('budgetReleased', {'reservationId': id, 'reason': reason});
     _reserved.remove(id);
   }

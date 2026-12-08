@@ -1,8 +1,12 @@
+import 'dart:io';
+
 import 'approval_coordinator.dart';
 import 'model.dart';
+import 'orchestrator.dart';
 import 'runtime.dart';
 
 export 'approval_coordinator.dart';
+export 'orchestrator.dart';
 export 'model.dart' show ModelClient, ImageContent;
 export 'runtime.dart'
     show
@@ -22,11 +26,30 @@ export 'runtime.dart'
 final class HarnessEngine {
   HarnessEngine({
     ApprovalCoordinator? approvals,
+    this.taskDirectory,
     this.externalApprovals = false,
     this.approvalTtl = const Duration(minutes: 15),
   }) : approvals = approvals ?? ApprovalCoordinator();
 
   final ApprovalCoordinator approvals;
+  final Directory? taskDirectory;
+  Orchestrator? _orchestrator;
+  bool _closed = false;
+
+  Orchestrator? get orchestrator => _closed || taskDirectory == null
+      ? null
+      : _orchestrator ??= Orchestrator(taskDirectory!, approvals: approvals);
+
+  bool hasLiveTasks(String sessionId) =>
+      _orchestrator?.hasLiveTasks(sessionId) ?? false;
+
+  void sweepTasks() => _orchestrator?.sweep();
+
+  Future<void> close() async {
+    _closed = true;
+    await _orchestrator?.close();
+  }
+
   final Duration approvalTtl;
   final bool externalApprovals;
 

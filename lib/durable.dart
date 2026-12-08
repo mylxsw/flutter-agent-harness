@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
 import 'engine.dart' show HarnessEngine;
+import 'orchestrator.dart';
 import 'hooks.dart';
 import 'model.dart';
 import 'mcp_evidence.dart';
@@ -720,6 +721,13 @@ class DurableSession {
     Cancellation? cancel,
     void Function(Json)? onEvent,
     void Function(Json)? afterEffect,
+    Orchestrator? orchestrator,
+    TaskEnvironment Function(
+      Set<String> tools,
+      PolicyGate? gate,
+      DateTime? deadline,
+    )?
+    taskEnvironment,
   }) async {
     if (_closing != null) throw StateError('Session is closed');
     images = List.unmodifiable(images);
@@ -785,6 +793,7 @@ class DurableSession {
     _jobWriter = writer;
     final turnEnded = _turnEnded = Completer<void>();
     var turn = newId();
+    Orchestrator? budgetRuntime;
     final token = _turnToken = cancel ?? Cancellation();
     Timer? timer;
     InputChannel? inputChannel;
@@ -1141,6 +1150,37 @@ class DurableSession {
               prices: prices ?? sessionLimit?['prices'],
               costLimit: effectiveCost,
             );
+      final baseTools = {
+        ...?gate?.tools,
+        if (gate == null) ...workspace.tools(writable: true),
+        if (client != null) ...{
+          if (!disabled.contains('ask_user')) 'ask_user': askUser,
+          if (!disabled.contains('history_search'))
+            'history_search': historySearch(() => transcript.events),
+        },
+      };
+      final taskRuntime = budgetRuntime = taskEnvironment == null
+          ? null
+          : orchestrator ?? engine?.orchestrator;
+      final scope = taskRuntime == null || taskEnvironment == null
+          ? null
+          : TaskScope(
+              sessionId: writer.sessionId,
+              runId: turn,
+              environment: taskEnvironment(
+                baseTools.entries
+                    .where(
+                      (entry) =>
+                          entry.value.metaFor(entry.key).visibility ==
+                          ToolVisibility.model,
+                    )
+                    .map((entry) => entry.key)
+                    .toSet(),
+                gate,
+                deadline,
+              ),
+              budget: taskRuntime.budget(turn, ledger),
+            );
       final continuations = FileContinuations(directory, redact: redactJournal);
       final run = Run(
         hooks: hooks,
@@ -1166,6 +1206,7 @@ class DurableSession {
                 );
               },
         checkpointCalls: checkpointCalls,
+        toolCheckpoint: pause?['taskWait'] as Json?,
         logDeltas: logDeltas,
         onDelta: onDelta,
         respond: promptQuestion == null
@@ -1247,15 +1288,7 @@ class DurableSession {
           restoreContinuation: (e) => continuations.read(e, client?.adapter),
         ),
         requestId: request,
-        tools: {
-          ...?gate?.tools,
-          if (gate == null) ...workspace.tools(writable: true),
-          if (client != null) ...{
-            if (!disabled.contains('ask_user')) 'ask_user': askUser,
-            if (!disabled.contains('history_search'))
-              'history_search': historySearch(() => transcript.events),
-          },
-        },
+        tools: {...baseTools, if (scope != null) ...taskRuntime!.tools(scope)},
         approve: (proposal) async {
           final decision = await approve(proposal);
           if (active) poll();
@@ -1298,6 +1331,7 @@ class DurableSession {
         _turnEnded = null;
         turnEnded.complete();
         writer.close();
+        budgetRuntime?.releaseBudget(turn);
       }
     }
   }

@@ -44,6 +44,7 @@ class Harness {
           'harness [--plain] [--standalone] [--workspace DIR] [--store DIR] [--config FILE] [--model CONNECTION/MODEL | --model ALIAS | --profile ALIAS] [--tier TIER] [--image FILE] [-c | --resume | --session ID]\n'
           'harness exec | -p [--local] [--json] [--schema FILE] [--sandbox read_only|workspace_write|danger_full_access] [--max-turns N] [--budget-usd USD] [--tier TIER] [--session ID | -c] [PROMPT]\n'
           'harness daemon serve|status|stop [--store DIR]\n'
+          'harness task list|status ID|cancel ID|merge ID REVIEWED_TREE --session ID [--store DIR]\n'
           'harness doctor [--json] [--workspace DIR] [--config FILE] [--store DIR] [--model MODEL | --profile ALIAS]\n'
           'harness hooks list | hooks trust FINGERPRINT\n'
           'harness init [--provider NAME --model MODEL --name ALIAS --api-key-env VAR --base-url URL --stream on|off --tier TIER --default --force --non-interactive]\n'
@@ -55,6 +56,9 @@ class Harness {
           'harness config set default CONNECTION/MODEL|ALIAS | providers | config path | config show\n',
         );
         return 0;
+      }
+      if (positional.firstOrNull == 'task') {
+        return await runTaskCommand(host, flags, positional.skip(1).toList());
       }
       if (positional.firstOrNull == 'daemon') {
         return await daemonCommand(host, flags, positional.skip(1).toList());

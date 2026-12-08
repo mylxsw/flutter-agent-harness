@@ -1,0 +1,1162 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+
+import 'approval_coordinator.dart';
+import 'budget.dart';
+import 'graph.dart';
+import 'graph_io.dart';
+import 'model.dart';
+import 'policy.dart';
+import 'policy_host.dart' show digest;
+import 'private_file.dart';
+import 'questions.dart';
+import 'runtime.dart';
+import 'sandbox.dart';
+import 'tasks.dart';
+import 'transcript.dart';
+import 'workspace.dart';
+import 'worktree.dart';
+
+export 'tasks.dart';
+export 'worktree.dart';
+
+const taskToolNames = {
+  'task_dispatch',
+  'task_status',
+  'task_list',
+  'task_wait',
+  'task_message',
+  'task_cancel',
+};
+
+final class TaskEnvironment {
+  TaskEnvironment({
+    required this.workspace,
+    required this.model,
+    required this.tier,
+    required this.sandbox,
+    required Set<String> tools,
+    this.policy,
+    this.event,
+    this.approve,
+    this.externalApprovals = false,
+    this.approvalTtl = const Duration(minutes: 15),
+    this.maxTurns = 12,
+    this.outputReserve = 8192,
+    this.redact = _unchanged,
+    this.deadline,
+    this.privatePaths = const [],
+  }) : tools = Set.unmodifiable(tools);
+
+  final String workspace, tier;
+  final ModelClient Function() model;
+  final SandboxMode sandbox;
+  final Set<String> tools;
+  final PolicyGate? policy;
+  final void Function(Json)? event;
+  final Future<ApprovalDecision> Function(Json)? approve;
+  final bool externalApprovals;
+  final Duration approvalTtl;
+  final int maxTurns, outputReserve;
+  final String Function(String) redact;
+  final DateTime? deadline;
+  final Iterable<String> privatePaths;
+}
+
+String _unchanged(String text) => text;
+
+/// Shared reservations include the parent and every descendant in the root
+/// turn. Concurrency is counted while a task owns resources, including cleanup.
+final class TreeBudget {
+  TreeBudget({this.maxConcurrency = 4, this.maxDepth = 2, this.ledger}) {
+    if (maxConcurrency < 1 || maxDepth < 1) {
+      throw ArgumentError('Task tree limits must be positive');
+    }
+  }
+
+  final int maxConcurrency, maxDepth;
+  final BudgetLedger? ledger;
+  int _active = 0;
+
+  void admit(int depth) {
+    if (depth > maxDepth) throw ToolFailure('taskDepthLimit');
+    if (_active >= maxConcurrency) throw ToolFailure('taskConcurrencyLimit');
+    if (ledger?.exhausted case final reason?) throw ToolFailure(reason);
+    _active++;
+  }
+}
+
+final class TaskScope {
+  TaskScope({
+    required this.sessionId,
+    required this.runId,
+    required this.environment,
+    required this.budget,
+  }) : rootRunId = runId,
+       depth = 0,
+       parentTaskId = null;
+
+  TaskScope._child(
+    this.sessionId,
+    this.runId,
+    this.rootRunId,
+    this.environment,
+    this.budget,
+    this.depth,
+    this.parentTaskId,
+  );
+
+  final String sessionId, runId, rootRunId;
+  final TaskEnvironment environment;
+  final TreeBudget budget;
+  final int depth;
+  final String? parentTaskId;
+}
+
+final class _LiveTask {
+  _LiveTask(this.request, this.parent, this.tier);
+  final TaskRequest request;
+  final TaskScope parent;
+  final String tier;
+  final token = Cancellation();
+  final steering = Steering();
+  final inputs = <Json>[];
+  final finished = Completer<void>();
+  final descendants = <String>{};
+  Timer? deadline;
+  Completer<Json?>? answer;
+  TaskState? stopping;
+}
+
+/// Provides the deterministic graph mode and the dynamic task mode. One
+/// orchestrator owns a store for the lifetime of an engine.
+final class Orchestrator {
+  Orchestrator(
+    Directory directory, {
+    required this.approvals,
+    this.maxConcurrency = 4,
+    this.maxDepth = 2,
+    this.retention = const Duration(hours: 24),
+  }) : worktrees = WorktreeManager(directory),
+       tasks = TaskStore(directory) {
+    try {
+      _recover();
+    } catch (_) {
+      tasks.close();
+      rethrow;
+    }
+  }
+
+  final ApprovalCoordinator approvals;
+  final TaskStore tasks;
+  final WorktreeManager worktrees;
+  final int maxConcurrency, maxDepth;
+  final Duration retention;
+  final _live = <String, _LiveTask>{};
+  final _trees = <String, TreeBudget>{};
+  final _rootUses = <String>{};
+  final _listeners = <void Function()>{};
+  Future<void>? _closing;
+
+  static GraphStore staticWorkflow(
+    Directory directory,
+    GraphPolicy policy,
+    Map<String, GraphWorker> workers, {
+    GraphEffects? effects,
+    GraphCheckpoint? checkpoint,
+    GraphMemory? memory,
+  }) => GraphStore(
+    directory,
+    policy,
+    workers,
+    effects: effects,
+    checkpoint: checkpoint,
+    memory: memory,
+  );
+
+  TreeBudget budget(String runId, BudgetLedger? root) {
+    if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(runId)) {
+      throw ArgumentError('Invalid root run ID');
+    }
+    _rootUses.add(runId);
+    final tree = _trees.putIfAbsent(runId, () {
+      if (root == null) {
+        return TreeBudget(maxConcurrency: maxConcurrency, maxDepth: maxDepth);
+      }
+      final file = File(
+        p.join(tasks.directory.path, 'budgets', '$runId.jsonl'),
+      );
+      file.parent.createSync(recursive: true);
+      if (!file.existsSync()) {
+        file.createSync(exclusive: true);
+        restrictPrivateFile(file);
+      }
+      final rows = readTaskRows(file).toList();
+      if (rows.isEmpty && (root.settled > 0 || root.spent > 0)) {
+        final carry = {
+          'schemaVersion': 1,
+          'type': 'budgetSettled',
+          'carryForward': true,
+          'actual': {'tokens': root.settled, 'costMicros': root.spent},
+        };
+        file.writeAsStringSync('${jsonEncode(carry)}\n', flush: true);
+        rows.add(carry);
+      }
+      final ledger = BudgetLedger(
+        'tree:$runId',
+        root.tokenLimit,
+        (type, data) => file.writeAsStringSync(
+          '${jsonEncode({'schemaVersion': 1, 'type': type, ...data})}\n',
+          mode: FileMode.append,
+          flush: true,
+        ),
+        rows,
+        prices: root.prices,
+        costLimit: root.costLimit,
+      );
+      // A crashed provider attempt may have incurred its full reservation.
+      final unresolved = <String, Json>{};
+      for (final row in rows) {
+        if (row['reservationId'] case final String id) {
+          if (row['type'] == 'budgetReserved') {
+            unresolved[id] = row;
+          } else {
+            unresolved.remove(id);
+          }
+        }
+      }
+      for (final entry in unresolved.entries) {
+        ledger.settle(
+          entry.key,
+          entry.value['tokens'] as int,
+          costMicros: entry.value['costMicros'] as int?,
+        );
+      }
+      return TreeBudget(
+        maxConcurrency: maxConcurrency,
+        maxDepth: maxDepth,
+        ledger: ledger,
+      );
+    });
+    if (root != null && tree.ledger != null) {
+      tree.ledger!
+        ..tokenLimit = root.tokenLimit
+        ..costLimit = root.costLimit;
+      root.shared = tree.ledger;
+    }
+    return tree;
+  }
+
+  void releaseBudget(String runId) {
+    _rootUses.remove(runId);
+    _discardIdleBudget(runId);
+  }
+
+  void _discardIdleBudget(String runId) {
+    if (!_rootUses.contains(runId) && _trees[runId]?._active == 0) {
+      _trees.remove(runId);
+    }
+  }
+
+  void _recover() {
+    for (final task in tasks.records) {
+      if (task.state == TaskState.queued || task.state.intervention) {
+        tasks.transition(task.id, TaskState.cancelled, {
+          'reason': 'engineInterrupted',
+          'approval': null,
+          'input': null,
+        });
+      } else if (!task.state.terminal) {
+        tasks.transition(task.id, TaskState.failed, {
+          'reason': 'engineInterrupted',
+          'retryable': false,
+        });
+      }
+      final record = tasks.lookup(task.id)!;
+      _recoverMerge(record);
+      if (record.state != TaskState.succeeded ||
+          tasks.lookup(task.id)!.toJson()['mergedCommit'] != null) {
+        _removeWorktree(record);
+      }
+    }
+    sweep();
+  }
+
+  bool hasLiveTasks(String owner) =>
+      _live.keys.any((id) => tasks.lookup(id)?.owner == owner);
+
+  void sweep([DateTime? timestamp]) {
+    final now = timestamp ?? DateTime.now();
+    for (final task in tasks.records) {
+      final data = task.toJson();
+      final expiry = DateTime.tryParse(data['artifactsExpireAt'] ?? '');
+      if (task.state.terminal &&
+          (task.state != TaskState.succeeded ||
+              data['mergedCommit'] != null ||
+              expiry != null && !now.isBefore(expiry))) {
+        _removeWorktree(task);
+      }
+    }
+  }
+
+  void _removeWorktree(TaskRecord task) {
+    final data = task.toJson();
+    if (data['workspaceMode'] != 'worktree' || data['worktreePending'] != true)
+      return;
+    try {
+      worktrees.remove(data['workspace'] as String, task.id);
+      tasks.update(task.id, {
+        'worktreePending': false,
+        'cleanupPending': false,
+      });
+    } on Exception {
+      if (data['cleanupPending'] != true) {
+        tasks.update(task.id, {'cleanupPending': true});
+      }
+    }
+  }
+
+  TaskRecord dispatch(TaskScope scope, TaskRequest request) {
+    if (_closing != null) throw ToolFailure('taskEngineClosing');
+    sweep();
+    parseTier(scope.environment.tier);
+    final previous = tasks.findKey(
+      scope.sessionId,
+      scope.parentTaskId,
+      request.idempotencyKey,
+    );
+    if (previous != null) {
+      if (previous.toJson()['requestDigest'] != request.fingerprint) {
+        throw ToolFailure('taskIdempotencyConflict');
+      }
+      return previous;
+    }
+    final env = scope.environment;
+    final root =
+        tasks.lookup(scope.parentTaskId ?? '')?.toJson()['workspace']
+            as String? ??
+        env.workspace;
+    final requested = parseTier(request.requestedTier ?? env.tier);
+    const tiers = ['safe', 'semi_auto', 'yolo'];
+    final tier = tiers.indexOf(requested) < tiers.indexOf(env.tier)
+        ? requested
+        : env.tier;
+    if (request.workspaceMode == TaskWorkspaceMode.worktree &&
+        env.sandbox == SandboxMode.readOnly) {
+      throw ToolFailure('taskReadOnlyParent');
+    }
+    final watchDeadline = request.deadlineMs == null
+        ? null
+        : DateTime.now().add(Duration(milliseconds: request.deadlineMs!));
+    final deadline =
+        env.deadline == null ||
+            watchDeadline != null && watchDeadline.isBefore(env.deadline!)
+        ? watchDeadline
+        : env.deadline;
+    scope.budget.admit(scope.depth + 1);
+    try {
+      final task = tasks.enqueue(
+        request,
+        owner: scope.sessionId,
+        runId: scope.runId,
+        rootRunId: scope.rootRunId,
+        parentTaskId: scope.parentTaskId,
+        workspace: root,
+        redact: env.redact,
+        deadlineAt: deadline,
+      );
+      final active = _live[task.id] = _LiveTask(request, scope, tier);
+      _live[scope.parentTaskId]?.descendants.add(task.id);
+      unawaited(Future.microtask(() => _execute(task, active)));
+      return task;
+    } catch (_) {
+      scope.budget._active--;
+      rethrow;
+    }
+  }
+
+  TaskRecord _transition(String id, TaskState state, [Json data = const {}]) {
+    final task = tasks.transition(id, state, {
+      ...data,
+      if (state.intervention)
+        'interventionSequence': tasks.lookup(id)!.sequence + 1,
+    });
+    _notify();
+    return task;
+  }
+
+  void _notify() {
+    for (final listener in _listeners.toList()) {
+      listener();
+    }
+  }
+
+  Future<void> _execute(TaskRecord task, _LiveTask live) async {
+    final id = task.id, request = live.request, env = live.parent.environment;
+    WorktreeLease? lease;
+    TaskState outcome = TaskState.failed;
+    Json result = const {'reason': 'taskExecutionFailed', 'retryable': false};
+    try {
+      if (live.stopping != null) return;
+      _transition(id, TaskState.dispatching, {
+        'executor': request.target,
+        'tier': live.tier,
+        'sandbox':
+            request.workspaceMode == TaskWorkspaceMode.worktree &&
+                request.target == 'subagent:coder'
+            ? SandboxMode.workspaceWrite.name
+            : SandboxMode.readOnly.name,
+      });
+      if (!request.target.startsWith('subagent:') ||
+          request.workspaceMode == TaskWorkspaceMode.remote) {
+        result = const {
+          'reason': 'taskExecutorUnavailable',
+          'retryable': false,
+        };
+        return;
+      }
+      final provider = env.model();
+      final childRun = newId();
+      if (request.workspaceMode == TaskWorkspaceMode.worktree) {
+        lease = worktrees.acquire(
+          task.toJson()['workspace'] as String,
+          id,
+          beforeCreate: () => tasks.update(id, {'worktreePending': true}),
+        );
+      }
+      _transition(id, TaskState.running, {'childRunId': childRun});
+      if (task.deadlineAt case final deadline?) {
+        final remaining = deadline.difference(DateTime.now());
+        if (remaining <= Duration.zero) {
+          _stop(id, TaskState.timedOut);
+          return;
+        }
+        live.deadline = Timer(remaining, () => _stop(id, TaskState.timedOut));
+      }
+      result = await _runChild(task, live, provider, lease, childRun);
+      outcome = result['status'] == 'completed'
+          ? TaskState.succeeded
+          : TaskState.failed;
+      if (outcome == TaskState.succeeded &&
+          lease != null &&
+          live.stopping == null) {
+        final artifacts = worktrees.prepareReview(lease);
+        result = {
+          ...result,
+          'artifacts': {
+            ...artifacts,
+            'diffSummary': env.redact(artifacts['diffSummary'] as String),
+            'changedFiles': (artifacts['changedFiles'] as List)
+                .cast<String>()
+                .map(env.redact)
+                .toList(),
+          },
+          'artifactsExpireAt': DateTime.now()
+              .add(retention)
+              .toUtc()
+              .toIso8601String(),
+        };
+      }
+    } on ToolFailure catch (error) {
+      outcome = TaskState.failed;
+      result = {'reason': error.reason, 'retryable': false};
+    } catch (_) {
+      outcome = TaskState.failed;
+      result = const {'reason': 'taskExecutionFailed', 'retryable': false};
+    } finally {
+      live.deadline?.cancel();
+      try {
+        await Future.wait(
+          live.descendants.toList().map((child) async {
+            _stop(child, TaskState.cancelled);
+            await _live[child]?.finished.future;
+          }),
+        );
+        final current = tasks.lookup(id)!;
+        final stop = live.stopping;
+        final terminal = stop ?? outcome;
+        if (terminal != TaskState.succeeded) _removeWorktree(current);
+        if (current.state.intervention) {
+          final data = current.toJson();
+          env.event?.call({
+            'type': current.state == TaskState.waitingApproval
+                ? 'approvalDecided'
+                : 'questionClosed',
+            'taskId': id,
+            'taskTitle': task.title,
+            if (data['approval']?['approvalId'] case final String approval)
+              'approvalId': approval,
+            if (data['input']?['questionId'] case final String question)
+              'questionId': question,
+          });
+        }
+        if (current.state.intervention && terminal != TaskState.cancelled) {
+          _transition(id, TaskState.running, {'approval': null, 'input': null});
+        }
+        _transition(id, terminal, {
+          if (stop == null) ...result else 'reason': stop.wire,
+          'approval': null,
+          'input': null,
+        });
+      } finally {
+        _live.remove(id);
+        _live[live.parent.parentTaskId]?.descendants.remove(id);
+        live.parent.budget._active--;
+        _discardIdleBudget(live.parent.rootRunId);
+        live.finished.complete();
+      }
+    }
+  }
+
+  Future<Json> _runChild(
+    TaskRecord task,
+    _LiveTask live,
+    ModelClient provider,
+    WorktreeLease? lease,
+    String childRun,
+  ) async {
+    final id = task.id, parent = live.parent, env = parent.environment;
+    final writable = lease != null && live.request.target == 'subagent:coder';
+    final workspace = Workspace(
+      Directory(lease?.directory ?? env.workspace),
+      confine: (path) => confinedTaskPath(path, [
+        if (lease == null &&
+            !p.isWithin(tasks.directory.parent.absolute.path, env.workspace))
+          tasks.directory.parent.absolute.path,
+        ...env.privatePaths,
+      ]),
+    );
+    final childEnv = TaskEnvironment(
+      workspace: workspace.root,
+      model: env.model,
+      tier: live.tier,
+      sandbox: writable ? SandboxMode.workspaceWrite : SandboxMode.readOnly,
+      tools: {
+        for (final name in env.tools)
+          if (writable ||
+              !const {'write_file', 'edit_file', 'delete_file'}.contains(name))
+            name,
+      },
+      policy: env.policy,
+      event: env.event,
+      approve: env.approve,
+      externalApprovals: env.externalApprovals,
+      approvalTtl: env.approvalTtl,
+      maxTurns: env.maxTurns,
+      outputReserve: env.outputReserve,
+      redact: env.redact,
+      deadline: task.deadlineAt,
+      privatePaths: env.privatePaths,
+    );
+    final scope = TaskScope._child(
+      parent.sessionId,
+      childRun,
+      parent.rootRunId,
+      childEnv,
+      parent.budget,
+      parent.depth + 1,
+      id,
+    );
+    final available = {
+      ...workspace.tools(writable: writable)
+        ..remove('search_text')
+        ..remove('glob_files'),
+      'ask_user': askUser,
+      ...tools(scope),
+    }..removeWhere((name, _) => !env.tools.contains(name));
+    final log = _TaskLog(parent.sessionId);
+    var steps = 0;
+    final childLedger = parent.budget.ledger == null
+        ? null
+        : BudgetLedger(
+            'task:$id',
+            null,
+            (_, _) {},
+            const [],
+            shared: parent.budget.ledger,
+          );
+    List<Json> checkpoint = const [];
+    Json? toolCheckpoint;
+    var resumed = false;
+    while (!live.token.cancelled) {
+      Json? pause;
+      final status =
+          await Run(
+            client: provider,
+            log: log,
+            tools: available,
+            policy: _ChildPolicy(
+              env.policy,
+              live.tier,
+              live.request.target,
+              workspace,
+            ),
+            parentRunId: parent.runId,
+            approvalContext: {'taskId': id, 'taskTitle': task.title},
+            cancellation: live.token,
+            deadline: task.deadlineAt,
+            logDeltas: false,
+            maxTurns: env.maxTurns,
+            strictLimits: true,
+            outputReserve: env.outputReserve,
+            ledger: childLedger,
+            steering: live.steering,
+            redactCredentialEvidence: env.redact,
+            resumed: resumed,
+            history: log.modelHistory(),
+            checkpointCalls: checkpoint,
+            toolCheckpoint: toolCheckpoint,
+            pendingInputs: () {
+              final inputs = live.inputs.toList();
+              for (final input in inputs) {
+                log.append({
+                  'type': 'inputApplied',
+                  'text': env.redact(input['text'] as String),
+                });
+              }
+              live.inputs.clear();
+              live.steering.inputId = null;
+              return inputs;
+            },
+            respond: (question) async {
+              if (live.token.cancelled) return {'status': 'cancelled'};
+              final answer = live.answer = Completer<Json?>();
+              final inputDeadline = DateTime.tryParse(
+                question['expiresAt'] ?? '',
+              );
+              final timer = inputDeadline == null
+                  ? null
+                  : Timer(inputDeadline.difference(DateTime.now()), () {
+                      if (!answer.isCompleted)
+                        answer.complete({'status': 'expired'});
+                    });
+              final remove = live.token.onCancel(() {
+                if (!answer.isCompleted)
+                  answer.complete({'status': 'cancelled'});
+              });
+              try {
+                return await answer.future;
+              } finally {
+                remove();
+                live.answer = null;
+                timer?.cancel();
+                if (live.stopping == null) {
+                  env.event?.call({
+                    'type': 'questionClosed',
+                    'taskId': id,
+                    'taskTitle': task.title,
+                    'questionId': question['questionId'],
+                  });
+                  _transition(id, TaskState.running, {'input': null});
+                }
+              }
+            },
+            decideWithReason: env.approve,
+            observe: (row) {
+              if (live.token.cancelled) return;
+              switch (row['type']) {
+                case 'runPaused':
+                  pause = row;
+                case 'approvalRequested':
+                  final safe = {
+                    ...row,
+                    'arguments': redactTaskData(
+                      row['arguments'] as Json,
+                      env.redact,
+                    ),
+                    if (row['diff'] is String) 'diff': env.redact(row['diff']),
+                  };
+                  _transition(id, TaskState.waitingApproval, {
+                    'approval': safe,
+                  });
+                  env.event?.call(safe);
+                case 'approvalDecided':
+                  _transition(id, TaskState.running, {'approval': null});
+                  env.event?.call({
+                    ...row,
+                    'arguments': const <String, dynamic>{},
+                  });
+                case 'questionAsked':
+                  final question = redactTaskData(row, env.redact);
+                  _transition(id, TaskState.waitingInput, {'input': question});
+                  env.event?.call({
+                    ...question,
+                    'taskId': id,
+                    'taskTitle': task.title,
+                  });
+                case 'toolFinished':
+                  tasks.update(id, {
+                    'progress': {'completedTools': ++steps},
+                  });
+              }
+            },
+          ).execute(
+            live.request.prompt,
+            runId: childRun,
+            approvals: approvals,
+            externalApprovals: env.externalApprovals,
+            approvalTtl: env.approvalTtl,
+          );
+      final state = pause;
+      if (status == 'paused' && state?['reason'] == 'awaitingTasks') {
+        toolCheckpoint = state!['taskWait'] as Json;
+        await wait(parent.sessionId, toolCheckpoint, live.token);
+        checkpoint = (state['checkpoint']['next']['calls'] as List)
+            .cast<Json>();
+        resumed = true;
+        continue;
+      }
+      if (status != 'completed') {
+        return {
+          'status': status,
+          'reason': log.end?['reason'] ?? state?['reason'] ?? status,
+          'retryable': false,
+        };
+      }
+      final answer = env.redact(log.end?['answer'] as String? ?? '');
+      final schema = live.request.outputSchema;
+      if (schema == null) return {'status': status, 'output': answer};
+      try {
+        final original = log.end?['answer'] as String? ?? '';
+        final output = redactTaskData({
+          'output': jsonDecode(original),
+        }, env.redact)['output'];
+        if (schemaErrors(schema, output).isEmpty)
+          return {'status': status, 'output': output};
+      } on FormatException {
+        // Structured output failed decoding.
+      }
+      return const {
+        'status': 'failed',
+        'reason': 'invalidTaskOutput',
+        'retryable': false,
+      };
+    }
+    return const {'status': 'cancelled'};
+  }
+
+  TaskRecord _owned(String owner, String id, [String? parent]) {
+    final task = tasks.lookup(id);
+    if (task == null ||
+        task.owner != owner ||
+        parent != null && task.parentTaskId != parent) {
+      throw ToolFailure('unknownTask');
+    }
+    return task;
+  }
+
+  Json statusFor(String owner, String id) => _owned(owner, id).toJson();
+  List<Json> listSession(String owner) => [
+    for (final task in tasks.records)
+      if (task.owner == owner) task.toJson(),
+  ];
+
+  Future<void> cancelRun(String owner, String runId) async {
+    await Future.wait(
+      _live.keys
+          .toList()
+          .where((id) {
+            final row = tasks.lookup(id)!;
+            return row.owner == owner && row.rootRunId == runId;
+          })
+          .map((id) => cancel(owner, id)),
+    );
+  }
+
+  Json status(TaskScope scope, String id) =>
+      _owned(scope.sessionId, id, scope.parentTaskId).toJson();
+
+  List<Json> list(TaskScope scope) => [
+    for (final task in tasks.records)
+      if (task.owner == scope.sessionId &&
+          (scope.parentTaskId == null ||
+              scope.parentTaskId == task.parentTaskId))
+        task.toJson(),
+  ];
+
+  void _stop(String id, TaskState terminal) {
+    final live = _live[id];
+    if (live == null || live.stopping != null) return;
+    live.stopping = terminal;
+    live.deadline?.cancel();
+    live.token.cancel();
+    for (final child in live.descendants.toList()) {
+      _stop(child, TaskState.cancelled);
+    }
+  }
+
+  Future<Json> cancel(String owner, String id, {String? parent}) async {
+    _owned(owner, id, parent);
+    final live = _live[id];
+    _stop(id, TaskState.cancelled);
+    await live?.finished.future;
+    return _owned(owner, id, parent).toJson();
+  }
+
+  Json message(String owner, String id, Json args, {String? parent}) {
+    final task = _owned(owner, id, parent);
+    final live = _live[id];
+    if (live == null || live.stopping != null)
+      throw ToolFailure('taskNotActive');
+    if (args['answer'] case final Json answer) {
+      final input = task.toJson()['input'] as Json?;
+      final pending = live.answer;
+      if (task.state != TaskState.waitingInput ||
+          pending == null ||
+          pending.isCompleted ||
+          input?['questionId'] != args['questionId']) {
+        throw ToolFailure('taskInputUnavailable');
+      }
+      final options = (input?['options'] as List? ?? []).map(
+        (option) => option['id'],
+      );
+      final valid = switch (answer) {
+        {'decline': true} => answer.length == 1,
+        {'choice': final String choice} =>
+          answer.length == 1 && options.contains(choice),
+        {'text': final String text} =>
+          answer.length == 1 &&
+              (input?['allowFreeText'] == true || options.isEmpty) &&
+              text.trim().isNotEmpty,
+        _ => false,
+      };
+      if (!valid) throw ToolFailure('invalidTaskAnswer');
+      pending.complete(switch (answer) {
+        {'decline': true} => {'status': 'declined'},
+        {'choice': final String choice} => {
+          'status': 'answered',
+          'choiceIds': [choice],
+        },
+        _ => {'status': 'answered', ...answer},
+      });
+    } else if (args['text'] case final String text
+        when text.trim().isNotEmpty) {
+      if (live.inputs.length >= 32) throw ToolFailure('taskInputQueueFull');
+      live.inputs.add({'role': 'user', 'text': text});
+      if (task.state == TaskState.running) live.steering.interrupt(newId());
+    } else {
+      throw ToolFailure('invalidTaskMessage');
+    }
+    return {'taskId': id, 'accepted': true};
+  }
+
+  List<TaskRecord> _selected(String owner, Json spec, [String? parent]) {
+    final ids = (spec['taskIds'] as List).cast<String>();
+    if (ids.isEmpty ||
+        ids.length > 64 ||
+        ids.toSet().length != ids.length ||
+        !const {'all', 'any'}.contains(spec['mode'] ?? 'all')) {
+      throw ToolFailure('invalidTaskWait');
+    }
+    return [for (final id in ids) _owned(owner, id, parent)];
+  }
+
+  bool _ready(List<TaskRecord> records, Json spec) {
+    bool ready(TaskRecord task) {
+      if (task.state.terminal) return true;
+      if (_live[task.id]?.stopping != null) return false;
+      if (task.state.intervention) return true;
+      final sequence = spec['afterSequence']?[task.id] as int?;
+      if (sequence == null) return false;
+      return (task.toJson()['interventionSequence'] as int? ?? 0) > sequence;
+    }
+
+    return spec['mode'] == 'any' ? records.any(ready) : records.every(ready);
+  }
+
+  Future<void> wait(String owner, Json spec, Cancellation cancel) async {
+    if (_ready(_selected(owner, spec), spec) || cancel.cancelled) return;
+    final pending = Completer<void>();
+    void wake() {
+      if (!pending.isCompleted &&
+          (cancel.cancelled || _ready(_selected(owner, spec), spec))) {
+        pending.complete();
+      }
+    }
+
+    _listeners.add(wake);
+    final remove = cancel.onCancel(wake);
+    try {
+      await pending.future;
+    } finally {
+      remove();
+      _listeners.remove(wake);
+    }
+  }
+
+  String? _recoverMerge(TaskRecord task) {
+    final data = task.toJson();
+    final commit = data['mergeIntent'] as String?;
+    if (commit == null || data['mergedCommit'] != null)
+      return data['mergedCommit'] as String?;
+    try {
+      if (worktrees.containsCommit(data['workspace'] as String, commit)) {
+        tasks.update(task.id, {'mergedCommit': commit});
+        return commit;
+      }
+    } on ProcessException {
+      // The original workspace may be offline during recovery.
+    }
+    return null;
+  }
+
+  String merge(String owner, String id, String reviewedTree) {
+    final record = _owned(owner, id);
+    final data = record.toJson();
+    final artifacts = data['artifacts'];
+    if (artifacts is! Json || artifacts['tree'] != reviewedTree) {
+      throw ToolFailure('taskMergePreconditionFailed');
+    }
+    if (_recoverMerge(record) case final String commit) {
+      _removeWorktree(tasks.lookup(id)!);
+      return commit;
+    }
+    if (record.state != TaskState.succeeded ||
+        data['worktreePending'] != true ||
+        !DateTime.now().isBefore(DateTime.parse(data['artifactsExpireAt']))) {
+      throw ToolFailure('taskNotMergeable');
+    }
+    final root = data['workspace'] as String;
+    final commit = worktrees.verifyReview(root, id, artifacts, reviewedTree);
+    if (data['mergeIntent'] != commit)
+      tasks.update(id, {'mergeIntent': commit});
+    worktrees.integrate(root, commit);
+    tasks.update(id, {'mergedCommit': commit});
+    _removeWorktree(tasks.lookup(id)!);
+    return commit;
+  }
+
+  Future<void> close() => _closing ??= Future(() async {
+    final entries = _live.entries.toList();
+    for (final entry in entries) {
+      _stop(entry.key, TaskState.cancelled);
+    }
+    await Future.wait(entries.map((entry) => entry.value.finished.future));
+    tasks.close();
+  });
+
+  Map<String, Tool> tools(TaskScope scope) {
+    const string = {'type': 'string'};
+    const integer = {'type': 'integer', 'minimum': 1};
+    const object = {'type': 'object'};
+    const id = {'taskId': string};
+    Tool tool(
+      String name,
+      String description,
+      Json properties,
+      List<String> required,
+      FutureOr<Json> Function(Json, ToolContext) run, {
+      void Function(Json, ToolContext)? prepare,
+    }) => Tool(
+      (_) => throw StateError('Task tools require a run context'),
+      meta: ToolMeta(
+        name,
+        '1.0.0',
+        SideEffect.read,
+        idempotent: name != 'task_message',
+      ),
+      schema: {
+        'type': 'object',
+        'description': description,
+        'properties': properties,
+        'required': required,
+        'additionalProperties': false,
+      },
+      prepare: prepare,
+      start: (args, context) async => run(args, context),
+    );
+    TaskRecord start(Json args, ToolContext context) => dispatch(
+      scope,
+      TaskRequest(args, defaultKey: context.invocation!.toolCallId),
+    );
+    List<TaskRecord> selected(Json spec) =>
+        _selected(scope.sessionId, spec, scope.parentTaskId);
+    void suspend(Json args, ToolContext context) {
+      final records = selected(args);
+      final saved = context.checkpoint;
+      final spec =
+          saved ??
+          {
+            ...args,
+            'toolCallId': context.invocation!.toolCallId,
+            'afterSequence': {
+              for (final task in records)
+                task.id: task.state.intervention
+                    ? task.sequence - 1
+                    : task.sequence,
+            },
+          };
+      if (!_ready(records, spec)) {
+        throw ToolSuspension('awaitingTasks', {'taskWait': spec});
+      }
+    }
+
+    return {
+      'task_dispatch': tool(
+        'task_dispatch',
+        'Start a delegated task. Set wait to suspend this turn until the task needs intervention or ends.',
+        {
+          'target': string,
+          'title': string,
+          'prompt': string,
+          'workspaceMode': {
+            'type': 'string',
+            'enum': TaskWorkspaceMode.values.map((mode) => mode.wire).toList(),
+          },
+          'idempotencyKey': string,
+          'tier': {
+            'type': 'string',
+            'enum': ['safe', 'semi_auto', 'yolo'],
+          },
+          'watch': {
+            'type': 'object',
+            'properties': {
+              'pollIntervalMs': integer,
+              'deadlineMs': integer,
+              'stallAfterMs': integer,
+            },
+            'additionalProperties': false,
+          },
+          'outputSchema': object,
+          'wait': {'type': 'boolean', 'default': false},
+        },
+        ['target', 'title', 'prompt', 'workspaceMode'],
+        (args, context) => start(args, context).toJson(),
+        prepare: (args, context) {
+          if (args['wait'] == true)
+            suspend({
+              'taskIds': [start(args, context).id],
+            }, context);
+        },
+      ),
+      'task_status': tool(
+        'task_status',
+        'Get a task state and its artifacts.',
+        id,
+        ['taskId'],
+        (args, _) => status(scope, args['taskId']),
+      ),
+      'task_list': tool(
+        'task_list',
+        'List delegated tasks.',
+        {},
+        [],
+        (_, _) => {'tasks': list(scope)},
+      ),
+      'task_message': tool(
+        'task_message',
+        'Steer a task or answer its pending input question.',
+        {...id, 'text': string, 'questionId': string, 'answer': object},
+        ['taskId'],
+        (args, _) => message(
+          scope.sessionId,
+          args['taskId'],
+          args,
+          parent: scope.parentTaskId,
+        ),
+      ),
+      'task_wait': tool(
+        'task_wait',
+        'Suspend until all or any of the selected tasks end or need intervention.',
+        {
+          'taskIds': {'type': 'array', 'items': string},
+          'mode': {
+            'type': 'string',
+            'enum': ['all', 'any'],
+          },
+        },
+        ['taskIds'],
+        (args, _) => {
+          'tasks': selected(args).map((task) => task.toJson()).toList(),
+        },
+        prepare: suspend,
+      ),
+      'task_cancel': tool(
+        'task_cancel',
+        'Cancel a task and wait for cleanup.',
+        id,
+        ['taskId'],
+        (args, _) =>
+            cancel(scope.sessionId, args['taskId'], parent: scope.parentTaskId),
+      ),
+    };
+  }
+}
+
+final class _TaskLog implements EventLog {
+  _TaskLog(this.sessionId);
+  @override
+  final String sessionId;
+  @override
+  int length = 0;
+  Json? end;
+  final _events = <Json>[];
+  List<Json> modelHistory() => Transcript.fold(_events).modelHistory();
+
+  @override
+  void append(Json event) {
+    length++;
+    if (const {
+      'runStarted',
+      'modelResponded',
+      'inputApplied',
+      'toolProposed',
+      'toolFinished',
+      'runFinished',
+    }.contains(event['type'])) {
+      _events.add(event);
+    }
+    if (event['type'] == 'runFinished') end = event;
+  }
+}
+
+final class _ChildPolicy implements PolicyGate {
+  _ChildPolicy(this.parent, this.tier, this.role, this.workspace);
+  final PolicyGate? parent;
+  final String tier;
+  final Workspace workspace;
+  @override
+  final String role;
+
+  @override
+  Json decision(String name, Tool tool, Json args) {
+    final isWorkspace = tool.metaFor(name).resourceKind == 'path';
+    if (isWorkspace) workspace.resolve(observationPath(args));
+    final parentDecision = parent?.decision(name, tool, args);
+    final inherited = parentDecision?['verdict'];
+    final write = tool.metaFor(name).sideEffect == SideEffect.write;
+    final verdict = inherited == 'deny'
+        ? 'deny'
+        : inherited == 'ask' || write && tier == 'safe'
+        ? 'ask'
+        : 'allow';
+    return {
+      'tier': tier,
+      'workspace': workspace.root,
+      'verdict': verdict,
+      'deciding': {'code': 'delegatedAuthority'},
+      'resource': isWorkspace
+          ? {'kind': 'path', 'path': observationPath(args)}
+          : {'kind': 'task'},
+      'fingerprint': digest({
+        'workspace': workspace.root,
+        'role': role,
+        'verdict': verdict,
+        'parentFingerprint': parentDecision?['fingerprint'],
+        'arguments': args,
+      }),
+    };
+  }
+
+  @override
+  List<String> offers(Json decision) => ['once'];
+  @override
+  Json persist(String answer, String name, Json decision, Json call) => {};
+  @override
+  Json snapshot() => {'tier': tier, 'role': role, 'workspace': workspace.root};
+  @override
+  Future<void> beforeExecution(Json call) async {}
+}

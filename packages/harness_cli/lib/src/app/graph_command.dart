@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_agent_harness/graph.dart';
 import 'package:flutter_agent_harness/graph_io.dart';
+import 'package:flutter_agent_harness/orchestrator.dart';
 import 'package:flutter_agent_harness/memory.dart';
 import 'package:flutter_agent_harness/policy_host.dart';
 import 'package:flutter_agent_harness/runtime.dart' show ToolFailure, newId;
@@ -295,7 +296,7 @@ Future<int> runGraphCommand(
       ? null
       : Input.of(host.terminal, echoToError: true);
   Future<void> approvalQueue = Future.value();
-  final graph = GraphStore(
+  final graph = Orchestrator.staticWorkflow(
     Directory(p.join(root.path, 'graphs')),
     _policy,
     {for (final role in _policy.roles.keys) role: _work},

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/engine.dart';
+import 'package:flutter_agent_harness/runtime.dart' show ToolFailure;
 import 'package:flutter_agent_harness/session.dart';
 import 'package:path/path.dart' as p;
 
@@ -19,19 +20,20 @@ import 'transport.dart';
 Future<void> serveDaemon(String store, HarnessHost host) async {
   final listener = await DaemonListener.bind(store);
   if (listener == null) return;
-  final daemon = _Daemon(listener, store, host);
+  _Daemon? daemon;
   final signals = <StreamSubscription<ProcessSignal>>[];
-  if (!Platform.isWindows) {
-    for (final signal in [ProcessSignal.sigterm, ProcessSignal.sigint]) {
-      signals.add(signal.watch().listen((_) => daemon.stop()));
-    }
-  }
   try {
-    listener.server.listen((request) => unawaited(daemon.handle(request)));
-    await daemon.stopped.future;
+    final running = daemon = _Daemon(listener, store, host);
+    if (!Platform.isWindows) {
+      for (final signal in [ProcessSignal.sigterm, ProcessSignal.sigint]) {
+        signals.add(signal.watch().listen((_) => running.stop()));
+      }
+    }
+    listener.server.listen((request) => unawaited(running.handle(request)));
+    await running.stopped.future;
   } finally {
     try {
-      await daemon.close();
+      await daemon?.close();
     } finally {
       for (final signal in signals) {
         await signal.cancel();
@@ -43,11 +45,18 @@ Future<void> serveDaemon(String store, HarnessHost host) async {
 
 final class _Daemon {
   _Daemon(this.listener, this.store, this.host) {
+    if (!Platform.isWindows && Directory(p.join(store, 'tasks')).existsSync()) {
+      try {
+        engine.orchestrator;
+      } on SessionBusy {
+        // A standalone host already owns the ledger.
+      }
+    }
     // A detached session may become idle when its last background job exits.
-    _sessionSweep = Timer.periodic(
-      const Duration(seconds: 1),
-      (_) => _trimSessions(),
-    );
+    _sessionSweep = Timer.periodic(const Duration(seconds: 1), (_) {
+      _trimSessions();
+      engine.sweepTasks();
+    });
   }
 
   static const _idleSessionLimit = 16;
@@ -56,7 +65,10 @@ final class _Daemon {
   final String store;
   final HarnessHost host;
   final stopped = Completer<void>();
-  final engine = HarnessEngine(externalApprovals: true);
+  late final engine = HarnessEngine(
+    externalApprovals: true,
+    taskDirectory: Platform.isWindows ? null : Directory(store),
+  );
   final sessions = <String, _Session>{};
   final _retiring = <String, Future<void>>{};
   late final Timer _sessionSweep;
@@ -74,6 +86,7 @@ final class _Daemon {
       execution.terminal.interrupt();
     }
     await Future.wait([
+      engine.close(),
       ..._retiring.values,
       ...sessions.values.map((session) => session.close()),
       ...outstanding.map((execution) => execution.close()),
@@ -195,6 +208,10 @@ final class _Daemon {
       );
     } on DaemonError catch (e) {
       return error(e.code, e.message);
+    } on ToolFailure catch (failure) {
+      return error(-32602, failure.reason);
+    } on SessionBusy {
+      return error(-32001, 'The task ledger is busy.');
     } on TypeError {
       return error(-32602, 'Invalid params');
     } on FormatException {
@@ -259,7 +276,11 @@ final class _Daemon {
     if (stopped.isCompleted || sessions.length <= _idleSessionLimit) return;
     final idle = <_Session>[];
     for (final session in sessions.values) {
-      if (session.feed.attached || session.running) continue;
+      if (session.feed.attached ||
+          session.running ||
+          session.feed.prompt != null ||
+          engine.hasLiveTasks(session.id))
+        continue;
       final durable = session.controller?.session;
       durable?.flushIdleJobEvents();
       if (durable?.hasLiveJobs != true) idle.add(session);
@@ -314,6 +335,28 @@ final class _Daemon {
         return {'version': protocolVersion, 'pid': pid};
       case 'daemon.stop':
         return {'stopping': true};
+      case 'task.list' ||
+          'task.status' ||
+          'task.message' ||
+          'task.cancel' ||
+          'task.merge':
+        final tasks = engine.orchestrator;
+        if (tasks == null)
+          throw const DaemonError('Task orchestration is unavailable.');
+        final owner = params['sessionId'] as String;
+        _session(owner);
+        final id = params['taskId'] as String?;
+        if (method == 'task.list') return tasks.listSession(owner);
+        if (id == null) throw const DaemonError('Expected task ID.', -32602);
+        return switch (method) {
+          'task.status' => tasks.statusFor(owner, id),
+          'task.message' => tasks.message(owner, id, params),
+          'task.cancel' => await tasks.cancel(owner, id),
+          _ => {
+            'commit': tasks.merge(owner, id, params['reviewedTree'] as String),
+          },
+        };
+
       case 'session.turn':
         return _withSession(params['sessionId'] as String, (session) {
           final workdir = params['cwd'] as String;
@@ -369,6 +412,14 @@ final class _Daemon {
         );
         return {'receipt': response.name};
       case 'question.submit':
+        if (params['taskId'] case final String taskId) {
+          return engine.orchestrator?.message(
+                params['sessionId'] as String,
+                taskId,
+                params,
+              )['accepted'] ??
+              false;
+        }
         return sessions[params['sessionId'] as String]?.answer(
               params['questionId'] as String,
               params['answer'] as Json,
@@ -395,6 +446,7 @@ final class _Daemon {
             flags,
             List<String>.from(params['words']),
             List<String>.from(params['images']),
+            engine,
           );
         } finally {
           if (!execution.feed.attached)
@@ -425,6 +477,19 @@ final class _Session implements AgentView {
   Completer<Json?>? _question;
   String? _questionId;
   StreamRedactor? _deltaRedactor;
+  final _taskPrompts = <String, Json>{};
+  String? _shownPrompt;
+
+  void _publishPrompt() {
+    final prompt = _taskPrompts.values.firstOrNull;
+    final value = prompt?['value'] as Json?;
+    final id = (value?['approvalId'] ?? value?['questionId']) as String?;
+    if (id == _shownPrompt) return;
+    if (_shownPrompt != null) feed.send('dismiss');
+    _shownPrompt = id;
+    feed.prompt = prompt;
+    if (prompt != null) feed.send(prompt['kind'] as String, {'value': value});
+  }
 
   bool get running => _work != null;
 
@@ -508,6 +573,11 @@ final class _Session implements AgentView {
         feed.send('ended', {'requestId': feed.requestId});
         feed.requestId = null;
         feed.clearHistory();
+        _taskPrompts.removeWhere(
+          (_, prompt) => prompt['value']['taskId'] == null,
+        );
+        _shownPrompt = null;
+        _publishPrompt();
         _work = null;
       }
       return {...result, 'cursor': feed.cursor};
@@ -626,20 +696,27 @@ final class _Session implements AgentView {
     }
     feed.send('event', {'value': safe});
     if (event['type'] == 'approvalRequested' && event['approvalId'] is String) {
-      feed.prompt = {'kind': 'approval', 'value': safe};
-      feed.send('approval', {'value': safe});
-    }
-    if (feed.prompt != null &&
-        (event['type'] == 'approvalDecided' ||
-            event['type'] == 'toolFinished' ||
-            event['type'] == 'questionClosed')) {
-      feed.prompt = null;
-      if (event['type'] == 'questionClosed' &&
+      _taskPrompts[event['approvalId'] as String] = {
+        'kind': 'approval',
+        'value': safe,
+      };
+    } else if (event['type'] == 'questionAsked' && event['taskId'] != null) {
+      _taskPrompts[event['questionId'] as String] = {
+        'kind': 'question',
+        'value': safe,
+      };
+    } else if (event['type'] == 'approvalDecided' &&
+        event['approvalId'] is String) {
+      _taskPrompts.remove(event['approvalId'] as String);
+    } else if (event['type'] == 'questionClosed' &&
+        event['questionId'] is String) {
+      _taskPrompts.remove(event['questionId'] as String);
+      if (event['questionId'] == _questionId &&
           _question?.isCompleted == false) {
         _question!.complete(null);
       }
-      feed.send('dismiss');
     }
+    _publishPrompt();
   }
 
   @override
@@ -658,16 +735,16 @@ final class _Session implements AgentView {
           {'id': option['id'], 'label': redact(option['label'] as String)},
       ];
     }
-    feed.prompt = {'kind': 'question', 'value': safe};
-    feed.send('question', {'value': safe});
+    _taskPrompts[_questionId!] = {'kind': 'question', 'value': safe};
+    _publishPrompt();
     try {
       return await Future.any([
         pending.future,
         cancellation!.signal.then((_) => null),
       ]);
     } finally {
-      feed.prompt = null;
-      feed.send('dismiss');
+      _taskPrompts.remove(_questionId);
+      _publishPrompt();
     }
   }
 }
@@ -691,13 +768,14 @@ final class _Execution {
     Map<String, String> flags,
     List<String> words,
     List<String> images,
+    HarnessEngine engine,
   ) {
     if (work != null)
       throw const DaemonError('Exec request already submitted.', -32001);
     running = true;
     return work = Future.sync(() async {
       try {
-        final code = await runExec(host, flags, words, images);
+        final code = await runExec(host, flags, words, images, engine: engine);
         return {'code': code, 'cursor': feed.cursor};
       } finally {
         running = false;

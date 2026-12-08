@@ -97,6 +97,16 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
   bool get fold => Platform.isMacOS || Platform.isWindows;
   Json resource(String name, Json args) {
     if (name == 'ask_user') return {'kind': 'question'};
+    if (const {
+      'task_dispatch',
+      'task_status',
+      'task_list',
+      'task_message',
+      'task_wait',
+      'task_cancel',
+    }.contains(name)) {
+      return {'kind': 'task'};
+    }
     if (name == 'history_search') return {'kind': 'history'};
     if (name == 'run_command') return commands.resolve(args);
     if (name == 'run_shell') return commands.resolveShell(args);

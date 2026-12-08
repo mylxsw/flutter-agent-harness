@@ -26,8 +26,9 @@ String observationPath(Json args) => switch (args['path']) {
 class Workspace {
   final String root;
   final String? ripgrep;
+  final String Function(String)? confine;
   final _observedVersions = <String, String>{};
-  Workspace(Directory directory, {this.ripgrep = 'rg'})
+  Workspace(Directory directory, {this.ripgrep = 'rg', this.confine})
     : root = directory.resolveSymbolicLinksSync();
 
   void restoreObservations(Iterable<Json> events) {
@@ -61,7 +62,7 @@ class Workspace {
           FileSystemEntityType.link)
         throw ArgumentError('Symbolic links are unavailable');
     }
-    return current;
+    return confine?.call(current) ?? current;
   }
 
   String relative(String path) =>
@@ -416,6 +417,15 @@ class Workspace {
     );
   }
 
+  bool _visible(String path) {
+    try {
+      confine?.call(path);
+      return true;
+    } on ToolFailure {
+      return false;
+    }
+  }
+
   Map<String, Tool> tools({bool writable = false}) => {
     if (writable) 'write_file': mutation(true),
     if (writable) 'edit_file': mutation(false),
@@ -425,9 +435,11 @@ class Workspace {
         'list_dir',
         'entries',
         args,
-        Directory(
-          resolve(observationPath(args)),
-        ).listSync(followLinks: false).map((e) => relative(e.path)).toList(),
+        Directory(resolve(observationPath(args)))
+            .listSync(followLinks: false)
+            .where((e) => _visible(e.path))
+            .map((e) => relative(e.path))
+            .toList(),
         500,
       ),
       meta: const ToolMeta(

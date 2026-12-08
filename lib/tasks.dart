@@ -1,0 +1,340 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+
+import 'policy_host.dart' show digest;
+import 'private_file.dart';
+import 'runtime.dart';
+import 'src/graph_files.dart';
+
+enum TaskState {
+  queued,
+  dispatching,
+  running,
+  waitingApproval,
+  waitingInput,
+  succeeded,
+  failed,
+  timedOut,
+  cancelled;
+
+  String get wire => switch (this) {
+    waitingApproval => 'waiting_approval',
+    waitingInput => 'waiting_input',
+    timedOut => 'timed_out',
+    _ => name,
+  };
+
+  bool get terminal => index >= succeeded.index;
+  bool get intervention => this == waitingApproval || this == waitingInput;
+
+  bool permits(TaskState next) => switch (this) {
+    queued => next == dispatching || next == cancelled,
+    dispatching => next == running || next == failed,
+    running => next.intervention || next.terminal,
+    waitingApproval || waitingInput => next == running || next == cancelled,
+    _ => false,
+  };
+}
+
+enum TaskWorkspaceMode {
+  inheritReadonly('inherit_readonly'),
+  worktree('worktree'),
+  remote('remote');
+
+  const TaskWorkspaceMode(this.wire);
+  final String wire;
+}
+
+final class TaskRequest {
+  TaskRequest(Json args, {required String defaultKey})
+    : target = args['target'] as String,
+      title = args['title'] as String,
+      prompt = args['prompt'] as String,
+      workspaceMode = TaskWorkspaceMode.values.singleWhere(
+        (mode) => mode.wire == args['workspaceMode'],
+        orElse: () => throw ToolFailure('invalidWorkspaceMode'),
+      ),
+      idempotencyKey = args['idempotencyKey'] as String? ?? defaultKey,
+      pollIntervalMs = (args['watch'] as Json?)?['pollIntervalMs'] as int?,
+      deadlineMs = (args['watch'] as Json?)?['deadlineMs'] as int?,
+      stallAfterMs = (args['watch'] as Json?)?['stallAfterMs'] as int?,
+      outputSchema = args['outputSchema'] == null
+          ? null
+          : jsonDecode(jsonEncode(args['outputSchema'])) as Json,
+      requestedTier = args['tier'] as String? {
+    if (!RegExp(
+      r'^(subagent:(coder|reviewer)|(?:cli|acp|mcp):[a-zA-Z0-9_-]+)$',
+    ).hasMatch(target)) {
+      throw ToolFailure('invalidTaskTarget');
+    }
+    if (title.trim().isEmpty ||
+        title.length > 256 ||
+        prompt.trim().isEmpty ||
+        idempotencyKey.isEmpty ||
+        idempotencyKey.length > 256 ||
+        [
+          pollIntervalMs,
+          deadlineMs,
+          stallAfterMs,
+        ].any((n) => n != null && n < 1)) {
+      throw ToolFailure('invalidTaskRequest');
+    }
+  }
+
+  final String target, title, prompt, idempotencyKey;
+  final TaskWorkspaceMode workspaceMode;
+  final int? pollIntervalMs, deadlineMs, stallAfterMs;
+  final Json? outputSchema;
+  final String? requestedTier;
+
+  String get fingerprint => digest({
+    'target': target,
+    'title': title,
+    'prompt': prompt,
+    'workspaceMode': workspaceMode.wire,
+    'pollIntervalMs': pollIntervalMs,
+    'deadlineMs': deadlineMs,
+    'stallAfterMs': stallAfterMs,
+    'outputSchema': outputSchema,
+    'tier': requestedTier,
+  });
+}
+
+final class TaskRecord {
+  TaskRecord._(this._data, this.state, this.sequence);
+
+  static TaskRecord read(Json row) => TaskRecord._(
+    row['task'] as Json,
+    TaskState.values.singleWhere((state) => state.wire == row['state']),
+    row['sequence'] as int,
+  );
+
+  final Json _data;
+  final TaskState state;
+  final int sequence;
+  String get id => _data['taskId'] as String;
+  String get owner => _data['sessionId'] as String;
+  String get title => _data['taskTitle'] as String;
+  String get rootRunId => _data['rootRunId'] as String;
+  String? get parentTaskId => _data['parentTaskId'] as String?;
+  DateTime? get deadlineAt => DateTime.tryParse(_data['deadlineAt'] ?? '');
+  Json toJson() =>
+      jsonDecode(
+            jsonEncode({..._data, 'state': state.wire, 'sequence': sequence}),
+          )
+          as Json;
+}
+
+/// The ledger is authoritative. The index is a replaceable projection.
+/// One engine owns the store, including when several clients use its daemon.
+final class TaskStore {
+  TaskStore(Directory store)
+    : directory = Directory(p.join(store.path, 'tasks')) {
+    directory.createSync(recursive: true);
+    _lock = lockGraphDirectory(directory.path);
+    if (_lock == null)
+      throw UnsupportedError('Task store locking is unavailable');
+    try {
+      for (final entry
+          in directory.listSync(followLinks: false).whereType<Directory>()) {
+        final id = p.basename(entry.path);
+        if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(id)) continue;
+        final file = _journal(id);
+        if (!file.existsSync()) continue;
+        TaskRecord? previous;
+        for (final row in readTaskRows(file)) {
+          final task = TaskRecord.read(row);
+          if (row['schemaVersion'] != 1 ||
+              task.id != id ||
+              task.sequence != (previous?.sequence ?? 0) + 1 ||
+              (previous == null
+                  ? task.state != TaskState.queued
+                  : previous.state != task.state &&
+                        !previous.state.permits(task.state))) {
+            throw const FormatException('Invalid task history');
+          }
+          previous = task;
+        }
+        if (previous != null) _records[id] = previous;
+      }
+      _snapshot();
+    } catch (_) {
+      close();
+      rethrow;
+    }
+  }
+
+  final Directory directory;
+  int? _lock;
+  final _records = <String, TaskRecord>{};
+  bool indexDirty = false;
+
+  Iterable<TaskRecord> get records => List.unmodifiable(_records.values);
+
+  TaskRecord? lookup(String id) => _records[id];
+
+  TaskRecord? findKey(String owner, String? parent, String key) {
+    final keyDigest = digest({'key': key});
+    return _records.values
+        .where(
+          (record) =>
+              record.owner == owner &&
+              record.parentTaskId == parent &&
+              record._data['idempotencyKey'] == keyDigest,
+        )
+        .firstOrNull;
+  }
+
+  TaskRecord enqueue(
+    TaskRequest request, {
+    required String owner,
+    required String runId,
+    required String rootRunId,
+    String? parentTaskId,
+    required String workspace,
+    required String Function(String) redact,
+    required DateTime? deadlineAt,
+  }) {
+    final previous = findKey(owner, parentTaskId, request.idempotencyKey);
+    if (previous != null) {
+      if (previous._data['requestDigest'] != request.fingerprint) {
+        throw ToolFailure('taskIdempotencyConflict');
+      }
+      return previous;
+    }
+    final id = newId();
+    return _append(id, TaskState.queued, 1, {
+      'taskId': id,
+      'taskTitle': redact(request.title),
+      'sessionId': owner,
+      'runId': runId,
+      'rootRunId': rootRunId,
+      if (parentTaskId != null) 'parentTaskId': parentTaskId,
+      'workspace': workspace,
+      'workspaceMode': request.workspaceMode.wire,
+      'idempotencyKey': digest({'key': request.idempotencyKey}),
+      'requestDigest': request.fingerprint,
+      'target': request.target,
+      'pollCount': 0,
+      'watch': {
+        if (request.pollIntervalMs != null)
+          'pollIntervalMs': request.pollIntervalMs,
+        if (request.deadlineMs != null) 'deadlineMs': request.deadlineMs,
+        if (request.stallAfterMs != null) 'stallAfterMs': request.stallAfterMs,
+      },
+      if (deadlineAt != null)
+        'deadlineAt': deadlineAt.toUtc().toIso8601String(),
+    });
+  }
+
+  TaskRecord transition(String id, TaskState state, [Json data = const {}]) {
+    final previous = _records[id]!;
+    if (!previous.state.permits(state))
+      throw StateError('Invalid task transition');
+    return _append(id, state, previous.sequence + 1, {
+      ...previous._data,
+      ...data,
+    });
+  }
+
+  TaskRecord update(String id, Json data) {
+    final previous = _records[id]!;
+    return _append(id, previous.state, previous.sequence + 1, {
+      ...previous._data,
+      ...data,
+    });
+  }
+
+  File _journal(String id) => File(p.join(directory.path, id, 'events.jsonl'));
+
+  TaskRecord _append(String id, TaskState state, int sequence, Json data) {
+    if (_lock == null) throw StateError('Task store is closed');
+    final file = _journal(id);
+    if (sequence == 1) {
+      file.parent.createSync();
+      file.createSync(exclusive: true);
+      restrictPrivateFile(file);
+    }
+    final record = TaskRecord._(data, state, sequence);
+    final event = jsonEncode({
+      'schemaVersion': 1,
+      'sequence': sequence,
+      'time': DateTime.now().toUtc().toIso8601String(),
+      'state': state.wire,
+      'task': data,
+    });
+    file.writeAsStringSync('$event\n', mode: FileMode.append, flush: true);
+    _records[id] = record;
+    // A failed projection write must never cause a committed effect to retry.
+    _snapshot();
+    return record;
+  }
+
+  void _snapshot() {
+    final file = File(p.join(directory.path, 'index.json'));
+    final temp = File('${file.path}.${newId()}.tmp');
+    indexDirty = true;
+    try {
+      temp.createSync(exclusive: true);
+      restrictPrivateFile(temp);
+      temp.writeAsStringSync(
+        jsonEncode({
+          'schemaVersion': 1,
+          'tasks': [for (final task in _records.values) task.toJson()],
+        }),
+        flush: true,
+      );
+      temp.renameSync(file.path);
+      indexDirty = false;
+    } on FileSystemException {
+      // The next append or open rebuilds the index.
+    } finally {
+      if (temp.existsSync()) {
+        try {
+          temp.deleteSync();
+        } on FileSystemException {
+          // The unique temporary file is never used for recovery.
+        }
+      }
+    }
+  }
+
+  void close() {
+    if (_lock case final lock?) closeGraphLock(lock);
+    _lock = null;
+  }
+}
+
+/// Discard an interrupted final append. Complete rows always end in a newline.
+Iterable<Json> readTaskRows(File file) sync* {
+  final bytes = file.readAsBytesSync();
+  final end = bytes.lastIndexOf(10) + 1;
+  if (end != bytes.length) {
+    final handle = file.openSync(mode: FileMode.append);
+    try {
+      handle.truncateSync(end);
+      handle.flushSync();
+    } finally {
+      handle.closeSync();
+    }
+  }
+  for (final line in const LineSplitter().convert(
+    utf8.decode(bytes.sublist(0, end)),
+  )) {
+    yield jsonDecode(line) as Json;
+  }
+}
+
+Json redactTaskData(Json data, String Function(String) redact) {
+  Object? safe(Object? value) => switch (value) {
+    final String text => redact(text),
+    final List list => list.map(safe).toList(),
+    final Json map => {
+      for (final entry in map.entries) redact(entry.key): safe(entry.value),
+    },
+    _ => value,
+  };
+  return safe(data) as Json;
+}
