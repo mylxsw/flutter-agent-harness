@@ -5,6 +5,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter_agent_harness/inputs.dart';
 import 'package:flutter_agent_harness/runtime.dart' show Json, newId;
 import 'package:flutter_agent_harness/session.dart';
 import 'package:harness_cli/src/daemon/transport.dart';
@@ -185,6 +186,53 @@ void main() {
       );
     },
   );
+
+  test('Ctrl+C stops a queued follow-up on the compiled daemon CLI', () async {
+    final cli = await start();
+    await cli.waitFor('you> ');
+    await cli.send('write queued.txt approved');
+    await cli.waitFor('approve> ');
+
+    final session = SessionStore(store).list().single;
+    final original = Session.history(
+      session,
+    ).singleWhere((row) => row['type'] == 'runStarted');
+    final requestId = newId();
+    await InputInbox(session).send({
+      'kind': 'queue',
+      'requestId': requestId,
+      'text': 'stream 120 slow',
+    });
+    await cli.send('y');
+    await cli.waitFor('chunk 3 ');
+
+    final endpoint = DaemonEndpoint(store.path);
+    final client = await endpoint.ensureRunning(start: false);
+    addTearDown(client.close);
+    final stale = await client.call('session.cancel', {
+      'sessionId': p.basename(session.path),
+      'requestId': original['requestId'],
+    });
+    final followUp = Session.history(session).singleWhere(
+      (row) => row['type'] == 'runStarted' && row['requestId'] == requestId,
+    );
+    Json? finish(Object? runId) => Session.history(session)
+        .where((row) => row['type'] == 'runFinished' && row['runId'] == runId)
+        .firstOrNull;
+
+    expect(cli.process.kill(ProcessSignal.sigint), isTrue);
+    await _until(
+      () => finish(followUp['runId']) != null,
+      timeout: const Duration(seconds: 4),
+      describe: () => 'Queued turn did not stop promptly after SIGINT.',
+    );
+    expect(finish(followUp['runId'])?['status'], 'cancelled');
+    expect(finish(original['runId'])?['status'], 'completed');
+    expect(stale, isFalse);
+    await cli.waitFor('Turn cancelled.');
+    await cli.exit();
+    expect(cli.output.toString(), isNot(contains('chunk 120')));
+  }, skip: Platform.isWindows ? 'Requires POSIX SIGINT delivery' : false);
 
   test(
     'invalid exec options fail before reading an open stdin or starting a daemon',
@@ -396,10 +444,11 @@ void main() {
 Future<void> _until(
   bool Function() check, {
   String Function()? describe,
+  Duration timeout = const Duration(seconds: 15),
 }) async {
   final time = Stopwatch()..start();
   while (!check()) {
-    if (time.elapsed > const Duration(seconds: 15)) {
+    if (time.elapsed > timeout) {
       throw TimeoutException(
         describe?.call() ?? 'Timed out waiting for daemon state',
       );

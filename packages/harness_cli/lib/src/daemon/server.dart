@@ -419,6 +419,7 @@ final class _Session implements AgentView {
   AgentController? controller;
   Cancellation? cancellation;
   Future<Json>? _work;
+  bool _closing = false;
   Completer<Json?>? _question;
   String? _questionId;
   StreamRedactor? _deltaRedactor;
@@ -426,6 +427,16 @@ final class _Session implements AgentView {
   bool get running => _work != null;
 
   String redact(String text) => controller?.redactApprovalValue(text) ?? text;
+
+  void _startTurn(String requestId, Cancellation token) {
+    cancellation = token;
+    if (_closing) token.cancel();
+    // The controller can start a queued turn inside the original RPC.
+    if (feed.requestId != requestId) {
+      feed.requestId = requestId;
+      feed.send('started', {'requestId': requestId});
+    }
+  }
 
   Future<Json> turn(Settings config, Json params) {
     if (_work != null)
@@ -440,12 +451,11 @@ final class _Session implements AgentView {
     final addTokens = params['addTokens'] as int?;
     final addCost = params['addCost'] as int?;
     final old = controller;
-    final token = cancellation = Cancellation();
+    final token = Cancellation();
     return _work = Future.microtask(() async {
       AgentController? agent;
       Json? result;
-      feed.requestId = requestId;
-      feed.send('started', {'requestId': requestId});
+      _startTurn(requestId, token);
       try {
         // Keep the session object across turns so background jobs survive.
         // Reload caller settings and capabilities for each new turn.
@@ -473,6 +483,7 @@ final class _Session implements AgentView {
           addTokens: addTokens,
           addCost: addCost,
           cancellation: token,
+          onTurnStarted: _startTurn,
         );
         result = {
           'turnId': outcome.turnId,
@@ -492,7 +503,7 @@ final class _Session implements AgentView {
         _questionId = null;
         _deltaRedactor = null;
         cancellation = null;
-        feed.send('ended', {'requestId': requestId});
+        feed.send('ended', {'requestId': feed.requestId});
         feed.requestId = null;
         feed.clearHistory();
         _work = null;
@@ -525,6 +536,7 @@ final class _Session implements AgentView {
   }
 
   Future<void> close() async {
+    _closing = true;
     cancellation?.cancel();
     try {
       await _work;

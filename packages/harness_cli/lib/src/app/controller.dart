@@ -675,18 +675,20 @@ class AgentController {
     String message, {
     String? requestId,
     Cancellation? cancellation,
+    void Function(String requestId, Cancellation token)? onTurnStarted,
     String Function(String)? validateAnswer,
     bool resume = false,
     int? addTokens,
     int? addCost,
   }) async {
     lastTurnStatus = null;
+    final id = requestId ?? newId();
     if (connectSession != null) {
       final bound = ensure();
       if (_remote == null) _attachRemote(bound);
       return _remoteTurn(
         message,
-        requestId ?? newId(),
+        id,
         cancellation,
         resume: resume,
         addTokens: addTokens,
@@ -706,11 +708,12 @@ class AgentController {
     final s = ensure();
     final rate = usageRate;
     final turnConnection = using;
-    active = cancellation ?? Cancellation();
+    final token = active = cancellation ?? Cancellation();
     var streamed = false;
     late TurnOutcome outcome;
     ({String text, String evidence, String requestId})? queued;
     try {
+      onTurnStarted?.call(id, token);
       final images = <ImageContent>[];
       if (!resume) {
         for (final path in pendingImagePaths) {
@@ -733,7 +736,7 @@ class AgentController {
         }
       }
       outcome = await s.submit(
-        requestId ?? newId(),
+        id,
         message,
         null,
         (_) async => false,
@@ -748,7 +751,7 @@ class AgentController {
               )
             : null,
         logDeltas: config.secrets.isEmpty && validateAnswer == null,
-        cancel: active,
+        cancel: token,
         policy: policy,
         resume: resume,
         outputReserve: profile['maxOutputTokens'],
@@ -819,7 +822,11 @@ class AgentController {
     }
     if (queued != null) {
       line("you (queued)> ${queued.evidence}");
-      await turn(queued.text, requestId: queued.requestId);
+      await turn(
+        queued.text,
+        requestId: queued.requestId,
+        onTurnStarted: onTurnStarted,
+      );
     }
     return outcome;
   }
