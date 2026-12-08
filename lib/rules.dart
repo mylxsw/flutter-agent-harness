@@ -75,6 +75,12 @@ class RuleStore {
             (scope['argsPrefix'] as List).any((a) => a is! String) ||
             scope['cwd'] is! String)
           corrupt();
+      case 'shell':
+        if (scope['command'] is! String ||
+            scope['cwd'] is! String ||
+            scope['network'] is! bool) {
+          corrupt();
+        }
       case 'path':
         if (scope['path'] is! String ||
             !['exact', 'prefix'].contains(scope['match']))
@@ -171,6 +177,11 @@ class RuleStore {
       if (scope['resolved'] != resolved['resolved'] ||
           effect == 'allow' && !bounded(resolved))
         throw FormatException('Unbounded command scope');
+    } else if (scope['kind'] == 'shell') {
+      final resolved = CommandTools(workspace, file.parent).resolveShell(scope);
+      if (resolved['cwd'] != scope['cwd'] || scope['network'] is! bool) {
+        throw FormatException('Invalid shell scope');
+      }
     } else if (scope['kind'] != 'any' || effect != 'deny') {
       throw FormatException('Invalid rule scope');
     }
@@ -179,7 +190,8 @@ class RuleStore {
             rule['role'] == null ||
             rule['toolMajor'] != 1 ||
             !bounded(scope) ||
-            (name == 'run_command') != (scope['kind'] == 'command')))
+            (name == 'run_command') != (scope['kind'] == 'command') ||
+            (name == 'run_shell') != (scope['kind'] == 'shell')))
       throw FormatException('Unbounded allow rule');
     return _update(() {
       final previous = history()

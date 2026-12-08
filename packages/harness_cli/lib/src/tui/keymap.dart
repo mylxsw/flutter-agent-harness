@@ -58,7 +58,7 @@ extension _Keyboard on _HarnessState {
       return true;
     }
     if (k == LogicalKey.tab && e.isShiftPressed) {
-      unawaited(cycleTier());
+      cyclePermissionMode();
       return true;
     }
     if (k == LogicalKey.escape) {
@@ -357,19 +357,11 @@ extension _Keyboard on _HarnessState {
     return true;
   }
 
-  /// Shift+Tab: safe → semi → yolo → safe. YOLO still asks once.
-  Future<void> cycleTier() async {
+  void cyclePermissionMode() {
     final agent = ui.agent;
-    final next = switch (agent.tier) {
-      'safe' => 'semi_auto',
-      'semi_auto' => 'yolo',
-      _ => 'safe',
-    };
-    if (next == 'yolo' && !await ui.confirm(true)) {
-      refresh();
-      return;
-    }
-    agent.tier = next;
+    final index = permissionModes.indexOf(agent.permissionMode);
+    agent.permissionMode =
+        permissionModes[(index + 1) % permissionModes.length];
     refresh();
   }
 

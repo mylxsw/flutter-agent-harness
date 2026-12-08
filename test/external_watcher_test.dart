@@ -8,7 +8,6 @@ import 'dart:io';
 import 'package:flutter_agent_harness/adapters/http.dart';
 import 'package:flutter_agent_harness/external_agent.dart';
 import 'package:flutter_agent_harness/engine.dart';
-import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:flutter_agent_harness/runtime.dart' show ToolFailure;
 import 'package:flutter_agent_harness/watcher.dart';
 import 'package:test/test.dart';
@@ -116,8 +115,7 @@ void main() {
         environment: TaskEnvironment(
           workspace: root.path,
           model: () => throw StateError('Local fixture'),
-          tier: 'safe',
-          sandbox: SandboxMode.readOnly,
+          permissionMode: 'default',
           tools: {},
           resumeContext: {},
         ),
@@ -310,8 +308,7 @@ void main() {
           environment: TaskEnvironment(
             workspace: root.path,
             model: () => throw StateError('Unexpected model call'),
-            tier: 'safe',
-            sandbox: SandboxMode.readOnly,
+            permissionMode: 'default',
             tools: {},
             resumeContext: {},
           ),

@@ -989,95 +989,31 @@ void main() {
     },
   );
 
-  openaiTest(
-    'schema 1 profiles keep working and are upgraded with a backup on the first change',
-    () async {
-      final original = const JsonEncoder.withIndent('  ').convert({
-        'schemaVersion': 1,
-        'defaultProfile': 'work',
-        'profiles': {
-          'work': {
-            'provider': 'openai',
-            'model': 'corp-a',
-            'apiKeyEnv': 'CORP_TOKEN',
-            'baseUrl': fx.url('/nolist/v1'),
-            'tier': 'semi_auto',
-          },
-          'cheap': {
-            'provider': 'openai',
-            'model': 'corp-b',
-            'apiKeyEnv': 'CORP_TOKEN',
-            'baseUrl': fx.url('/nolist/v1'),
-          },
-          'official': {'provider': 'openai', 'model': 'gpt-4.1'},
-        },
+  test('rejects the retired configuration schema', () {
+    config.writeAsStringSync(jsonEncode({'schemaVersion': 1, 'profiles': {}}));
+    expect(settings, throwsFormatException);
+  });
+
+  test('validates permission mode and sandbox settings', () {
+    void save(Map<String, Object> fields) =>
+        config.writeAsStringSync(jsonEncode({'schemaVersion': 2, ...fields}));
+    save({
+      'policy': {'defaultPermissionMode': 'plan'},
+      'sandbox': {'enabled': false},
+    });
+    expect(settings().defaultPermissionMode, 'plan');
+    expect(settings().sandboxEnabled, isFalse);
+    for (final invalid in ['safe', 'yolo', 'semi_auto', 'Plan']) {
+      save({
+        'policy': {'defaultPermissionMode': invalid},
       });
-      config.writeAsStringSync(original);
-      final s = settings();
-      // Profiles disagree on the tier, so each alias keeps its own.
-      expect(s.aliases['work'], {'model': 'local/corp-a', 'tier': 'semi_auto'});
-      expect(s.defaultTier, 'safe');
-      expect(s.aliases['cheap'], {'model': 'local/corp-b'});
-      expect(s.aliases['official'], {'model': 'openai/gpt-4.1'});
-      expect(s.connections.keys, ['local', 'openai']);
-      expect(Catalog(s).connection('openai')!.key(s.host.environment), isNull);
-      expect(s.defaultModel, 'work');
-      final chat = await drive(
-        ['--profile', 'cheap'],
-        [('you> ', 'hello'), ('you> ', '/exit')],
-        env: {'CORP_TOKEN': 'corp-key'},
-      );
-      expect(chat.writes.join(), contains('Hello from corp-b via nolist'));
-      // The first start upgrades the file and keeps the original.
-      expect(chat.errors.join(), contains('config.v1.json'));
-      expect(File('${root.path}/config.v1.json').readAsStringSync(), original);
-      var upgraded = jsonDecode(config.readAsStringSync());
-      expect(upgraded['schemaVersion'], 2);
-      expect(upgraded['defaultModel'], 'work');
-      expect(upgraded['aliases']['cheap'], {'model': 'local/corp-b'});
-      expect(upgraded.containsKey('profiles'), isFalse);
-
-      await drive(['config', 'set', 'default', 'cheap'], []);
-      upgraded = jsonDecode(config.readAsStringSync());
-      expect(upgraded['defaultModel'], 'cheap');
-      // --profile keeps working after the upgrade.
-      final again = await drive(
-        ['--profile', 'work'],
-        [('you> ', 'hello'), ('you> ', '/exit')],
-        env: {'CORP_TOKEN': 'corp-key'},
-      );
-      expect(again.writes.join(), contains('Hello from corp-a via nolist'));
-      expect(File('${root.path}/config.v1.json').readAsStringSync(), original);
-    },
-  );
-
-  openaiTest(
-    'a tier shared by every profile becomes policy.defaultTier',
-    () async {
-      config.writeAsStringSync(
-        jsonEncode({
-          'schemaVersion': 1,
-          'defaultProfile': 'pl',
-          'profiles': {
-            'pl': {
-              'provider': 'openai',
-              'model': 'acme/coder-small',
-              'apiKeyEnv': 'GW_TOKEN',
-              'baseUrl': fx.url('/plain'),
-              'tier': 'semi_auto',
-            },
-          },
-        }),
-      );
-      final s = settings();
-      expect(s.aliases['pl'], {'model': 'local/acme/coder-small'});
-      expect(s.defaultTier, 'semi_auto');
-      expect(s.data['policy'], {'defaultTier': 'semi_auto'});
-      // Listing models reads the list under /v1 without a session start.
-      final t = await drive(['models'], [], env: {'GW_TOKEN': 'gw-key'});
-      expect(t.writes.join(), contains('acme/coder-large'));
-    },
-  );
+      expect(settings, throwsFormatException);
+    }
+    save({
+      'sandbox': {'enabled': 'false'},
+    });
+    expect(settings, throwsFormatException);
+  });
 
   openaiTest(
     'connect, models and config set default work without a terminal',

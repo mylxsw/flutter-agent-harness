@@ -237,7 +237,7 @@ void main() {
       expect((await manageMcp(['test', 'project'])).exitCode, 1);
       await drive(
         [send('> ', '/mcp'), send(pin, '/exit')],
-        extra: ['--tier', 'yolo'],
+        extra: ['--permission-mode', 'bypassPermissions'],
       );
       expect(log('project'), isEmpty);
       expect((await manageMcp(['trust', 'project', pin])).exitCode, 0);

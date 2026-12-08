@@ -15,7 +15,6 @@ import 'policy_host.dart' show digest;
 import 'private_file.dart';
 import 'questions.dart';
 import 'runtime.dart';
-import 'sandbox.dart';
 import 'tasks.dart';
 import 'transcript.dart';
 import 'workspace.dart';
@@ -38,8 +37,7 @@ final class TaskEnvironment {
   TaskEnvironment({
     required this.workspace,
     required this.model,
-    required this.tier,
-    required this.sandbox,
+    required this.permissionMode,
     required Set<String> tools,
     this.policy,
     this.event,
@@ -54,9 +52,8 @@ final class TaskEnvironment {
     this.resumeContext,
   }) : tools = Set.unmodifiable(tools);
 
-  final String workspace, tier;
+  final String workspace, permissionMode;
   final ModelClient Function() model;
-  final SandboxMode sandbox;
   final Set<String> tools;
   final PolicyGate? policy;
   final void Function(Json)? event;
@@ -125,10 +122,10 @@ final class TaskScope {
 }
 
 final class _LiveTask {
-  _LiveTask(this.request, this.parent, this.tier);
+  _LiveTask(this.request, this.parent, this.permissionMode);
   final TaskRequest request;
   final TaskScope parent;
-  final String tier;
+  final String permissionMode;
   final token = Cancellation();
   final steering = Steering();
   final inputs = <Json>[];
@@ -452,7 +449,7 @@ final class Orchestrator {
   TaskRecord dispatch(TaskScope scope, TaskRequest request) {
     if (_closing != null) throw ToolFailure('taskEngineClosing');
     sweep();
-    parseTier(scope.environment.tier);
+    parsePermissionMode(scope.environment.permissionMode);
     final previous = tasks.findKey(
       scope.sessionId,
       scope.parentTaskId,
@@ -471,22 +468,21 @@ final class Orchestrator {
             scope.parentTaskId != null ||
             env.resumeContext == null ||
             request.outputSchema != null ||
-            request.requestedTier != null)) {
+            request.requestedPermissionMode != null)) {
       throw ToolFailure('externalTaskRequiresHostPolicy');
     }
     final root =
         tasks.lookup(scope.parentTaskId ?? '')?.toJson()['workspace']
             as String? ??
         env.workspace;
-    final requested = parseTier(request.requestedTier ?? env.tier);
-    const tiers = ['safe', 'semi_auto', 'yolo'];
-    final tier = tiers.indexOf(requested) < tiers.indexOf(env.tier)
+    final requested = parsePermissionMode(
+      request.requestedPermissionMode ?? env.permissionMode,
+    );
+    final permissionMode =
+        permissionModeRank(requested) < permissionModeRank(env.permissionMode)
         ? requested
-        : env.tier;
-    if (request.workspaceMode == TaskWorkspaceMode.worktree &&
-        env.sandbox == SandboxMode.readOnly) {
-      throw ToolFailure('taskReadOnlyParent');
-    }
+        : env.permissionMode;
+    if (env.permissionMode == 'plan') throw ToolFailure('taskReadOnlyParent');
     final watchDeadline = request.deadlineMs == null
         ? null
         : DateTime.now().add(Duration(milliseconds: request.deadlineMs!));
@@ -519,7 +515,7 @@ final class Orchestrator {
         deadlineAt: deadline,
       );
       if (external) return _dispatchExternal(task, scope, request, deadline);
-      final active = _live[task.id] = _LiveTask(request, scope, tier);
+      final active = _live[task.id] = _LiveTask(request, scope, permissionMode);
       _live[scope.parentTaskId]?.descendants.add(task.id);
       unawaited(Future.microtask(() => _execute(task, active)));
       return task;
@@ -683,12 +679,7 @@ final class Orchestrator {
       if (live.stopping != null) return;
       _transition(id, TaskState.dispatching, {
         'executor': request.target,
-        'tier': live.tier,
-        'sandbox':
-            request.workspaceMode == TaskWorkspaceMode.worktree &&
-                request.target == 'subagent:coder'
-            ? SandboxMode.workspaceWrite.name
-            : SandboxMode.readOnly.name,
+        'permissionMode': live.permissionMode,
       });
       if (!request.target.startsWith('subagent:') ||
           request.workspaceMode == TaskWorkspaceMode.remote) {
@@ -805,7 +796,10 @@ final class Orchestrator {
     String childRun,
   ) async {
     final id = task.id, parent = live.parent, env = parent.environment;
-    final writable = lease != null && live.request.target == 'subagent:coder';
+    final writable =
+        lease != null &&
+        live.request.target == 'subagent:coder' &&
+        live.permissionMode != 'plan';
     final workspace = Workspace(
       Directory(lease?.directory ?? env.workspace),
       confine: (path) => confinedTaskPath(path, [
@@ -818,8 +812,7 @@ final class Orchestrator {
     final childEnv = TaskEnvironment(
       workspace: workspace.root,
       model: env.model,
-      tier: live.tier,
-      sandbox: writable ? SandboxMode.workspaceWrite : SandboxMode.readOnly,
+      permissionMode: live.permissionMode,
       tools: {
         for (final name in env.tools)
           if (writable ||
@@ -876,7 +869,7 @@ final class Orchestrator {
             tools: available,
             policy: _ChildPolicy(
               env.policy,
-              live.tier,
+              live.permissionMode,
               live.request.target,
               workspace,
             ),
@@ -1378,10 +1371,7 @@ final class Orchestrator {
             'enum': TaskWorkspaceMode.values.map((mode) => mode.wire).toList(),
           },
           'idempotencyKey': string,
-          'tier': {
-            'type': 'string',
-            'enum': ['safe', 'semi_auto', 'yolo'],
-          },
+          'permissionMode': {'type': 'string', 'enum': permissionModes},
           'watch': {
             'type': 'object',
             'properties': {
@@ -1492,9 +1482,9 @@ final class _TaskLog implements EventLog {
 }
 
 final class _ChildPolicy implements PolicyGate {
-  _ChildPolicy(this.parent, this.tier, this.role, this.workspace);
+  _ChildPolicy(this.parent, this.permissionMode, this.role, this.workspace);
   final PolicyGate? parent;
-  final String tier;
+  final String permissionMode;
   final Workspace workspace;
   @override
   final String role;
@@ -1505,19 +1495,26 @@ final class _ChildPolicy implements PolicyGate {
     if (isWorkspace) workspace.resolve(observationPath(args));
     final parentDecision = parent?.decision(name, tool, args);
     final inherited = parentDecision?['verdict'];
-    final write = tool.metaFor(name).sideEffect == SideEffect.write;
-    final verdict = inherited == 'deny'
+    final parentReason = parentDecision?['deciding'];
+    final baseline = modeVerdict(
+      permissionMode,
+      policyEffect(name, tool.metaFor(name).sideEffect.name, permissionMode),
+      workspaceEdit: isWorkspace,
+    );
+    final verdict = inherited == 'deny' || baseline == 'deny'
         ? 'deny'
-        : inherited == 'ask' || write && tier == 'safe'
+        : inherited == 'ask'
         ? 'ask'
-        : 'allow';
+        : baseline;
     return {
-      'tier': tier,
+      'permissionMode': permissionMode,
       'workspace': workspace.root,
       'verdict': verdict,
-      'deciding': parentDecision?['deciding'] ?? {'code': 'delegatedAuthority'},
-      if (parentDecision?['tierRevision'] case final revision?)
-        'tierRevision': revision,
+      'deciding':
+          (verdict == inherited ? parentReason : null) ??
+          {'code': baseline == 'deny' ? 'planMode' : 'delegatedAuthority'},
+      if (parentDecision?['permissionModeRevision'] case final revision?)
+        'permissionModeRevision': revision,
       if (parentDecision?['ruleRevision'] case final revision?)
         'ruleRevision': revision,
       'matches': parentDecision?['matches'] ?? const [],
@@ -1539,7 +1536,11 @@ final class _ChildPolicy implements PolicyGate {
   @override
   Json persist(String answer, String name, Json decision, Json call) => {};
   @override
-  Json snapshot() => {'tier': tier, 'role': role, 'workspace': workspace.root};
+  Json snapshot() => {
+    'permissionMode': permissionMode,
+    'role': role,
+    'workspace': workspace.root,
+  };
   @override
   Future<void> beforeExecution(Json call) async =>
       parent?.beforeExecution(call);

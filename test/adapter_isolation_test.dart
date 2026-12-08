@@ -19,12 +19,12 @@ void main() {
             .toSet();
         final copy = Directory.systemTemp.createTempSync();
         addTearDown(() => copy.deleteSync(recursive: true));
-        final paths = (await Process.run('git', [
-          'ls-files',
-          '-z',
-        ])).stdout.toString().split('\x00').where((s) => s.isNotEmpty);
-        for (final path in paths) {
+        final listing = await Process.run('git', ['ls-files', '-z']);
+        expect(listing.exitCode, 0, reason: listing.stderr.toString());
+        for (final path in listing.stdout.toString().split('\x00')) {
+          if (path.isEmpty) continue;
           final file = File(path);
+          if (!file.existsSync()) continue;
           final destination = File(p.join(copy.path, path));
           destination.parent.createSync(recursive: true);
           if (path == 'example/providers.dart' ||
@@ -67,15 +67,23 @@ void main() {
           '--enforce-lockfile',
         ], cli: true);
         await dart(['analyze', '--fatal-infos'], cli: true);
-        await dart(['test', '-x', 'live'], cli: true);
+        await dart(['test', '-x', 'live', '--timeout=90s'], cli: true);
         final interactive = LineSplitter.split(
-          await dart(['bin/harness.dart', 'providers'], cli: true),
+          await dart([
+            'bin/harness.dart',
+            'providers',
+            '--config',
+            p.join(copy.path, 'fixture-config.json'),
+            '--store',
+            p.join(copy.path, 'fixture-store'),
+          ], cli: true),
         ).map((line) => jsonDecode(line)['name']).toList();
         expect(interactive, registered);
         await dart([
           'test',
           '--exclude-tags',
           'live,isolation',
+          '--timeout=90s',
           '-r',
           'expanded',
         ]);

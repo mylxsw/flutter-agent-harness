@@ -222,10 +222,6 @@ SessionHooks? configuredHooks({
     Future<HookDecision> run(_Command command) async {
       final label = kind.name;
       try {
-        if (!sandbox.verified &&
-            sandbox.policy.mode != SandboxMode.dangerFullAccess) {
-          throw const FormatException('OS sandbox is unavailable.');
-        }
         final executable = _resolveExecutable(
           command.executable,
           workspace,

@@ -5,7 +5,7 @@ import 'package:path/path.dart' as p;
 
 void main() {
   test(
-    'a live coding model repairs the failing offline check under semi_auto',
+    'a live coding model repairs the failing offline check under acceptEdits',
     () async {
       final root = Directory.systemTemp.createTempSync();
       addTearDown(() => root.deleteSync(recursive: true));
@@ -30,8 +30,8 @@ void main() {
         'send',
         '--id',
         id,
-        '--tier',
-        'semi_auto',
+        '--permission-mode',
+        'acceptEdits',
         '--model',
         'live',
         '--provider',

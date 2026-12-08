@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/inputs.dart';
+import 'package:flutter_agent_harness/rules.dart';
 import 'package:flutter_agent_harness/runtime.dart' show Json, newId;
 import 'package:flutter_agent_harness/session.dart';
 import 'package:harness_cli/src/daemon/transport.dart';
@@ -79,6 +80,95 @@ void main() {
     addTearDown(cli.close);
     return cli;
   }
+
+  test(
+    'RPC permission modes and sandbox override use the same policy',
+    () async {
+      final bootstrap = await Process.run(binary, [
+        'exec',
+        ...options(),
+        'bootstrap',
+      ]);
+      expect(bootstrap.exitCode, 0, reason: bootstrap.stderr.toString());
+      final client = await DaemonEndpoint(
+        store.path,
+      ).ensureRunning(start: false);
+      addTearDown(client.close);
+      final session = SessionStore(store).create(workspace);
+      final params = {
+        'sessionId': p.basename(session.path),
+        'cwd': workspace.path,
+        'config': config,
+        'model': 'scripted:test',
+        'images': <String>[],
+        'resume': false,
+      };
+      Future<dynamic> turn(String mode, String text, Object enabled) =>
+          client.call('session.turn', {
+            ...params,
+            'requestId': newId(),
+            'text': text,
+            'permissionMode': mode,
+            'sandboxEnabled': enabled,
+          });
+
+      for (final invalid in ['safe', 'semi_auto', 'yolo', 'Plan']) {
+        await expectLater(
+          turn(invalid, 'hello', false),
+          throwsA(isA<DaemonError>()),
+        );
+      }
+      await expectLater(
+        turn('default', 'hello', 'false'),
+        throwsA(isA<DaemonError>()),
+      );
+
+      await turn('plan', 'write blocked.txt no', false);
+      expect(File(p.join(workspace.path, 'blocked.txt')).existsSync(), isFalse);
+      for (final enabled in [false, true]) {
+        await turn('acceptEdits', 'write note-$enabled.txt ready', enabled);
+        expect(
+          File(p.join(workspace.path, 'note-$enabled.txt')).readAsStringSync(),
+          'ready',
+        );
+      }
+      if (!Platform.isWindows) {
+        await turn('bypassPermissions', 'shell printf rpc-shell', false);
+        expect(
+          Session.history(session).any(
+            (e) =>
+                e['type'] == 'toolFinished' &&
+                e['result']?['stdout'] == 'rpc-shell',
+          ),
+          isTrue,
+        );
+      }
+      RuleStore(
+        Directory(p.join(store.path, 'policy')),
+        workspace.resolveSymbolicLinksSync(),
+      ).add({
+        'effect': 'deny',
+        'tool': 'write_file',
+        'scope': {'kind': 'path', 'path': 'deny.txt', 'match': 'exact'},
+      }, newId());
+      await turn('bypassPermissions', 'write deny.txt forbidden', true);
+      expect(File(p.join(workspace.path, 'deny.txt')).existsSync(), isFalse);
+      final rows = Session.history(session);
+      expect(rows.where((e) => e['type'] == 'approvalRequested'), isEmpty);
+      expect(
+        rows
+            .where((e) => e['type'] == 'policyEvaluated')
+            .map((e) => e['deciding']['code']),
+        containsAll(['planMode', 'ruleDeny']),
+      );
+      expect(
+        rows
+            .where((e) => e['type'] == 'configSnapshot')
+            .map((e) => e['command']['osIsolation']['enabled']),
+        containsAll([false, true]),
+      );
+    },
+  );
 
   test(
     'authenticated schedule.add rejects execution flags before persistence',
@@ -419,17 +509,23 @@ void main() {
     'invalid exec options fail before reading an open stdin or starting a daemon',
     () async {
       for (final (flags, message) in [
-        (['--sandbox', 'invalid'], 'Unknown sandbox mode'),
+        (
+          ['--sandbox', '--no-sandbox'],
+          'Choose either --sandbox or --no-sandbox',
+        ),
         (['--max-turns', '0'], '--max-turns must be a positive integer'),
         (['--budget-usd', '-1'], '--budget-usd must be a nonnegative decimal'),
         (
           ['--schema', p.join(root.path, 'absent.json')],
           'Could not load a valid JSON Schema',
         ),
-        (['--tier', 'invalid'], 'Choose --tier'),
+        (['--permission-mode', 'invalid'], 'Choose --permission-mode'),
         (['--session', ''], 'Expected a session ID'),
         (['--continue', '--session', 'conflict'], 'Conflicting options'),
-        (['--local', '--sandbox', 'invalid'], 'Unknown sandbox mode'),
+        (
+          ['--local', '--sandbox', '--no-sandbox'],
+          'Choose either --sandbox or --no-sandbox',
+        ),
       ]) {
         final process = await Process.start(binary, [
           'exec',
@@ -475,7 +571,7 @@ void main() {
       Future<Json> turn(
         Directory session,
         String text, {
-        String tier = 'safe',
+        String permissionMode = 'default',
       }) async =>
           await client.call('session.turn', {
                 'sessionId': p.basename(session.path),
@@ -484,7 +580,7 @@ void main() {
                 'cwd': workspace.path,
                 'config': config,
                 'model': 'scripted:test',
-                'tier': tier,
+                'permissionMode': permissionMode,
                 'images': <String>[],
                 'resume': false,
               })
@@ -508,7 +604,7 @@ void main() {
         final job = await turn(
           jobSession,
           'shell-bg while [ ! -f finish ]; do sleep 0.1; done',
-          tier: 'yolo',
+          permissionMode: 'bypassPermissions',
         );
         expect(job['status'], 'completed');
         expect(
@@ -527,7 +623,11 @@ void main() {
         expect(outcome['status'], 'completed');
       }
       if (jobSession != null) {
-        final jobs = await turn(jobSession, 'jobs', tier: 'yolo');
+        final jobs = await turn(
+          jobSession,
+          'jobs',
+          permissionMode: 'bypassPermissions',
+        );
         final rows =
             (jsonDecode(jobs['answer'] as String) as Json)['jobs'] as List;
         expect(rows.single, containsPair('status', 'running'));

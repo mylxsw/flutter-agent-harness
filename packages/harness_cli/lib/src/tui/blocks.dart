@@ -342,10 +342,10 @@ extension _Blocks on _HarnessState {
       ]),
     );
     rows.add(
-      field('tier', [
-        span(tierName(w.tier), color: palette.tier(w.tier)),
+      field('mode', [
+        span(w.permissionMode, color: palette.permissionMode(w.permissionMode)),
         span(
-          '  ${tierSummary(w.tier, l, sandboxVerified: ui.agent.sandbox.verified)} · ${l('⇧Tab to change', '⇧Tab 切换')}',
+          '  ${permissionModeSummary(w.permissionMode, l)} · ${l('⇧Tab to change', '⇧Tab 切换')}',
           color: palette.dim,
         ),
       ]),

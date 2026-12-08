@@ -38,7 +38,7 @@ void main() {
         );
         final settings = Settings(host, {
           '--profile': 'live-stream',
-          '--tier': 'semi_auto',
+          '--permission-mode': 'acceptEdits',
           '--config': '${root.path}/config',
           '--store': '${root.path}/store',
         });

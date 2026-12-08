@@ -29,7 +29,7 @@ String canonicalProtocol(String name) => protocolAliases[name] ?? name;
 
 /// Fields a model or alias may override. They never hold credentials.
 const overrideFields = [
-  'tier',
+  'permissionMode',
   'stream',
   'limits',
   'contextWindow',
@@ -906,11 +906,7 @@ class Catalog {
       stored['baseUrl'] = d.baseUrl;
       // Discovery validated the /v1 suffix on the same endpoint.
       if (c.hasStoredKey) stored['credential']['baseUrl'] = d.baseUrl;
-      // A schema 1 file is only rewritten when the user changes something.
-      if (saveEndpoint &&
-          config.legacy == null &&
-          config.pendingConnections.isEmpty)
-        config.save();
+      if (saveEndpoint && config.pendingConnections.isEmpty) config.save();
       target = connection(c.name)!;
     }
     cache.record(target, d, now());
@@ -962,7 +958,7 @@ class Catalog {
       'baseUrl': c.baseUrl,
       'apiKeyEnv': c.apiKeyEnv,
       'stream': c.stream,
-      'tier': config.defaultTier,
+      'permissionMode': config.defaultPermissionMode,
       if (found?.contextWindow != null) 'contextWindow': found!.contextWindow,
       if (found?.inputPrice != null && found?.outputPrice != null)
         'prices': {

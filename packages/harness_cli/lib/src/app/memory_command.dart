@@ -32,7 +32,7 @@ Future<int> runMemoryCommand(Settings config, List<String> positional) async {
       '--workspace',
       '--config',
       '--session',
-      '--tier',
+      '--permission-mode',
       '--request',
       ...options,
     }.contains(key),
@@ -55,7 +55,7 @@ Future<int> runMemoryCommand(Settings config, List<String> positional) async {
       config.paths.absolute(flags['--workspace'] ?? host.cwd.path),
     );
     final sessions = SessionStore(config.store);
-    final directory = sessions.resolveId(sessionId, canonicalOnly: true);
+    final directory = sessions.resolveId(sessionId);
     final session = DurableSession(
       directory,
       store: sessions,
@@ -67,7 +67,10 @@ Future<int> runMemoryCommand(Settings config, List<String> positional) async {
       Directory(p.join(config.store.path, 'memory-v1')),
     ).session(sessions, workspace, sessionId);
     final policy = createPolicy(
-      PolicyOptions(tier: flags['--tier'] ?? config.defaultTier),
+      PolicyOptions(
+        permissionMode:
+            flags['--permission-mode'] ?? config.defaultPermissionMode,
+      ),
       files,
       config.store,
       directory,

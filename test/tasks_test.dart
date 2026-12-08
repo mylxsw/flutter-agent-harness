@@ -11,7 +11,6 @@ import 'package:flutter_agent_harness/workspace.dart';
 import 'package:flutter_agent_harness/model.dart';
 import 'package:flutter_agent_harness/runtime.dart'
     show PolicyGate, ToolFailure, newId;
-import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
@@ -39,7 +38,7 @@ void main() {
   TaskScope scope(
     ModelClient Function() model, {
     TreeBudget? budget,
-    String tier = 'safe',
+    String permissionMode = 'default',
     Set<String> tools = const {
       'read_file',
       'write_file',
@@ -57,8 +56,7 @@ void main() {
     environment: TaskEnvironment(
       workspace: workspace.resolveSymbolicLinksSync(),
       model: model,
-      tier: tier,
-      sandbox: SandboxMode.workspaceWrite,
+      permissionMode: permissionMode,
       tools: tools,
       event: observe,
       policy: gate,
@@ -137,7 +135,7 @@ void main() {
   );
 
   test(
-    'parent tier, tool intersection, input response and deadline are enforced',
+    'parent permissionMode, tool intersection, input response and deadline are enforced',
     () async {
       final questionSeen = Completer<Json>();
       final model = _Model((history, schemas, cancel) async* {
@@ -166,7 +164,7 @@ void main() {
         request(
           'question',
           extra: {
-            'tier': 'yolo',
+            'permissionMode': 'bypassPermissions',
             'outputSchema': {
               'type': 'object',
               'required': ['choiceIds'],
@@ -179,7 +177,10 @@ void main() {
       );
       expect(visible['taskId'], child.id);
       expect((await settled(child))['state'], 'waiting_input');
-      expect(runtime.status(owner, child.id), containsPair('tier', 'safe'));
+      expect(
+        runtime.status(owner, child.id),
+        containsPair('permissionMode', 'default'),
+      );
       expect(
         () => runtime.message(session, child.id, {
           'questionId': 'wrong',
@@ -369,8 +370,7 @@ void main() {
         ) => TaskEnvironment(
           workspace: workspace.resolveSymbolicLinksSync(),
           model: () => child,
-          tier: 'safe',
-          sandbox: SandboxMode.readOnly,
+          permissionMode: 'default',
           tools: const {'read_file'},
           outputReserve: 10,
         );
@@ -454,7 +454,7 @@ void main() {
   }
 
   test(
-    'child approval is rejected when parent preflight tightens a still-asking tier',
+    'child approval is rejected when parent preflight tightens a still-asking permissionMode',
     () async {
       void git(List<String> args) {
         final result = Process.runSync(
@@ -480,7 +480,7 @@ void main() {
       var checked = false;
       late final HarnessPolicy gate;
       gate = createPolicy(
-        PolicyOptions(tier: 'semi_auto'),
+        PolicyOptions(permissionMode: 'acceptEdits'),
         Workspace(workspace),
         null,
         store,
@@ -488,7 +488,7 @@ void main() {
         (_) {},
         check: (_) async {
           checked = true;
-          gate.tier = 'safe';
+          gate.permissionMode = 'default';
         },
       );
       final model = _Model((history, _, _) async* {
@@ -521,7 +521,7 @@ void main() {
       final approval = await proposed.future.timeout(
         const Duration(seconds: 5),
       );
-      expect(gate.tier, 'semi_auto');
+      expect(gate.permissionMode, 'acceptEdits');
       final origin = approval['origin'] as Json;
       expect(
         engine.approvals.submit(
@@ -541,7 +541,7 @@ void main() {
       expect(checked, isTrue);
       expect(
         jsonDecode(outcome['output']),
-        containsPair('cause', 'tierTightened'),
+        containsPair('cause', 'permissionModeTightened'),
       );
       expect(outcome['artifacts']['changedFiles'], isEmpty);
     },

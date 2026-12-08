@@ -274,23 +274,17 @@ extension _Panels on _HarnessState {
   Component statusBar(int width) {
     final l = ui.l;
     final agent = ui.agent;
-    final tier = agent.tier;
+    final permissionMode = agent.permissionMode;
     final picker = ui.picker;
     final left = <TextSpan>[
-      span('● ', color: palette.tier(tier)),
-      span(tierName(tier), color: palette.tier(tier), bold: tier == 'yolo'),
+      span('● ', color: palette.permissionMode(permissionMode)),
+      span(
+        permissionMode,
+        color: palette.permissionMode(permissionMode),
+        bold: permissionMode == 'bypassPermissions',
+      ),
       if (!agent.sandbox.verified)
-        span(l('  no sandbox', '  无沙箱'), color: palette.amber)
-      else if (tier != 'safe' && width >= 70)
-        span(
-          tier == 'yolo'
-              ? l('  auto-approve offline', '  离线自动批准')
-              : l(
-                  '  auto-approve writes and offline shell',
-                  '  自动批准写入和离线 Shell',
-                ),
-          color: palette.dim,
-        ),
+        span(l('  no sandbox', '  无沙箱'), color: palette.dim),
       span(' ⇧Tab', color: palette.faint),
     ];
     final lastContext = contextAttempt?.context;
@@ -765,9 +759,6 @@ extension _Panels on _HarnessState {
             l('  Working directory is outside the workspace', '  工作目录位于工作区外'),
           ),
         );
-      }
-      if (shell['sandbox'] != true) {
-        rows.add(Text('  ${ui.agent.sandboxWarning ?? ''}'));
       }
     }
     final arguments = mcpApprovalPreview(

@@ -15,8 +15,8 @@ void main() {
           'config',
           '--workspace',
           root.path,
-          '--tier',
-          'semi_auto',
+          '--permission-mode',
+          'acceptEdits',
           '--pass-env',
           'FIXTURE_SECRET',
         ],
@@ -31,7 +31,7 @@ void main() {
       final verified = isolation['available'] == true;
       if (verified) {
         expect(isolation['mechanism'], isIn(['seatbelt', 'bubblewrap']));
-        expect(isolation['mode'], 'workspaceWrite');
+        expect(isolation['enabled'], isTrue);
       } else {
         expect(isolation['mechanism'], 'none');
         expect(

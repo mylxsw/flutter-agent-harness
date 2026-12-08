@@ -6,6 +6,8 @@
   final flags = <String, String>{}, positional = <String>[];
   const switches = {
     '--plain',
+    '--sandbox',
+    '--no-sandbox',
     '--standalone',
     '--local',
     '-p',
@@ -29,9 +31,8 @@
     '--workspace',
     '--store',
     '--model',
-    '--tier',
+    '--permission-mode',
     '--schema',
-    '--sandbox',
     '--max-turns',
     '--budget-usd',
     '--session',
@@ -98,6 +99,11 @@
     } else {
       positional.add(original);
     }
+  }
+  if (rejectInvalid &&
+      flags.containsKey('--sandbox') &&
+      flags.containsKey('--no-sandbox')) {
+    throw const FormatException('Choose either --sandbox or --no-sandbox.');
   }
   return (flags: flags, positional: positional);
 }

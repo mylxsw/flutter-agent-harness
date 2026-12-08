@@ -62,7 +62,7 @@ void main() {
         (e) => e['type'] == 'configSnapshot',
       )['command']['osIsolation'];
       expect(
-        'OS-level isolation is unavailable'.allMatches(fix.stderr).length,
+        'OS sandbox unavailable'.allMatches(fix.stderr).length,
         isolation['available'] == true ? 0 : 1,
       );
       final steps = events(
@@ -84,10 +84,7 @@ void main() {
       expect(again.stdout, contains('exit 0: PASS'));
       expect(again.stdout, isNot(contains('approvalRequested')));
       final rule = jsonDecode((await cli(['rules', 'list', ...target])).stdout);
-      expect(rule['scope']['isolation'], isolation['mechanism']);
-      if (isolation['available'] == true) {
-        expect(rule['scope']['sandboxMode'], isolation['mode']);
-      }
+      expect(rule['scope'].containsKey('isolation'), isFalse);
       for (final context in [
         target,
         ['--id', id],

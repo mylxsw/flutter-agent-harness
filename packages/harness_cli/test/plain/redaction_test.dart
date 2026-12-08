@@ -112,8 +112,8 @@ Future<void> main() async {
             'SAMPLE_API_KEY': key,
           }, work),
         ).run([
-          '--tier',
-          'yolo',
+          '--permission-mode',
+          'bypassPermissions',
           '--model',
           'scripted:test',
           '--config',

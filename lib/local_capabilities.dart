@@ -217,14 +217,14 @@ final class LocalCapabilities {
       final launch = _launch(gate, sources[source]);
       final target = mcpTarget(args, source, launch, invocation: invoke);
       _bound(target, context, gate);
-      final tierRevision = gate.tighteningRevision;
+      final permissionModeRevision = gate.tighteningRevision;
       if (target.revision.split('.').first != launch.revision ||
           launch.command['blocked'] == true) {
         throw ToolFailure('capabilityChanged');
       }
       final secrets = launch.secrets;
       void recheck() {
-        if (tierRevision != gate.tighteningRevision ||
+        if (permissionModeRevision != gate.tighteningRevision ||
             _launch(gate, servers()[source]).revision != launch.revision ||
             !gate.canDiscover(
               _inspect,
@@ -288,7 +288,7 @@ final class LocalCapabilities {
                 target,
               ) ||
               decision['verdict'] == 'deny' ||
-              tierRevision != gate.tighteningRevision ||
+              permissionModeRevision != gate.tighteningRevision ||
               !sameCapability(target, decision['resource'])) {
             throw ToolFailure('capabilityChanged');
           }

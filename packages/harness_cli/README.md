@@ -38,7 +38,7 @@ When a list cannot be fetched, harness says why and what to do:
 
 Typed IDs can be checked with one short request each (at most 16 output tokens, with one tool definition so a model without tool calls is caught). That is billed, so it only happens when you choose **Check**; the default is **Skip**. A failed ID can be edited, removed or kept. If only streaming fails, streaming is turned off for that connection. Redirects are never followed, so a key only goes to its own connection's URL. For a local server, Ollama's `/api/show` supplies context lengths.
 
-On start, a welcome card shows the workspace, git state, model, permission tier, and whether `AGENTS.md` or `CLAUDE.md` was loaded as project instructions. It also lists recent sessions in this directory.
+On start, a welcome card shows the workspace, git state, model, permission mode, and whether `AGENTS.md` or `CLAUDE.md` was loaded as project instructions. It also lists recent sessions in this directory.
 
 ## Diagnose the installation
 
@@ -61,7 +61,7 @@ for Phase 2 and has status `skipped`. Skipped rows do not change the exit code.
 Doctor checks directory writability with temporary files. It leaves the config
 and session store in place. The selected model receives one short completion
 request that can incur a charge. Doctor initializes trusted MCP servers and
-lists their tools when the selected model or profile’s permission tier and
+lists their tools when the selected model or profile’s permission mode and
 workspace policy allow discovery.
 When the policy asks for approval, the report directs you to the explicit
 `harness mcp test NAME` command. Doctor does not invoke MCP tools. MCP entries
@@ -109,7 +109,7 @@ While a turn runs, press Enter to steer it. The conversation distinguishes steer
 | `@` | reference a workspace file |
 | `!cmd` | run a shell command; its output goes with your next message |
 | `?` | key reference |
-| Shift+Tab | cycle permission tier: safe → semi → yolo (yolo asks first) |
+| Shift+Tab | cycle permission modes: default → acceptEdits → plan → bypassPermissions |
 | Ctrl+O | expand tool output and diffs |
 | Ctrl+R | search input history |
 | Page Up / Page Down | scroll |
@@ -121,14 +121,10 @@ Commands include:
 - Ctrl+P switches to the next favorite and Shift+Ctrl+P to the previous one (where the terminal reports Shift); the status bar shows which.
 - `/connect NAME` replaces that connection’s API key.
 - `/connect` adds a gateway or local endpoint, then lets you check its models into the favorites (Space checks, Enter keeps them, Esc skips). The full upstream list is cached, but models the endpoint marks as taking no tool definitions, and embedding, speech or image models, are filtered out by default: the **Show all** row at the end of the list (or Ctrl+H, where the terminal reports it apart from Backspace) brings them in and folds them away again. In line mode, type `all`. `/provider NAME` opens `/model` at that connection.
-- `/permissions [TIER]` opens the tier picker or applies the named tier
-  (`safe`, `semi_auto` or `yolo`). The picker starts on the current tier.
-  In `safe`, file writes and commands ask for approval by default. Highlight
-  a tier and press Enter once to apply it to the next turn, including YOLO.
-  Press Esc to cancel. Shift+Tab still asks before switching to YOLO in
-  full-screen mode. **Saved permissions** appears when a rule or grant exists
-  and asks for confirmation before revoking it. While a full-screen turn is
-  running, you can set the next turn's tier. Revocation is available when idle.
+- `/permissions [MODE]` opens the picker or sets a mode directly. Use ↑/↓ and
+  Enter to apply a choice to the next turn or Esc to cancel. Mode names are
+  case-sensitive: `default`, `acceptEdits`, `plan`, and `bypassPermissions`.
+- `/sandbox` toggles OS sandboxing for subsequent turns in the current session.
 - `/rules` (review or revoke saved permissions), `/new`, `/compact` and `/status`.
 - `/usage` shows session token totals and breaks them down by connection, configured model and provider-reported model when those differ. It also estimates the current context against the window Harness uses for the selected model.
 - `/resume` and `/sessions`.
@@ -155,7 +151,7 @@ For non-interactive initialization, pass a saved connection name or provide the 
 ```sh
 harness exec --json 'Read README.md and summarize it'
 printf '%s\n' 'Return raw JSON with a status field' | harness -p --schema result.schema.json
-harness exec -c --tier semi_auto --sandbox workspace_write --max-turns 6 --budget-usd 0.25 'Check the tests'
+harness exec -c --permission-mode acceptEdits --sandbox --max-turns 6 --budget-usd 0.25 'Check the tests'
 ```
 
 Pass the prompt as arguments or pipe it to stdin. Use `--` before prompt
@@ -173,13 +169,18 @@ Warnings, hook messages and error diagnostics go to stderr.
 Ask the model for raw JSON. Harness publishes the answer only after validation.
 With `--json`, the successful `turn_finished.answer` contains the parsed value.
 
-Exec uses the configured permission tier unless `--tier safe|semi_auto|yolo`
-overrides it. Any operation that needs an approval ends the invocation with
-exit 2. `--sandbox` defaults to `workspace_write`. Use `read_only` to reject
-built-in writes and run shell commands with a read-only OS sandbox.
-Restricted modes require a verified OS sandbox for subprocess tools.
-`danger_full_access` disables OS isolation while retaining the Harness tool
-policy and workspace guards.
+Exec and interactive sessions use the same permission modes. `default` asks
+before writes and commands. `acceptEdits` permits workspace file creation,
+edits and deletion and asks before commands. `plan` blocks writes and commands.
+`bypassPermissions` skips approval prompts. Explicit deny rules apply in all
+four modes. Exec exits with code 2 if a tool needs approval or is denied.
+
+OS sandboxing starts enabled. Set `sandbox.enabled` in the config, or pass
+`--sandbox` or `--no-sandbox` to override it. With the sandbox active, shell
+commands can read host files and write in the workspace and their temporary
+directory. Network access is restricted by default. When sandboxing is enabled
+and unavailable, Harness prints a notice and continues with the same
+permission settings.
 
 `--max-turns` bounds model and tool iterations. `--budget-usd` takes a decimal
 amount with up to six fractional digits. The selected model needs USD pricing
@@ -262,11 +263,15 @@ Schema 2 keeps connections, per-model settings, aliases and favorites apart. Thi
     "local": {"protocol": "openai", "baseUrl": "http://localhost:11434/v1"}
   },
   "models": {"corp/qwen3-coder-plus": {"contextWindow": 131072}},
-  "aliases": {"work": {"model": "corp/qwen3-coder-plus", "tier": "semi_auto"}}
+  "aliases": {"work": {"model": "corp/qwen3-coder-plus", "permissionMode": "acceptEdits"}},
+  "policy": {"defaultPermissionMode": "default"},
+  "sandbox": {"enabled": true}
 }
 ```
 
-A schema 1 file (`profiles`, `defaultProfile`) is upgraded the first time a session starts, with a one-line notice; the original is kept beside it as `config.v1.json`. Each profile becomes an alias of the same name, so `--profile NAME` and `/model NAME` keep working, and profiles sharing an endpoint and key variable share a connection. A tier every profile shares moves to `policy.defaultTier`; profiles with different tiers keep their own, so no model gains permissions. `protocol` also accepts `openai-chat` for `openai`.
+Set `policy.defaultPermissionMode` for all models, `permissionMode` on a model
+or alias to override it, or `--permission-mode` for a single invocation.
+The config supports schema version 2.
 
 ## Language
 
@@ -339,7 +344,7 @@ command remains available. Commands emit JSON and accept `--store DIR`.
 
 On macOS and Linux, add a daemon-owned schedule with a fixed interval in
 seconds and a maximum number of runs. Each fire starts a fresh unattended
-read-only execution with the safe tier, using the saved workspace and model or profile selection. The daemon reads the
+read-only execution in plan mode, using the saved workspace and model or profile selection. The daemon reads the
 configuration file at each fire. Results remain in their session journals. The schedule
 record shows the next fire, run count, last exit status and latest session
 ID. To read the latest result use `harness --session ID` with the same

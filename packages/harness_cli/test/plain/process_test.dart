@@ -5,7 +5,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_agent_harness/session.dart';
-import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 import 'package:harness_cli/src/app/providers.dart';
@@ -275,40 +274,28 @@ foreach ($rule in $rules) {
       expect(output, contains('You chose red'));
     },
   );
-  test('switches model and tier for subsequent turns', () async {
-    final verified = SandboxVerification.detect(
-      SandboxPolicy(
-        work.resolveSymbolicLinksSync(),
-        privatePaths: [config.path, store.directory.path],
-      ),
-    ).verified;
-    final write = verified ? 'allow' : 'ask';
-    final output = await run(
-      [...repl(), '--tier', 'yolo'],
-      [
-        ('you> ', '/permissions safe'),
-        ('you> ', '/tier'),
-        ('you> ', '/model scripted:test'),
-        ('you> ', '/tier semi_auto'),
-        ('you> ', '/tier'),
-        ('you> ', 'write note.txt ready'),
-        if (!verified) ('approve> ', 'y'),
-        ('you> ', '/exit'),
-      ],
-    );
-    expect(output, contains('Active model:'));
-    expect(
-      output,
-      stringContainsInOrder([
-        'Usage: /permissions',
-        'Tier: yolo (write: allow, exec: allow)',
-        'Tier: semi_auto (write: $write, exec: ask). Applies from the next message.',
-        'Tier: semi_auto (write: $write, exec: ask)\n',
-      ]),
-    );
-    expect(File('${work.path}/note.txt').readAsStringSync(), 'ready');
-    expect('approve> '.allMatches(output), hasLength(verified ? 0 : 1));
-  });
+  test(
+    'selects a permission mode and toggles the sandbox in plain input',
+    () async {
+      final output = await run(
+        [...repl(), '--no-sandbox', '--permission-mode', 'bypassPermissions'],
+        [
+          ('you> ', '/tier'),
+          ('you> ', '/permissions acceptEdits'),
+          ('you> ', '/permissions'),
+          ('you> ', 'write note.txt ready'),
+          ('you> ', '/sandbox'),
+          ('you> ', '/sandbox'),
+          ('you> ', '/exit'),
+        ],
+      );
+      expect(output, contains('Unknown command /tier.'));
+      expect('Permission mode: acceptEdits'.allMatches(output), hasLength(2));
+      expect(output, contains('OS sandbox: disabled'));
+      expect(File('${work.path}/note.txt').readAsStringSync(), 'ready');
+      expect(output, isNot(contains('approve> ')));
+    },
+  );
   if (!Platform.isWindows)
     test('interrupt cancels streaming and preserves the session', () async {
       final output = await run(repl(), [
@@ -330,7 +317,7 @@ foreach ($rule in $rules) {
       'interrupt terminates the active command group before returning to idle',
       () async {
         await run(
-          [...repl(), '--tier', 'yolo'],
+          [...repl(), '--permission-mode', 'bypassPermissions'],
           [
             ('you> ', 'run sleep 30'),
             (r'$ sleep 30', '<interrupt>'),
@@ -347,7 +334,7 @@ foreach ($rule in $rules) {
     );
     test('second interrupt exits 130 and the journal reopens', () async {
       await run(
-        [...repl(), '--standalone', '--tier', 'yolo'],
+        [...repl(), '--standalone', '--permission-mode', 'bypassPermissions'],
         [
           ('you> ', 'run sleep 30'),
           (r'$ sleep 30', '<interrupt>'),

@@ -145,9 +145,6 @@ Future<int> manage(Settings config, List<String> words) async {
     default:
       throw const FormatException('Unknown command. See harness --help.');
   }
-  if (config.backup != null)
-    t.writeError(
-      'Upgraded the configuration; the previous file is at ${config.backup}.\n',
-    );
+
   return 0;
 }

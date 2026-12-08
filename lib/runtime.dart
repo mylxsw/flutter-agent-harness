@@ -782,7 +782,6 @@ class Run {
                 if (nonInteractive &&
                     const {
                       'outsideWorkspace',
-                      'argumentEscapesWorkspace',
                       'blockedEnv',
                       'roleDenied',
                     }.contains(e.reason)) {
@@ -843,7 +842,7 @@ class Run {
                 ? null
                 : {
                     'fingerprint': proposal['fingerprint'],
-                    'tier': proposal['tier'],
+                    'permissionMode': proposal['permissionMode'],
                     'basis': proposal['verdict'] == 'ask'
                         ? 'human'
                         : proposal['deciding']['code'],
@@ -1697,8 +1696,6 @@ bool _elevatesHookCall(
       modified['background'] == true && original['background'] != true ||
       next?['outsideWorkspace'] == true &&
           previous?['outsideWorkspace'] != true ||
-      previous?['isolation'] != next?['isolation'] ||
-      previous?['sandboxMode'] != next?['sandboxMode'] ||
       modified.containsKey('env') &&
           jsonEncode(modified['env']) != jsonEncode(original['env']);
 }
@@ -1715,13 +1712,15 @@ String? _stale(
   required bool human,
 }) {
   if (execution['verdict'] == 'deny')
-    return execution['deciding']['code'] == 'blocklisted'
-        ? 'blocklisted'
-        : 'denyRuleAdded';
+    return switch (execution['deciding']['code']) {
+      'blocklisted' => 'blocklisted',
+      'planMode' => 'permissionModeTightened',
+      _ => 'denyRuleAdded',
+    };
   if (proposal['fingerprint'] != execution['fingerprint'])
     return 'fingerprintChanged';
-  if (proposal['tierRevision'] != execution['tierRevision'])
-    return 'tierTightened';
+  if (proposal['permissionModeRevision'] != execution['permissionModeRevision'])
+    return 'permissionModeTightened';
   for (final key in ['ruleId', 'grantId']) {
     final bound = saved[key] ?? proposal['deciding'][key];
     if (bound != null &&

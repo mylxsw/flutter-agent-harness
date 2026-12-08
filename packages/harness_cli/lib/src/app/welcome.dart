@@ -5,7 +5,7 @@ import 'workspace_info.dart';
 
 /// The startup card. It is drawn once and scrolls away with the conversation.
 class WelcomeBlock extends Block {
-  final String workspace, model, tier;
+  final String workspace, model, permissionMode;
   final GitStatus? git;
   final ProjectNotes? notes;
   final bool missingKey;
@@ -15,7 +15,7 @@ class WelcomeBlock extends Block {
   WelcomeBlock({
     required this.workspace,
     required this.model,
-    required this.tier,
+    required this.permissionMode,
     required this.git,
     required this.notes,
     required this.missingKey,
@@ -26,7 +26,8 @@ class WelcomeBlock extends Block {
   }) : super(BlockKind.welcome, '');
 
   @override
-  String get text => 'harness $harnessVersion\n$workspace\n$model\n$tier';
+  String get text =>
+      'harness $harnessVersion\n$workspace\n$model\n$permissionMode';
 
   static WelcomeBlock of(AgentController agent) {
     final l = agent.l;
@@ -46,7 +47,7 @@ class WelcomeBlock extends Block {
     return WelcomeBlock(
       workspace: homePath(agent.workspace.path, agent.env),
       model: agent.demo ? 'scripted' : agent.modelName,
-      tier: agent.tier,
+      permissionMode: agent.permissionMode,
       git: GitStatus.read(agent.workspace),
       notes: agent.notes,
       missingKey: agent.client == null,

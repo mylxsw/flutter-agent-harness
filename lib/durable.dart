@@ -206,9 +206,9 @@ class DurableSession {
         supplied = suppliedWorkspace?.resolveSymbolicLinksSync();
     if (path != null && supplied != null && path != supplied)
       throw FormatException('Workspace differs from recorded path');
-    if (path == null && supplied == null)
-      throw FormatException('Supply --workspace to attach the legacy session');
-    final workspace = Workspace(Directory(path ?? supplied!))
+    if (path == null)
+      throw FormatException('Session has no recorded workspace');
+    final workspace = Workspace(Directory(path))
       ..restoreObservations(state.events);
     final journal = directory.resolveSymbolicLinksSync();
     if (workspace.root == journal || p.isWithin(workspace.root, journal))
@@ -901,18 +901,18 @@ class DurableSession {
           if (f.existsSync()) f.deleteSync();
           continue;
         }
-        if (p.basename(f.path).startsWith('tier-$turn-') &&
+        if (p.basename(f.path).startsWith('permissionMode-$turn-') &&
             gate != null &&
             !nonInteractive) {
           final data = jsonDecode(f.readAsStringSync());
           writer.record({
-            'type': 'tierChanged',
+            'type': 'permissionModeChanged',
             'runId': turn,
-            'from': gate.tier,
-            'to': data['tier'],
+            'from': gate.permissionMode,
+            'to': data['permissionMode'],
             'requestId': data['requestId'],
           });
-          gate.tier = data['tier'];
+          gate.permissionMode = data['permissionMode'];
           f.deleteSync();
           continue;
         }
@@ -945,8 +945,6 @@ class DurableSession {
       }
       final workspace = files(state);
       guard(state, workspace);
-      if (state.workspace == null)
-        writer.record({'type': 'sessionAttached', 'workspace': workspace.root});
       // Close what a crash left open first: a turn stuck at an approval
       // becomes a pause, which a new message must not run past.
       if (state.interrupted.isNotEmpty) {
@@ -1464,8 +1462,6 @@ class DurableSession {
       if (command && spawn != null && call['result']?['status'] == 'running') {
         writer.record({...spawn, 'type': 'jobReconciled', ...evidence});
       }
-      if (state.workspace == null)
-        writer.record({'type': 'sessionAttached', 'workspace': workspace.root});
       final result = {
         ...call,
         ...evidence,

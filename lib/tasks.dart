@@ -63,7 +63,7 @@ final class TaskRequest {
       outputSchema = args['outputSchema'] == null
           ? null
           : jsonDecode(jsonEncode(args['outputSchema'])) as Json,
-      requestedTier = args['tier'] as String? {
+      requestedPermissionMode = args['permissionMode'] as String? {
     if (!RegExp(
       r'^(subagent:(coder|reviewer)|(?:cli|acp|mcp):[a-zA-Z0-9_-]+)$',
     ).hasMatch(target)) {
@@ -87,7 +87,7 @@ final class TaskRequest {
   final TaskWorkspaceMode workspaceMode;
   final int? pollIntervalMs, deadlineMs, stallAfterMs;
   final Json? outputSchema;
-  final String? requestedTier;
+  final String? requestedPermissionMode;
 
   String get fingerprint => digest({
     'target': target,
@@ -98,7 +98,7 @@ final class TaskRequest {
     'deadlineMs': deadlineMs,
     'stallAfterMs': stallAfterMs,
     'outputSchema': outputSchema,
-    'tier': requestedTier,
+    'permissionMode': requestedPermissionMode,
   });
 }
 

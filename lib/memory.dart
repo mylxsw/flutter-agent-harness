@@ -36,7 +36,7 @@ class MemoryStore {
     String role = 'coding',
   }) {
     final root = Workspace(workspace).root;
-    final session = sessions.resolveId(sessionId, canonicalOnly: true);
+    final session = sessions.resolveId(sessionId);
     final rows = Session.history(session).toList();
     final recorded = Transcript.fold(rows).workspace;
     if (recorded != root || rows.first['sessionId'] != sessionId) {

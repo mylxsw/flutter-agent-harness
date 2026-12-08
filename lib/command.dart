@@ -9,16 +9,8 @@ import 'workspace.dart';
 import 'policy.dart';
 import 'sandbox.dart';
 
-String get isolationWarning =>
-    'Warning: OS-level isolation is unavailable on ${Platform.operatingSystem}; run_command runs with only workspace and application-level guards.';
-Json get isolation => {
-  'available': false,
-  'mechanism': 'none',
-  'warning': isolationWarning,
-};
 Json get capabilities => {
   'platform': Platform.operatingSystem,
-  'osIsolation': isolation,
   'processGroup': !Platform.isWindows,
   'cleanupMethod': Platform.isWindows ? 'taskkillTree' : 'processGroup',
   'fallback': Platform.isWindows ? null : 'descendantWalk',
@@ -142,7 +134,6 @@ class CommandTools {
     } catch (_) {
       throw ToolFailure('outsideWorkspace');
     }
-    if (!verified) _guardArguments(args.cast<String>(), directory);
     for (final key in env.keys) {
       if (key is! String ||
           !_validEnvironmentName(key) ||
@@ -206,7 +197,6 @@ class CommandTools {
     return {
       'kind': 'command',
       'isolation': verified ? sandbox.backend.mechanism : 'none',
-      if (verified) 'sandboxMode': sandbox.policy.mode.name,
       'executable': name,
       'resolved': resolved,
       'argsPrefix': args,
@@ -220,25 +210,6 @@ class CommandTools {
       'overrides': env.isNotEmpty,
       'batch': batch,
     };
-  }
-
-  void _guardArguments(Iterable<String> args, String directory) {
-    for (final arg in args) {
-      final value =
-          (arg.startsWith('--') && arg.contains('=')
-                  ? arg.substring(arg.indexOf('=') + 1)
-                  : arg)
-              .replaceAll('\\', '/');
-      final relative = p.posix.normalize(
-        p.posix.join(workspace.relative(directory), value),
-      );
-      if (value.startsWith('~') ||
-          p.windows.rootPrefix(value).isNotEmpty ||
-          p.posix.isAbsolute(value) ||
-          relative == '..' ||
-          relative.startsWith('../'))
-        throw ToolFailure('argumentEscapesWorkspace');
-    }
   }
 
   void _validateExecutionOptions(Json input) {
@@ -263,38 +234,13 @@ class CommandTools {
     }
     _validateExecutionOptions(input);
     final String directory;
-    if (sandbox.verified) {
-      try {
-        directory = Directory(
-          p.join(workspace.root, cwd),
-        ).resolveSymbolicLinksSync();
-        if (!Directory(directory).existsSync()) throw StateError('missing');
-      } catch (_) {
-        throw ToolFailure('invalidWorkingDirectory');
-      }
-    } else {
-      try {
-        directory = workspace.resolve(cwd);
-        if (!Directory(directory).existsSync()) throw StateError('missing');
-      } catch (_) {
-        throw ToolFailure('outsideWorkspace');
-      }
-      final words = _fallbackShellWords(command);
-      _guardArguments(words, directory);
-      for (final word in words) {
-        final value = word.startsWith('--') && word.contains('=')
-            ? word.substring(word.indexOf('=') + 1)
-            : word;
-        try {
-          workspace.resolve(
-            p.posix.normalize(
-              p.posix.join(workspace.relative(directory), value),
-            ),
-          );
-        } catch (_) {
-          throw ToolFailure('argumentEscapesWorkspace');
-        }
-      }
+    try {
+      directory = Directory(
+        p.join(workspace.root, cwd),
+      ).resolveSymbolicLinksSync();
+      if (!Directory(directory).existsSync()) throw StateError('missing');
+    } catch (_) {
+      throw ToolFailure('invalidWorkingDirectory');
     }
     final outside =
         !p.equals(directory, workspace.root) &&
@@ -305,46 +251,8 @@ class CommandTools {
       'cwd': outside ? directory : workspace.relative(directory),
       'outsideWorkspace': outside,
       'network': input['network'] == true,
-      'sandbox': sandbox.verified,
-      if (sandbox.policy.mode == SandboxMode.dangerFullAccess)
-        'unsandboxedByRequest': true,
       'isolation': sandbox.backend.mechanism,
     };
-  }
-
-  // Inspect whole operator tokens before applying the workspace path guards
-  // to literal words and file targets.
-  List<String> _fallbackShellWords(String command) {
-    final words = <String>[];
-    var hasCommand = false, wantsTarget = false;
-    for (final match in RegExp(r'[^ |<>]+|[|<>]+').allMatches(command)) {
-      final token = match[0]!;
-      if (token == '|') {
-        if (!hasCommand || wantsTarget) {
-          throw ToolFailure('unsupportedFallbackShellSyntax');
-        }
-        hasCommand = false;
-      } else if (const {'<', '>', '>>'}.contains(token)) {
-        if (!hasCommand || wantsTarget || Platform.isWindows && token == '<') {
-          throw ToolFailure('unsupportedFallbackShellSyntax');
-        }
-        wantsTarget = true;
-      } else {
-        if (RegExp(r'[^a-zA-Z0-9_./,+=@%-]').hasMatch(token) ||
-            !hasCommand &&
-                RegExp(r'^[a-zA-Z_][a-zA-Z0-9_]*=').hasMatch(token) ||
-            Platform.isWindows && token.startsWith('@')) {
-          throw ToolFailure('unsupportedFallbackShellSyntax');
-        }
-        hasCommand = true;
-        wantsTarget = false;
-        words.add(token);
-      }
-    }
-    if (!hasCommand || wantsTarget) {
-      throw ToolFailure('unsupportedFallbackShellSyntax');
-    }
-    return words;
   }
 
   Map<String, Tool> tools() {
@@ -400,8 +308,7 @@ class CommandTools {
       ),
       'run_shell': command(
         'run_shell',
-        'Run a shell command with pipes and redirection. Network defaults off; '
-            'network access and a working directory outside the workspace require confirmation.',
+        'Run a shell command with pipes and redirection. The sandbox restricts network access by default.',
         ['command', 'cwd', 'timeoutMs', 'background', 'network'],
         ['command'],
         'exec',
@@ -514,19 +421,6 @@ class CommandTools {
     // On POSIX this shell runs inside the sandbox (when available) and
     // reads the command environment from a private pipe. No values become
     // launcher environment variables or process arguments.
-    final launch = sandbox.backend.wrap(
-      sandbox.policy.withNetwork(network),
-      Platform.isWindows ? executable : '/bin/sh',
-      Platform.isWindows
-          ? arguments
-          : [
-              '-c',
-              r'. /dev/stdin && exec "$@"',
-              'harness-env',
-              executable,
-              ...arguments,
-            ],
-    );
     final id = newId(),
         dir = Directory(p.join(spool.path, id))..createSync(recursive: true);
     final background = a['background'] == true;
@@ -538,7 +432,27 @@ class CommandTools {
       }
     }, filterOutput);
     jobs[id] = job;
+    Directory? scratch;
     try {
+      if (sandbox.verified) {
+        scratch = Directory.systemTemp.createTempSync('harness-command-');
+      }
+      final launch = sandbox.backend.wrap(
+        (scratch == null
+                ? sandbox.policy
+                : sandbox.policy.withScratch(scratch.path))
+            .withNetwork(network),
+        Platform.isWindows ? executable : '/bin/sh',
+        Platform.isWindows
+            ? arguments
+            : [
+                '-c',
+                r'. /dev/stdin && exec "$@"',
+                'harness-env',
+                executable,
+                ...arguments,
+              ],
+      );
       await job.launch(
         launch.executable,
         launch.arguments,
@@ -546,20 +460,19 @@ class CommandTools {
         {
           ...environment,
           ...overrides,
-          if (sandbox.verified) ...{
-            'TMPDIR': workspace.root,
-            'TMP': workspace.root,
-            'TEMP': workspace.root,
-          },
+          if (scratch != null)
+            for (final key in ['TMPDIR', 'TMP', 'TEMP']) key: scratch.path,
         },
         (background ? null : ctx.effectiveTimeoutMs) ??
             a['timeoutMs'] ??
             600000,
         background,
         ctx.cancellation,
+        scratch: scratch,
       );
     } catch (_) {
       jobs.remove(id);
+      await _removeScratch(scratch);
       rethrow;
     }
     if (background && !ctx.cancellation.cancelled) {
@@ -571,6 +484,14 @@ class CommandTools {
 
   Future<void> shutdown([String reason = 'sessionClosed']) =>
       sessionJobs.shutdown(reason);
+}
+
+Future<void> _removeScratch(Directory? scratch) async {
+  try {
+    await scratch?.delete(recursive: true);
+  } on FileSystemException {
+    // The command may already have removed its temporary directory.
+  }
 }
 
 /// Runs an operator-configured hook with the command runner's timeout and
@@ -667,6 +588,7 @@ class _Job {
     bool background,
     Cancellation cancellation, {
     String? stdinText,
+    Directory? scratch,
   }) async {
     final windows = Platform.isWindows,
         marker = File(p.join(dir.absolute.path, 'status'));
@@ -789,6 +711,7 @@ class _Job {
             'remaining': remaining,
           },
         };
+        await _removeScratch(scratch);
         emit('jobFinished', result!);
         final truncated = out.bytes > 16384 || err.bytes > 16384;
         _done.complete({
@@ -816,6 +739,7 @@ class _Job {
               math.max(0, err.bytes - 8388608),
         });
       } catch (e, st) {
+        await _removeScratch(scratch);
         _done.completeError(e, st);
       } finally {
         timer.cancel();

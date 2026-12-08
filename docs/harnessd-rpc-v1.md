@@ -48,7 +48,7 @@ or rejected operation, `-32001` a busy session, execution or task ledger,
 | --- | --- | --- |
 | `daemon.ping` | None | `{version, pid}` |
 | `daemon.stop` | None | `{stopping: true}`, followed by shutdown |
-| `session.turn` | `sessionId, requestId, text, cwd, config, model, tier, resume, images`. Optional `addTokens, addCost` | `{turnId, status, code, answer, duplicate, cursor}` |
+| `session.turn` | `sessionId, requestId, text, cwd, config, model, permissionMode, resume, images`. Optional `addTokens, addCost, sandboxEnabled` | `{turnId, status, code, answer, duplicate, cursor}` |
 | `session.cancel` | `sessionId, requestId` | Boolean indicating the matching active turn was signaled |
 | `session.steer` | `sessionId, text` | Boolean indicating the controller accepted the call |
 | `approval.submit` | `sessionId, approvalId, payloadDigest, origin: {sessionId, runId, toolCallId}, grant`. Optional `reason` | `{receipt}`, including `applied`, `duplicate`, `conflict`, `expired`, `invalid` and `cancelled` |
@@ -73,6 +73,13 @@ maps CLI flags to string values. `addTokens` and `addCost` are integers with
 cost expressed in microdollars. `execId` is 32 lowercase hexadecimal
 characters. Exec clients attach the stream before invoking `exec.run` and
 release it after processing the returned cursor.
+
+`session.turn.permissionMode` accepts exactly `default`, `acceptEdits`, `plan`,
+or `bypassPermissions`. Names are case-sensitive. Optional `sandboxEnabled`
+is a boolean override for the config's `sandbox.enabled`. The same policy
+decisions and approval scopes apply whether the OS sandbox is active,
+disabled, or unavailable. `exec.run` accepts the CLI flags
+`--permission-mode`, `--sandbox`, and `--no-sandbox` in its flags map.
 
 Task records include `taskId, sessionId, taskTitle, target, state, sequence`
 and may contain `approval`, `input`, `artifacts`, `output`, `answer` or an
@@ -99,12 +106,12 @@ Missed occurrences coalesce, and instances of the same schedule never
 overlap. A claimed run left unresolved at shutdown or crash is reported as
 `interrupted` on restart. The claim counts toward `maxRuns`. Pause and delete
 prevent future runs and let a claimed run finish. Scheduled executions use a
-separate engine with read-only sandboxing and the safe tier. A run's
-`sessionCreated` journal row contains `schedule: {id, occurrence}` with a
+separate engine in `plan` mode. A run's `sessionCreated` journal row contains `schedule: {id, occurrence}` with a
 one-based occurrence. `lastSessionId` remains null until the latest run has
 a session. Restart recovery restores that ID from the journal if admission
 was interrupted before the schedule recorded it. Open the session by ID to
 read its result.
+
 
 ## Event stream and reconnect
 

@@ -73,14 +73,19 @@ void main() {
     () async {
       config.writeAsStringSync(
         jsonEncode({
-          'schemaVersion': 1,
-          'defaultProfile': 'roomy',
-          'profiles': {
+          'schemaVersion': 2,
+          'connections': {
+            'fixture': {
+              'protocol': provider,
+              'baseUrl': 'https://fixture.invalid',
+              'apiKeyEnv': 'MY_TEST_KEY',
+            },
+          },
+          'defaultModel': 'roomy',
+          'aliases': {
             for (final (name, window) in [('roomy', 64000), ('small', 5000)])
               name: {
-                'provider': provider,
-                'model': 'fixture',
-                'apiKeyEnv': 'MY_TEST_KEY',
+                'model': 'fixture/fixture',
                 'contextWindow': window,
                 'maxOutputTokens': 256,
               },
@@ -132,13 +137,18 @@ void main() {
     () async {
       config.writeAsStringSync(
         jsonEncode({
-          'schemaVersion': 1,
-          'defaultProfile': 'limited',
-          'profiles': {
-            'limited': {
-              'provider': provider,
-              'model': 'fixture',
+          'schemaVersion': 2,
+          'connections': {
+            'fixture': {
+              'protocol': provider,
+              'baseUrl': 'https://fixture.invalid',
               'apiKeyEnv': 'MY_TEST_KEY',
+            },
+          },
+          'defaultModel': 'limited',
+          'aliases': {
+            'limited': {
+              'model': 'fixture/fixture',
               'maxOutputTokens': 12,
               'limits': {'turnTokens': 1},
             },
@@ -160,27 +170,21 @@ void main() {
     'named model switches record the selected profile without editing config',
     () async {
       final original = jsonEncode({
-        'schemaVersion': 1,
-        'defaultProfile': 'first',
-        'profiles': {
+        'schemaVersion': 2,
+        'connections': {
+          'fixture': {
+            'protocol': provider,
+            'baseUrl': 'https://fixture.invalid',
+            'apiKeyEnv': 'MY_TEST_KEY',
+          },
+        },
+        'defaultModel': 'first',
+        'aliases': {
           for (final name in ['first', 'second'])
-            name: {
-              'provider': provider,
-              'model': name,
-              'apiKeyEnv': 'MY_TEST_KEY',
-            },
+            name: {'model': 'fixture/$name'},
         },
       });
       config.writeAsStringSync(original);
-      // The first start upgrades the file once; switching models after
-      // that never edits it.
-      await drive([], [('you> ', '/exit')]);
-      final upgraded = config.readAsStringSync();
-      expect(jsonDecode(upgraded)['schemaVersion'], 2);
-      expect(
-        File('${config.parent.path}/config.v1.json').readAsStringSync(),
-        original,
-      );
       await drive([], [
         ('you> ', 'hello'),
         ('you> ', '/model second'),
@@ -194,21 +198,21 @@ void main() {
             .map((e) => e['model']['profile']),
         ['first', 'second'],
       );
-      expect(config.readAsStringSync(), upgraded);
+      expect(config.readAsStringSync(), original);
     },
   );
   test(
-    'unknown local commands and invalid tiers never start a conversation',
+    'unknown local commands and invalid permission modes never start a conversation',
     () async {
       final t = await drive(
         ['--model', 'scripted:test'],
         [
-          ('you> ', '/tier safe extra'),
+          ('you> ', '/permissions default extra'),
           ('you> ', '/hlep'),
           ('you> ', '<interrupt>'),
         ],
       );
-      expect(t.writes.join(), contains('Usage: /permissions [TIER]'));
+      expect(t.writes.join(), contains('Usage: /permissions [MODE]'));
       expect(t.writes.join(), contains('Did you mean /help?'));
       expect(store.list(), isEmpty);
     },
@@ -260,11 +264,17 @@ void main() {
   test('bad profile constraints fail before starting the REPL', () async {
     config.writeAsStringSync(
       jsonEncode({
-        'schemaVersion': 1,
-        'profiles': {
+        'schemaVersion': 2,
+        'connections': {
+          'fixture': {
+            'protocol': provider,
+            'baseUrl': 'https://fixture.invalid',
+            'apiKeyEnv': 'MY_TEST_KEY',
+          },
+        },
+        'aliases': {
           'bad': {
-            'provider': provider,
-            'model': 'fixture',
+            'model': 'fixture/fixture',
             'prices': {
               'inputPerMillion': -1,
               'outputPerMillion': 1,
@@ -362,14 +372,20 @@ void main() {
     () async {
       config.writeAsStringSync(
         jsonEncode({
-          'schemaVersion': 1,
-          'profiles': {
+          'schemaVersion': 2,
+          'connections': {
             'fixture': {
-              'provider': provider,
-              'model': 'fixture',
+              'protocol': provider,
+              'baseUrl': 'https://fixture.invalid',
+              'apiKeyEnv': 'MY_TEST_KEY',
+            },
+          },
+          'defaultModel': 'fixture',
+          'aliases': {
+            'fixture': {
+              'model': 'fixture/fixture',
               'contextWindow': 15000,
               'maxOutputTokens': 100,
-              'apiKeyEnv': 'MY_TEST_KEY',
             },
           },
         }),

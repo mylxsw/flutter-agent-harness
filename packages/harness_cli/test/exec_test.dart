@@ -224,7 +224,7 @@ void main() {
         ('--max-turns', '1'),
         ('--schema', 'schema.json'),
         ('--sandbox', 'read_only'),
-        ('--tier', 'safe'),
+        ('--permission-mode', 'default'),
         ('--image', 'photo.png'),
         ('--session', 'another-session'),
       ]) {
@@ -287,8 +287,8 @@ void main() {
       final recovered = await run([
         'exec',
         '--json',
-        '--tier',
-        'yolo',
+        '--permission-mode',
+        'bypassPermissions',
         '--schema',
         schema.path,
         'update',
@@ -357,8 +357,7 @@ fi
     final result = await run([
       'exec',
       '--json',
-      '--sandbox',
-      'danger_full_access',
+      '--no-sandbox',
       'stream 300 slow',
     ], interruptAfterDelta: true);
     expect(result.code, 3, reason: result.errors);
@@ -482,29 +481,26 @@ fi
     },
   );
 
-  test(
-    'approval and read-only sandbox refusal exit 2 without writing',
-    () async {
-      for (final flags in [
-        ['--tier', 'safe'],
-        ['--tier', 'yolo', '--sandbox', 'read_only'],
-      ]) {
-        final result = await run([
-          'exec',
-          '--json',
-          ...flags,
-          'write new.txt hello',
-        ]);
-        expect(result.code, 2, reason: result.errors);
-        expect(
-          events(result.out).map((e) => e['type']),
-          isNot(contains('tool_started')),
-        );
-        expect(events(result.out).last, containsPair('status', 'denied'));
-      }
-      expect(File('${work.path}/new.txt').existsSync(), isFalse);
-    },
-  );
+  test('default approval and plan refusal exit 2 without writing', () async {
+    for (final flags in [
+      ['--permission-mode', 'default'],
+      ['--permission-mode', 'plan', '--sandbox'],
+    ]) {
+      final result = await run([
+        'exec',
+        '--json',
+        ...flags,
+        'write new.txt hello',
+      ]);
+      expect(result.code, 2, reason: result.errors);
+      expect(
+        events(result.out).map((e) => e['type']),
+        isNot(contains('tool_started')),
+      );
+      expect(events(result.out).last, containsPair('status', 'denied'));
+    }
+    expect(File('${work.path}/new.txt').existsSync(), isFalse);
+  });
 
   test('questions in exec exit 2 without leaving a pending turn', () async {
     final question = await run(['exec', '--json', 'ask Pick a color']);
@@ -549,7 +545,7 @@ fi
     for (final flags in [
       ['--not-an-option'],
       ['--budget-usd', '-1'],
-      ['--sandbox', 'unknown'],
+      ['--sandbox', '--no-sandbox'],
       ['--max-turns', '0'],
       ['--session', ''],
     ]) {
@@ -574,7 +570,7 @@ fi
         },
       }),
     );
-    const args = ['exec', '--json', '--sandbox', 'danger_full_access', 'hello'];
+    const args = ['exec', '--json', '--no-sandbox', 'hello'];
     final marker = File('${work.path}/marker');
     final before = await run(args);
     expect(before.code, 0);
@@ -625,10 +621,9 @@ fi
       const flags = [
         'exec',
         '--json',
-        '--sandbox',
-        'danger_full_access',
-        '--tier',
-        'yolo',
+        '--no-sandbox',
+        '--permission-mode',
+        'bypassPermissions',
         'write new.txt private-fixture-value',
       ];
       writeHook(
@@ -686,10 +681,9 @@ printf '%s\n' '{"decision":"deny","message":"Pre approval","reason":"test denial
       final result = await run([
         'exec',
         '--json',
-        '--sandbox',
-        'danger_full_access',
-        '--tier',
-        'yolo',
+        '--no-sandbox',
+        '--permission-mode',
+        'bypassPermissions',
         'write requested.txt original',
       ]);
       expect(result.code, 0, reason: result.errors);
@@ -716,10 +710,9 @@ printf '%s\n' '{"decision":"deny","message":"Pre approval","reason":"test denial
         final result = await run([
           'exec',
           '--json',
-          '--sandbox',
-          'danger_full_access',
-          '--tier',
-          'yolo',
+          '--no-sandbox',
+          '--permission-mode',
+          'bypassPermissions',
           'recover',
         ], clients: _Recovery(repair: repair));
         expect(result.code, 0, reason: result.errors);
@@ -773,7 +766,6 @@ printf '%s\n' '{"message":"Stop saw failure in scratch"}'
         '--schema',
         schema.path,
         '--sandbox',
-        'read_only',
         'hello',
       ]);
       expect(result.code, 1);
@@ -807,9 +799,13 @@ printf '%s\n' '{"message":"Stop saw failure in scratch"}'
       'HARNESS_STORE': '${root.path}/store',
     }, work);
     expect(
-      await Harness(
-        host,
-      ).run(['--plain', '--model', 'scripted:test', '--tier', 'yolo']),
+      await Harness(host).run([
+        '--plain',
+        '--model',
+        'scripted:test',
+        '--permission-mode',
+        'bypassPermissions',
+      ]),
       0,
     );
     expect(File('${work.path}/new.txt').existsSync(), isFalse);

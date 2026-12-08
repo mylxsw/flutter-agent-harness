@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/engine.dart';
+import 'package:flutter_agent_harness/policy.dart' show parsePermissionMode;
 import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/runtime.dart' show ToolFailure, newId;
 import 'package:flutter_agent_harness/schedule.dart';
@@ -172,8 +173,7 @@ final class _Daemon {
   Map<String, String> _scheduleFlags(Json job) => {
     '--store': store,
     '--workspace': job['workspace'] as String,
-    '--sandbox': 'read_only',
-    '--tier': 'safe',
+    '--permission-mode': 'plan',
     if (job['config'] case final String config) '--config': config,
     if (job['model'] case final String model) '--model': model,
     if (job['profile'] case final String profile) '--profile': profile,
@@ -300,6 +300,7 @@ final class _Daemon {
               pause!['sequence'] as int,
               context['config'] as String,
               store,
+              enabled: context['sandboxEnabled'] as bool? ?? true,
             );
           }
         }
@@ -411,10 +412,15 @@ final class _Daemon {
       '--workspace': session.workspace,
       '--config': configPath.path,
       '--model': params['model'] as String,
-      '--tier': params['tier'] as String,
+      '--permission-mode': parsePermissionMode(
+        params['permissionMode'] as String,
+      ),
+      if (params['sandboxEnabled'] case final bool enabled)
+        enabled ? '--sandbox' : '--no-sandbox': 'true',
     };
+    final config = Settings(workHost, flags);
     return session.turn(
-      Settings(workHost, flags),
+      config,
       params,
       resumeContext: _watcher == null
           ? null
@@ -422,7 +428,8 @@ final class _Daemon {
               'config': File(p.absolute(cwd.path, configPath.path)).path,
               'cwd': cwd.absolute.path,
               'model': flags['--model'],
-              'tier': flags['--tier'],
+              'permissionMode': flags['--permission-mode'],
+              'sandboxEnabled': config.sandboxEnabled,
             },
     );
   }
@@ -741,6 +748,10 @@ final class _Daemon {
         return {'accepted': true};
 
       case 'session.turn':
+        if (params.containsKey('sandboxEnabled') &&
+            params['sandboxEnabled'] is! bool) {
+          throw const FormatException('sandboxEnabled must be true or false.');
+        }
         // The expected pause sequence is internal to the auto-resume path.
         return _withSession(
           params['sessionId'] as String,
@@ -869,8 +880,9 @@ final class _Session implements AgentView {
   void prepareExternalSandbox(
     int sequence,
     String configPath,
-    String storePath,
-  ) {
+    String storePath, {
+    required bool enabled,
+  }) {
     if (_preparedSandbox?.sequence == sequence) return;
     // On restart the old controller is gone. Verify the paused turn's policy
     // while the external task is still pending, before the resume needs it.
@@ -881,6 +893,7 @@ final class _Session implements AgentView {
           workspace,
           configPath: configPath,
           storePath: storePath,
+          enabled: enabled,
         ),
       ),
     );
@@ -895,7 +908,7 @@ final class _Session implements AgentView {
     if (prepared != null && prepared.sequence == sequence) {
       final checked = prepared.verification.policy;
       if (checked.workspace == policy.workspace &&
-          checked.mode == policy.mode &&
+          checked.enabled == policy.enabled &&
           checked.network == policy.network &&
           checked.scratch == policy.scratch &&
           checked.maskedPaths.length == policy.maskedPaths.length &&

@@ -429,22 +429,18 @@ class SessionStore {
       );
   }
 
-  Directory resolveId(String id, {bool canonicalOnly = false}) {
+  Directory resolveId(String id) {
     if (!RegExp(r'^[0-9a-f]{32}$').hasMatch(id))
       throw FormatException('Invalid session ID');
-    if (canonicalOnly) {
-      final direct = Directory(p.join(directory.path, id));
-      final journal = p.join(direct.path, 'events.jsonl');
-      if (FileSystemEntity.typeSync(direct.path, followLinks: false) ==
-              FileSystemEntityType.directory &&
-          FileSystemEntity.typeSync(journal, followLinks: false) ==
-              FileSystemEntityType.file &&
-          Session.history(direct).firstOrNull?['sessionId'] == id) {
+    final direct = Directory(p.join(directory.path, id));
+    final journal = p.join(direct.path, 'events.jsonl');
+    if (FileSystemEntity.typeSync(direct.path, followLinks: false) ==
+            FileSystemEntityType.directory &&
+        FileSystemEntity.typeSync(journal, followLinks: false) ==
+            FileSystemEntityType.file) {
+      final first = Session.history(direct).firstOrNull;
+      if (first?['type'] == 'sessionCreated' && first?['sessionId'] == id) {
         return direct;
-      }
-    } else {
-      for (final d in list()) {
-        if (Session.history(d).firstOrNull?['sessionId'] == id) return d;
       }
     }
     throw StateError('Unknown session');

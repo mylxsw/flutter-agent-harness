@@ -3,7 +3,8 @@ import 'l10n.dart';
 const slashUsage = {
   '/model': '/model [MODEL|ALIAS]',
   '/connect': '/connect [NAME]',
-  '/permissions': '/permissions [TIER]',
+  '/permissions': '/permissions [MODE]',
+  '/sandbox': '/sandbox',
   '/skills': '/skills',
   '/mcp': '/mcp [COMMAND ...]',
   '/memory': '/memory [show | refresh]',
@@ -28,10 +29,8 @@ const slashUsage = {
 String slashHelp(String command, Lang l) => switch (command) {
   '/model' => l('Switch model', '切换模型'),
   '/connect' => l('Add a connection or replace its API key', '添加连接或更换 API 密钥'),
-  '/permissions' => l(
-    'Choose a tier or review saved permissions',
-    '选择权限档或查看已保存的授权',
-  ),
+  '/permissions' => l('Choose a permission mode', '选择权限模式'),
+  '/sandbox' => l('Toggle the OS sandbox for this session', '切换当前会话的系统沙箱'),
   '/mcp' => l('Manage MCP servers', '管理 MCP 服务'),
   '/skills' => l('List available skills', '查看可用 Skills'),
   '/memory' => l('Edit or refresh project memory', '编辑或刷新项目记忆'),
@@ -52,10 +51,7 @@ String slashHelp(String command, Lang l) => switch (command) {
   _ => '',
 };
 
-String canonicalSlash(String command) =>
-    command == '/tier' ? '/permissions' : command;
-
-List<String> parseSlash(String input, {bool piped = false}) {
+List<String> parseSlash(String input) {
   final words = <String>[];
   final tokens = RegExp(r'\s*(?:"((?:\\"|[^"])*)"|([^"\s]+))(?=\s|$)');
   final text = input.trim();
@@ -66,11 +62,8 @@ List<String> parseSlash(String input, {bool piped = false}) {
     words.add(m[1]?.replaceAll(r'\"', '"') ?? m[2]!);
     offset = m.end;
   }
-  final typed = words.first.toLowerCase();
-  final cmd = piped ? typed : canonicalSlash(typed);
-  final usage = piped && cmd == '/tier'
-      ? '/tier [safe|semi_auto|yolo]'
-      : slashUsage[cmd];
+  final cmd = words.first.toLowerCase();
+  final usage = slashUsage[cmd];
   words[0] = cmd;
   if (usage == null) {
     final close =
@@ -86,7 +79,6 @@ List<String> parseSlash(String input, {bool piped = false}) {
   final valid = switch (cmd) {
     '/model' ||
     '/provider' ||
-    '/tier' ||
     '/connect' ||
     '/permissions' => words.length <= 2,
     '/memory' =>

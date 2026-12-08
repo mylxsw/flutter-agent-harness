@@ -107,7 +107,7 @@ Future<void> main(List<String> args) async {
             '--model',
             '--provider',
             '--decision',
-            '--tier',
+            '--permission-mode',
             '--role',
             '--policy-home',
             '--pass-env',
@@ -312,12 +312,6 @@ Future<void> main(List<String> args) async {
                         : alive == false
                         ? 'exited'
                         : alive}'})',
-            );
-            continue;
-          }
-          if (state.workspace == null && session.suppliedWorkspace == null) {
-            print(
-              'Unresolved write: ${call['arguments']['path']} (supply --workspace to inspect current version)',
             );
             continue;
           }
@@ -572,11 +566,15 @@ Future<void> main(List<String> args) async {
                   if (decision != 'prompt')
                     return decision == 'approve' ? 'once' : 'deny';
                   print(
-                    "Approval required\n  Principal: agent (role: ${event['role']})\n  Tool: ${event['name']}@1 (${command ? 'exec' : 'write'})\n  Resource: $summary\n  Tier: ${event['tier']}",
+                    "Approval required\n  Principal: agent (role: ${event['role']})\n  Tool: ${event['name']}@1 (${command ? 'exec' : 'write'})\n  Resource: $summary\n  Permission mode: ${event['permissionMode']}",
                   );
-                  final scopeText = command
-                      ? 'executable ${resource['resolved']}, arguments starting with ${jsonEncode(resource['argsPrefix'])}, cwd ${resource['cwd']}'
-                      : 'exact path ${resource['path']}';
+                  final scopeText = switch (resource['kind']) {
+                    'shell' =>
+                      "exact shell command ${jsonEncode(resource['command'])}, cwd ${resource['cwd']}, network ${resource['network']}",
+                    'command' =>
+                      "executable ${resource['resolved']}, arguments starting with ${jsonEncode(resource['argsPrefix'])}, cwd ${resource['cwd']}",
+                    _ => "exact path ${resource['path']}",
+                  };
                   print('  [y] once: this call only');
                   if (offers.contains('session'))
                     print('  [s] session: allow $scopeText in this session');
@@ -613,15 +611,11 @@ Future<void> main(List<String> args) async {
                   ? (e) => print(jsonEncode(e))
                   : null,
               onEvent: (e) {
-                if (e['type'] == 'toolStarted' &&
-                    isCommandTool(e['name']) &&
-                    e['isolation'] == 'none' &&
-                    !warned) {
-                  stderr.writeln(
-                    e['name'] == 'run_command'
-                        ? isolationWarning
-                        : 'Warning: OS-level isolation is unavailable. Shell commands require confirmation.',
-                  );
+                final warning = e['type'] == 'configSnapshot'
+                    ? e['command']['osIsolation']['warning']
+                    : null;
+                if (!warned && warning is String) {
+                  stderr.writeln(warning);
                   warned = true;
                 }
                 if (e['type'] == 'effectPreviewed') print(e['diff']);

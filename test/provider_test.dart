@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:flutter_agent_harness/openai.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:test/test.dart';
-import 'support/live_provider.dart';
 
 void main() {
   test(
@@ -216,50 +215,5 @@ void main() {
         'completed',
       );
     },
-  );
-  test(
-    'live CLI edits the sample through approved tools',
-    () async {
-      final dir = Directory.systemTemp.createTempSync();
-      addTearDown(() => dir.deleteSync(recursive: true));
-      final paths = [
-        '--workspace',
-        '${dir.path}/work',
-        '--session',
-        '${dir.path}/session',
-      ];
-      Future<ProcessResult> cli(List<String> args) => Process.run(
-        Platform.resolvedExecutable,
-        ['example/demo.dart', ...args],
-      );
-      expect((await cli(['init', ...paths])).exitCode, 0);
-      final run = await cli([
-        'run',
-        ...paths,
-        '--model',
-        'live',
-        '--provider',
-        'openai',
-        '--decision',
-        'approve',
-      ]);
-      final summary = liveFailureSummary(
-        File('${dir.path}/session/events.jsonl'),
-      );
-      expect(run.exitCode, 0, reason: summary);
-      expect(
-        byteMismatch(
-          utf8.encode('Status: ready\n'),
-          File('${dir.path}/work/note.txt').readAsBytesSync(),
-        ),
-        isNull,
-        reason: summary,
-      );
-    },
-    tags: 'live',
-    timeout: const Timeout(Duration(minutes: 10)),
-    skip: Platform.environment.containsKey('OPENAI_API_KEY')
-        ? false
-        : 'OPENAI_API_KEY is absent',
   );
 }

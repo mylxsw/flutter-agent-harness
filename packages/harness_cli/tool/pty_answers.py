@@ -248,7 +248,7 @@ def main(executable):
             ]:
                 print(f"PTY answers: {case}", flush=True)
                 args = [executable, "--workspace", str(work), "--config", str(config),
-                        "--model", f"{model}/fixture-model", "--tier", "semi_auto"]
+                        "--model", f"{model}/fixture-model", "--permission-mode", "acceptEdits"]
                 plain_turns([*args, "--store", str(root / f"plain-{case}")],
                             env, messages, answer, tool=case == "tool", priced=case == "buffered")
                 store = root / f"tui-{case}"

@@ -147,7 +147,7 @@ void main() {
             approve: (audit) async {
               expect(jsonEncode(audit.metadata), isNot(contains('private')));
               expect(audit.arguments, {'text': 'private'});
-              gate.tier = 'yolo';
+              gate.permissionMode = 'bypassPermissions';
               return true;
             },
           ),

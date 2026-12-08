@@ -62,9 +62,8 @@ in the private configuration. Map the Skill directory name to the lowercase
 SHA-256 of the complete `SKILL.md` file. You can compute the digest with
 `shasum -a 256 .agents/skills/review/SKILL.md`.
 
-A matching pin allows automatic activation in `semi_auto` and `yolo`.
-The `safe` tier always asks. A discovered Skill without a matching pin also
-requires confirmation. Harness revalidates the bytes and pin before activation
+The `default` mode asks before activation. In `acceptEdits`, a matching pin
+allows automatic activation. `bypassPermissions` skips the prompt. Harness revalidates the bytes and pin before activation
 and applies tool policy independently to each action the Skill suggests.
 
 `mcp_discover` shows the executable, arguments and working directory before it
@@ -82,7 +81,7 @@ Harness checks the live descriptor and launch identity before sending any tool
 request. Removing a source or changing its allowed environment invalidates a
 pending launch. Run discovery again after a source or descriptor changes.
 
-The safe tier asks for one-time approval for Skill activation, MCP discovery
+The `default` mode asks for one-time approval for Skill activation, MCP discovery
 and every MCP invocation. MCP tool annotations cannot lower the effect level.
 MCP processes run with the host OS privileges and configured environment.
 Opaque MCP sources and Skill activation are available to the standalone coding

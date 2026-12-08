@@ -4,6 +4,7 @@ import 'package:flutter_agent_harness/command.dart';
 import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/policy_host.dart';
 import 'package:flutter_agent_harness/runtime.dart';
+import 'package:flutter_agent_harness/rules.dart';
 import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/workspace.dart';
@@ -75,76 +76,125 @@ void main() {
   });
 
   test(
-    'a backend that fails the write probe cannot grant shell or write trust',
+    'permission decisions and saved scopes are independent of the sandbox',
     () {
-      final fallback = SandboxVerification.detect(
-        SandboxPolicy(workspace.root),
-        candidate: const UnsandboxedFallback(),
-      );
-      expect(fallback.verified, isFalse);
-      expect(fallback.toJson(), containsPair('reason', 'probeFailed'));
-      expect(fallback.toJson(), containsPair('mechanism', 'none'));
-      expect(work.listSync(), isEmpty);
-
-      final gate = createPolicy(
-        PolicyOptions(tier: 'semi_auto', sandbox: fallback),
-        workspace,
-        null,
-        spool,
-        [],
-        (_) {},
-      );
-      Json decide(String name, Json args, {Json? rule}) =>
-          gate.simulate(name, gate.tools[name]!, args, hypothetical: rule);
-      expect(decide('write_file', {'path': 'note'})['verdict'], 'ask');
-      const command = {'command': 'echo hello | cat > result'};
-      const broadAllow = {
-        'effect': 'allow',
-        'scope': {'kind': 'any'},
-      };
-      for (final tier in ['safe', 'semi_auto', 'yolo']) {
-        gate.tier = tier;
-        final decision = decide('run_shell', command, rule: broadAllow);
-        expect(decision['verdict'], 'ask');
-        expect(decision['offers'], ['once']);
-        expect(decision['deciding']['code'], 'sandboxUnavailable');
+      final sandboxStates = [
+        SandboxVerification.detect(
+          SandboxPolicy(workspace.root, enabled: false),
+        ),
+        SandboxVerification.detect(
+          SandboxPolicy(workspace.root),
+          candidate: const UnsandboxedFallback(),
+        ),
+        SandboxVerification.detect(SandboxPolicy(workspace.root)),
+      ];
+      expect(sandboxStates[0].failure, 'disabled');
+      expect(sandboxStates[1].failure, 'probeFailed');
+      expect(sandboxStates[1].toJson()['warning'], sandboxUnavailableNotice);
+      const command = {'command': r'printf "%s" hello | cat', 'network': true};
+      for (final (mode, write, shell) in [
+        ('default', 'ask', 'ask'),
+        ('acceptEdits', 'allow', 'ask'),
+        ('plan', 'deny', 'deny'),
+        ('bypassPermissions', 'allow', 'allow'),
+      ]) {
+        final decisions = <Json>[];
+        for (final sandbox in sandboxStates) {
+          final gate = createPolicy(
+            PolicyOptions(permissionMode: mode, sandbox: sandbox),
+            workspace,
+            null,
+            spool,
+            [],
+            (_) {},
+          );
+          Json decide(String tool, Json args, {Json? rule}) =>
+              gate.simulate(tool, gate.tools[tool]!, args, hypothetical: rule);
+          expect(decide('read_file', {'path': 'note'})['verdict'], 'allow');
+          expect(decide('write_file', {'path': 'note'})['verdict'], write);
+          final shellDecision = decide('run_shell', command);
+          expect(shellDecision['verdict'], shell);
+          expect(
+            decide(
+              'run_shell',
+              command,
+              rule: {
+                'effect': 'deny',
+                'tool': 'run_shell',
+                'scope': {'kind': 'any'},
+              },
+            )['verdict'],
+            'deny',
+          );
+          decisions.add({
+            for (final key in ['fingerprint', 'offers', 'offeredScope'])
+              key: shellDecision[key],
+          });
+        }
+        expect(decisions, everyElement(decisions.first));
       }
-      expect(
-        () => gate.commands.resolveShell({'command': 'cat ../../outside'}),
-        throwsA(
-          isA<ToolFailure>().having(
-            (e) => e.reason,
-            'reason',
-            'argumentEscapesWorkspace',
-          ),
-        ),
-      );
-      expect(
-        () => gate.commands.resolveShell({'command': r'cat "$HOME/file"'}),
-        throwsA(
-          isA<ToolFailure>().having(
-            (e) => e.reason,
-            'reason',
-            'unsupportedFallbackShellSyntax',
-          ),
-        ),
-      );
-      expect(
-        () => gate.commands.resolveShell({'command': 'echo ok', 'cwd': '..'}),
-        throwsA(
-          isA<ToolFailure>().having(
-            (e) => e.reason,
-            'reason',
-            'outsideWorkspace',
-          ),
-        ),
-      );
     },
     skip: Platform.isWindows ? 'POSIX probe fixture' : false,
   );
 
+  test('shell approval can be saved for a session or workspace', () {
+    final home = Directory(p.join(root.path, 'policy'));
+    final history = <Json>[];
+    final gate = createPolicy(
+      PolicyOptions(policyHome: home),
+      workspace,
+      null,
+      spool,
+      history,
+      history.add,
+    );
+    Json decide(Json args) =>
+        gate.decision('run_shell', gate.tools['run_shell']!, args);
+    const first = {'command': 'printf first'};
+    final proposal = decide(first);
+    expect(proposal['offers'], ['once', 'session', 'workspace']);
+    gate.persist('session', 'run_shell', proposal, {'sessionId': 'session'});
+    expect(decide(first)['verdict'], 'allow');
+    expect(decide({...first, 'network': true})['verdict'], 'ask');
+    const second = {'command': 'printf second'};
+    gate.persist('workspace', 'run_shell', decide(second), {
+      'sessionId': 'session',
+    });
+    final reopened = createPolicy(
+      PolicyOptions(policyHome: home),
+      workspace,
+      null,
+      spool,
+      [],
+      (_) {},
+    );
+    expect(
+      reopened.decision(
+        'run_shell',
+        reopened.tools['run_shell']!,
+        first,
+      )['verdict'],
+      'ask',
+    );
+    expect(
+      reopened.decision(
+        'run_shell',
+        reopened.tools['run_shell']!,
+        second,
+      )['verdict'],
+      'allow',
+    );
+    RuleStore(home, workspace.root).add({
+      'effect': 'deny',
+      'tool': 'run_shell',
+      'scope': {'kind': 'any'},
+    }, 'deny-shell');
+    gate.permissionMode = 'bypassPermissions';
+    expect(decide(second)['verdict'], 'deny');
+  });
+
   test(
-    'Seatbelt isolates shell writes, credential reads and offline sockets',
+    'Seatbelt allows host reads and temp writes and limits outside writes and network',
     () async {
       final outside = File(p.join(root.path, 'outside'))
         ..writeAsStringSync('original');
@@ -180,79 +230,27 @@ void main() {
         expect(result['stderr'], contains('Operation not permitted'));
       }
       expect(outside.readAsStringSync(), 'original');
-      final home = Platform.environment['HOME']!;
-      if (Directory(p.join(home, '.ssh')).existsSync()) {
-        final result = await run(r'ls "$HOME/.ssh" >/dev/null');
-        expect(result['exitCode'], isNot(0));
-        expect(result['stderr'], contains('Operation not permitted'));
-      }
+      final ssh = Directory(p.join(root.path, '.ssh'))..createSync();
+      final fixture = File(p.join(ssh.path, 'fixture'))
+        ..writeAsStringSync('harmless fixture');
+      expect(
+        (await run("cat '${fixture.path}'"))['stdout'],
+        'harmless fixture',
+      );
+      final scratch = await run(
+        r'printf temporary > "$TMPDIR/test" && cat "$TMPDIR/test"',
+      );
+      expect(scratch['exitCode'], 0, reason: '${scratch['stderr']}');
+      expect(scratch['stdout'], 'temporary');
 
       final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(server.close);
       final connection = '/usr/bin/nc -z -G 1 127.0.0.1 ${server.port}';
       expect((await run(connection))['exitCode'], isNot(0));
       expect((await run(connection, network: true))['exitCode'], 0);
-
-      final readonly = SandboxVerification.detect(
-        SandboxPolicy(workspace.root, mode: SandboxMode.readOnly),
-      );
-      expect(readonly.verified, isTrue);
-      final readOnly = CommandTools(workspace, spool, sandbox: readonly);
-      final write = await readOnly.runShell({
-        'command': 'touch forbidden',
-      }, ctx);
-      expect(write['stderr'], contains('Operation not permitted'));
-      expect(File(p.join(workspace.root, 'forbidden')).existsSync(), isFalse);
     },
     skip: Platform.isMacOS ? false : 'macOS kernel test',
   );
-
-  test('verified shell auto-approval is offline and workspace scoped', () {
-    final gate = createPolicy(
-      PolicyOptions(tier: 'semi_auto'),
-      workspace,
-      null,
-      spool,
-      [],
-      (_) {},
-    );
-    expect(gate.commands.sandbox.verified, isTrue);
-    Json decide(String name, Json args, {Json? rule}) =>
-        gate.simulate(name, gate.tools[name]!, args, hypothetical: rule);
-    expect(decide('write_file', {'path': 'note'})['verdict'], 'allow');
-    expect(decide('run_shell', {'command': 'echo hi'})['verdict'], 'allow');
-    for (final args in [
-      {'command': 'echo hi', 'network': true},
-      {'command': 'echo hi', 'cwd': root.path},
-      {'command': 'echo hi', 'cwd': '..'},
-    ]) {
-      final result = decide(
-        'run_shell',
-        args,
-        rule: {
-          'effect': 'allow',
-          'scope': {'kind': 'any'},
-        },
-      );
-      expect(result['verdict'], 'ask');
-      expect(result['deciding']['code'], 'shellElevation');
-      expect(result['offers'], ['once']);
-    }
-    gate.tier = 'safe';
-    expect(decide('run_shell', {'command': 'echo hi'})['verdict'], 'ask');
-    gate.tier = 'yolo';
-    expect(
-      decide(
-        'run_shell',
-        {'command': 'echo hi'},
-        rule: {
-          'effect': 'deny',
-          'scope': {'kind': 'any'},
-        },
-      )['verdict'],
-      'deny',
-    );
-  }, skip: Platform.isMacOS ? false : 'macOS kernel test');
 
   test(
     'a session owns jobs across completed and paused turns and closes the process tree',
@@ -260,7 +258,7 @@ void main() {
       final store = SessionStore(Directory(p.join(root.path, 'store')));
       final session = DurableSession(store.create(work), store: store);
       addTearDown(session.close);
-      final policy = PolicyOptions(tier: 'semi_auto');
+      final policy = PolicyOptions(permissionMode: 'bypassPermissions');
       Future<TurnOutcome> call(
         String tool,
         Json args, {

@@ -9,6 +9,7 @@ import 'package:flutter_agent_harness/runtime.dart' show Json, newId;
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/src/graph_files.dart';
 import 'package:harness_cli/src/daemon/transport.dart';
+import 'package:harness_cli/src/app/providers.dart' show providers;
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
@@ -263,7 +264,7 @@ void _externalDaemonCase(
               'cwd': workspace.path,
               'config': config.path,
               'model': 'fixture/task-test',
-              'tier': 'safe',
+              'permissionMode': 'default',
               'resume': false,
               'images': [],
             })
@@ -734,6 +735,8 @@ void _externalDaemonCase(
         expect(modelResumeMs, lessThan(cycleMs), reason: timing);
       }
     },
-    skip: !Platform.isMacOS,
+    skip: !providers.containsKey('openai')
+        ? 'Requires the OpenAI Chat loopback fixture.'
+        : !Platform.isMacOS,
   );
 }

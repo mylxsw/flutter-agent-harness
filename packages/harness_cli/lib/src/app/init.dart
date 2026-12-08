@@ -1100,13 +1100,7 @@ class Setup {
           ? l('✓ Default model: $spec', '✓ 已设为默认模型：$spec')
           : l('✓ Added $spec to favorites', '✓ 已把 $spec 加入常用'),
     );
-    if (config.backup != null)
-      ui.say(
-        l(
-          'Upgraded the configuration; the previous file is at ${config.backup}.',
-          '配置已升级为新格式，原文件备份在 ${config.backup}。',
-        ),
-      );
+
     ui.say(
       l(
         'Saved to ${config.file.path}. Switch models any time with /model.',
@@ -1122,7 +1116,7 @@ class Setup {
 /// connection and a model.
 ///
 /// [setupFlags] replaces the command's flags; the first-run prompt passes
-/// none so options meant for the session (`--tier yolo`) are not saved.
+/// none so options meant for the session (`--permission-mode bypassPermissions`) are not saved.
 Future<String?> initialize(
   Settings config,
   Input input, {
@@ -1233,7 +1227,8 @@ Future<String?> initialize(
     throw const FormatException('Pass --model.');
   final spec = '$connection/$model';
   final overrides = <String, dynamic>{
-    if (flags['--tier'] != null) 'tier': parseTier(flags['--tier']!),
+    if (flags['--permission-mode'] != null)
+      'permissionMode': parsePermissionMode(flags['--permission-mode']!),
     if (flags['--stream'] != null)
       'stream': switch (flags['--stream']!.toLowerCase()) {
         'on' || 'y' || 'yes' => true,
