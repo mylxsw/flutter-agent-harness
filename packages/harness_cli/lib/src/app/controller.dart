@@ -36,7 +36,10 @@ import 'hook_commands.dart';
 
 part 'commands.dart';
 
-const harnessVersion = '0.3.0';
+const harnessVersion = String.fromEnvironment(
+  'HARNESS_VERSION',
+  defaultValue: '0.5.0',
+);
 
 String noModelMessage(Lang l) => l(
   'No model configured. Run harness init to choose a connection, or run harness --model scripted for the demo.',
@@ -77,6 +80,62 @@ class AmbiguousModel extends FormatException {
 }
 
 typedef ExecOptions = ({SandboxMode sandbox, int? maxTurns, int? budgetMicros});
+
+String? configuredModelSpec(Settings config) =>
+    config.flags['--profile'] ??
+    config.flags['--model'] ??
+    config.defaultModel ??
+    (config.aliases.length == 1 ? config.aliases.keys.single : null) ??
+    config.favorites.firstOrNull;
+
+Json resolveModelSelection(
+  Settings config,
+  Catalog catalog,
+  String spec, {
+  Json? current,
+}) {
+  if (current == null &&
+      config.flags.containsKey('--profile') &&
+      !config.aliases.containsKey(spec))
+    throw FormatException('Unknown profile $spec.');
+  if (spec.trim().isEmpty || spec.endsWith('/'))
+    throw const FormatException('Expected a model ID or alias.');
+  if (spec == 'scripted' || spec == 'scripted:test') {
+    // `scripted` is the offline demo; `scripted:test` keeps the
+    // instruction-driven test model.
+    return {
+      'provider': 'scripted',
+      'model': spec == 'scripted' ? 'demo' : 'test',
+      'tier': 'safe',
+      'stream': true,
+      'uiLanguage': config.lang.zh ? 'zh' : 'en',
+    };
+  } else if (config.aliases.containsKey(spec) || spec.contains('/')) {
+    return catalog.resolve(spec);
+  } else if (current == null) {
+    final connection = config.defaultModel == null
+        ? null
+        : catalog.resolve(config.defaultModel!)['connection'];
+    if (connection == null)
+      throw FormatException('Unknown provider for model $spec.');
+    return catalog.resolve('$connection/$spec');
+  } else {
+    final found = catalog.match(
+      spec,
+      using: current['connection'] ?? current['provider'],
+    );
+    // As designed: one match switches, wherever it is; several open the
+    // list. The notice names the connection, so a move is never silent.
+    if (found.length > 1) throw AmbiguousModel(spec, found);
+    if (found.length == 1) {
+      return catalog.resolve(found.single);
+    } else if (current['connection'] != null) {
+      return catalog.resolve('${current['connection']}/$spec');
+    } else {
+      return {...current, 'model': spec, 'profile': null};
+    }
+  }
+}
 
 class AgentController {
   final Settings config;
@@ -286,45 +345,12 @@ class AgentController {
   /// against the known models, and an ID nothing knows is used as a custom
   /// ID on the current connection.
   void select(String spec, {bool startup = false}) {
-    Json chosen;
-    if (startup &&
-        config.flags.containsKey('--profile') &&
-        !config.aliases.containsKey(spec))
-      throw FormatException('Unknown profile $spec.');
-    if (spec.trim().isEmpty || spec.endsWith('/'))
-      throw const FormatException('Expected a model ID or alias.');
-    if (spec == 'scripted' || spec == 'scripted:test') {
-      // `scripted` is the offline demo; `scripted:test` keeps the
-      // instruction-driven test model.
-      chosen = {
-        'provider': 'scripted',
-        'model': spec == 'scripted' ? 'demo' : 'test',
-        'tier': 'safe',
-        'stream': true,
-        'uiLanguage': l.zh ? 'zh' : 'en',
-      };
-    } else if (config.aliases.containsKey(spec) || spec.contains('/')) {
-      chosen = catalog.resolve(spec);
-    } else if (startup) {
-      final connection = config.defaultModel == null
-          ? null
-          : catalog.resolve(config.defaultModel!)['connection'];
-      if (connection == null)
-        throw FormatException('Unknown provider for model $spec.');
-      chosen = catalog.resolve('$connection/$spec');
-    } else {
-      final found = catalog.match(spec, using: using);
-      // As designed: one match switches, wherever it is; several open the
-      // list. The notice names the connection, so a move is never silent.
-      if (found.length > 1) throw AmbiguousModel(spec, found);
-      if (found.length == 1) {
-        chosen = catalog.resolve(found.single);
-      } else if (profile['connection'] != null) {
-        chosen = catalog.resolve('${profile['connection']}/$spec');
-      } else {
-        chosen = {...profile, 'model': spec, 'profile': null};
-      }
-    }
+    final chosen = resolveModelSelection(
+      config,
+      catalog,
+      spec,
+      current: startup ? null : profile,
+    );
     if (chosen['instructionsFile'] != null)
       chosen['instructionsFile'] = config.paths.absolute(
         chosen['instructionsFile'],
@@ -423,10 +449,7 @@ class AgentController {
   void initialize({bool banner = true}) {
     final flags = config.flags;
     for (final warning in config.warnings) line(warning);
-    var spec = flags['--profile'] ?? flags['--model'] ?? config.defaultModel;
-    if (spec == null && config.aliases.length == 1)
-      spec = config.aliases.keys.single;
-    spec ??= config.favorites.firstOrNull;
+    final spec = configuredModelSpec(config);
     if (spec == null) throw FormatException(noModelMessage(l));
     try {
       loadProjectMemory();

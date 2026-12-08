@@ -117,37 +117,69 @@ Future<void> mcpCommand(
       final sources =
           capabilities ?? workspaceLocalCapabilities(config, workspace);
       try {
-        final gate = createPolicy(
-          PolicyOptions(
-            capabilities: sources.tools,
-            block: Set<String>.from(config.data['policy']?['block'] ?? []),
-          ),
-          Workspace(Directory(workspace)),
-          config.store,
-          config.store,
-          [],
-          (_) {},
+        final count = await probeMcp(
+          config,
+          workspace,
+          name,
+          sources,
+          operatorApproved: true,
         );
-        final tool = gate.tools['mcp_discover']!;
-        final args = {'id': 'mcp:$name'};
-        final decision = gate.decision('mcp_discover', tool, args);
-        if (decision['verdict'] == 'deny') throw ToolFailure('mcpSourceDenied');
-        final result = await tool.start!(
-          args,
-          ToolContext(Cancellation(), (_, _) {}, decision['resource'], 5000, (
-            workspace: workspace,
-            role: gate.role,
-            sessionId: 'operator',
-            runId: 'test',
-            toolCallId: 'discover',
-          )),
-        );
-        final count = (result['tools'] as List).length;
         line(l('$name connected ($count tools).', '$name 已连接（$count 个工具）。'));
       } finally {
         if (capabilities == null) await sources.close();
       }
     default:
       throw FormatException(usage);
+  }
+}
+
+/// Lists tools after policy allows discovery or the operator explicitly asks
+/// to test this named source. A null result means discovery needs approval.
+Future<int?> probeMcp(
+  Settings config,
+  String workspace,
+  String name,
+  LocalCapabilities sources, {
+  String tier = 'safe',
+  bool operatorApproved = false,
+}) async {
+  final cancellation = Cancellation();
+  try {
+    final gate = createPolicy(
+      PolicyOptions(
+        tier: tier,
+        capabilities: sources.tools,
+        block: Set<String>.from(config.data['policy']?['block'] ?? []),
+      ),
+      Workspace(Directory(workspace)),
+      config.store,
+      config.store,
+      [],
+      (_) {},
+    );
+    final tool = gate.tools['mcp_discover']!;
+    final args = {'id': 'mcp:$name'};
+    final decision = gate.decision('mcp_discover', tool, args);
+    switch (decision['verdict']) {
+      case 'allow':
+        break;
+      case 'ask':
+        if (!operatorApproved) return null;
+      default:
+        throw ToolFailure('mcpSourceDenied');
+    }
+    final result = await tool.start!(
+      args,
+      ToolContext(cancellation, (_, _) {}, decision['resource'], 5000, (
+        workspace: workspace,
+        role: gate.role,
+        sessionId: 'operator',
+        runId: 'test',
+        toolCallId: 'discover',
+      )),
+    );
+    return (result['tools'] as List).length;
+  } finally {
+    cancellation.cancel();
   }
 }
