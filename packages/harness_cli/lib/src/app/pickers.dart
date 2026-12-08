@@ -6,6 +6,7 @@ import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:path/path.dart' as p;
 import 'conversation.dart';
+import 'task_picker.dart';
 import 'approval_preview.dart' show resourceLabel;
 import 'l10n.dart';
 import 'catalog.dart';
@@ -95,6 +96,7 @@ extension ConversationActions on ConversationScreen {
             '/help',
             '/rules',
             '/sessions',
+            '/tasks',
             '/compact',
           ].contains(words.first) ||
           words.first == '/rules' && words.contains('revoke') ||
@@ -124,6 +126,9 @@ extension ConversationActions on ConversationScreen {
     var header = <String>[];
     List<(String, String, String)> Function(Option)? preview;
     switch (message) {
+      case '/tasks':
+        await showTasks();
+        return;
       case '/model':
         await modelPicker();
         return;

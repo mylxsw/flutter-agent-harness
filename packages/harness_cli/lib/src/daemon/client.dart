@@ -70,9 +70,12 @@ Future<int> runTaskCommand(
   final params = switch (args) {
     ['list'] => <String, dynamic>{},
     ['status' || 'cancel', final id] => {'taskId': id},
+    ['approve', final id, final request, ...final options]
+        when options.length <= 1 =>
+      {'taskId': id, 'requestId': request, 'optionId': options.singleOrNull},
     ['merge', final id, final tree] => {'taskId': id, 'reviewedTree': tree},
     _ => throw const FormatException(
-      'Use task list, status ID, cancel ID or merge ID REVIEWED_TREE.',
+      'Use tasks list, status ID, cancel ID, approve ID REQUEST [OPTION] or merge ID REVIEWED_TREE.',
     ),
   };
   if (owner == null || owner.isEmpty) {
@@ -87,6 +90,40 @@ Future<int> runTaskCommand(
       'sessionId': owner,
       ...params,
     });
+    host.terminal.write('${jsonEncode(result)}\n');
+    return 0;
+  } finally {
+    connection.close();
+  }
+}
+
+Future<int> runScheduleCommand(
+  HarnessHost host,
+  Map<String, String> flags,
+  List<String> args,
+) async {
+  final config = Settings(host, flags);
+  final params = switch (args) {
+    ['list'] => <String, dynamic>{},
+    ['pause' || 'delete', final id] => {'scheduleId': id},
+    ['add', final first, ...final rest] => {
+      'prompt': [first, ...rest].join(' '),
+      'workspace': commandWorkspace(config).path,
+      'config': config.file.path,
+      'everySeconds': int.parse(flags['--every'] ?? ''),
+      'maxRuns': int.parse(flags['--max-runs'] ?? ''),
+      'model': flags['--model'],
+      'profile': flags['--profile'],
+    },
+    _ => throw const FormatException(
+      'Use schedule list, add --every SECONDS --max-runs N PROMPT, pause ID or delete ID.',
+    ),
+  };
+  final connection = await DaemonEndpoint(
+    canonicalStorePath(config.store),
+  ).ensureRunning(start: true);
+  try {
+    final result = await connection.call('schedule.${args.first}', params);
     host.terminal.write('${jsonEncode(result)}\n');
     return 0;
   } finally {

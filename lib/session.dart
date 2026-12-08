@@ -260,7 +260,10 @@ class SessionFeed {
 class SessionStore {
   final Directory directory;
   SessionStore(this.directory);
-  Directory create(Directory workspace) {
+  Directory create(
+    Directory workspace, {
+    ({String id, int occurrence})? schedule,
+  }) {
     final path = workspace.resolveSymbolicLinksSync();
     if (!Directory(path).existsSync())
       throw FormatException('Workspace must be a directory');
@@ -268,7 +271,13 @@ class SessionStore {
     final id = newId();
     final dir = Directory(p.join(root, id))..createSync();
     _writeHistory(dir, id, [
-      {'schemaVersion': 1, 'type': 'sessionCreated', 'workspace': path},
+      {
+        'schemaVersion': 1,
+        'type': 'sessionCreated',
+        'workspace': path,
+        if (schedule != null)
+          'schedule': {'id': schedule.id, 'occurrence': schedule.occurrence},
+      },
     ]);
     return dir;
   }
@@ -338,6 +347,8 @@ class SessionStore {
           'answer': Session.messageAt(boundary),
       });
     }
+    // Only the original session is a result of the scheduled occurrence.
+    prefix.first.remove('schedule');
     final consumed = {
       for (final row in prefix)
         if (const {

@@ -319,6 +319,8 @@ extension AgentCommands on AgentController {
         line('Resumed session ${p.basename(session!.directory.path)}.');
       case '/branch':
         line('Use /branch in the full-screen terminal UI to select a message.');
+      case '/tasks':
+        line(const JsonEncoder.withIndent('  ').convert(await listTasks()));
       case '/sessions':
         if (sessions.isEmpty) line('No sessions yet.');
         for (final d in sessions) {

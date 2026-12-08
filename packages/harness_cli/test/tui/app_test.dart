@@ -54,6 +54,47 @@ class _PendingAttachment implements RemoteSession {
   void close() {}
 }
 
+class _TaskFeed implements RemoteSession {
+  var reads = 0, cancelled = 0;
+  var live = <String, dynamic>{
+    'taskId': 'fixture-live',
+    'taskTitle': 'Inspect live fixture',
+    'state': 'running',
+    'nextPollInMs': 1800,
+  };
+
+  @override
+  Future<void> get ready async {}
+
+  @override
+  Future<dynamic> call(String method, [Json params = const {}]) async {
+    if (method == 'task.cancel') {
+      expect(params, {'taskId': 'fixture-live'});
+      cancelled++;
+      live = {...live, 'state': 'cancelled'}..remove('nextPollInMs');
+      return live;
+    }
+    expect(method, 'task.list');
+    reads++;
+    return [
+      {
+        'taskId': 'fixture-done',
+        'taskTitle': 'Completed fixture',
+        'state': 'succeeded',
+        'output': 'Verified result',
+        'artifacts': {'file': 'verification.txt'},
+      },
+      live,
+    ];
+  }
+
+  @override
+  Future<void> through(int cursor) async {}
+
+  @override
+  void close() {}
+}
+
 void main() {
   late Directory root, project;
   late _TestController agent;
@@ -114,6 +155,75 @@ void main() {
     expect(screen.picker!.request?['deciding']?['code'], 'sandboxUnavailable');
     await tester.enterText('1');
   }
+
+  test('live tasks show approvals, results and one-click cancel', () async {
+    await testNocterm('tasks', (t) async {
+      final feed = _TaskFeed();
+      agent = _TestController(
+        agent.config,
+        project,
+        connectSession: (_, _, _) => feed,
+      );
+      screen = ConversationScreen(agent);
+      agent.view = screen;
+      agent.initialize();
+      agent.ensure();
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      await t.enterText('/tasks');
+      await t.sendKey(LogicalKey.enter);
+      String frame() => t.terminalState.getText();
+      await waitFor(t, () => frame().contains('poll in 2s'));
+
+      feed.live = {
+        ...feed.live,
+        'state': 'waiting_approval',
+        'external': {
+          'data': {
+            'approvals': [
+              {'requestId': 'review-request'},
+            ],
+          },
+        },
+      };
+      await waitFor(t, () => frame().contains('1 approval(s)'));
+      await t.sendKey(LogicalKey.enter);
+      await waitFor(t, () => frame().contains('review-request'));
+      await t.sendKey(LogicalKey.escape);
+      feed.live = {
+        ...feed.live,
+        'state': 'waiting_input',
+        'external': {
+          'data': {'question': 'Which fixture should I inspect?'},
+        },
+      };
+      await waitFor(t, () => frame().contains('waiting_input'));
+      await t.sendKey(LogicalKey.enter);
+      await waitFor(
+        t,
+        () => frame().contains('Which fixture should I inspect?'),
+      );
+      await t.sendKey(LogicalKey.escape);
+      await waitFor(t, () => frame().contains('[x] Cancel task'));
+      final lines = frame().split('\n');
+      final y = lines.indexWhere((line) => line.contains('[x] Cancel task'));
+      await t.tap(lines[y].indexOf('[x]') + 1, y);
+      await waitFor(t, () => frame().contains('cancelled'));
+      expect(feed.cancelled, 1);
+      expect(frame(), isNot(contains('[x] Cancel task')));
+
+      await t.sendKey(LogicalKey.arrowDown);
+      await t.sendKey(LogicalKey.enter);
+      await waitFor(t, () => frame().contains('verification.txt'));
+      expect(frame(), contains('Verified result'));
+      await t.sendKey(LogicalKey.escape);
+      await waitFor(t, () => screen.picker?.kind == PickerKind.tasks);
+      await t.sendKey(LogicalKey.escape);
+      await waitFor(t, () => screen.picker == null);
+      final reads = feed.reads;
+      await Future<void>.delayed(const Duration(milliseconds: 1100));
+      expect(feed.reads, reads);
+    });
+  });
 
   test(
     'full-screen Ctrl+C discards a prompt pending daemon readiness',

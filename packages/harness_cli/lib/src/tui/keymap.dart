@@ -330,6 +330,12 @@ extension _Keyboard on _HarnessState {
       refresh();
       return true;
     }
+    if (picker.kind == PickerKind.tasks && char == 'x') {
+      if (row?.enabled == true && row?.key == 'x') {
+        ui.resolve('cancel ${row!.value}');
+      }
+      return true;
+    }
     Option? chosen;
     if (k == LogicalKey.enter ||
         picker.kind == PickerKind.rules &&

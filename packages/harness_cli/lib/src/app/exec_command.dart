@@ -90,12 +90,19 @@ void requireExecPrompt(String prompt) {
   }
 }
 
+typedef ScheduledExecution = ({
+  String id,
+  int occurrence,
+  void Function(String) sessionStarted,
+});
+
 Future<int> runExec(
   HarnessHost host,
   Map<String, String> flags,
   List<String> words,
   List<String> images, {
   HarnessEngine? engine,
+  ScheduledExecution? schedule,
 }) async {
   final terminal = host.terminal;
   final view = _ExecView(terminal, json: flags.containsKey('--json'));
@@ -121,8 +128,13 @@ Future<int> runExec(
       view.notice('Upgraded the configuration to schema 2.\n');
     controller.initialize(banner: false);
     view.responseRedactor = StreamRedactor(config.secrets);
-    final session = controller.ensure();
+    final session = controller.ensure(
+      schedule: schedule == null
+          ? null
+          : (id: schedule.id, occurrence: schedule.occurrence),
+    );
     view.sessionId = p.basename(session.directory.path);
+    schedule?.sessionStarted(view.sessionId!);
     view.emit('session_started', {'model': controller.modelName});
     final outcome = await controller.turn(
       prompt,

@@ -592,6 +592,18 @@ extension _Panels on _HarnessState {
       );
     }
     final selected = options.elementAtOrNull(picker.selected);
+    if (picker.kind == PickerKind.tasks && selected?.key == 'x') {
+      rows.add(
+        GestureDetector(
+          onTap: () => ui.resolve('cancel ${selected!.value}'),
+          behavior: HitTestBehavior.opaque,
+          child: Text(
+            l('  [x] Cancel task', '  [x] 取消任务'),
+            style: TextStyle(color: palette.amber),
+          ),
+        ),
+      );
+    }
     if (picker.preview != null && selected != null) {
       final steps = picker.preview!(selected);
       if (steps.isNotEmpty) {
