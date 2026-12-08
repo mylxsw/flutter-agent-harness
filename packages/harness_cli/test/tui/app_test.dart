@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_agent_harness/inputs.dart';
+import 'package:flutter_agent_harness/runtime.dart' show Json;
 import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:harness_cli/src/app/providers.dart';
@@ -8,6 +10,7 @@ import 'package:harness_cli/src/app/config.dart';
 import 'package:harness_cli/src/app/conversation.dart';
 import 'package:harness_cli/src/app/host.dart';
 import 'package:harness_cli/src/app/controller.dart';
+import 'package:harness_cli/src/app/remote_session.dart';
 import 'package:harness_cli/src/tui/app.dart';
 import 'package:harness_cli/src/app/text_width.dart';
 import 'package:harness_cli/src/app/welcome.dart';
@@ -19,7 +22,7 @@ import 'package:test/test.dart';
 import '../support/cli_terminal.dart';
 
 class _TestController extends AgentController {
-  _TestController(super.config, super.workspace);
+  _TestController(super.config, super.workspace, {super.connectSession});
 
   bool forceSandboxFallback = false;
   late final _fallback = SandboxVerification.detect(
@@ -29,6 +32,26 @@ class _TestController extends AgentController {
   @override
   SandboxVerification get sandbox =>
       forceSandboxFallback ? _fallback : super.sandbox;
+}
+
+class _PendingAttachment implements RemoteSession {
+  final readiness = Completer<void>();
+  final calls = <String>[];
+
+  @override
+  Future<void> get ready => readiness.future;
+
+  @override
+  Future<dynamic> call(String method, [Json params = const {}]) async {
+    calls.add(method);
+    throw StateError('Unexpected RPC before a turn was submitted');
+  }
+
+  @override
+  Future<void> through(int cursor) async {}
+
+  @override
+  void close() {}
 }
 
 void main() {
@@ -91,6 +114,39 @@ void main() {
     expect(screen.picker!.request?['deciding']?['code'], 'sandboxUnavailable');
     await tester.enterText('1');
   }
+
+  test(
+    'full-screen Ctrl+C discards a prompt pending daemon readiness',
+    () => testNocterm('interrupt pending attachment', (t) async {
+      final attachment = _PendingAttachment();
+      agent = _TestController(
+        agent.config,
+        project,
+        connectSession: (_, _, _) => attachment,
+      );
+      screen = ConversationScreen(agent);
+      agent.view = screen;
+      agent.initialize();
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+
+      await t.enterText('interrupted first prompt');
+      await t.sendEnter();
+      await waitFor(t, () => agent.session != null);
+      await t.sendKeyEvent(
+        const KeyboardEvent(
+          logicalKey: LogicalKey.keyC,
+          modifiers: ModifierKeys(ctrl: true),
+        ),
+      );
+      await waitFor(t, () => agent.lastTurnStatus == 'cancelled');
+      expect(attachment.readiness.isCompleted, isFalse);
+
+      attachment.readiness.complete();
+      await t.pump();
+      expect(attachment.calls, hasLength(0));
+      expect(agent.interruptibleTurn, isNull);
+    }),
+  );
 
   test(
     'a symlinked workspace can discover its own sessions and saved rules',

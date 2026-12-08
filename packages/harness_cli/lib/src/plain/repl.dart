@@ -172,7 +172,7 @@ class Repl extends AgentController implements AgentView, RemotePromptView {
   }
 
   void interrupt() {
-    final token = active;
+    final token = interruptibleTurn;
     if (atPause && token == null) {
       deferredPause = true;
       input.interrupt();

@@ -235,6 +235,49 @@ void main() {
   }, skip: Platform.isWindows ? 'Requires POSIX SIGINT delivery' : false);
 
   test(
+    'compiled plain CLI drops a first prompt interrupted during startup',
+    () async {
+      store.createSync();
+      final endpoint = DaemonEndpoint(store.path);
+      final startup = endpoint
+          .file('daemon.start.lock')
+          .openSync(mode: FileMode.append);
+      startup.lockSync(FileLock.exclusive);
+      try {
+        final cli = await start();
+        await cli.waitFor('you> ');
+        await cli.send('interrupted first prompt');
+        await _until(() => SessionStore(store).list().isNotEmpty);
+        final session = SessionStore(store).list().single;
+        expect(cli.process.kill(ProcessSignal.sigint), isTrue);
+        await cli.waitFor('Turn cancelled.');
+        expect(endpoint.file('daemon.json').existsSync(), isFalse);
+        expect(
+          Session.history(session).where((row) => row['type'] == 'runStarted'),
+          isEmpty,
+        );
+
+        startup.unlockSync();
+        await cli.send('next prompt');
+        await cli.waitFor('You said: next prompt');
+        await cli.exit();
+
+        final turns = Session.history(
+          session,
+        ).where((row) => row['type'] == 'runStarted');
+        expect(turns.single['message'], 'next prompt');
+        expect(
+          cli.output.toString(),
+          isNot(contains('You said: interrupted first prompt')),
+        );
+      } finally {
+        startup.closeSync();
+      }
+    },
+    skip: Platform.isWindows ? 'Requires POSIX SIGINT delivery' : false,
+  );
+
+  test(
     'compiled exec cancels while a concurrent exec waits for startup',
     () async {
       store.createSync();

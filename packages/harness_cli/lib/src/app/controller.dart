@@ -197,6 +197,7 @@ class AgentController {
   late String tier;
   ModelClient? client;
   Cancellation? active;
+  Cancellation? get interruptibleTurn => active ?? _submittingCancellation;
   String? lastTurnStatus;
   bool exiting = false;
   bool deferredPause = false;
@@ -899,13 +900,24 @@ class AgentController {
     int? addCost,
   }) async {
     final remote = _remote!;
-    await remote.ready;
     if (active != null || _submittingRequestId != null) {
       throw StateError('A turn is already running in this session.');
     }
+    final token = cancellation ?? Cancellation();
     _submittingRequestId = requestId;
-    _submittingCancellation = cancellation;
+    _submittingCancellation = token;
     try {
+      // This feed can be shared by later submissions in the same terminal.
+      // Cancel the pending prompt without tearing down the attachment.
+      await Future.any([remote.ready, token.signal]);
+      if (token.cancelled) {
+        lastTurnStatus = 'cancelled';
+        view.cancelled(0);
+        return TurnOutcome(requestId, 'cancelled', 130);
+      }
+      if (active != null) {
+        throw StateError('A turn is already running in this session.');
+      }
       final result =
           await remote.call('session.turn', {
                 'text': text,
