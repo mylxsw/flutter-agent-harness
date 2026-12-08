@@ -777,21 +777,23 @@ class DurableSession {
       );
     }
 
-    final initial = transcript;
-    final writerActive = SessionWriter.active(directory);
-    final resumedAlready = duplicateResume(initial, writerActive);
-    if (resumedAlready != null) return resumedAlready;
-    final previous = duplicate(
-      initial,
-      request,
-      task,
-      images: images,
-      active: writerActive,
-    );
-    if (previous != null) return previous;
+    if (expectedPauseSequence == null) {
+      final initial = transcript;
+      final writerActive = SessionWriter.active(directory);
+      final previous =
+          duplicateResume(initial, writerActive) ??
+          duplicate(
+            initial,
+            request,
+            task,
+            images: images,
+            active: writerActive,
+          );
+      if (previous != null) return previous;
+    }
     if (_idleJobFlush case final flush?) await flush;
-    // The automatically resumed turn validates its workspace under the
-    // writer lock below, using the same history as the pause-sequence check.
+    // Automatic resumes check duplicates, workspace, and pause sequence
+    // against the verified snapshot under the writer lock.
     if (expectedPauseSequence == null) files(transcript);
     List<Json>? verifiedHistory;
     late SessionWriter writer;
@@ -804,13 +806,10 @@ class DurableSession {
             : (rows) => verifiedHistory = rows,
       );
     } on SessionBusy {
-      final result = duplicate(
-        transcript,
-        request,
-        task,
-        active: true,
-        images: images,
-      );
+      final state = transcript;
+      final result =
+          duplicateResume(state, true) ??
+          duplicate(state, request, task, active: true, images: images);
       if (result != null) return result;
       rethrow;
     }

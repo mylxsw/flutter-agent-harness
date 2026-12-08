@@ -48,6 +48,12 @@ class Session implements EventLog {
     yield* _rows(bytes, bytes.lastIndexOf(10) + 1);
   }
 
+  /// Read the same complete-row snapshot without blocking the event loop.
+  static Future<Iterable<Json>> historyAsync(Directory dir) async {
+    final bytes = await File('${dir.path}/events.jsonl').readAsBytes();
+    return _rows(bytes, bytes.lastIndexOf(10) + 1);
+  }
+
   static Iterable<Json> _rows(List<int> bytes, int end) sync* {
     for (final line in const LineSplitter().convert(
       utf8.decode(bytes.sublist(0, end)),

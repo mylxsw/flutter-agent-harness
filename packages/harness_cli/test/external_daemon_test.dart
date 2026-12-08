@@ -334,18 +334,26 @@ void _externalDaemonCase(
         releaseWriter();
       }
       final (second, resumedClient) = running;
-      await until(() => events('runResumed').isNotEmpty);
+      // The same isolate receives the loopback model request. Leave it free
+      // to service HTTP while observing the journal on a busy filesystem.
+      Json? observedResume;
+      await untilAsync(() async {
+        observedResume = (await Session.historyAsync(
+          journal,
+        )).where((row) => row['type'] == 'runResumed').firstOrNull;
+        return observedResume != null;
+      });
       final journalResumeMs = ready.elapsedMilliseconds;
       expect(ready.isRunning, true);
-      final resume = events('runResumed').single;
+      final resume = observedResume!;
       expect(resume['runId'], pause['runId']);
       if (pendingWake != null) {
         expect(resume['externalWakeIds'], [
           (pendingWake['wakes'] as List).single['id'],
         ]);
       }
+      await until(() => modelResumeMs != null);
       if (interruptResume) {
-        await until(() => modelResumeMs != null);
         expect(second.kill(ProcessSignal.sigkill), true);
         expect(await second.exitCode, -9);
         expect(events('runFinished'), isEmpty);
@@ -432,6 +440,9 @@ void _externalDaemonCase(
           containsPair('requestId', resume['requestId']),
         );
       }
+      // Cleanup is driven by the daemon's sweep. Observe a full poll interval
+      // after it clears the wake to catch any duplicate dispatch or resume.
+      await until(() => (watchRow()['wakes'] as List).isEmpty);
       await Future<void>.delayed(const Duration(milliseconds: cycleMs));
       expect(events('runResumed'), hasLength(1));
       expect(events('runFinished'), hasLength(1));
