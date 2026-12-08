@@ -3,10 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/runtime.dart';
+import 'package:flutter_agent_harness/policy.dart' show parseTier;
 import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:json_schema/json_schema.dart';
 import 'package:path/path.dart' as p;
 
+import 'catalog.dart';
 import 'config.dart';
 import 'controller.dart';
 import 'host.dart';
@@ -31,8 +33,61 @@ Directory commandWorkspace(Settings config) {
   return workspace;
 }
 
+int execFailure(
+  Terminal terminal,
+  Map<String, String> flags,
+  int code,
+  String message,
+) => _ExecView(terminal, json: flags.containsKey('--json')).fail(code, message);
+
 int execArgumentError(Terminal terminal, String message) =>
     _ExecView(terminal, json: true).fail(1, message);
+
+({Directory workspace, ExecOptions execution, JsonSchema? schema})
+validateExecOptions(Settings config) {
+  final flags = config.flags;
+  if (flags.containsKey('--resume') ||
+      flags.containsKey('--continue') && flags.containsKey('--session') ||
+      flags.containsKey('--profile') && flags.containsKey('--model')) {
+    throw const FormatException('Conflicting options. See harness --help.');
+  }
+  if (flags['--session']?.trim().isEmpty == true) {
+    throw const FormatException('Expected a session ID.');
+  }
+  final mode = switch (flags['--sandbox']) {
+    null || 'workspace_write' => SandboxMode.workspaceWrite,
+    'read_only' => SandboxMode.readOnly,
+    'danger_full_access' => SandboxMode.dangerFullAccess,
+    _ => throw const FormatException(
+      'Unknown sandbox mode. See harness --help.',
+    ),
+  };
+  final maxTurns = int.tryParse(flags['--max-turns'] ?? '');
+  if (flags.containsKey('--max-turns') && (maxTurns == null || maxTurns < 1)) {
+    throw const FormatException('--max-turns must be a positive integer.');
+  }
+  final schemaPath = flags['--schema'];
+  final schema = schemaPath == null
+      ? null
+      : _schema(File(config.paths.absolute(schemaPath)));
+  final budgetMicros = _budgetMicros(flags['--budget-usd']);
+  final spec = configuredModelSpec(config);
+  if (spec == null) throw FormatException(noModelMessage(config.lang));
+  final profile = resolveModelSelection(config, Catalog(config), spec);
+  parseTier(flags['--tier'] ?? profile['tier']);
+  executionPrices(profile, budgetMicros);
+  return (
+    workspace: commandWorkspace(config),
+    execution: (sandbox: mode, maxTurns: maxTurns, budgetMicros: budgetMicros),
+    schema: schema,
+  );
+}
+
+void requireExecPrompt(String prompt) {
+  if (prompt.trim().isEmpty) {
+    throw const FormatException('Supply a prompt as an argument or on stdin.');
+  }
+}
 
 Future<int> runExec(
   HarnessHost host,
@@ -47,57 +102,18 @@ Future<int> runExec(
   AgentController? controller;
   var outcomeReceived = false;
   try {
-    if (flags.containsKey('--resume') ||
-        flags.containsKey('--continue') && flags.containsKey('--session') ||
-        flags.containsKey('--profile') && flags.containsKey('--model')) {
-      throw const FormatException('Conflicting options. See harness --help.');
-    }
-    if (flags['--session']?.trim().isEmpty == true) {
-      throw const FormatException('Expected a session ID.');
-    }
-    final mode = switch (flags['--sandbox']) {
-      null || 'workspace_write' => SandboxMode.workspaceWrite,
-      'read_only' => SandboxMode.readOnly,
-      'danger_full_access' => SandboxMode.dangerFullAccess,
-      _ => throw const FormatException(
-        'Unknown sandbox mode. See harness --help.',
-      ),
-    };
-    final maxTurns = int.tryParse(flags['--max-turns'] ?? '');
-    if (flags.containsKey('--max-turns') &&
-        (maxTurns == null || maxTurns < 1)) {
-      throw const FormatException('--max-turns must be a positive integer.');
-    }
     final config = Settings(host, flags);
     view.redact = config.redact;
-    final schemaPath = flags['--schema'];
-    final schema = schemaPath == null
-        ? null
-        : _schema(File(config.paths.absolute(schemaPath)));
+    final (:workspace, :execution, :schema) = validateExecOptions(config);
     view.streamAnswer = schema == null;
-    final budgetMicros = _budgetMicros(flags['--budget-usd']);
     final prompt = words.isEmpty
-        ? await _stdin(terminal, cancel)
+        ? await readExecInput(terminal, cancel)
         : words.join(' ');
     if (cancel.cancelled) return view.fail(3, 'Interrupted.');
-    if (prompt.trim().isEmpty) {
-      throw const FormatException(
-        'Supply a prompt as an argument or on stdin.',
-      );
-    }
-    final workspace = commandWorkspace(config);
-    controller =
-        AgentController(
-            config,
-            workspace,
-            execution: (
-              sandbox: mode,
-              maxTurns: maxTurns,
-              budgetMicros: budgetMicros,
-            ),
-          )
-          ..view = view
-          ..pendingImagePaths = images;
+    requireExecPrompt(prompt);
+    controller = AgentController(config, workspace, execution: execution)
+      ..view = view
+      ..pendingImagePaths = images;
     if (config.upgrade())
       view.notice('Upgraded the configuration to schema 2.\n');
     controller.initialize(banner: false);
@@ -223,7 +239,7 @@ String _validatedOutput(JsonSchema schema, Settings config, String answer) {
   return output;
 }
 
-Future<String> _stdin(Terminal terminal, Cancellation cancel) async {
+Future<String> readExecInput(Terminal terminal, Cancellation cancel) async {
   final real = terminal is IoTerminal;
   final iterator = StreamIterator(real ? terminal.text : terminal.lines);
   final prompt = StringBuffer();

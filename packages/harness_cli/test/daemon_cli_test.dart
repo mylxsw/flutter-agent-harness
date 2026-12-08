@@ -1,0 +1,720 @@
+@Timeout(Duration(minutes: 2))
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_agent_harness/inputs.dart';
+import 'package:flutter_agent_harness/runtime.dart' show Json, newId;
+import 'package:flutter_agent_harness/session.dart';
+import 'package:harness_cli/src/daemon/transport.dart';
+import 'package:path/path.dart' as p;
+import 'package:test/test.dart';
+
+void main() {
+  late Directory root, workspace, store;
+  late String binary, config;
+  Directory? build;
+
+  setUpAll(() async {
+    final compiled = Platform.environment['HARNESS_ACCEPTANCE_BINARY'];
+    if (compiled != null) {
+      binary = compiled;
+      return;
+    }
+    build = Directory.systemTemp.createTempSync('harness-daemon-build-');
+    binary = p.join(
+      build!.path,
+      Platform.isWindows ? 'harness.exe' : 'harness',
+    );
+    final compile = await Process.run(Platform.resolvedExecutable, [
+      'compile',
+      'exe',
+      'bin/harness.dart',
+      '-o',
+      binary,
+    ]);
+    expect(compile.exitCode, 0, reason: '${compile.stdout}\n${compile.stderr}');
+  });
+  tearDownAll(() => build?.deleteSync(recursive: true));
+  setUp(() {
+    root = Directory.systemTemp.createTempSync('harness-daemon-test-');
+    workspace = Directory(p.join(root.path, 'project'))..createSync();
+    store = Directory(p.join(root.path, 'sessions'));
+    config = p.join(root.path, 'config.json');
+  });
+  tearDown(() async {
+    final endpoint = DaemonEndpoint(store.path);
+    if (endpoint.file('daemon.json').existsSync()) {
+      final connection = await endpoint.ensureRunning(start: false);
+      try {
+        await connection.call('daemon.stop');
+      } finally {
+        connection.close();
+      }
+      await _until(() => !endpoint.file('daemon.json').existsSync());
+    }
+    root.deleteSync(recursive: true);
+  });
+
+  List<String> options() => [
+    '--workspace',
+    workspace.path,
+    '--store',
+    store.path,
+    '--config',
+    config,
+    '--model',
+    'scripted:test',
+  ];
+  Future<_Cli> start([List<String> args = const []]) async {
+    final cli = _Cli(
+      await Process.start(
+        binary,
+        ['--plain', ...options(), ...args],
+        environment: {'HARNESS_LANG': 'en'},
+      ),
+    );
+    addTearDown(cli.close);
+    return cli;
+  }
+
+  test(
+    'two attached compiled CLIs decide one approval and execute one write',
+    () async {
+      final origin = await start();
+      await origin.waitFor('you> ');
+      await origin.send('write result.txt approved');
+      await origin.waitFor('approve> ');
+
+      final session = SessionStore(store).list().single;
+      final follower = await start(['--session', p.basename(session.path)]);
+      await follower.waitFor('approve> ');
+      final endpoint = DaemonEndpoint(store.path);
+      final client = await endpoint.ensureRunning(start: false);
+      addTearDown(client.close);
+      expect(
+        endpoint.file('daemon.pid').readAsStringSync().trim(),
+        matches(r'^\d+$'),
+      );
+      final descriptor =
+          jsonDecode(endpoint.file('daemon.json').readAsStringSync()) as Map;
+      expect(descriptor.containsKey('token'), isFalse);
+      if (!Platform.isWindows) {
+        final socket = await FileStat.stat(descriptor['socket'] as String);
+        expect(socket.mode & 0x1ff, 0x180);
+        expect(endpoint.file('daemon.token').statSync().mode & 0x1ff, 0x180);
+      } else {
+        expect(descriptor['port'], isA<int>());
+      }
+
+      await Future.wait([origin.send('y'), follower.send('y')]);
+      await origin.waitFor('Wrote result.txt');
+      await follower.waitFor('Wrote result.txt');
+      await Future.wait([origin.exit(), follower.exit()]);
+      expect(
+        File(p.join(workspace.path, 'result.txt')).readAsStringSync(),
+        'approved',
+      );
+      final rows = Session.history(session).toList();
+      expect(
+        rows.where((row) => row['type'] == 'approvalDecided'),
+        hasLength(1),
+      );
+      expect(
+        rows.where(
+          (row) => row['type'] == 'toolStarted' && row['name'] == 'write_file',
+        ),
+        hasLength(1),
+      );
+
+      final ticket = rows.singleWhere(
+        (row) => row['type'] == 'approvalRequested',
+      );
+      final params = {
+        'sessionId': p.basename(session.path),
+        'approvalId': ticket['approvalId'],
+        'payloadDigest': ticket['payloadDigest'],
+        'origin': ticket['origin'],
+        'grant': 'once',
+      };
+      expect(await client.call('approval.submit', params), {
+        'receipt': 'duplicate',
+      });
+      expect(
+        await client.call('approval.submit', {...params, 'grant': 'deny'}),
+        {'receipt': 'conflict'},
+      );
+    },
+  );
+
+  test(
+    'an attached terminal can close and a new terminal can answer the same ticket',
+    () async {
+      final origin = await start();
+      await origin.waitFor('you> ');
+      await origin.send('write reconnected.txt resumed');
+      await origin.waitFor('approve> ');
+      final session = SessionStore(store).list().single;
+      final id = p.basename(session.path);
+      final initial = Session.history(
+        session,
+      ).singleWhere((row) => row['type'] == 'approvalRequested');
+
+      origin.process.kill(
+        Platform.isWindows ? ProcessSignal.sigkill : ProcessSignal.sigterm,
+      );
+      await origin.process.exitCode.timeout(const Duration(seconds: 10));
+      final follower = await start(['--session', id]);
+      await follower.waitFor('approve> ');
+      await follower.send('y');
+      await follower.waitFor('Wrote reconnected.txt');
+      await follower.exit();
+
+      final rows = Session.history(session).toList();
+      expect(rows.where((row) => row['type'] == 'runStarted'), hasLength(1));
+      expect(
+        rows.singleWhere(
+          (row) => row['type'] == 'approvalDecided',
+        )['approvalId'],
+        initial['approvalId'],
+      );
+      expect(
+        File(p.join(workspace.path, 'reconnected.txt')).readAsStringSync(),
+        'resumed',
+      );
+    },
+  );
+
+  test('Ctrl+C stops a queued follow-up on the compiled daemon CLI', () async {
+    final cli = await start();
+    await cli.waitFor('you> ');
+    await cli.send('write queued.txt approved');
+    await cli.waitFor('approve> ');
+
+    final session = SessionStore(store).list().single;
+    final original = Session.history(
+      session,
+    ).singleWhere((row) => row['type'] == 'runStarted');
+    final requestId = newId();
+    await InputInbox(session).send({
+      'kind': 'queue',
+      'requestId': requestId,
+      'text': 'stream 120 slow',
+    });
+    await cli.send('y');
+    await cli.waitFor('chunk 3 ');
+
+    final endpoint = DaemonEndpoint(store.path);
+    final client = await endpoint.ensureRunning(start: false);
+    addTearDown(client.close);
+    final stale = await client.call('session.cancel', {
+      'sessionId': p.basename(session.path),
+      'requestId': original['requestId'],
+    });
+    final followUp = Session.history(session).singleWhere(
+      (row) => row['type'] == 'runStarted' && row['requestId'] == requestId,
+    );
+    Json? finish(Object? runId) => Session.history(session)
+        .where((row) => row['type'] == 'runFinished' && row['runId'] == runId)
+        .firstOrNull;
+
+    expect(cli.process.kill(ProcessSignal.sigint), isTrue);
+    await _until(
+      () => finish(followUp['runId']) != null,
+      timeout: const Duration(seconds: 4),
+      describe: () => 'Queued turn did not stop promptly after SIGINT.',
+    );
+    expect(finish(followUp['runId'])?['status'], 'cancelled');
+    expect(finish(original['runId'])?['status'], 'completed');
+    expect(stale, isFalse);
+    await cli.waitFor('Turn cancelled.');
+    await cli.exit();
+    expect(cli.output.toString(), isNot(contains('chunk 120')));
+  }, skip: Platform.isWindows ? 'Requires POSIX SIGINT delivery' : false);
+
+  test(
+    'compiled plain CLI drops a first prompt interrupted during startup',
+    () async {
+      store.createSync();
+      final endpoint = DaemonEndpoint(store.path);
+      final startup = endpoint
+          .file('daemon.start.lock')
+          .openSync(mode: FileMode.append);
+      startup.lockSync(FileLock.exclusive);
+      try {
+        final cli = await start();
+        await cli.waitFor('you> ');
+        await cli.send('interrupted first prompt');
+        await _until(() => SessionStore(store).list().isNotEmpty);
+        final session = SessionStore(store).list().single;
+        expect(cli.process.kill(ProcessSignal.sigint), isTrue);
+        await cli.waitFor('Turn cancelled.');
+        expect(endpoint.file('daemon.json').existsSync(), isFalse);
+        expect(
+          Session.history(session).where((row) => row['type'] == 'runStarted'),
+          isEmpty,
+        );
+
+        startup.unlockSync();
+        await cli.send('next prompt');
+        await cli.waitFor('You said: next prompt');
+        await cli.exit();
+
+        final turns = Session.history(
+          session,
+        ).where((row) => row['type'] == 'runStarted');
+        expect(turns.single['message'], 'next prompt');
+        expect(
+          cli.output.toString(),
+          isNot(contains('You said: interrupted first prompt')),
+        );
+      } finally {
+        startup.closeSync();
+      }
+    },
+    skip: Platform.isWindows ? 'Requires POSIX SIGINT delivery' : false,
+  );
+
+  test(
+    'compiled exec cancels while a concurrent exec waits for startup',
+    () async {
+      store.createSync();
+      final endpoint = DaemonEndpoint(store.path);
+      final startup = endpoint
+          .file('daemon.start.lock')
+          .openSync(mode: FileMode.append);
+      startup.lockSync(FileLock.exclusive);
+      final clients = <Process>[];
+      DaemonListener? readinessProbe;
+      try {
+        Future<
+          ({Process process, Future<String> output, Future<String> diagnostics})
+        >
+        exec(String prompt) async {
+          final process = await Process.start(binary, [
+            'exec',
+            '--json',
+            ...options(),
+            prompt,
+          ]);
+          clients.add(process);
+          return (
+            process: process,
+            output: process.stdout.transform(utf8.decoder).join(),
+            diagnostics: process.stderr.transform(utf8.decoder).join(),
+          );
+        }
+
+        // Observe the first probe to establish that SIGINT is installed even
+        // when the freshly built executable is slow to start under load.
+        final listener = readinessProbe = (await DaemonListener.bind(
+          store.path,
+        ))!;
+        final interrupted = await exec('interrupted prompt');
+        final ping = await listener.server.first.timeout(
+          const Duration(seconds: 15),
+        );
+        expect(ping.uri.path, '/rpc');
+        await listener.close();
+        readinessProbe = null;
+
+        final waiting = await exec('waiting prompt');
+        const deadline = Duration(seconds: 4);
+        await expectLater(
+          Future.any([
+            interrupted.process.exitCode,
+            waiting.process.exitCode,
+          ]).timeout(const Duration(milliseconds: 500)),
+          throwsA(isA<TimeoutException>()),
+        );
+        expect(interrupted.process.kill(ProcessSignal.sigint), isTrue);
+        expect(await interrupted.process.exitCode.timeout(deadline), 3);
+        expect(await interrupted.diagnostics, contains('Interrupted.'));
+        expect(
+          jsonDecode(await interrupted.output),
+          containsPair('type', 'error'),
+        );
+        expect(endpoint.file('daemon.json').existsSync(), isFalse);
+        expect(SessionStore(store).list(), isEmpty);
+
+        startup.unlockSync();
+        final exit = await waiting.process.exitCode.timeout(deadline);
+        expect(exit, 0, reason: await waiting.diagnostics);
+        final session = SessionStore(store).list().single;
+        final started = Session.history(
+          session,
+        ).where((row) => row['type'] == 'runStarted');
+        expect(started.single['message'], 'waiting prompt');
+        expect(await waiting.output, contains('You said: waiting prompt'));
+      } finally {
+        try {
+          for (final process in clients) {
+            process.kill(ProcessSignal.sigkill);
+            await process.exitCode;
+          }
+        } finally {
+          try {
+            await readinessProbe?.close();
+          } finally {
+            startup.closeSync();
+          }
+        }
+      }
+    },
+    skip: Platform.isWindows ? 'Requires POSIX SIGINT delivery' : false,
+  );
+
+  test(
+    'invalid exec options fail before reading an open stdin or starting a daemon',
+    () async {
+      for (final (flags, message) in [
+        (['--sandbox', 'invalid'], 'Unknown sandbox mode'),
+        (['--max-turns', '0'], '--max-turns must be a positive integer'),
+        (['--budget-usd', '-1'], '--budget-usd must be a nonnegative decimal'),
+        (
+          ['--schema', p.join(root.path, 'absent.json')],
+          'Could not load a valid JSON Schema',
+        ),
+        (['--tier', 'invalid'], 'Choose --tier'),
+        (['--session', ''], 'Expected a session ID'),
+        (['--continue', '--session', 'conflict'], 'Conflicting options'),
+        (['--local', '--sandbox', 'invalid'], 'Unknown sandbox mode'),
+      ]) {
+        final process = await Process.start(binary, [
+          'exec',
+          '--json',
+          ...options(),
+          ...flags,
+        ]);
+        final output = process.stdout.transform(utf8.decoder).join();
+        final errors = process.stderr.transform(utf8.decoder).join();
+        try {
+          // Keep the pipe open without writing any input or sending EOF.
+          expect(await process.exitCode.timeout(const Duration(seconds: 5)), 1);
+          expect(await errors, contains(message));
+          final events = LineSplitter.split(await output).map(jsonDecode);
+          expect(events.single, containsPair('type', 'error'));
+          expect(store.existsSync(), isFalse);
+        } finally {
+          process.kill();
+          await process.exitCode;
+          await process.stdin.close();
+        }
+      }
+    },
+  );
+
+  test(
+    'idle eviction preserves pending work, live jobs and duplicate receipts',
+    () async {
+      final run = await Process.run(binary, [
+        'exec',
+        ...options(),
+        'bootstrap',
+      ]);
+      expect(run.exitCode, 0, reason: run.stderr.toString());
+      final histories = SessionStore(store);
+      final target = histories.create(workspace);
+      final id = p.basename(target.path);
+      final client = await DaemonEndpoint(
+        store.path,
+      ).ensureRunning(start: false);
+      addTearDown(client.close);
+
+      Future<Json> turn(
+        Directory session,
+        String text, {
+        String tier = 'safe',
+      }) async =>
+          await client.call('session.turn', {
+                'sessionId': p.basename(session.path),
+                'text': text,
+                'requestId': newId(),
+                'cwd': workspace.path,
+                'config': config,
+                'model': 'scripted:test',
+                'tier': tier,
+                'images': <String>[],
+                'resume': false,
+              })
+              as Json;
+
+      final pending = turn(target, 'write retained.txt once');
+      unawaited(pending.then<void>((_) {}, onError: (Object _) {}));
+      await _until(
+        () => Session.history(
+          target,
+        ).any((row) => row['type'] == 'approvalRequested'),
+      );
+      final ticket = Session.history(
+        target,
+      ).singleWhere((row) => row['type'] == 'approvalRequested');
+
+      final jobSession = Platform.isWindows
+          ? null
+          : histories.create(workspace);
+      if (jobSession != null) {
+        final job = await turn(
+          jobSession,
+          'shell-bg while [ ! -f finish ]; do sleep 0.1; done',
+          tier: 'yolo',
+        );
+        expect(job['status'], 'completed');
+        expect(
+          Session.history(
+            jobSession,
+          ).where((row) => row['type'] == 'jobSpawned'),
+          hasLength(1),
+        );
+      }
+
+      // Use a separate workspace so its turns pass the guard on sibling
+      // effects while the original workspace has a live command.
+      final pressure = Directory(p.join(root.path, 'pressure'))..createSync();
+      for (var i = 0; i < 17; i++) {
+        final outcome = await turn(histories.create(pressure), 'churn $i');
+        expect(outcome['status'], 'completed');
+      }
+      if (jobSession != null) {
+        final jobs = await turn(jobSession, 'jobs', tier: 'yolo');
+        final rows =
+            (jsonDecode(jobs['answer'] as String) as Json)['jobs'] as List;
+        expect(rows.single, containsPair('status', 'running'));
+        File(p.join(workspace.path, 'finish')).createSync();
+        await _until(
+          () => Session.history(jobSession).any(
+            (row) => row['type'] == 'jobFinished' && row['status'] == 'exited',
+          ),
+        );
+      }
+
+      final decision = {
+        'sessionId': id,
+        'origin': ticket['origin'],
+        'grant': 'once',
+        'approvalId': ticket['approvalId'],
+        'payloadDigest': ticket['payloadDigest'],
+      };
+      expect(await client.call('approval.submit', decision), {
+        'receipt': 'applied',
+      });
+      final outcome = await pending;
+      expect(outcome['status'], 'completed');
+      expect(
+        File(p.join(workspace.path, 'retained.txt')).readAsStringSync(),
+        'once',
+      );
+      final ready = await client
+          .events({'sessionId': id, 'after': '${outcome['cursor']}'})
+          .first
+          .timeout(const Duration(seconds: 10));
+      expect(ready['kind'], 'ready');
+      // A new feed has a newer cursor than the evicted one. The journal and
+      // approval receipt still belong to the same session.
+      expect(ready['cursor'] as int, greaterThan(outcome['cursor'] as int));
+      expect(await client.call('approval.submit', decision), {
+        'receipt': 'duplicate',
+      });
+      expect(
+        (await turn(target, 'reconnected'))['answer'],
+        'You said: reconnected',
+      );
+      expect(
+        Session.history(
+          target,
+        ).where((row) => row['type'] == 'approvalDecided'),
+        hasLength(1),
+      );
+    },
+  );
+
+  Future<ProcessResult> source(
+    List<String> args, {
+    Map<String, String>? environment,
+  }) => Process.run(Platform.resolvedExecutable, [
+    'run',
+    'test/fixtures/delayed_daemon.dart',
+    ...args,
+  ], environment: environment);
+
+  test(
+    'concurrent source execs wait for one delayed daemon and submit once',
+    () async {
+      final results = await Future.wait([
+        for (final prompt in ['first prompt', 'second prompt'])
+          source(['exec', '--json', ...options(), prompt]),
+      ]);
+      for (final (index, result) in results.indexed) {
+        expect(result.exitCode, 0, reason: result.stderr.toString());
+        final events = LineSplitter.split(
+          result.stdout as String,
+        ).map((row) => jsonDecode(row) as Json).toList();
+        expect(
+          events.where((row) => row['type'] == 'session_started'),
+          hasLength(1),
+        );
+        expect(
+          events.last['answer'],
+          'You said: ${index == 0 ? 'first' : 'second'} prompt',
+        );
+      }
+      expect(
+        File(p.join(store.path, 'fixture-launches')).readAsLinesSync(),
+        hasLength(1),
+      );
+      final messages = SessionStore(store)
+          .list()
+          .expand(Session.history)
+          .where((row) => row['type'] == 'runStarted')
+          .map((row) => row['message']);
+      expect(messages, unorderedEquals(['first prompt', 'second prompt']));
+
+      // Both launching clients have exited, and the detached daemon is still serving.
+      final status = await Process.run(binary, [
+        'daemon',
+        'status',
+        '--store',
+        store.path,
+      ]);
+      expect(status.exitCode, 0, reason: status.stderr.toString());
+    },
+  );
+
+  test('source exec preserves a daemon launcher failure diagnostic', () async {
+    final result = await source(
+      ['exec', '--json', ...options(), 'hello'],
+      environment: {'HARNESS_FIXTURE_DAEMON_MODE': 'exit'},
+    );
+    expect(result.exitCode, 1);
+    expect(
+      result.stderr,
+      contains('Harness daemon exited before it was ready'),
+    );
+    expect(result.stderr, contains('harness daemon serve --store DIR'));
+    final event = jsonDecode((result.stdout as String).trim()) as Json;
+    expect(event['type'], 'error');
+    expect(
+      event['message'],
+      contains('Harness daemon exited before it was ready'),
+    );
+    expect(SessionStore(store).list(), isEmpty);
+  });
+
+  test('a launcher that remains unready hits the bounded deadline', () async {
+    final result = await source(
+      ['wait-for-daemon', store.path, '3000'],
+      environment: {'HARNESS_FIXTURE_DAEMON_DELAY': '60000'},
+    );
+    expect(result.exitCode, 1);
+    expect(
+      result.stderr,
+      contains('Harness daemon did not become ready within 3 seconds'),
+    );
+    expect(
+      DaemonEndpoint(store.path).file('daemon.json').existsSync(),
+      isFalse,
+    );
+  });
+
+  test(
+    'standalone and exec local bypass daemon discovery; default exec streams',
+    () async {
+      final cli = await start(['--standalone']);
+      await cli.waitFor('you> ');
+      await cli.send('hello standalone');
+      await cli.waitFor('You said: hello standalone');
+      await cli.exit();
+      final metadata = DaemonEndpoint(store.path).file('daemon.json');
+      expect(metadata.existsSync(), isFalse);
+      final local = await Process.run(binary, [
+        'exec',
+        '--local',
+        ...options(),
+        'hello local',
+      ]);
+      expect(local.exitCode, 0, reason: local.stderr.toString());
+      expect(local.stdout, 'You said: hello local\n');
+      expect(metadata.existsSync(), isFalse);
+      final remote = await Process.run(binary, [
+        'exec',
+        '--json',
+        ...options(),
+        'stream 3',
+      ]);
+      expect(remote.exitCode, 0, reason: remote.stderr.toString());
+      final events = LineSplitter.split(
+        remote.stdout as String,
+      ).map((line) => jsonDecode(line) as Map).toList();
+      expect(events.first['type'], 'session_started');
+      expect(
+        events
+            .where((event) => event['type'] == 'assistant_delta')
+            .map((event) => event['text'])
+            .join(),
+        'chunk 1 chunk 2 chunk 3',
+      );
+      expect(events.last['type'], 'turn_finished');
+      expect(metadata.existsSync(), isTrue);
+    },
+  );
+}
+
+Future<void> _until(
+  bool Function() check, {
+  String Function()? describe,
+  Duration timeout = const Duration(seconds: 15),
+}) async {
+  final time = Stopwatch()..start();
+  while (!check()) {
+    if (time.elapsed > timeout) {
+      throw TimeoutException(
+        describe?.call() ?? 'Timed out waiting for daemon state',
+      );
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+  }
+}
+
+final class _Cli {
+  _Cli(this.process) {
+    _stdout = process.stdout
+        .transform(utf8.decoder)
+        .listen((chunk) => output.write(chunk));
+    _stderr = process.stderr
+        .transform(utf8.decoder)
+        .listen((chunk) => diagnostics.write(chunk));
+  }
+
+  final Process process;
+  final output = StringBuffer(), diagnostics = StringBuffer();
+  late final StreamSubscription<String> _stdout, _stderr;
+
+  Future<void> waitFor(String text) => _until(
+    () => output.toString().contains(text),
+    describe: () =>
+        'Expected $text. Output: $output\nDiagnostics: $diagnostics',
+  );
+
+  Future<void> send(String text) async {
+    process.stdin.writeln(text);
+    await process.stdin.flush();
+  }
+
+  Future<void> exit() async {
+    await send('/exit');
+    expect(
+      await process.exitCode.timeout(const Duration(seconds: 10)),
+      0,
+      reason: diagnostics.toString(),
+    );
+  }
+
+  Future<void> close() async {
+    process.kill();
+    await process.exitCode;
+    await _stdout.cancel();
+    await _stderr.cancel();
+  }
+}

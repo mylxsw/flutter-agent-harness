@@ -166,6 +166,8 @@ class Input {
   final List<String> queue = [];
   Completer<String?>? waiting;
   bool closed = false;
+  final _ended = Completer<void>();
+  Future<void> get ended => _ended.future;
   late final StreamSubscription<String> subscription;
   final TerminalModes? modes;
   String _pending = '';
@@ -302,6 +304,7 @@ class Input {
 
   void close() {
     closed = true;
+    if (!_ended.isCompleted) _ended.complete();
     interrupt();
   }
 

@@ -15,7 +15,7 @@ import '../app/controller.dart';
 import '../app/init.dart' show LineSetupUi;
 part 'prompts.dart';
 
-class Repl extends AgentController implements AgentView {
+class Repl extends AgentController implements AgentView, RemotePromptView {
   final Input input;
   final forced = Completer<int>();
   bool atPause = false, partial = false;
@@ -23,7 +23,7 @@ class Repl extends AgentController implements AgentView {
   int previousProgress = -5000;
   late final screen = Screen(config);
   late final redactor = StreamRedactor(config.secrets);
-  Repl(super.config, this.input, super.workspace) {
+  Repl(super.config, this.input, super.workspace, {super.connectSession}) {
     view = this;
     setupUi = () => LineSetupUi(config, input);
     if (config.host.terminal case final IoTerminal terminal) {
@@ -66,12 +66,53 @@ class Repl extends AgentController implements AgentView {
     partial = false;
   }
 
+  Completer<void>? _remoteTurnDone;
+
+  Future<void> _waitForRemoteTurn() async {
+    final done = _remoteTurnDone ??= Completer<void>();
+    // Read EOF even while this terminal is watching a turn. Do not replace
+    // the input reader used by the approval or question prompt.
+    if (input.closed) {
+      exiting = true;
+      return;
+    }
+    await Future.any([done.future, input.ended]);
+    if (input.closed) exiting = true;
+  }
+
   @override
-  void turnEnded() => input.interrupt();
+  void turnEnded() {
+    if (connectSession == null) input.interrupt();
+    _remoteTurnDone?.complete();
+    _remoteTurnDone = null;
+  }
+
   @override
-  Future<ApprovalDecision> approve(Json event) => approval(event);
+  bool get acceptsRemoteResponse => !input.closed;
+
   @override
-  Future<Json?> ask(Json value) => question(value);
+  void dismissRemotePrompt() => input.interrupt();
+  @override
+  Future<ApprovalDecision> approve(Json event) async {
+    final decision = await approval(event);
+    _detachOnPromptEof();
+    return decision;
+  }
+
+  @override
+  Future<Json?> ask(Json value) async {
+    final answer = await question(value);
+    if (answer == null) _detachOnPromptEof();
+    return answer;
+  }
+
+  void _detachOnPromptEof() {
+    if (connectSession != null && input.closed && !forced.isCompleted) {
+      exiting = true;
+      forced.complete(0);
+    }
+  }
+
   @override
   void event(Json e) {
     switch (e['type']) {
@@ -131,7 +172,7 @@ class Repl extends AgentController implements AgentView {
   }
 
   void interrupt() {
-    final token = active;
+    final token = interruptibleTurn;
     if (atPause && token == null) {
       deferredPause = true;
       input.interrupt();
@@ -154,6 +195,7 @@ class Repl extends AgentController implements AgentView {
 
   Future<int> run() async {
     initialize();
+    await attached;
     final terminal = config.host.terminal;
     var terminating = false;
     final signals = terminal is IoTerminal
@@ -161,7 +203,7 @@ class Repl extends AgentController implements AgentView {
             if (signal == ProcessSignal.sigterm) {
               terminating = true;
               exiting = true;
-              active?.cancel();
+              if (connectSession == null) active?.cancel();
               input.discardPending();
               input.close();
               input.modes?.raw(false);
@@ -185,6 +227,10 @@ class Repl extends AgentController implements AgentView {
       try {
         // A session that stopped mid-turn is recovered before the prompt,
         // so an approval left open comes back as a pause right away.
+        if (connectSession != null && active != null) {
+          await _waitForRemoteTurn();
+          continue;
+        }
         final current = session;
         if (current != null &&
             (current != recovered ||
@@ -207,7 +253,10 @@ class Repl extends AgentController implements AgentView {
         }
         write('you> ');
         var msg = (await input.next())?.trim();
-        if (msg == null) break;
+        if (msg == null) {
+          if (active != null && !input.closed && !exiting) continue;
+          break;
+        }
         while (msg!.endsWith('\\')) {
           write('...> ');
           final next = await input.next();

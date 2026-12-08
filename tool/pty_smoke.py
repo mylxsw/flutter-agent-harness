@@ -224,7 +224,7 @@ def pending_approval(executable, directory):
         work = root / "work"
         work.mkdir(parents=True)
         store = root / "store"
-        base = [executable, "--workspace", str(work), "--store", str(store),
+        base = [executable, "--standalone", "--workspace", str(work), "--store", str(store),
                 "--config", str(root / "config.json"), "--model", "scripted:test"]
         base += ["--plain"] if plain else []
         target = work / "sample.txt"

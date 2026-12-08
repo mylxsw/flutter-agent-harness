@@ -138,6 +138,8 @@ void main() {
 
   Future<Process> start([List<String> extra = const [], File? settings]) =>
       Process.start(cli, [
+        // Kill and recovery scenarios own the engine in this process.
+        '--standalone',
         '--plain',
         '--workspace',
         work.path,

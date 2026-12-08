@@ -30,6 +30,50 @@ extracting `harness` or `harness.exe`. Install Git and ripgrep separately if
 needed. Linux users can install `bubblewrap` and run `harness doctor` to check
 whether the host allows the sandbox to start.
 
+## Shared sessions and the local daemon
+
+Interactive Harness and `harness exec` start the daemon on demand. A daemon
+serves one session store and owns its active turns and pending approvals. To
+watch a turn from another terminal in the same workspace, use
+`harness --session ID`. Use `/sessions` to find the ID. Both terminals can
+submit a decision. The first valid decision takes effect. Closing a terminal
+leaves the turn available to other clients. Ctrl+C cancels the active turn.
+
+The daemon retains the 16 most recently used detached idle sessions. Attached
+sessions, active turns, and running jobs stay loaded. Evicted sessions reopen
+from their journals. Independently of session eviction, the coordinator
+retains the 1,024 most recent completed approval receipts in the current
+daemon. Within that window, repeating the same decision returns `duplicate`
+and submitting a different decision returns `conflict`. Older IDs return
+`invalid` and cannot run the tool again.
+
+`harness daemon status` reports the daemon for the selected store.
+`harness daemon stop` stops it, including any active turns.
+`harness daemon serve` runs it in the foreground. A global Dart installation
+also provides the `harnessd` command for foreground use. Pass the same
+`--store DIR` to a client or daemon command to choose a specific store.
+Clients starting the same store share one launch. A cold launch has up to two
+minutes to become ready, including Dart compilation in source mode. If the
+launcher exits early, the CLI reports that failure and points to foreground
+`harness daemon serve` for diagnostics.
+
+The daemon inherits the environment of the process that starts it. Restart
+it after changing provider keys or tool environment variables that it reads
+from the environment.
+
+macOS and Linux clients use a Unix socket with mode `0600`. Windows clients
+use IPv4 loopback. The store contains `daemon.pid`, endpoint metadata in
+`daemon.json` and a separate private token. Requests are authenticated with
+HMAC. The daemon uses JSON-RPC 2.0 over `/rpc` and streams live events via
+`/events`. The session journal holds durable history. A live stream also
+replays recent events and any pending prompt when a client attaches.
+
+Use `harness --standalone` for an interactive session owned by one CLI, or
+`harness exec --local` for direct non-interactive execution. Dart hosts can
+import `package:flutter_agent_harness/engine.dart` and pass a model, tools,
+and an event log to `HarnessEngine`. Embedded hosts can answer locally or
+submit decisions through the engine's approval coordinator.
+
 ## Homebrew tap
 
 Each release publishes a ready-to-commit `harness.rb`. Copy the formula into

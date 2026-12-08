@@ -439,7 +439,7 @@ class _HarnessState extends State<HarnessApp> {
 
   /// Interrupts whatever is running. Returns false when idle.
   bool interrupt() {
-    final active = ui.agent.active;
+    final active = ui.agent.interruptibleTurn;
     if (active != null) {
       if (!active.cancelled) {
         active.cancel();

@@ -6,6 +6,8 @@
   final flags = <String, String>{}, positional = <String>[];
   const switches = {
     '--plain',
+    '--standalone',
+    '--local',
     '-p',
     '--resume',
     '--continue',

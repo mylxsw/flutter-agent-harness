@@ -4,7 +4,7 @@ extension _Keyboard on _HarnessState {
   bool key(KeyboardEvent e) {
     final k = e.logicalKey, picker = ui.picker;
     if (e.matches(LogicalKey.keyC, ctrl: true)) {
-      final active = ui.agent.active;
+      final active = ui.agent.interruptibleTurn;
       if (active != null && active.cancelled) {
         component.exitApp(130);
         return true;
