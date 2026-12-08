@@ -5,7 +5,8 @@ import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_agent_harness/private_file.dart';
-import 'package:flutter_agent_harness/runtime.dart' show Json, newId;
+import 'package:flutter_agent_harness/runtime.dart'
+    show Cancellation, Json, newId;
 import 'package:path/path.dart' as p;
 
 const protocolVersion = 1;
@@ -65,24 +66,35 @@ final class DaemonEndpoint {
     }
   }
 
-  Future<DaemonConnection?> _probe(Duration timeout) async {
+  Future<DaemonConnection?> _probe(
+    Duration timeout,
+    Cancellation? cancellation,
+  ) async {
+    _checkStartupCancellation(cancellation);
     final connection = connect();
     if (connection == null) return null;
+    final removeCancel = cancellation?.onCancel(connection.close);
     try {
       await connection.call('daemon.ping').timeout(timeout);
-      return connection;
     } on Exception {
       connection.close();
+      _checkStartupCancellation(cancellation);
       return null;
+    } finally {
+      removeCancel?.call();
     }
+    _checkStartupCancellation(cancellation);
+    return connection;
   }
 
   Future<DaemonConnection> ensureRunning({
     required bool start,
     Duration startupTimeout = const Duration(minutes: 2),
+    Cancellation? cancellation,
   }) async {
-    final existing = await _probe(const Duration(seconds: 2));
+    final existing = await _probe(const Duration(seconds: 2), cancellation);
     if (existing != null) return existing;
+    _checkStartupCancellation(cancellation);
     if (!start) throw const DaemonError('No running harness daemon.');
 
     final watch = Stopwatch()..start();
@@ -91,12 +103,13 @@ final class DaemonEndpoint {
       final budget = remaining();
       if (budget <= Duration.zero) return null;
       const limit = Duration(seconds: 2);
-      return _probe(budget < limit ? budget : limit);
+      return _probe(budget < limit ? budget : limit, cancellation);
     }
 
     try {
       Directory(store).createSync(recursive: true);
       while (remaining() > Duration.zero) {
+        _checkStartupCancellation(cancellation);
         if (!_localStarts.contains(store)) {
           final lock = _tryStartLock();
           if (lock != null) {
@@ -106,7 +119,12 @@ final class DaemonEndpoint {
               final running = await probe();
               if (running != null) return running;
               if (remaining() <= Duration.zero) break;
-              return await _launchAndWait(probe, remaining, startupTimeout);
+              return await _launchAndWait(
+                probe,
+                remaining,
+                startupTimeout,
+                cancellation,
+              );
             } finally {
               try {
                 lock.closeSync();
@@ -130,6 +148,7 @@ final class DaemonEndpoint {
         'Could not access the daemon store. Check its permissions or pass --store DIR.',
       );
     }
+    _checkStartupCancellation(cancellation);
     throw _startupTimedOut(startupTimeout);
   }
 
@@ -148,7 +167,9 @@ final class DaemonEndpoint {
     Future<DaemonConnection?> Function() probe,
     Duration Function() remaining,
     Duration startupTimeout,
+    Cancellation? cancellation,
   ) async {
+    _checkStartupCancellation(cancellation);
     final script = Platform.script;
     final dart =
         p.basenameWithoutExtension(Platform.resolvedExecutable) == 'dart';
@@ -205,18 +226,21 @@ final class DaemonEndpoint {
           ),
         ]);
       }
-      // The published daemon may already be in use, even if our last probe
-      // timed out. Stop only our own launcher before it has published a PID.
-      if (!exited.isCompleted && !_publishedPid(child.pid)) {
+      _checkStartupCancellation(cancellation);
+      throw _startupTimedOut(startupTimeout);
+    } finally {
+      // A published daemon may already be serving another client. For an
+      // unpublished launch, finish cleanup before giving up the startup lock.
+      if ((cancellation?.cancelled == true || remaining() <= Duration.zero) &&
+          !exited.isCompleted &&
+          !_publishedPid(child.pid)) {
         child.kill(ProcessSignal.sigkill);
         try {
           await exited.future.timeout(const Duration(seconds: 1));
         } on TimeoutException {
-          // Keep the caller's failure bounded.
+          // Keep cancellation and timeout bounded.
         }
       }
-      throw _startupTimedOut(startupTimeout);
-    } finally {
       await stdout.cancel();
       await stderr.cancel();
     }
@@ -227,6 +251,12 @@ final class DaemonEndpoint {
       return int.tryParse(file('daemon.pid').readAsStringSync().trim()) == pid;
     } on FileSystemException {
       return false;
+    }
+  }
+
+  void _checkStartupCancellation(Cancellation? cancellation) {
+    if (cancellation?.cancelled == true) {
+      throw const DaemonError('Interrupted.');
     }
   }
 

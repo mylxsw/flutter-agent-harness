@@ -235,6 +235,95 @@ void main() {
   }, skip: Platform.isWindows ? 'Requires POSIX SIGINT delivery' : false);
 
   test(
+    'compiled exec cancels while a concurrent exec waits for startup',
+    () async {
+      store.createSync();
+      final endpoint = DaemonEndpoint(store.path);
+      final startup = endpoint
+          .file('daemon.start.lock')
+          .openSync(mode: FileMode.append);
+      startup.lockSync(FileLock.exclusive);
+      final clients = <Process>[];
+      DaemonListener? readinessProbe;
+      try {
+        Future<
+          ({Process process, Future<String> output, Future<String> diagnostics})
+        >
+        exec(String prompt) async {
+          final process = await Process.start(binary, [
+            'exec',
+            '--json',
+            ...options(),
+            prompt,
+          ]);
+          clients.add(process);
+          return (
+            process: process,
+            output: process.stdout.transform(utf8.decoder).join(),
+            diagnostics: process.stderr.transform(utf8.decoder).join(),
+          );
+        }
+
+        // Observe the first probe to establish that SIGINT is installed even
+        // when the freshly built executable is slow to start under load.
+        final listener = readinessProbe = (await DaemonListener.bind(
+          store.path,
+        ))!;
+        final interrupted = await exec('interrupted prompt');
+        final ping = await listener.server.first.timeout(
+          const Duration(seconds: 15),
+        );
+        expect(ping.uri.path, '/rpc');
+        await listener.close();
+        readinessProbe = null;
+
+        final waiting = await exec('waiting prompt');
+        const deadline = Duration(seconds: 4);
+        await expectLater(
+          Future.any([
+            interrupted.process.exitCode,
+            waiting.process.exitCode,
+          ]).timeout(const Duration(milliseconds: 500)),
+          throwsA(isA<TimeoutException>()),
+        );
+        expect(interrupted.process.kill(ProcessSignal.sigint), isTrue);
+        expect(await interrupted.process.exitCode.timeout(deadline), 3);
+        expect(await interrupted.diagnostics, contains('Interrupted.'));
+        expect(
+          jsonDecode(await interrupted.output),
+          containsPair('type', 'error'),
+        );
+        expect(endpoint.file('daemon.json').existsSync(), isFalse);
+        expect(SessionStore(store).list(), isEmpty);
+
+        startup.unlockSync();
+        final exit = await waiting.process.exitCode.timeout(deadline);
+        expect(exit, 0, reason: await waiting.diagnostics);
+        final session = SessionStore(store).list().single;
+        final started = Session.history(
+          session,
+        ).where((row) => row['type'] == 'runStarted');
+        expect(started.single['message'], 'waiting prompt');
+        expect(await waiting.output, contains('You said: waiting prompt'));
+      } finally {
+        try {
+          for (final process in clients) {
+            process.kill(ProcessSignal.sigkill);
+            await process.exitCode;
+          }
+        } finally {
+          try {
+            await readinessProbe?.close();
+          } finally {
+            startup.closeSync();
+          }
+        }
+      }
+    },
+    skip: Platform.isWindows ? 'Requires POSIX SIGINT delivery' : false,
+  );
+
+  test(
     'invalid exec options fail before reading an open stdin or starting a daemon',
     () async {
       for (final (flags, message) in [

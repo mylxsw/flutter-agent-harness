@@ -84,13 +84,17 @@ Future<int> runDaemonExec(
     requireExecPrompt(values.join(' '));
     final endpoint = DaemonEndpoint(canonicalStorePath(config.store));
     final id = newId();
-    final connection = stream = _ConnectedFeed(endpoint, {'execId': id}, (
-      event,
-    ) {
-      if (event['kind'] == 'stdout') terminal.write(event['text'] as String);
-      if (event['kind'] == 'stderr')
-        terminal.writeError(event['text'] as String);
-    }, (_) {});
+    final connection = stream = _ConnectedFeed(
+      endpoint,
+      {'execId': id},
+      (event) {
+        if (event['kind'] == 'stdout') terminal.write(event['text'] as String);
+        if (event['kind'] == 'stderr')
+          terminal.writeError(event['text'] as String);
+      },
+      (_) {},
+      startupCancellation: cancellation,
+    );
     await connection.ready;
     if (cancellation.cancelled) {
       return execFailure(terminal, flags, 3, 'Interrupted.');
@@ -135,7 +139,7 @@ Future<int> runDaemonExec(
     final connection = stream;
     if (connection != null) {
       try {
-        await connection.call('exec.release');
+        if (connection.attached) await connection.call('exec.release');
       } on Exception {
         // The connection was lost or is closing.
       } finally {
@@ -151,9 +155,10 @@ final class _ConnectedFeed implements RemoteSession {
     this._endpoint,
     this._query,
     this._onEvent,
-    this._onDisconnect,
-  ) {
-    unawaited(_open());
+    this._onDisconnect, {
+    Cancellation? startupCancellation,
+  }) {
+    unawaited(_open(startupCancellation));
   }
 
   final DaemonEndpoint _endpoint;
@@ -167,13 +172,18 @@ final class _ConnectedFeed implements RemoteSession {
   Object? _failure;
   bool _closed = false;
   int _cursor = 0;
+  bool attached = false;
 
   @override
   Future<void> get ready => _ready.future;
 
-  Future<void> _open() async {
+  Future<void> _open(Cancellation? cancellation) async {
+    void Function()? removeCancel;
     try {
-      final connection = await _endpoint.ensureRunning(start: true);
+      final connection = await _endpoint.ensureRunning(
+        start: true,
+        cancellation: cancellation,
+      );
       if (_closed) {
         connection.close();
         return;
@@ -184,8 +194,9 @@ final class _ConnectedFeed implements RemoteSession {
           .listen(
             (event) {
               if (_closed) return;
-              if (event['kind'] == 'ready') {
-                if (!_ready.isCompleted) _ready.complete();
+              if (event['kind'] == 'ready' && !_ready.isCompleted) {
+                attached = true;
+                _ready.complete();
               }
               _onEvent(event);
               _cursor = event['cursor'] as int;
@@ -200,8 +211,16 @@ final class _ConnectedFeed implements RemoteSession {
                 _disconnect(const DaemonError('Harness daemon disconnected.')),
             cancelOnError: true,
           );
+      removeCancel = cancellation?.onCancel(() {
+        if (!_ready.isCompleted) {
+          _disconnect(const DaemonError('Interrupted.'));
+        }
+      });
+      await ready;
     } catch (e) {
       _disconnect(e);
+    } finally {
+      removeCancel?.call();
     }
   }
 
