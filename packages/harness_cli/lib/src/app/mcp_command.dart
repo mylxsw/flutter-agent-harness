@@ -117,7 +117,13 @@ Future<void> mcpCommand(
       final sources =
           capabilities ?? workspaceLocalCapabilities(config, workspace);
       try {
-        final count = await probeMcp(config, workspace, name, sources);
+        final count = await probeMcp(
+          config,
+          workspace,
+          name,
+          sources,
+          operatorApproved: true,
+        );
         line(l('$name connected ($count tools).', '$name 已连接（$count 个工具）。'));
       } finally {
         if (capabilities == null) await sources.close();
@@ -127,17 +133,20 @@ Future<void> mcpCommand(
   }
 }
 
-/// Initializes the trusted MCP source and lists tools without calling one.
-Future<int> probeMcp(
+/// Lists tools after policy allows discovery or the operator explicitly asks
+/// to test this named source. A null result means discovery needs approval.
+Future<int?> probeMcp(
   Settings config,
   String workspace,
   String name,
-  LocalCapabilities sources,
-) async {
+  LocalCapabilities sources, {
+  bool operatorApproved = false,
+}) async {
   final cancellation = Cancellation();
   try {
     final gate = createPolicy(
       PolicyOptions(
+        tier: operatorApproved ? 'safe' : config.defaultTier,
         capabilities: sources.tools,
         block: Set<String>.from(config.data['policy']?['block'] ?? []),
       ),
@@ -150,7 +159,14 @@ Future<int> probeMcp(
     final tool = gate.tools['mcp_discover']!;
     final args = {'id': 'mcp:$name'};
     final decision = gate.decision('mcp_discover', tool, args);
-    if (decision['verdict'] == 'deny') throw ToolFailure('mcpSourceDenied');
+    switch (decision['verdict']) {
+      case 'allow':
+        break;
+      case 'ask':
+        if (!operatorApproved) return null;
+      default:
+        throw ToolFailure('mcpSourceDenied');
+    }
     final result = await tool.start!(
       args,
       ToolContext(cancellation, (_, _) {}, decision['resource'], 5000, (

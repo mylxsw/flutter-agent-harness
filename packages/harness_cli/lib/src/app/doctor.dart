@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter_agent_harness/http_transport.dart';
 import 'package:flutter_agent_harness/local_capabilities.dart';
 import 'package:flutter_agent_harness/model.dart';
 import 'package:flutter_agent_harness/runtime.dart';
@@ -316,6 +317,7 @@ Future<_Check> _model(Settings settings) async {
         ..remove('instructionsFile')
         ..['maxOutputTokens'] = 32,
     );
+    if (client is WireClient) client.thinkingBudget = null;
     var complete = false;
     await client
         .stream(
@@ -385,40 +387,66 @@ Future<List<_Check>> _mcp(Settings? settings, Directory? workspace) async {
       final names = {...project.keys, ...effective.keys}.toList()..sort();
       // Refer to servers by position in the sorted list, never by names,
       // commands, URLs or errors supplied by a configuration or a server.
-      Future<_Check> inspect(int index, String name) async {
+      final validName = RegExp(r'^[a-z0-9][a-z0-9_-]{0,47}$');
+      for (final (index, name) in names.indexed) {
         final id = 'mcp.${index + 1}';
-        final validName = RegExp(r'^[a-z0-9][a-z0-9_-]{0,47}$').hasMatch(name);
-        if (!validName ||
-            project.containsKey(name) && !validMcpSource(project[name]) ||
-            effective.containsKey(name) && !validMcpSource(effective[name])) {
-          return _check(id, _Status.error, 'Invalid MCP server configuration.');
+        if (!validName.hasMatch(name)) {
+          checks.add(_check(id, _Status.error, 'Invalid MCP server name.'));
+          continue;
         }
-        if (project.containsKey(name) &&
-            trust?[name] != mcpFingerprint(name, project[name])) {
-          return _check(
-            id,
-            _Status.warning,
-            'Project MCP server needs trust. See harness mcp list.',
+        if (project.containsKey(name)) {
+          final entry = project[name];
+          if (!validMcpSource(entry)) {
+            checks.add(
+              _check(
+                '$id.project',
+                _Status.error,
+                'Invalid project MCP configuration.',
+              ),
+            );
+          } else if (trust?[name] != mcpFingerprint(name, entry)) {
+            checks.add(
+              _check(
+                '$id.project',
+                _Status.warning,
+                'Project MCP server needs trust. See harness mcp list.',
+              ),
+            );
+          }
+        }
+        if (!effective.containsKey(name)) continue;
+        if (!validMcpSource(effective[name])) {
+          checks.add(
+            _check(id, _Status.error, 'Invalid active MCP configuration.'),
           );
+          continue;
         }
         try {
           final count = await probeMcp(settings, workspace.path, name, sources);
-          return _check(
-            id,
-            _Status.ok,
-            'MCP discovery succeeded ($count tools).',
+          checks.add(
+            count == null
+                ? _check(
+                    id,
+                    _Status.warning,
+                    'Discovery requires approval. Run harness mcp test NAME for this server.',
+                  )
+                : _check(
+                    id,
+                    _Status.ok,
+                    'MCP discovery succeeded ($count tools).',
+                  ),
           );
+        } on ToolFailure catch (error) {
+          if (error.reason == 'mcpSourceDenied') {
+            checks.add(
+              _check(id, _Status.error, 'MCP discovery is blocked by policy.'),
+            );
+          } else {
+            checks.add(_mcpFailure(id));
+          }
         } catch (_) {
-          return _check(
-            id,
-            _Status.error,
-            'MCP discovery failed. Check launch settings, credentials and policy.',
-          );
+          checks.add(_mcpFailure(id));
         }
-      }
-
-      for (final (index, name) in names.indexed) {
-        checks.add(await inspect(index, name));
       }
     } finally {
       await sources.close();
@@ -434,3 +462,9 @@ Future<List<_Check>> _mcp(Settings? settings, Directory? workspace) async {
   }
   return checks;
 }
+
+_Check _mcpFailure(String id) => _check(
+  id,
+  _Status.error,
+  'MCP discovery failed. Check launch settings, credentials and policy.',
+);

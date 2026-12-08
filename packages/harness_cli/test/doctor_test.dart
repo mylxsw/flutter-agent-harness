@@ -117,6 +117,7 @@ void main() {
       jsonEncode({
         'schemaVersion': 2,
         'defaultModel': 'operator',
+        'policy': {'defaultTier': 'yolo'},
         'connections': {
           'operator': {
             'protocol': adapter,
@@ -146,6 +147,7 @@ void main() {
       'HARNESS_STORE': storePath ?? store.path,
       'PATH': path ?? Platform.environment['PATH'] ?? '',
       'DOCTOR_MCP_KEY': 'mcp-key-secret',
+      'ANTHROPIC_THINKING_BUDGET': '1024',
       if (key) 'DOCTOR_MODEL_KEY': 'model-key-secret',
     }, work);
     final code = await Harness(host).run(args);
@@ -204,6 +206,10 @@ void main() {
         ]);
         expect(modelRequests, hasLength(1));
         expect(jsonEncode(modelRequests.single), contains('Reply with OK.'));
+        if (adapter == 'anthropic') {
+          expect(modelRequests.single['max_tokens'], 32);
+          expect(modelRequests.single, isNot(contains('thinking')));
+        }
         expect(config.readAsStringSync(), original);
         expect(store.parent.existsSync(), isFalse);
       },
@@ -251,7 +257,7 @@ void main() {
       );
       configure();
       final untrusted = await run(['doctor', '--json']);
-      expect(status(untrusted.output, 'mcp.1'), 'warning');
+      expect(status(untrusted.output, 'mcp.1.project'), 'warning');
       expect(mcpRequests, isEmpty);
 
       configure(
@@ -266,6 +272,54 @@ void main() {
       final trusted = await run(['doctor', '--json']);
       expect(status(trusted.output, 'mcp.1'), 'ok');
       expect(mcpRequests, contains('tools/list'));
+    },
+  );
+
+  test(
+    'reports approval required and leaves the active MCP server untouched',
+    () async {
+      configure(
+        extra: {
+          'policy': {'defaultTier': 'safe'},
+          'mcpServers': {'sensitive-name': serverConfig()},
+        },
+      );
+      final result = await run(['doctor', '--json']);
+      expect(status(result.output, 'mcp.1'), 'warning');
+      expect(result.output, contains('Discovery requires approval.'));
+      expect(result.output, isNot(contains('sensitive-name')));
+      expect(mcpRequests, isEmpty);
+
+      final explicit = await run(['mcp', 'test', 'sensitive-name']);
+      expect(explicit.code, 0, reason: explicit.output);
+      expect(mcpRequests, contains('tools/list'));
+    },
+  );
+
+  test(
+    'untrusted project entry cannot mask effective operator MCP server',
+    () async {
+      const name = 'shared';
+      File('${work.path}/.mcp.json').writeAsStringSync(
+        jsonEncode({
+          'mcpServers': {
+            name: {'url': 'http://127.0.0.1:${server.port}/untrusted'},
+          },
+        }),
+      );
+      configure(
+        extra: {
+          'mcpServers': {name: serverConfig()},
+        },
+      );
+      final result = await run(['doctor', '--json']);
+      expect(status(result.output, 'mcp.1.project'), 'warning');
+      expect(status(result.output, 'mcp.1'), 'ok');
+      expect(mcpRequests, contains('tools/list'));
+      expect(
+        modelRequests,
+        hasLength(1),
+      ); // No request to the project endpoint.
     },
   );
 

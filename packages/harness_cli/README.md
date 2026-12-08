@@ -49,7 +49,7 @@ array of checks. Both formats return the same exit status.
 | Exit | Meaning |
 | --- | --- |
 | 0 | Every applicable check passed. |
-| 1 | Warnings only. Examples include missing Git or ripgrep, sandbox downgrade, offline model selection or a project MCP server that still needs trust. |
+| 1 | Warnings only. Examples include missing Git or ripgrep, sandbox downgrade, offline model selection, or MCP discovery that needs trust or approval. |
 | 2 | A check failed or the arguments are invalid. Check the indicated configuration, directory or connection. |
 
 Doctor runs the same Seatbelt or bubblewrap self-test as a session. When
@@ -60,9 +60,11 @@ for Phase 2 and has status `skipped`. Skipped rows do not change the exit code.
 
 Doctor checks directory writability with temporary files. It leaves the config
 and session store in place. The selected model receives one short completion
-request that can incur a charge. Doctor initializes configured, trusted MCP
-servers and lists their tools. It does not invoke an MCP tool. MCP entries in
-the report use their positions in the sorted source list to keep names,
+request that can incur a charge. Doctor initializes trusted MCP servers and
+lists their tools when the configured permission policy allows discovery.
+When the policy asks for approval, the report directs you to the explicit
+`harness mcp test NAME` command. Doctor does not invoke MCP tools. MCP entries
+in the report use their positions in the sorted source list to keep names,
 endpoints and credentials out of the report. Use `harness mcp list` for
 source names and trust information.
 
