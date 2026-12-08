@@ -254,6 +254,8 @@ class AgentController {
     );
   }
 
+  bool get sandboxAvailable => _sandboxState.available;
+
   void toggleSandbox() {
     sandboxEnabled = !(_remoteSandbox?.enabled ?? sandboxEnabled);
     _sandbox = null;

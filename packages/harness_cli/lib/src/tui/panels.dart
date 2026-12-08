@@ -283,7 +283,7 @@ extension _Panels on _HarnessState {
         color: palette.permissionMode(permissionMode),
         bold: permissionMode == 'bypassPermissions',
       ),
-      if (!agent.sandbox.verified)
+      if (!agent.sandboxAvailable)
         span(l('  no sandbox', '  无沙箱'), color: palette.dim),
       span(' ⇧Tab', color: palette.faint),
     ];

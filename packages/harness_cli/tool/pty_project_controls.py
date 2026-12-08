@@ -1,6 +1,6 @@
 """Verify project controls in both CLI modes against captured loopback requests.
 
-    python3 packages/harness_cli/tool/pty_project_controls.py path/to/harness [--permissions-only]
+    python3 packages/harness_cli/tool/pty_project_controls.py path/to/harness [--permissions-only | --sandbox-only]
 """
 import json
 import os
@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import time
 
 sys.dont_write_bytecode = True
 from pty_models import DOWN, UP, Fixture, LineTerminal, ScreenTerminal, press, see_row, settle, submit
@@ -532,6 +533,79 @@ def runs(store, message):
                 yield row
 
 
+def sandbox_footer(exe, base):
+    if sys.platform != "darwin":
+        print("Sandbox footer PTY skipped: requires macOS Seatbelt.")
+        return
+    workspace, store, home = (base / name for name in ("workspace", "store", "home"))
+    workspace.mkdir(parents=True)
+    home.mkdir()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("HARNESS_")}
+    env.update(HOME=str(home), HARNESS_LANG="en")
+    args = [exe, "--workspace", str(workspace), "--store", str(store),
+            "--config", str(base / "config.json"), "--model", "scripted:test",
+            "--permission-mode", "bypassPermissions"]
+
+    def status(cli, label, state):
+        reported = state["mechanism"] if state["available"] else "unavailable"
+        cli.send("/status")
+        cli.see(f"OS sandbox: {reported}")
+        frame = cli.terminal.screen.text()
+        footer = next(line for line in frame.splitlines() if "⇧Tab" in line)
+        assert ("no sandbox" in footer) == (not state["available"]), frame
+        print(f"{label}: daemon {state['mechanism']}, available={state['available']}")
+        print(f"  /status: OS sandbox: {reported}\n  footer: {footer.strip()}", flush=True)
+
+    def turn(cli, message, available):
+        cli.send(message)
+        cli.see(f"You said: {message}")
+        started = cli.terminal.await_event(store, "runStarted", lambda row: row.get("message") == message)
+        snapshot = cli.terminal.await_event(store, "configSnapshot", lambda row: row["runId"] == started["runId"])
+        cli.ready()
+        state = snapshot["command"]["osIsolation"]
+        assert state["enabled"] and state["available"] == available, state
+        assert state["mechanism"] == ("seatbelt" if available else "none"), state
+        assert available or state["reason"] == "probeFailed", state
+        assert snapshot["policy"]["permissionMode"] == "bypassPermissions", snapshot["policy"]
+        if message == "failed probe":
+            cli.see("OS sandbox unavailable. Continuing without it.")
+        status(cli, message, state)
+        return started["sessionId"], state
+
+    try:
+        cli = Cli([*args, "--sandbox"], env, False)
+        try:
+            session, _ = turn(cli, "active sandbox", True)
+            workspace.chmod(0o500)
+            turn(cli, "failed probe", False)
+            turn(cli, "continuing fallback", False)
+            workspace.chmod(0o700)
+            resumed_session, recovered = turn(cli, "recovered sandbox", True)
+            assert resumed_session == session
+            # Give the second client a different local startup setting so its
+            # footer must use the daemon snapshot to show active Seatbelt.
+            follower = Cli([*args, "--no-sandbox", "--session", session], env, False)
+            try:
+                status(follower, "late attachment", recovered)
+                follower.exit()
+            finally:
+                follower.close()
+            cli.exit()
+        finally:
+            cli.close()
+    finally:
+        workspace.chmod(0o700)
+        descriptor = store / "daemon.json"
+        if descriptor.exists():
+            subprocess.run([exe, "daemon", "stop", "--store", str(store)],
+                           env=env, check=True, capture_output=True, timeout=10)
+            deadline = time.monotonic() + 10
+            while descriptor.exists():
+                assert time.monotonic() < deadline, "Sandbox test daemon did not exit"
+                time.sleep(0.05)
+    print("Sandbox footer PTY passed across daemon transitions and late attachment.")
+
+
 def assert_absent(fixture, marker):
     assert marker not in json.dumps(fixture.chats()), marker
 
@@ -549,6 +623,9 @@ def main():
     exe = str(Path(sys.argv[1]).resolve())
     permissions_only = sys.argv[2:] == ["--permissions-only"]
     with tempfile.TemporaryDirectory(prefix="harness-project-pty-") as tmp:
+        sandbox_footer(exe, Path(tmp) / "sandbox")
+        if sys.argv[2:] == ["--sandbox-only"]:
+            return
         for plain in (True, False):
             base = Path(tmp) / ("plain" if plain else "tui")
             base.mkdir()
