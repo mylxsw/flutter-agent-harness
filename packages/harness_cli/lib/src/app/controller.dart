@@ -57,6 +57,7 @@ const commands = '''/help                         Show commands.
 /memory [show|refresh]        Edit, show or refresh project memory.
 /rules [list|revoke ID]       Inspect or revoke permissions.
 /sessions                     List workspace sessions.
+/tasks                        Show current and completed tasks.
 /new                          Start a fresh conversation.
 /resume [ID]                  Open a workspace session.
 /branch                       Branch from a message in the full-screen UI.
@@ -194,6 +195,32 @@ class AgentController {
   void Function()? _removeRemoteCancel;
 
   Future<void> get attached => _remote?.ready ?? Future.value();
+
+  Future<List<Json>> listTasks() async =>
+      (await _taskCommand('task.list') as List).cast<Json>();
+
+  Future<void> cancelTask(String id) async {
+    await _taskCommand('task.cancel', {'taskId': id});
+  }
+
+  Future<dynamic> _taskCommand(String method, [Json params = const {}]) async {
+    final bound = session;
+    if (bound == null) {
+      throw FormatException(l('No session yet.', '当前没有会话。'));
+    }
+    if (connectSession != null) {
+      if (_remote == null) _attachRemote(bound);
+      return _remote!.call(method, params);
+    }
+    final tasks = taskRuntime;
+    if (tasks == null) {
+      throw FormatException(l('Task ledger unavailable.', '任务记录不可用。'));
+    }
+    final owner = p.basename(bound.directory.path);
+    return method == 'task.list'
+        ? tasks.listSession(owner)
+        : await tasks.cancel(owner, params['taskId'] as String);
+  }
 
   final Directory workspace;
   late final store = SessionStore(config.store);
@@ -384,7 +411,8 @@ class AgentController {
     return bound;
   }
 
-  DurableSession ensure() => session ?? bind(store.create(workspace));
+  DurableSession ensure({({String id, int occurrence})? schedule}) =>
+      session ?? bind(store.create(workspace, schedule: schedule));
 
   Future<void> closeSession() async {
     _detachRemote();

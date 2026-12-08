@@ -4,7 +4,8 @@ import 'dart:io';
 
 import 'package:flutter_agent_harness/engine.dart';
 import 'package:flutter_agent_harness/durable.dart';
-import 'package:flutter_agent_harness/runtime.dart' show ToolFailure;
+import 'package:flutter_agent_harness/runtime.dart' show ToolFailure, newId;
+import 'package:flutter_agent_harness/schedule.dart';
 import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/transcript.dart';
@@ -74,6 +75,9 @@ final class _Daemon {
         // A standalone host already owns the ledger.
       }
     }
+    if (!Platform.isWindows && _scheduleDirectory.existsSync()) {
+      _restoreSchedules(reportFailure: true);
+    }
     // A detached session may become idle when its last background job exits.
     _sessionSweep = Timer.periodic(const Duration(seconds: 1), (_) {
       _trimSessions();
@@ -103,6 +107,108 @@ final class _Daemon {
   late final Timer _sessionSweep;
   int _sessionCursor = 0;
   final executions = <String, _Execution>{};
+  ScheduleManager? _schedules;
+  Timer? _scheduleStartupRetry;
+  final _scheduleEngine = HarnessEngine();
+  Directory get _scheduleDirectory => Directory(p.join(store, 'schedules'));
+
+  ScheduleManager _scheduleManager() {
+    if (Platform.isWindows) {
+      throw const DaemonError('Schedules require POSIX.');
+    }
+    final manager = _schedules ??= ScheduleManager(
+      _scheduleDirectory,
+      run: _runSchedule,
+      recoverSession: _recoverScheduledSession,
+      onError: (_, _) => _scheduleDiagnostic(),
+    );
+    _scheduleStartupRetry?.cancel();
+    _scheduleStartupRetry = null;
+    return manager;
+  }
+
+  void _restoreSchedules({bool reportFailure = false}) {
+    if (stopped.isCompleted) return;
+    try {
+      _scheduleManager();
+    } on Object {
+      if (reportFailure) _scheduleDiagnostic();
+      _scheduleStartupRetry = Timer(
+        const Duration(seconds: 1),
+        _restoreSchedules,
+      );
+    }
+  }
+
+  String? _recoverScheduledSession(String id, int occurrence) {
+    for (final directory in SessionStore(Directory(store)).list()) {
+      try {
+        final sessionId = p.basename(directory.path);
+        if (Session.history(directory).firstOrNull
+            case {
+              'type': 'sessionCreated',
+              'sessionId': final String savedSession,
+              'schedule': {
+                'id': final String savedId,
+                'occurrence': final int savedRun,
+              },
+            }
+            when sessionId == savedSession &&
+                id == savedId &&
+                occurrence == savedRun) {
+          return sessionId;
+        }
+      } on Object {
+        // An unreadable journal cannot identify a scheduled result.
+      }
+    }
+    return null;
+  }
+
+  void _scheduleDiagnostic() => host.terminal.writeError(
+    'Harness daemon could not reconcile schedules.\n',
+  );
+
+  Map<String, String> _scheduleFlags(Json job) => {
+    '--store': store,
+    '--workspace': job['workspace'] as String,
+    '--sandbox': 'read_only',
+    '--tier': 'safe',
+    if (job['config'] case final String config) '--config': config,
+    if (job['model'] case final String model) '--model': model,
+    if (job['profile'] case final String profile) '--profile': profile,
+  };
+
+  Future<int> _runSchedule(
+    Json job,
+    void Function(String) sessionStarted,
+  ) async {
+    final id = newId();
+    final execution = _execution(id);
+    try {
+      final result = await execution.run(
+        HarnessHost(
+          execution.terminal,
+          host.os,
+          host.environment,
+          Directory(job['workspace'] as String),
+          clients: host.clients,
+        ),
+        _scheduleFlags(job),
+        [job['prompt'] as String],
+        const [],
+        _scheduleEngine,
+        schedule: (
+          id: job['scheduleId'] as String,
+          occurrence: job['occurrence'] as int,
+          sessionStarted: sessionStarted,
+        ),
+      );
+      return result['code'] as int;
+    } finally {
+      _releaseExecution(id);
+    }
+  }
 
   void stop() {
     if (!stopped.isCompleted) stopped.complete();
@@ -110,13 +216,16 @@ final class _Daemon {
 
   Future<void> close() async {
     _sessionSweep.cancel();
+    _scheduleStartupRetry?.cancel();
     await _externalEvents?.cancel();
+    final scheduleClose = _schedules?.close();
     final outstanding = executions.values.toList();
     for (final execution in outstanding) {
       execution.terminal.interrupt();
     }
     try {
       await Future.wait([
+        ?scheduleClose,
         ..._retiring.values,
         ...sessions.values.map((session) => session.close()),
         ...outstanding.map((execution) => execution.close()),
@@ -124,7 +233,7 @@ final class _Daemon {
       ]);
     } finally {
       _watcher?.close();
-      await engine.close();
+      await Future.wait([engine.close(), _scheduleEngine.close()]);
     }
   }
 
@@ -563,6 +672,36 @@ final class _Daemon {
         return {'version': protocolVersion, 'pid': pid};
       case 'daemon.stop':
         return {'stopping': true};
+      case 'schedule.list':
+        return _scheduleManager().list();
+      case 'schedule.add':
+        if (params.containsKey('flags')) {
+          final rawFlags = params['flags'];
+          if (rawFlags is! Json || rawFlags.isNotEmpty) {
+            throw const DaemonError(
+              'schedule.add requires named options and accepts only an empty flags object.',
+              -32602,
+            );
+          }
+        }
+        final flags = _scheduleFlags(params);
+        final config = Settings(host, flags);
+        final validated = validateExecOptions(config);
+        return _scheduleManager().add(
+          prompt: params['prompt'] as String,
+          workspace: validated.workspace.path,
+          everySeconds: params['everySeconds'] as int,
+          maxRuns: params['maxRuns'] as int,
+          config: config.file.path,
+          model: params['model'] as String?,
+          profile: params['profile'] as String?,
+        );
+      case 'schedule.pause':
+        return _scheduleManager().pause(params['scheduleId'] as String);
+      case 'schedule.delete':
+        return {
+          'deleted': _scheduleManager().delete(params['scheduleId'] as String),
+        };
       case 'task.list' ||
           'task.status' ||
           'task.message' ||
@@ -1058,14 +1197,22 @@ final class _Execution {
     Map<String, String> flags,
     List<String> words,
     List<String> images,
-    HarnessEngine engine,
-  ) {
+    HarnessEngine engine, {
+    ScheduledExecution? schedule,
+  }) {
     if (work != null)
       throw const DaemonError('Exec request already submitted.', -32001);
     running = true;
     return work = Future.sync(() async {
       try {
-        final code = await runExec(host, flags, words, images, engine: engine);
+        final code = await runExec(
+          host,
+          flags,
+          words,
+          images,
+          engine: engine,
+          schedule: schedule,
+        );
         return {'code': code, 'cursor': feed.cursor};
       } finally {
         running = false;

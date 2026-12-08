@@ -81,6 +81,55 @@ void main() {
   }
 
   test(
+    'authenticated schedule.add rejects execution flags before persistence',
+    () async {
+      final bootstrap = await Process.run(binary, [
+        'exec',
+        ...options(),
+        'bootstrap',
+      ]);
+      expect(bootstrap.exitCode, 0, reason: bootstrap.stderr.toString());
+      final client = await DaemonEndpoint(
+        store.path,
+      ).ensureRunning(start: false);
+      addTearDown(client.close);
+      final schedule = {
+        'workspace': workspace.path,
+        'config': config,
+        'model': 'scripted:test',
+        'prompt': 'scheduled hello',
+        'everySeconds': 3600,
+        'maxRuns': 1,
+      };
+      final directory = Directory(p.join(store.path, 'schedules'));
+      for (final flags in [
+        {'--budget-usd': '0', '--max-turns': '0'},
+        {'--budget-usd': '1'},
+        {'--max-turns': '2'},
+        {'--sandbox': 'workspace_write'},
+        'not a flags map',
+      ]) {
+        await expectLater(
+          client.call('schedule.add', {...schedule, 'flags': flags}),
+          throwsA(
+            isA<DaemonError>().having((error) => error.code, 'code', -32602),
+          ),
+        );
+        expect(directory.existsSync(), isFalse);
+      }
+      expect(await client.call('schedule.list'), isEmpty);
+
+      final added = await client.call('schedule.add', {
+        ...schedule,
+        'flags': {},
+      });
+      expect(added, containsPair('maxRuns', 1));
+      expect(await client.call('schedule.list'), [added]);
+    },
+    skip: Platform.isWindows,
+  );
+
+  test(
     'two attached compiled CLIs decide one approval and execute one write',
     () async {
       final origin = await start();

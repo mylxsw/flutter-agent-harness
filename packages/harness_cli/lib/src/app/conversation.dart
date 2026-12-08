@@ -129,6 +129,7 @@ enum PickerKind {
   approvalReason,
   question,
   rules,
+  tasks,
   help,
   confirm,
 }
@@ -285,6 +286,7 @@ class ConversationScreen implements AgentView, RemotePromptView {
   void detach() {
     changed = null;
     _frame?.cancel();
+    _flashTimer?.cancel();
     for (final picker in overlays) {
       if (!picker.answer.isCompleted) picker.answer.complete(null);
     }

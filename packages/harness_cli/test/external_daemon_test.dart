@@ -7,6 +7,7 @@ import 'dart:io';
 
 import 'package:flutter_agent_harness/runtime.dart' show Json, newId;
 import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/src/graph_files.dart';
 import 'package:harness_cli/src/daemon/transport.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
@@ -34,6 +35,7 @@ void main() {
     expect(built.exitCode, 0, reason: '${built.stdout}\n${built.stderr}');
   });
   tearDownAll(() => build?.deleteSync(recursive: true));
+  _externalDaemonCase(false, detached: true);
   _externalDaemonCase(false);
   _externalDaemonCase(true);
   _externalDaemonCase(false, hold: _WriterHold.live);
@@ -48,9 +50,12 @@ void _externalDaemonCase(
   bool interruptResume, {
   _WriterHold? hold,
   bool invalidConfig = false,
+  bool detached = false,
 }) {
   test(
-    invalidConfig
+    detached
+        ? 'compiled daemon polls with detached clients while schedules run'
+        : invalidConfig
         ? 'compiled daemon retains pending wake after a failed resume'
         : hold == null
         ? 'compiled daemon recovers external parent (kill during resume: $interruptResume)'
@@ -102,7 +107,11 @@ void _externalDaemonCase(
               jsonEncode({
                 'state': terminal ? 'succeeded' : 'running',
                 'progress': '$getCount',
-                if (terminal) 'data': {'answer': 'verified external result'},
+                if (terminal)
+                  'data': {
+                    'answer': 'verified external result',
+                    'artifacts': ['verification.txt'],
+                  },
               }),
             );
           } else {
@@ -268,6 +277,148 @@ void _externalDaemonCase(
       expect(pause['reason'], 'awaitingTasks');
       expect(modelCalls, 1);
       expect(events('runResumed'), isEmpty);
+      late Json initial;
+      await untilAsync(() async {
+        initial =
+            (await client.call('task.list', {'sessionId': session}) as List)
+                    .single
+                as Json;
+        return (initial['pollCount'] as int) >= 4 &&
+            initial['nextPollAt'] != null;
+      });
+      expect(initial['state'], 'running');
+      expect(initial['pollCount'], greaterThanOrEqualTo(4));
+      expect(initial['nextPollInMs'], inInclusiveRange(0, cycleMs));
+      expect(initial['nextPollAt'], isA<String>());
+      expect(initial['polling'], true);
+
+      String? pausedSchedule;
+      String? completedSchedule, latestScheduledSession, startupSchedule;
+      if (detached) {
+        for (var round = 0; round < 12; round++) {
+          final reconnect = await endpoint.ensureRunning(start: false);
+          try {
+            final ready = await reconnect
+                .events({'sessionId': session})
+                .firstWhere((event) => event['kind'] == 'ready');
+            expect(ready['cursor'], isA<int>());
+          } finally {
+            reconnect.close();
+          }
+        }
+        Future<dynamic> cli(List<String> args) async {
+          final result = await Process.run(_binary, [
+            ...args,
+            '--store',
+            store.path,
+          ]);
+          expect(result.exitCode, 0, reason: '${result.stderr}');
+          return jsonDecode(result.stdout as String);
+        }
+
+        for (final (flag, value) in [
+          ('--budget-usd', 'invalid'),
+          ('--max-turns', '1'),
+        ]) {
+          final rejected = await Process.run(_binary, [
+            'schedule',
+            'add',
+            '--store',
+            store.path,
+            '--workspace',
+            workspace.path,
+            '--config',
+            config.path,
+            '--model',
+            'scripted:test',
+            '--every',
+            '1',
+            '--max-runs',
+            '1',
+            flag,
+            value,
+            'must not be registered',
+          ]);
+          expect(rejected.exitCode, 1);
+          expect(
+            rejected.stderr,
+            contains('Unsupported schedule add option: $flag.'),
+          );
+        }
+        expect(await cli(['schedule', 'list']), isEmpty);
+
+        Future<Json> addSchedule(String seconds, String maxRuns) async =>
+            await cli([
+                  'schedule',
+                  'add',
+                  '--workspace',
+                  workspace.path,
+                  '--config',
+                  config.path,
+                  '--model',
+                  'scripted:test',
+                  '--every',
+                  seconds,
+                  '--max-runs',
+                  maxRuns,
+                  'schedule fixture',
+                ])
+                as Json;
+
+        final added = await Future.wait([
+          addSchedule('1', '2'),
+          addSchedule('1', '1'),
+        ]);
+        final schedule = added.first, concurrent = added.last;
+        expect(schedule['nextFireAt'], isA<String>());
+        expect(schedule['maxRuns'], 2);
+        // The schedule and watcher run independently with all clients detached.
+        client.close();
+        late List<Json> settled;
+        await untilAsync(() async {
+          settled = (await cli(['schedule', 'list']) as List).cast<Json>();
+          return settled.length == 2 &&
+              settled.every(
+                (row) =>
+                    row['lastStatus'] == 'succeeded' &&
+                    row['runs'] == row['maxRuns'],
+              );
+        });
+        completedSchedule = schedule['id'] as String;
+        final journals = <(String, int), String>{};
+        for (final dir in SessionStore(store).list()) {
+          final rows = Session.history(dir).toList();
+          if (rows.first['schedule'] case final Json origin) {
+            final id = origin['id'] as String;
+            final occurrence = origin['occurrence'] as int;
+            journals[(id, occurrence)] = rows.first['sessionId'] as String;
+            expect(
+              rows.lastWhere((row) => row['type'] == 'runFinished')['answer'],
+              'You said: schedule fixture',
+            );
+          }
+        }
+        expect(journals, hasLength(3));
+        for (final row in settled) {
+          final id = row['id'] as String, count = row['runs'] as int;
+          expect(row['nextFireAt'], isNull);
+          expect(row['lastSessionId'], journals[(id, count)]);
+          expect(row['lastSessionId'], isA<String>());
+          expect(row['lastSessionId'], isNot(session));
+        }
+        latestScheduledSession = journals[(completedSchedule, 2)]!;
+        expect(await cli(['schedule', 'delete', concurrent['id'] as String]), {
+          'deleted': true,
+        });
+        startupSchedule = (await addSchedule('60', '1'))['id'] as String;
+        pausedSchedule = (await addSchedule('60', '2'))['id'] as String;
+        expect(
+          await cli(['schedule', 'pause', pausedSchedule]),
+          allOf(containsPair('paused', true), containsPair('nextFireAt', null)),
+        );
+        expect(getCount, greaterThan(4));
+      }
+
       final watch = File(
         p.join(store.path, 'external-agents', 'watches', '$jobKey.json'),
       );
@@ -307,10 +458,13 @@ void _externalDaemonCase(
       if (hold == _WriterHold.live || hold == _WriterHold.startup) {
         await holdWriter();
       }
-      var running = (first, client);
+      var running = detached
+          ? (first, await endpoint.ensureRunning(start: false))
+          : (first, client);
+      if (detached) addTearDown(running.$2.close);
       final configContents = invalidConfig ? config.readAsStringSync() : null;
       if (invalidConfig) config.writeAsStringSync('{');
-      if (hold != _WriterHold.live) {
+      if (hold != _WriterHold.live && !detached) {
         expect(first.kill(ProcessSignal.sigkill), true);
         expect(await first.exitCode, -9);
         running = await start();
@@ -389,6 +543,24 @@ void _externalDaemonCase(
       expect(terminalPoll, 11);
       expect(getCount, 11);
       expect(dispatches, 1);
+      if (detached) {
+        final result = await Process.run(_binary, [
+          'tasks',
+          'status',
+          initial['taskId'] as String,
+          '--session',
+          session,
+          '--store',
+          store.path,
+        ]);
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        final task = jsonDecode(result.stdout as String) as Json;
+        expect(task['state'], 'succeeded');
+        expect(task['pollCount'], 11);
+        expect(task['nextPollAt'], isNull);
+        expect(task['external']['data']['artifacts'], ['verification.txt']);
+        expect(task['answer'], 'verified external result');
+      }
       expect(watch.statSync().mode & 0x1ff, 0x180);
       expect(watchRow()['watch']['active'], false);
       if (interruptResume) {
@@ -401,14 +573,88 @@ void _externalDaemonCase(
           await until(() => (watchRow()['wakes'] as List).isEmpty);
         }
         await resumedClient.call('daemon.stop');
-        expect(await second.exitCode, 0, reason: output.toString());
+        expect(
+          await second.exitCode.timeout(const Duration(seconds: 10)),
+          0,
+          reason: output.toString(),
+        );
         if (pendingWake != null) {
           // Simulate a shutdown between the durable result and wake cleanup.
           watch.writeAsStringSync(jsonEncode(pendingWake), flush: true);
         }
       }
+      int? scheduleLock;
+      void releaseScheduleLock() {
+        if (scheduleLock case final lock?) closeGraphLock(lock);
+        scheduleLock = null;
+      }
+
+      addTearDown(releaseScheduleLock);
+      if (detached) {
+        final directory = p.join(store.path, 'schedules');
+        scheduleLock = lockGraphDirectory(directory);
+        final index = File(p.join(directory, 'index.json'));
+        final saved = jsonDecode(index.readAsStringSync()) as Json;
+        final records = (saved['schedules'] as List).cast<Json>();
+        // A journal has been published, but its ID was not saved to the index.
+        final row = records.singleWhere(
+          (row) => row['id'] == completedSchedule,
+        );
+        row['lastSessionId'] = null;
+        row['lastExitCode'] = null;
+        row['lastStatus'] = 'running';
+        // Let an independent schedule come due during the simulated downtime.
+        records.singleWhere(
+          (row) => row['id'] == startupSchedule,
+        )['nextFireAt'] = DateTime.now()
+            .toUtc()
+            .toIso8601String();
+        index.writeAsStringSync(jsonEncode(saved), flush: true);
+      }
       if (hold == _WriterHold.recovery) await holdWriter();
       final (third, finalClient) = await start();
+      if (detached) {
+        await until(
+          () => output.toString().contains('could not reconcile schedules'),
+        );
+        releaseScheduleLock();
+        // No schedule RPC is sent before the daemon is observed firing it.
+        await until(
+          () => SessionStore(store).list().any((dir) {
+            final rows = Session.history(dir).toList();
+            return rows.firstOrNull?['schedule']?['id'] == startupSchedule &&
+                rows.any((row) => row['type'] == 'runFinished');
+          }),
+        );
+      }
+      if (pausedSchedule != null) {
+        final schedules = (await finalClient.call('schedule.list') as List)
+            .cast<Json>();
+        final kept = schedules.singleWhere(
+          (row) => row['id'] == pausedSchedule,
+        );
+        final completed = schedules.singleWhere(
+          (row) => row['id'] == completedSchedule,
+        );
+        expect(completed['lastSessionId'], latestScheduledSession);
+        expect(completed['lastStatus'], 'interrupted');
+        final resultJournal = Directory(
+          p.join(store.path, latestScheduledSession!),
+        );
+        expect(Session.history(resultJournal).first['schedule'], {
+          'id': completedSchedule,
+          'occurrence': 2,
+        });
+        expect(
+          kept,
+          allOf(
+            containsPair('id', pausedSchedule),
+            containsPair('paused', true),
+            containsPair('runs', 0),
+            containsPair('nextFireAt', null),
+          ),
+        );
+      }
       final tasks =
           await finalClient.call('task.list', {'sessionId': session}) as List;
       expect(tasks.single['watch']['active'], false);
@@ -472,7 +718,7 @@ void _externalDaemonCase(
             : hold == null
             ? 'Production daemon'
             : 'Writer contention (${hold.name})'}: '
-        'SIGKILL=-9 dispatches=$dispatches '
+        '${detached ? 'reconnects=12 concurrent schedule runs=3 startup recovery runs=1' : 'restart recovery'} dispatches=$dispatches '
         'running polls=10 terminal poll=$terminalPoll, model calls before/during/after=1/0/1, '
         'terminal GET in ${terminalGetMs}ms, watch observation at ${offset(settledWatch['lastProgress'])}ms, '
         'task ledger row at ${offset(terminalTask['time'])}ms, journaled resumes=1 in ${journalResumeMs}ms, '

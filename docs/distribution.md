@@ -66,7 +66,8 @@ use IPv4 loopback. The store contains `daemon.pid`, endpoint metadata in
 `daemon.json` and a separate private token. Requests are authenticated with
 HMAC. The daemon uses JSON-RPC 2.0 over `/rpc` and streams live events via
 `/events`. The session journal holds durable history. A live stream also
-replays recent events and any pending prompt when a client attaches.
+replays recent events and any pending prompt when a client attaches. See the
+[harnessd RPC v1 contract](harnessd-rpc-v1.md).
 
 Use `harness --standalone` for an interactive session owned by one CLI, or
 `harness exec --local` for direct non-interactive execution. Dart hosts can

@@ -44,6 +44,8 @@
     '--protocol',
     '--key-env',
     '--models',
+    '--every',
+    '--max-runs',
   };
   const graphValues = {
     '--id',
@@ -60,6 +62,7 @@
     final original = args[i], key = original.split('=').first;
     if (original == '--' &&
         (positional.take(2).join(' ') == 'mcp add' ||
+            positional.take(2).join(' ') == 'schedule add' ||
             positional.firstOrNull == 'exec' ||
             flags.containsKey('-p'))) {
       positional.addAll(args.skip(i + 1));

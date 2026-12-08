@@ -142,9 +142,14 @@ final class TaskWatcher {
   Json? status(String id) {
     final watch = _records[id];
     // The private retry intent may contain the original prompt.
-    return watch == null
-        ? null
-        : (readExternalJson(_file(id))?..remove('retryDispatch'));
+    if (watch == null) return null;
+    final row = readExternalJson(_file(id));
+    if (row == null) return null;
+    row.remove('retryDispatch');
+    if (_isActive(watch) && !watch.busy && watch.nextPoll != null) {
+      row['nextPollAt'] = watch.nextPoll!.toUtc().toIso8601String();
+    }
+    return row;
   }
 
   Iterable<TaskWake> get pendingWakeups => [

@@ -318,3 +318,42 @@ and reconnect events show an intervention with the original resume ID. An
 uncertain model request is left for operator review. For external admissions,
 a proven pre-reservation conflict can be retried after restart. An ambiguous
 admission is reconciled by its existing key.
+
+
+## Live tasks and schedules
+
+Open `/tasks` in the TUI to see the current session's tasks and completed
+results. The list refreshes every second and shows the countdown when a poll is
+scheduled. Use Enter for approval details and artifacts. Press `x` or click
+**Cancel task** to cancel the selected active task.
+
+```sh
+harness tasks --session ID
+harness tasks status TASK_ID --session ID
+harness tasks cancel TASK_ID --session ID
+harness tasks approve TASK_ID REQUEST_ID OPTION_ID --session ID
+```
+
+Omit `OPTION_ID` to decline an external approval. The singular `harness task`
+command remains available. Commands emit JSON and accept `--store DIR`.
+
+On macOS and Linux, add a daemon-owned schedule with a fixed interval in
+seconds and a maximum number of runs. Each fire starts a fresh unattended
+read-only execution with the safe tier, using the saved workspace and model or profile selection. The daemon reads the
+configuration file at each fire. Results remain in their session journals. The schedule
+record shows the next fire, run count, last exit status and latest session
+ID. To read the latest result use `harness --session ID` with the same
+workspace and store. Each result journal records its schedule and run number.
+`schedule add` rejects per-execution options such as `--max-turns`,
+`--budget-usd`, `--schema`, and `--sandbox` before it registers a job.
+
+```sh
+harness schedule add --every 3600 --max-runs 5 --workspace DIR "Summarize recent changes"
+harness schedule list
+harness schedule pause SCHEDULE_ID
+harness schedule delete SCHEDULE_ID
+```
+
+Pausing or deleting a schedule stops future fires. Terminal closure leaves both
+scheduled work and external task observation active in the daemon. See the
+[local RPC contract](../../docs/harnessd-rpc-v1.md).

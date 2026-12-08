@@ -207,6 +207,48 @@ void main() {
           .map((dir) => Transcript.fold(Session.history(dir)))
           .singleWhere((state) => state.events.first['sessionId'] == sessionId);
 
+  test('explicit prompt mode treats command names as prompt text', () async {
+    for (final prompt in ['task', 'tasks', 'schedule', 'daemon', 'exec']) {
+      final result = await run(['--local', '-p', '--', prompt]);
+      expect(result.code, 0, reason: result.errors);
+      expect(result.out, contains('You said: $prompt'));
+    }
+  });
+
+  test(
+    'schedule add rejects unsupported execution options before startup',
+    () async {
+      for (final (flag, value) in [
+        ('--budget-usd', 'invalid'),
+        ('--budget-usd', '0.05'),
+        ('--max-turns', '1'),
+        ('--schema', 'schema.json'),
+        ('--sandbox', 'read_only'),
+        ('--tier', 'safe'),
+        ('--image', 'photo.png'),
+        ('--session', 'another-session'),
+      ]) {
+        final result = await run([
+          'schedule',
+          'add',
+          '--every',
+          '1',
+          '--max-runs',
+          '1',
+          flag,
+          value,
+          'hello',
+        ]);
+        expect(result.code, 1);
+        expect(
+          result.errors,
+          contains('Unsupported schedule add option: $flag.'),
+        );
+        expect(Directory('${root.path}/store').existsSync(), false);
+      }
+    },
+  );
+
   test(
     'a transient provider failure finishes the turn and allows -c',
     () async {

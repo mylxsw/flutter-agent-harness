@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show max;
 
 import 'package:path/path.dart' as p;
 
@@ -1058,11 +1059,36 @@ final class Orchestrator {
     return _refreshExternalIntervention(task);
   }
 
-  Json statusFor(String owner, String id) => _owned(owner, id).toJson();
+  Json statusFor(String owner, String id) => _liveStatus(_owned(owner, id));
   List<Json> listSession(String owner) => [
     for (final task in tasks.records)
-      if (task.owner == owner) _refreshExternalIntervention(task).toJson(),
+      if (task.owner == owner) _liveStatus(_refreshExternalIntervention(task)),
   ];
+
+  Json _liveStatus(TaskRecord task) {
+    final row = task.toJson();
+    final id = task.externalWatchId;
+    if (id == null || task.state.terminal) return row;
+    final watch = externalWatches?.status(id);
+    if (watch == null) return row;
+    final observation = watch['observation'] as Json;
+    final nextPollAt = watch['nextPollAt'] as String?;
+    return {
+      ...row,
+      'external': observation,
+      'pollCount': watch['pollCount'],
+      'polling': (watch['watch'] as Json)['active'] == true,
+      'nextPollAt': nextPollAt,
+      'nextPollInMs': nextPollAt == null
+          ? null
+          : max(
+              0,
+              DateTime.parse(
+                nextPollAt,
+              ).difference(DateTime.now()).inMilliseconds,
+            ),
+    };
+  }
 
   Future<void> cancelRun(String owner, String runId) async {
     await Future.wait(
