@@ -1,0 +1,340 @@
+@TestOn('mac-os || linux')
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_agent_harness/adapters/http.dart';
+import 'package:flutter_agent_harness/external_agent.dart';
+import 'package:flutter_agent_harness/runtime.dart' show Json;
+import 'package:flutter_agent_harness/watcher.dart';
+import 'package:test/test.dart';
+
+class _Adapter extends ExternalAgentAdapter {
+  final ExternalAgentMode mode;
+  _Adapter([this.mode = ExternalAgentMode.poll]);
+  final changesController = StreamController<void>.broadcast();
+  ExternalObservation result = const ExternalObservation(TaskState.running);
+  Completer<ExternalObservation>? heldPoll;
+  Completer<ExternalReceipt>? heldDispatch;
+  bool loseReply = false;
+  int dispatches = 0, reads = 0, cancels = 0, recoveries = 0;
+
+  @override
+  ExternalAgentCapabilities get capabilities => ExternalAgentCapabilities(mode);
+
+  @override
+  Future<ExternalReceipt> dispatch(ExternalDispatch request) async {
+    dispatches++;
+    if (loseReply) throw const HttpException('response lost');
+    return heldDispatch?.future ?? ExternalReceipt(request.key);
+  }
+
+  @override
+  Future<ExternalReceipt?> recover(String key) async {
+    recoveries++;
+    return ExternalReceipt(key);
+  }
+
+  @override
+  Future<ExternalObservation> poll(ExternalReceipt receipt) async {
+    reads++;
+    return heldPoll?.future ?? result;
+  }
+
+  @override
+  Future<void> cancel(String key, ExternalReceipt? receipt) async => cancels++;
+
+  @override
+  Stream<void> changes(ExternalReceipt receipt) => changesController.stream;
+}
+
+Future<void> until(bool Function() check) async {
+  final stop = Stopwatch()..start();
+  while (!check()) {
+    if (stop.elapsed > const Duration(seconds: 6)) fail('Condition timed out');
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+}
+
+void main() {
+  late Directory root;
+  late TaskWatcher watcher;
+
+  setUp(
+    () => root = Directory.systemTemp.createTempSync('external-watch-test'),
+  );
+  tearDown(() {
+    watcher.close();
+    root.deleteSync(recursive: true);
+  });
+
+  WatchOptions options({DateTime? deadline, Duration? stall}) => WatchOptions(
+    interval: const Duration(milliseconds: 15),
+    maxInterval: const Duration(milliseconds: 40),
+    deadline: deadline,
+    stallAfter: stall,
+  );
+  String dispatch({WatchOptions? settings, String prompt = 'check fixture'}) =>
+      watcher.dispatch(
+        target: 'fixture',
+        parent: 'parent',
+        idempotencyKey: 'key',
+        prompt: prompt,
+        workspace: root.path,
+        options: settings ?? options(),
+      );
+
+  test(
+    'HTTP does ten read-only polls, then wakes and unregisters within one cycle',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      var gets = 0, puts = 0, llmCalls = 0, messages = 0, deletes = 0;
+      final finish = Completer<void>();
+      final paths = <String>{};
+      server.listen((request) async {
+        paths.add(request.uri.pathSegments.take(2).join('/'));
+        final reply = request.response;
+        switch (request.method) {
+          case 'PUT':
+            puts++;
+            final body =
+                jsonDecode(await utf8.decoder.bind(request).join()) as Json;
+            expect(body, {'prompt': 'check fixture'});
+            reply.statusCode = HttpStatus.accepted;
+          case 'GET':
+            gets++;
+            if (gets > 10) await finish.future;
+            reply.write(
+              jsonEncode({'state': gets > 10 ? 'succeeded' : 'running'}),
+            );
+          case 'POST':
+            messages++;
+            expect(jsonDecode(await utf8.decoder.bind(request).join()), {
+              'message': 'note',
+            });
+          case 'DELETE':
+            deletes++;
+          case 'MODEL':
+            llmCalls++;
+        }
+        await reply.close();
+      });
+      watcher = TaskWatcher(root, {
+        'fixture': HttpAgentAdapter(
+          endpoint: Uri.parse('http://127.0.0.1:${server.port}/jobs'),
+          messages: true,
+        ),
+      });
+      final terminal = watcher.wakeups.firstWhere(
+        (wake) => wake.reason == TaskWakeReason.terminal,
+      );
+      watcher.start();
+      final id = dispatch();
+      expect(dispatch(), id);
+      expect(() => dispatch(prompt: 'other'), throwsStateError);
+      await until(() => watcher.status(id)!['pollCount'] == 10);
+      expect(watcher.status(id)!['pollCount'], 10);
+      expect(llmCalls, 0);
+      expect(puts, 1);
+      expect(watcher.pendingWakeups, isEmpty);
+      await watcher.sendMessage(id, 'note');
+      expect(messages, 1);
+      final elapsed = Stopwatch()..start();
+      finish.complete();
+      final resumed = await terminal.timeout(const Duration(seconds: 2));
+      expect(resumed.parent, 'parent');
+      expect(resumed.observation.state, TaskState.succeeded);
+      expect(gets, 11);
+      expect(deletes, 0);
+      expect(paths.length, 1);
+      expect(watcher.activeTaskIds, isEmpty);
+      expect(watcher.status(id)!['watch']['active'], false);
+      expect(watcher.pendingWakeups.single.id, resumed.id);
+      watcher.acknowledge(resumed.id);
+      expect(watcher.pendingWakeups, isEmpty);
+      print(
+        'HTTP: polls before terminal=10, model calls=$llmCalls, '
+        'terminal poll=$gets, parent resume=${elapsed.elapsedMilliseconds}ms, '
+        'active memory=0 disk=false, dispatches=$puts',
+      );
+    },
+  );
+
+  test(
+    'timeout unregisters immediately while the only poll is still pending',
+    () async {
+      final adapter = _Adapter()..heldPoll = Completer();
+      watcher = TaskWatcher(root, {'fixture': adapter});
+      final terminal = watcher.wakeups.first;
+      watcher.start();
+      final id = dispatch(
+        settings: options(
+          deadline: DateTime.now().add(const Duration(milliseconds: 1200)),
+        ),
+      );
+      await until(() => adapter.reads == 1);
+      expect(
+        (await terminal.timeout(const Duration(seconds: 3))).observation.state,
+        TaskState.timedOut,
+      );
+      expect(adapter.cancels, 1);
+      expect(watcher.activeTaskIds, isEmpty);
+      expect(watcher.status(id)!['watch']['active'], false);
+      expect(adapter.heldPoll!.isCompleted, false);
+      adapter.heldPoll!.complete(
+        const ExternalObservation(TaskState.succeeded),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 55));
+      expect(adapter.reads, 1);
+      expect(
+        watcher.pendingWakeups.single.observation.state,
+        TaskState.timedOut,
+      );
+      print(
+        'Timeout: state=timed_out, active memory=0 disk=false, polls=${adapter.reads}',
+      );
+    },
+  );
+
+  test(
+    'cancellation immediately unregisters even before a receipt arrives',
+    () async {
+      final adapter = _Adapter()..heldDispatch = Completer();
+      watcher = TaskWatcher(root, {'fixture': adapter})..start();
+      final id = dispatch();
+      final cancelled = watcher.cancel(id);
+      expect(watcher.activeTaskIds, isEmpty);
+      expect(watcher.status(id)!['watch']['active'], false);
+      await cancelled;
+      adapter.heldDispatch!.complete(ExternalReceipt(id));
+      await Future<void>.delayed(const Duration(milliseconds: 45));
+      expect(adapter.reads, 0);
+      expect(adapter.cancels, 1);
+      expect(
+        watcher.pendingWakeups.single.observation.state,
+        TaskState.cancelled,
+      );
+      print(
+        'Cancel: state=cancelled, active memory=0 disk=false, polls=${adapter.reads}',
+      );
+    },
+  );
+
+  test(
+    'receipt recovery never resubmits and durable terminal wake can be replayed',
+    () async {
+      final agent = _Adapter()..loseReply = true;
+      watcher = TaskWatcher(root, {'fixture': agent})..start();
+      final id = dispatch();
+      await until(() => agent.recoveries == 1 && agent.reads > 0);
+      watcher.close();
+      agent.result = const ExternalObservation(TaskState.succeeded);
+      watcher = TaskWatcher(root, {'fixture': agent});
+      final terminal = watcher.wakeups.first;
+      watcher.start();
+      expect((await terminal).taskId, id);
+      watcher.close();
+      watcher = TaskWatcher(root, {'fixture': agent})..start();
+      expect(
+        watcher.pendingWakeups.single.observation.state,
+        TaskState.succeeded,
+      );
+      expect(agent.dispatches, 1);
+      expect(agent.recoveries, 1);
+      expect(watcher.activeTaskIds, isEmpty);
+    },
+  );
+
+  test(
+    'restart expires the deadline without another poll or dispatch',
+    () async {
+      final agent = _Adapter();
+      watcher = TaskWatcher(root, {'fixture': agent})..start();
+      final id = dispatch(
+        settings: options(
+          deadline: DateTime.now().add(const Duration(milliseconds: 1100)),
+        ),
+      );
+      await until(() => agent.reads == 1);
+      watcher.close();
+      await Future<void>.delayed(const Duration(milliseconds: 1150));
+      watcher = TaskWatcher(root, {'fixture': agent})..start();
+      expect(watcher.status(id)!['watch']['active'], false);
+      expect(
+        watcher.pendingWakeups.single.observation.state,
+        TaskState.timedOut,
+      );
+      expect(agent.reads, 1);
+      expect(agent.dispatches, 1);
+    },
+  );
+
+  test(
+    'push coalesces reads and wakes only for unique interventions and milestones',
+    () async {
+      final agent = _Adapter(ExternalAgentMode.push);
+      addTearDown(agent.changesController.close);
+      watcher = TaskWatcher(root, {'fixture': agent})..start();
+      final id = dispatch();
+      await until(() => agent.reads == 1);
+      final held = agent.heldPoll = Completer();
+      agent.changesController.add(null);
+      await until(() => agent.reads == 2);
+      for (var i = 0; i < 20; i++) {
+        agent.changesController.add(null);
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 24));
+      expect(agent.reads, 2);
+      agent.heldPoll = null;
+      agent.result = const ExternalObservation(
+        TaskState.waitingApproval,
+        progress: '1',
+        intervention: 'review',
+        milestone: 'checkpoint',
+      );
+      held.complete(agent.result);
+      await until(() => agent.reads == 3);
+      agent.result = const ExternalObservation(
+        TaskState.waitingApproval,
+        progress: '2',
+        intervention: 'review',
+      );
+      agent.changesController.add(null);
+      await until(() => agent.reads == 4);
+      agent.result = const ExternalObservation(
+        TaskState.waitingApproval,
+        progress: '3',
+        intervention: 'review',
+        milestone: 'checkpoint',
+      );
+      agent.changesController.add(null);
+      await until(() => watcher.status(id)!['pollCount'] == 5);
+      expect(watcher.pendingWakeups.map((wake) => wake.reason), [
+        TaskWakeReason.intervention,
+        TaskWakeReason.milestone,
+      ]);
+      expect(agent.reads, 5);
+    },
+  );
+
+  test(
+    'a stalled push task wakes only once while progress is unchanged',
+    () async {
+      final agent = _Adapter(ExternalAgentMode.push)..heldPoll = Completer();
+      addTearDown(agent.changesController.close);
+      watcher = TaskWatcher(root, {'fixture': agent});
+      final wake = watcher.wakeups.first;
+      watcher.start();
+      dispatch(settings: options(stall: const Duration(milliseconds: 300)));
+      expect((await wake).reason, TaskWakeReason.stall);
+      agent.heldPoll!.complete(
+        const ExternalObservation(TaskState.dispatching),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      expect(watcher.pendingWakeups.single.reason, TaskWakeReason.stall);
+    },
+  );
+}
