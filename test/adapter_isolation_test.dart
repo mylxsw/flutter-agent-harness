@@ -67,7 +67,13 @@ void main() {
           '--enforce-lockfile',
         ], cli: true);
         await dart(['analyze', '--fatal-infos'], cli: true);
-        await dart(['test', '-x', 'live', '--timeout=90s'], cli: true);
+        await dart([
+          'test',
+          '-x',
+          'live',
+          '--concurrency=2',
+          '--timeout=90s',
+        ], cli: true);
         final interactive = LineSplitter.split(
           await dart([
             'bin/harness.dart',
@@ -83,6 +89,7 @@ void main() {
           'test',
           '--exclude-tags',
           'live,isolation',
+          '--concurrency=2',
           '--timeout=90s',
           '-r',
           'expanded',

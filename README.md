@@ -65,7 +65,8 @@ Run these commands from the repository root with Dart 3.14.2 and a POSIX shell. 
 d=$(mktemp -d)
 mkdir "$d/work"
 printf 'Status: draft\n' > "$d/work/note.txt"
-h() { dart run example/harness.dart "$@"; }
+dart compile exe example/harness.dart -o "$d/harness" >/dev/null
+h() { "$d/harness" "$@"; }
 id=$(h new --store "$d/store" --workspace "$d/work")
 turn() { h send --store "$d/store" --id "$id" "$@"; }
 
@@ -126,7 +127,8 @@ Run the following from the repository root with Dart on your PATH and package de
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 cp -R test/fixtures/phase3 "$d/work"
-h() { dart run example/harness.dart "$@"; }
+dart compile exe example/harness.dart -o "$d/harness" >/dev/null
+h() { "$d/harness" "$@"; }
 id=$(h new --store "$d/store" --workspace "$d/work")
 turn() { h send --store "$d/store" --id "$id" "$@"; }
 rules() { h rules "$@" --store "$d/store" --workspace "$d/work"; }
@@ -204,7 +206,8 @@ set -eu
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 cp -R test/fixtures/phase4 "$d/work"
-h() { dart run example/harness.dart "$@"; }
+dart compile exe example/harness.dart -o "$d/harness" >/dev/null
+h() { "$d/harness" "$@"; }
 id=$(h new --store "$d/store" --workspace "$d/work")
 turn() { h send --store "$d/store" --id "$id" --model scripted-stream "$@"; }
 wait_for() {
