@@ -344,6 +344,8 @@ configuration file at each fire. Results remain in their session journals. The s
 record shows the next fire, run count, last exit status and latest session
 ID. To read the latest result use `harness --session ID` with the same
 workspace and store. Each result journal records its schedule and run number.
+`schedule add` rejects per-execution options such as `--max-turns`,
+`--budget-usd`, `--schema`, and `--sandbox` before it registers a job.
 
 ```sh
 harness schedule add --every 3600 --max-runs 5 --workspace DIR "Summarize recent changes"

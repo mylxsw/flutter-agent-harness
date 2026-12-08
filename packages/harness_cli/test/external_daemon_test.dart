@@ -316,6 +316,37 @@ void _externalDaemonCase(
           return jsonDecode(result.stdout as String);
         }
 
+        for (final (flag, value) in [
+          ('--budget-usd', 'invalid'),
+          ('--max-turns', '1'),
+        ]) {
+          final rejected = await Process.run(_binary, [
+            'schedule',
+            'add',
+            '--store',
+            store.path,
+            '--workspace',
+            workspace.path,
+            '--config',
+            config.path,
+            '--model',
+            'scripted:test',
+            '--every',
+            '1',
+            '--max-runs',
+            '1',
+            flag,
+            value,
+            'must not be registered',
+          ]);
+          expect(rejected.exitCode, 1);
+          expect(
+            rejected.stderr,
+            contains('Unsupported schedule add option: $flag.'),
+          );
+        }
+        expect(await cli(['schedule', 'list']), isEmpty);
+
         Future<Json> addSchedule(String seconds, String maxRuns) async =>
             await cli([
                   'schedule',

@@ -58,11 +58,22 @@ class Harness {
         );
         return 0;
       }
-      if (positional.take(2).join(' ') != 'schedule add' &&
+      if ((flags.containsKey('-p') ||
+              positional.take(2).join(' ') != 'schedule add') &&
           (flags.containsKey('--every') || flags.containsKey('--max-runs'))) {
         throw const FormatException(
           'Use --every and --max-runs with schedule add.',
         );
+      }
+      final standalone = flags.containsKey('--standalone');
+      if (positional.firstOrNull == 'exec' || flags.containsKey('-p')) {
+        final words =
+            positional.firstOrNull == 'exec' && !flags.containsKey('-p')
+            ? positional.skip(1).toList()
+            : positional;
+        return await (daemon && !standalone && !flags.containsKey('--local')
+            ? runDaemonExec(host, flags, words, images)
+            : runExec(host, flags, words, images));
       }
       if (positional.firstOrNull == 'task' ||
           positional.firstOrNull == 'tasks') {
@@ -78,20 +89,11 @@ class Harness {
           host,
           flags,
           positional.skip(1).toList(),
+          images,
         );
       }
       if (positional.firstOrNull == 'daemon') {
         return await daemonCommand(host, flags, positional.skip(1).toList());
-      }
-      final standalone = flags.containsKey('--standalone');
-      if (positional.firstOrNull == 'exec' || flags.containsKey('-p')) {
-        final words =
-            positional.firstOrNull == 'exec' && !flags.containsKey('-p')
-            ? positional.skip(1).toList()
-            : positional;
-        return await (daemon && !standalone && !flags.containsKey('--local')
-            ? runDaemonExec(host, flags, words, images)
-            : runExec(host, flags, words, images));
       }
       if (flags.containsKey('--local')) {
         throw const FormatException('Use --local with exec or -p.');

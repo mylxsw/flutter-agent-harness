@@ -101,7 +101,29 @@ Future<int> runScheduleCommand(
   HarnessHost host,
   Map<String, String> flags,
   List<String> args,
+  List<String> images,
 ) async {
+  if (args.firstOrNull == 'add') {
+    const supported = {
+      '--workspace',
+      '--store',
+      '--config',
+      '--model',
+      '--profile',
+      '--every',
+      '--max-runs',
+      '--json',
+    };
+    final unsupported = [
+      ...flags.keys.where((flag) => !supported.contains(flag)),
+      if (images.isNotEmpty) '--image',
+    ];
+    if (unsupported.isNotEmpty) {
+      throw FormatException(
+        'Unsupported schedule add option: ${unsupported.join(', ')}.',
+      );
+    }
+  }
   final config = Settings(host, flags);
   final params = switch (args) {
     ['list'] => <String, dynamic>{},
