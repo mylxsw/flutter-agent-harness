@@ -70,6 +70,8 @@ class CommandJobs {
 
   bool owns(Object? id) => _jobs[id]?.started == true;
 
+  bool get hasRunningJobs => _jobs.values.any((job) => !job._done.isCompleted);
+
   Future<void> shutdown([String reason = 'sessionClosed']) async {
     await Future.wait([
       for (final job in _jobs.values.toList()) job.stop(reason),

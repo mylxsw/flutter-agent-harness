@@ -120,11 +120,24 @@ class DurableSession {
       writer.record(event);
     } else if (type != 'jobProgress') {
       _pendingJobEvents.add(event);
-      _idleJobFlush ??= _persistIdleJobEvents().whenComplete(() {
-        _idleJobFlush = null;
-      });
+      flushIdleJobEvents();
     }
   }
+
+  /// Retry an idle journal append after a temporary writer or I/O failure.
+  void flushIdleJobEvents() {
+    if (_closing != null || _jobWriter != null || _pendingJobEvents.isEmpty)
+      return;
+    _idleJobFlush ??= _persistIdleJobEvents().whenComplete(() {
+      _idleJobFlush = null;
+    });
+  }
+
+  /// Includes job events that still need to be written to the journal.
+  bool get hasLiveJobs =>
+      _jobs.hasRunningJobs ||
+      _idleJobFlush != null ||
+      _pendingJobEvents.isNotEmpty;
 
   /// Stop this host's jobs and persist their final events before closing.
   Future<void> close() => _closing ??= _close();

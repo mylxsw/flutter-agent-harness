@@ -69,17 +69,19 @@ Future<int> runDaemonExec(
   final terminal = host.terminal;
   final cancellation = Cancellation();
   final signals = terminal.interrupts.listen((_) => cancellation.cancel());
+  Settings? config;
   _ConnectedFeed? stream;
   void Function()? removeCancel;
   try {
-    final config = Settings(host, flags);
-    commandWorkspace(config);
+    config = Settings(host, flags);
+    validateExecOptions(config);
     final values = words.isEmpty
         ? [await readExecInput(terminal, cancellation)]
         : words;
     if (cancellation.cancelled) {
       return execFailure(terminal, flags, 3, 'Interrupted.');
     }
+    requireExecPrompt(values.join(' '));
     final endpoint = DaemonEndpoint(canonicalStorePath(config.store));
     final id = newId();
     final connection = stream = _ConnectedFeed(endpoint, {'execId': id}, (
@@ -110,7 +112,7 @@ Future<int> runDaemonExec(
     final outcome = await work as Json;
     await connection.through(outcome['cursor'] as int);
     return outcome['code'] as int;
-  } on Exception catch (error) {
+  } catch (error) {
     return execFailure(
       terminal,
       flags,
@@ -118,7 +120,9 @@ Future<int> runDaemonExec(
       cancellation.cancelled
           ? 'Interrupted.'
           : error is FormatException
-          ? error.message
+          ? config?.redact(error.message) ?? error.message
+          : error is TypeError
+          ? 'Invalid configuration field type.'
           : 'Harness daemon exec failed.',
     );
   } finally {

@@ -42,7 +42,15 @@ Future<void> serveDaemon(String store, HarnessHost host) async {
 }
 
 final class _Daemon {
-  _Daemon(this.listener, this.store, this.host);
+  _Daemon(this.listener, this.store, this.host) {
+    // A detached session may become idle when its last background job exits.
+    _sessionSweep = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => _trimSessions(),
+    );
+  }
+
+  static const _idleSessionLimit = 16;
 
   final DaemonListener listener;
   final String store;
@@ -50,6 +58,9 @@ final class _Daemon {
   final stopped = Completer<void>();
   final engine = HarnessEngine(externalApprovals: true);
   final sessions = <String, _Session>{};
+  final _retiring = <String, Future<void>>{};
+  late final Timer _sessionSweep;
+  int _sessionCursor = 0;
   final executions = <String, _Execution>{};
 
   void stop() {
@@ -57,11 +68,13 @@ final class _Daemon {
   }
 
   Future<void> close() async {
+    _sessionSweep.cancel();
     final outstanding = executions.values.toList();
     for (final execution in outstanding) {
       execution.terminal.interrupt();
     }
     await Future.wait([
+      ..._retiring.values,
       ...sessions.values.map((session) => session.close()),
       ...outstanding.map((execution) => execution.close()),
     ]);
@@ -86,15 +99,19 @@ final class _Daemon {
       }
       if (request.method == 'GET' && request.uri.path == '/events') {
         final query = request.uri.queryParameters;
-        final feed = switch (query) {
-          {'sessionId': final String id} => _session(id).feed,
-          {'execId': final String id} => _execution(id).feed,
-          _ => throw const DaemonError(
-            'Expected a session or exec identifier.',
-          ),
-        };
         final after = query['after'] ?? request.headers.value('last-event-id');
-        await feed.attach(response, int.tryParse(after ?? ''));
+        final cursor = int.tryParse(after ?? '');
+        switch (query) {
+          case {'sessionId': final String id}:
+            await _withSession(
+              id,
+              (session) => session.feed.attach(response, cursor),
+            );
+          case {'execId': final String id}:
+            await _execution(id).feed.attach(response, cursor);
+          default:
+            throw const DaemonError('Expected a session or exec identifier.');
+        }
         return;
       }
       if (request.method != 'POST' || request.uri.path != '/rpc') {
@@ -193,19 +210,79 @@ final class _Daemon {
     if (!RegExp(r'^[a-zA-Z0-9_-]{1,100}$').hasMatch(id)) {
       throw const DaemonError('Invalid session ID.', -32602);
     }
-    return sessions.putIfAbsent(id, () {
-      final path = p.join(store, id);
-      if (FileSystemEntity.typeSync(path, followLinks: false) !=
-          FileSystemEntityType.directory) {
-        throw const DaemonError('Unknown session.', -32602);
-      }
-      final history = Session.history(Directory(path));
-      final workspace = history.firstOrNull?['workspace'];
-      if (workspace is! String || history.first['sessionId'] != id) {
-        throw const DaemonError('Invalid session.', -32602);
-      }
-      return _Session(id, workspace, engine);
-    });
+    // Touch on attach or turn so the least recently used idle entries go first.
+    final existing = sessions.remove(id);
+    return sessions[id] = existing ?? _restoreSession(id);
+  }
+
+  _Session _restoreSession(String id) {
+    final path = p.join(store, id);
+    if (FileSystemEntity.typeSync(path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      throw const DaemonError('Unknown session.', -32602);
+    }
+    final history = Session.history(Directory(path));
+    final workspace = history.firstOrNull?['workspace'];
+    if (workspace is! String || history.first['sessionId'] != id) {
+      throw const DaemonError('Invalid session.', -32602);
+    }
+    return _Session(
+      id,
+      workspace,
+      engine,
+      EventFeed(nextCursor: () => ++_sessionCursor),
+    );
+  }
+
+  Future<T> _withSession<T>(
+    String id,
+    FutureOr<T> Function(_Session) use,
+  ) async {
+    var closing = _retiring[id];
+    while (closing != null) {
+      await closing;
+      closing = _retiring[id];
+    }
+    if (stopped.isCompleted) {
+      throw const DaemonError('Harness daemon is stopping.');
+    }
+    final session = _session(id);
+    try {
+      // The action attaches or marks its turn active before yielding.
+      return await use(session);
+    } finally {
+      _trimSessions();
+    }
+  }
+
+  void _trimSessions() {
+    if (stopped.isCompleted || sessions.length <= _idleSessionLimit) return;
+    final idle = <_Session>[];
+    for (final session in sessions.values) {
+      if (session.feed.attached || session.running) continue;
+      final durable = session.controller?.session;
+      durable?.flushIdleJobEvents();
+      if (durable?.hasLiveJobs != true) idle.add(session);
+    }
+    final excess = idle.length - _idleSessionLimit;
+    if (excess <= 0) return;
+    for (final session in idle.take(excess)) {
+      sessions.remove(session.id);
+      _retiring[session.id] = _closeIdleSession(session);
+    }
+  }
+
+  Future<void> _closeIdleSession(_Session session) async {
+    try {
+      await session.close();
+    } catch (_) {
+      // An idle cleanup failure should not stop other sessions or strand IDs.
+      host.terminal.writeError(
+        'Harness daemon could not close an idle session.\n',
+      );
+    } finally {
+      _retiring.remove(session.id);
+    }
   }
 
   _Execution _execution(String id) {
@@ -236,34 +313,38 @@ final class _Daemon {
       case 'daemon.stop':
         return {'stopping': true};
       case 'session.turn':
-        final session = _session(params['sessionId'] as String);
-        final workdir = params['cwd'] as String;
-        final flags = {
-          '--store': store,
-          '--workspace': session.workspace,
-          '--config': params['config'] as String,
-          '--model': params['model'] as String,
-          '--tier': params['tier'] as String,
-        };
-        final workHost = HarnessHost(
-          host.terminal,
-          host.os,
-          host.environment,
-          Directory(workdir),
-          clients: host.clients,
-        );
-        return session.turn(Settings(workHost, flags), params);
+        return _withSession(params['sessionId'] as String, (session) {
+          final workdir = params['cwd'] as String;
+          final flags = {
+            '--store': store,
+            '--workspace': session.workspace,
+            '--config': params['config'] as String,
+            '--model': params['model'] as String,
+            '--tier': params['tier'] as String,
+          };
+          final workHost = HarnessHost(
+            host.terminal,
+            host.os,
+            host.environment,
+            Directory(workdir),
+            clients: host.clients,
+          );
+          return session.turn(Settings(workHost, flags), params);
+        });
       case 'session.cancel':
-        final session = _session(params['sessionId'] as String);
+        final session = sessions[params['sessionId'] as String];
         final requestId = params['requestId'] as String;
-        if (session.feed.requestId != requestId || session.cancellation == null)
+        if (session == null ||
+            session.feed.requestId != requestId ||
+            session.cancellation == null) {
           return false;
+        }
         session.cancellation!.cancel();
         return true;
       case 'session.steer':
-        await _session(
-          params['sessionId'] as String,
-        ).controller?.steer(params['text'] as String);
+        final controller = sessions[params['sessionId'] as String]?.controller;
+        if (controller == null) return false;
+        await controller.steer(params['text'] as String);
         return true;
       case 'approval.submit':
         final origin = params['origin'] as Json;
@@ -286,11 +367,11 @@ final class _Daemon {
         );
         return {'receipt': response.name};
       case 'question.submit':
-        final session = _session(params['sessionId'] as String);
-        return session.answer(
-          params['questionId'] as String,
-          params['answer'] as Json,
-        );
+        return sessions[params['sessionId'] as String]?.answer(
+              params['questionId'] as String,
+              params['answer'] as Json,
+            ) ??
+            false;
       case 'exec.run':
         final execution = _execution(params['execId'] as String);
         final flags = Map<String, String>.from(params['flags'] as Json);
@@ -330,17 +411,19 @@ final class _Daemon {
 }
 
 final class _Session implements AgentView {
-  _Session(this.id, this.workspace, this.engine);
+  _Session(this.id, this.workspace, this.engine, this.feed);
 
   final String id, workspace;
   final HarnessEngine engine;
-  final feed = EventFeed();
+  final EventFeed feed;
   AgentController? controller;
   Cancellation? cancellation;
   Future<Json>? _work;
   Completer<Json?>? _question;
   String? _questionId;
   StreamRedactor? _deltaRedactor;
+
+  bool get running => _work != null;
 
   String redact(String text) => controller?.redactApprovalValue(text) ?? text;
 

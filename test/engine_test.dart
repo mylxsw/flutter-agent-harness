@@ -107,6 +107,52 @@ void main() {
     expect(_decide(approvals, request, 'deny'), ApprovalReceipt.expired);
   });
 
+  test(
+    'evicts old completed receipts independently of pending tickets',
+    () async {
+      final approvals = ApprovalCoordinator(completedLimit: 2);
+      ApprovalRequest open(int version) => approvals.open(
+        origin: _origin,
+        payload: {'version': version},
+        offers: ['once'],
+        expiresAt: DateTime.now().add(const Duration(minutes: 1)),
+      );
+
+      final pending = open(0);
+      addTearDown(() => approvals.forget(pending));
+      final first = open(1);
+      final second = open(2);
+      final third = open(3);
+
+      expect(_decide(approvals, first, 'once'), ApprovalReceipt.applied);
+      expect(
+        _decide(approvals, second, 'deny', reason: 'wait'),
+        ApprovalReceipt.applied,
+      );
+      approvals.cancel(third);
+
+      expect(_decide(approvals, first, 'once'), ApprovalReceipt.invalid);
+      expect(first.status, ApprovalStatus.approved);
+      expect(
+        _decide(approvals, second, 'deny', reason: 'wait'),
+        ApprovalReceipt.duplicate,
+      );
+      expect(
+        _decide(approvals, second, 'deny', reason: 'other'),
+        ApprovalReceipt.conflict,
+      );
+      expect(_decide(approvals, third, 'once'), ApprovalReceipt.cancelled);
+      expect(pending.status, ApprovalStatus.pending);
+      expect(_decide(approvals, pending, 'once'), ApprovalReceipt.applied);
+      expect(await pending.result, (grant: 'once', reason: null));
+      expect(
+        _decide(approvals, second, 'deny', reason: 'wait'),
+        ApprovalReceipt.invalid,
+      );
+      expect(_decide(approvals, pending, 'once'), ApprovalReceipt.duplicate);
+    },
+  );
+
   for (final cancel in [false, true]) {
     test(
       'embedded run applies the winning approval once (cancel: $cancel)',

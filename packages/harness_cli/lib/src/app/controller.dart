@@ -83,6 +83,24 @@ class AmbiguousModel extends FormatException {
 
 typedef ExecOptions = ({SandboxMode sandbox, int? maxTurns, int? budgetMicros});
 
+Json? executionPrices(Json profile, int? cliBudget) {
+  final prices =
+      profile['prices'] as Json? ??
+      (cliBudget != null && profile['provider'] == 'scripted'
+          ? <String, dynamic>{
+              'currency': 'USD',
+              'inputPerMillion': 1,
+              'outputPerMillion': 1,
+            }
+          : null);
+  if (cliBudget != null && prices?['currency'] != 'USD') {
+    throw const FormatException(
+      '--budget-usd requires USD prices for the selected model.',
+    );
+  }
+  return prices;
+}
+
 String? configuredModelSpec(Settings config) =>
     config.flags['--profile'] ??
     config.flags['--model'] ??
@@ -684,20 +702,7 @@ class AgentController {
       client = built;
     }
     final cliBudget = execution?.budgetMicros;
-    final prices =
-        profile['prices'] as Json? ??
-        (cliBudget != null && profile['provider'] == 'scripted'
-            ? <String, dynamic>{
-                'currency': 'USD',
-                'inputPerMillion': 1,
-                'outputPerMillion': 1,
-              }
-            : null);
-    if (cliBudget != null && prices?['currency'] != 'USD') {
-      throw const FormatException(
-        '--budget-usd requires USD prices for the selected model.',
-      );
-    }
+    final prices = executionPrices(profile, cliBudget);
     final s = ensure();
     final rate = usageRate;
     final turnConnection = using;

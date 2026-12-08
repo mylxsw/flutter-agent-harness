@@ -8,9 +8,14 @@ import 'package:flutter_agent_harness/runtime.dart' show Json;
 /// A short replay window for a live turn. Durable history stays in the session
 /// journal. Keep the open prompt separately so reconnects can always answer it.
 final class EventFeed {
+  EventFeed({int Function()? nextCursor})
+    : _nextCursor = nextCursor,
+      cursor = nextCursor?.call() ?? 0;
+
+  final int Function()? _nextCursor;
   final _history = Queue<_EventFrame>();
   final _clients = <_EventSink>{};
-  int cursor = 0;
+  int cursor;
   int _historyBytes = 0;
   String? requestId;
   Json? prompt;
@@ -18,7 +23,8 @@ final class EventFeed {
   bool get attached => _clients.isNotEmpty;
 
   void send(String kind, [Json fields = const {}]) {
-    final event = {'kind': kind, 'cursor': ++cursor, ...fields};
+    cursor = _nextCursor?.call() ?? cursor + 1;
+    final event = {'kind': kind, 'cursor': cursor, ...fields};
     final frame = _EventFrame(event);
     _history.add(frame);
     _historyBytes += frame.wire.length;

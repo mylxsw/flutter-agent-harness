@@ -39,6 +39,14 @@ watch a turn from another terminal in the same workspace, use
 submit a decision. The first valid decision takes effect. Closing a terminal
 leaves the turn available to other clients. Ctrl+C cancels the active turn.
 
+The daemon retains the 16 most recently used detached idle sessions. Attached
+sessions, active turns, and running jobs stay loaded. Evicted sessions reopen
+from their journals. Independently of session eviction, the coordinator
+retains the 1,024 most recent completed approval receipts in the current
+daemon. Within that window, repeating the same decision returns `duplicate`
+and submitting a different decision returns `conflict`. Older IDs return
+`invalid` and cannot run the tool again.
+
 `harness daemon status` reports the daemon for the selected store.
 `harness daemon stop` stops it, including any active turns.
 `harness daemon serve` runs it in the foreground. A global Dart installation

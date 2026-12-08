@@ -5,6 +5,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter_agent_harness/runtime.dart' show Json, newId;
 import 'package:flutter_agent_harness/session.dart';
 import 'package:harness_cli/src/daemon/transport.dart';
 import 'package:path/path.dart' as p;
@@ -181,6 +182,170 @@ void main() {
       expect(
         File(p.join(workspace.path, 'reconnected.txt')).readAsStringSync(),
         'resumed',
+      );
+    },
+  );
+
+  test(
+    'invalid exec options fail before reading an open stdin or starting a daemon',
+    () async {
+      for (final (flags, message) in [
+        (['--sandbox', 'invalid'], 'Unknown sandbox mode'),
+        (['--max-turns', '0'], '--max-turns must be a positive integer'),
+        (['--budget-usd', '-1'], '--budget-usd must be a nonnegative decimal'),
+        (
+          ['--schema', p.join(root.path, 'absent.json')],
+          'Could not load a valid JSON Schema',
+        ),
+        (['--tier', 'invalid'], 'Choose --tier'),
+        (['--session', ''], 'Expected a session ID'),
+        (['--continue', '--session', 'conflict'], 'Conflicting options'),
+        (['--local', '--sandbox', 'invalid'], 'Unknown sandbox mode'),
+      ]) {
+        final process = await Process.start(binary, [
+          'exec',
+          '--json',
+          ...options(),
+          ...flags,
+        ]);
+        final output = process.stdout.transform(utf8.decoder).join();
+        final errors = process.stderr.transform(utf8.decoder).join();
+        try {
+          // Keep the pipe open without writing any input or sending EOF.
+          expect(await process.exitCode.timeout(const Duration(seconds: 5)), 1);
+          expect(await errors, contains(message));
+          final events = LineSplitter.split(await output).map(jsonDecode);
+          expect(events.single, containsPair('type', 'error'));
+          expect(store.existsSync(), isFalse);
+        } finally {
+          process.kill();
+          await process.exitCode;
+          await process.stdin.close();
+        }
+      }
+    },
+  );
+
+  test(
+    'idle eviction preserves pending work, live jobs and duplicate receipts',
+    () async {
+      final run = await Process.run(binary, [
+        'exec',
+        ...options(),
+        'bootstrap',
+      ]);
+      expect(run.exitCode, 0, reason: run.stderr.toString());
+      final histories = SessionStore(store);
+      final target = histories.create(workspace);
+      final id = p.basename(target.path);
+      final client = await DaemonEndpoint(
+        store.path,
+      ).ensureRunning(start: false);
+      addTearDown(client.close);
+
+      Future<Json> turn(
+        Directory session,
+        String text, {
+        String tier = 'safe',
+      }) async =>
+          await client.call('session.turn', {
+                'sessionId': p.basename(session.path),
+                'text': text,
+                'requestId': newId(),
+                'cwd': workspace.path,
+                'config': config,
+                'model': 'scripted:test',
+                'tier': tier,
+                'images': <String>[],
+                'resume': false,
+              })
+              as Json;
+
+      final pending = turn(target, 'write retained.txt once');
+      unawaited(pending.then<void>((_) {}, onError: (Object _) {}));
+      await _until(
+        () => Session.history(
+          target,
+        ).any((row) => row['type'] == 'approvalRequested'),
+      );
+      final ticket = Session.history(
+        target,
+      ).singleWhere((row) => row['type'] == 'approvalRequested');
+
+      final jobSession = Platform.isWindows
+          ? null
+          : histories.create(workspace);
+      if (jobSession != null) {
+        final job = await turn(
+          jobSession,
+          'shell-bg while [ ! -f finish ]; do sleep 0.1; done',
+          tier: 'yolo',
+        );
+        expect(job['status'], 'completed');
+        expect(
+          Session.history(
+            jobSession,
+          ).where((row) => row['type'] == 'jobSpawned'),
+          hasLength(1),
+        );
+      }
+
+      // Use a separate workspace so its turns pass the guard on sibling
+      // effects while the original workspace has a live command.
+      final pressure = Directory(p.join(root.path, 'pressure'))..createSync();
+      for (var i = 0; i < 17; i++) {
+        final outcome = await turn(histories.create(pressure), 'churn $i');
+        expect(outcome['status'], 'completed');
+      }
+      if (jobSession != null) {
+        final jobs = await turn(jobSession, 'jobs', tier: 'yolo');
+        final rows =
+            (jsonDecode(jobs['answer'] as String) as Json)['jobs'] as List;
+        expect(rows.single, containsPair('status', 'running'));
+        File(p.join(workspace.path, 'finish')).createSync();
+        await _until(
+          () => Session.history(jobSession).any(
+            (row) => row['type'] == 'jobFinished' && row['status'] == 'exited',
+          ),
+        );
+      }
+
+      final decision = {
+        'sessionId': id,
+        'origin': ticket['origin'],
+        'grant': 'once',
+        'approvalId': ticket['approvalId'],
+        'payloadDigest': ticket['payloadDigest'],
+      };
+      expect(await client.call('approval.submit', decision), {
+        'receipt': 'applied',
+      });
+      final outcome = await pending;
+      expect(outcome['status'], 'completed');
+      expect(
+        File(p.join(workspace.path, 'retained.txt')).readAsStringSync(),
+        'once',
+      );
+      final ready = await client
+          .events({'sessionId': id, 'after': '${outcome['cursor']}'})
+          .first
+          .timeout(const Duration(seconds: 10));
+      expect(ready['kind'], 'ready');
+      // A new feed has a newer cursor than the evicted one. The journal and
+      // approval receipt still belong to the same session.
+      expect(ready['cursor'] as int, greaterThan(outcome['cursor'] as int));
+      expect(await client.call('approval.submit', decision), {
+        'receipt': 'duplicate',
+      });
+      expect(
+        (await turn(target, 'reconnected'))['answer'],
+        'You said: reconnected',
+      );
+      expect(
+        Session.history(
+          target,
+        ).where((row) => row['type'] == 'approvalDecided'),
+        hasLength(1),
       );
     },
   );
