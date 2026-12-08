@@ -241,23 +241,66 @@ class AgentController {
         ),
       );
 
-  void toggleSandbox() {
-    sandboxEnabled = !sandboxEnabled;
-    _sandbox = null;
-    line(sandboxStatus);
+  ({bool enabled, bool available, String mechanism})? _remoteSandbox;
+  bool _reportedSandboxFallback = false;
+
+  ({bool enabled, bool available, String mechanism}) get _sandboxState {
+    if (_remoteSandbox case final state?) return state;
+    final verification = sandbox;
+    return (
+      enabled: verification.policy.enabled,
+      available: verification.verified,
+      mechanism: verification.backend.mechanism,
+    );
   }
 
-  String? get sandboxWarning => sandboxEnabled && !sandbox.verified
-      ? l(sandboxUnavailableNotice, '系统沙箱不可用，继续运行。')
-      : null;
-  String get sandboxStatus =>
-      sandboxWarning ??
-      (sandboxEnabled
-          ? l(
-              'OS sandbox: ${sandbox.backend.mechanism}',
-              '系统沙箱：${sandbox.backend.mechanism}',
-            )
-          : l('OS sandbox: disabled', '系统沙箱：已禁用'));
+  void toggleSandbox() {
+    sandboxEnabled = !(_remoteSandbox?.enabled ?? sandboxEnabled);
+    _sandbox = null;
+    _remoteSandbox = null;
+    line(_sandboxTransitionNotice() ?? sandboxStatus);
+  }
+
+  String? _sandboxTransitionNotice() {
+    final (:enabled, :available, mechanism: _) = _sandboxState;
+    final fallback = enabled && !available;
+    final enteringFallback = fallback && !_reportedSandboxFallback;
+    _reportedSandboxFallback = fallback;
+    return enteringFallback
+        ? l(sandboxUnavailableNotice, '系统沙箱不可用，继续运行。')
+        : null;
+  }
+
+  String get sandboxStatus => switch (_sandboxState) {
+    (enabled: false, available: _, mechanism: _) => l(
+      'OS sandbox: disabled',
+      '系统沙箱：已禁用',
+    ),
+    (enabled: true, available: false, mechanism: _) => l(
+      'OS sandbox: unavailable',
+      '系统沙箱：不可用',
+    ),
+    (:final mechanism, enabled: true, available: true) => l(
+      'OS sandbox: $mechanism',
+      '系统沙箱：$mechanism',
+    ),
+  };
+
+  void _updateRemoteSandbox(Object? value) {
+    if (value case {
+      'enabled': final bool enabled,
+      'available': final bool available,
+      'mechanism': final String mechanism,
+    }) {
+      _remoteSandbox = (
+        enabled: enabled,
+        available: available,
+        mechanism: mechanism,
+      );
+      if (_sandboxTransitionNotice() case final warning?) line(warning);
+    }
+  }
+
   DurableSession? session;
   late Json profile;
   late String permissionMode;
@@ -430,6 +473,8 @@ class AgentController {
     _detachRemote();
     await session?.close();
     session = null;
+    _remoteSandbox = null;
+    _reportedSandboxFallback = false;
   }
 
   Future<void> close() async {
@@ -599,12 +644,12 @@ class AgentController {
       }
     }
     if (sessionNotices && (execution != null || !banner)) {
-      if (sandboxWarning case final warning?) line(warning);
+      if (_sandboxTransitionNotice() case final warning?) line(warning);
     }
     if (execution != null) return;
     if (banner)
       line(
-        'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${session!.transcript.starts.length} turns)'}\n  model      $modelName\n  permissions $permissionMode\n  store      ${store.directory.path}\n  note       $sandboxStatus\nType a message, or /help.',
+        'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${session!.transcript.starts.length} turns)'}\n  model      $modelName\n  permissions $permissionMode\n  store      ${store.directory.path}\n  note       ${_sandboxTransitionNotice() ?? sandboxStatus}\nType a message, or /help.',
       );
     if (client == null && banner) line(catalog.keyRequired(using));
     if (!sessionNotices) return;
@@ -1088,12 +1133,15 @@ class AgentController {
   void _remoteEvent(RemoteSession remote, Json event) {
     switch (event['kind']) {
       case 'ready':
+        _updateRemoteSandbox(event['sandbox']);
         if (event['externalIntervention'] case final Json recovery) {
           _reportExternalIntervention(recovery);
         }
         if (event['requestId'] case final String id) _remoteActive(remote, id);
         if (event['prompt'] case final Json prompt)
           _remoteEvent(remote, prompt);
+      case 'sandbox':
+        _updateRemoteSandbox(event['sandbox']);
       case 'externalIntervention':
         _reportExternalIntervention(event['value'] as Json);
       case 'started':

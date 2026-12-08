@@ -131,6 +131,13 @@ current prompt. Earlier approval, question, dismissal and intervention
 frames are omitted from replay. A live `approval` or `question` carries
 `value`. A live `dismiss` clears that prompt.
 
+`ready.sandbox` contains the most recent daemon sandbox verification for the
+session, when available. When preparing a turn, the daemon sends a live
+`sandbox` frame carrying the same field. It contains `enabled` and `available`
+booleans and a `mechanism` string, with optional `reason` and `warning` strings.
+Use the `ready` snapshot on reconnect. Earlier sandbox frames are omitted from
+replay.
+
 Session frames include `started` and `ended` with `requestId`, `event` with
 a journal row in `value`, `delta`, `answer`, `notice`, `usageFooter`,
 `usageReport` with `text`, `info` with `title` and `value`,

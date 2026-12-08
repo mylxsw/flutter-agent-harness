@@ -1014,6 +1014,8 @@ final class _Session implements AgentView {
         }
         controller = agent;
         if (old != null) await old.capabilities.close();
+        feed.sandbox = agent.sandbox.toJson();
+        feed.send('sandbox', {'sandbox': feed.sandbox});
         agent.pendingImagePaths = images;
         _deltaRedactor = StreamRedactor(config.secrets);
         final outcome = await agent.turn(

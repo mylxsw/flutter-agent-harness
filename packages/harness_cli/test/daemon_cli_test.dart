@@ -365,6 +365,101 @@ void main() {
   );
 
   test(
+    'daemon plain reports a failed sandbox probe between turns once',
+    () async {
+      final cli = await start([
+        '--sandbox',
+        '--permission-mode',
+        'bypassPermissions',
+      ]);
+      int prompts = 1;
+      await cli.waitFor('you> ');
+      int notices() =>
+          sandboxUnavailableNotice.allMatches(cli.output.toString()).length;
+      Future<String> command(String input) async {
+        final start = cli.output.length;
+        await cli.send(input);
+        await cli.waitFor('you> ', occurrences: ++prompts);
+        return cli.output.toString().substring(start);
+      }
+
+      await command('first turn');
+      expect(await command('/status'), contains('OS sandbox: seatbelt'));
+      expect(notices(), 0);
+      final session = SessionStore(store).list().single;
+      final makeReadOnly = await Process.run('chmod', ['u-w', workspace.path]);
+      expect(makeReadOnly.exitCode, 0, reason: makeReadOnly.stderr.toString());
+      try {
+        expect(
+          await command('second turn'),
+          contains(sandboxUnavailableNotice),
+        );
+        final status = await command('/status');
+        expect(status, contains('OS sandbox: unavailable'));
+        expect(status, isNot(contains('OS sandbox: seatbelt')));
+        expect(
+          await command('shell printf fallback-shell'),
+          contains('fallback-shell'),
+        );
+        expect(await command('/status'), contains('OS sandbox: unavailable'));
+        expect(notices(), 1);
+
+        // An attachment made after the replay window was cleared sees the
+        // daemon's latest state even with a different local startup setting.
+        final follower = await start([
+          '--no-sandbox',
+          '--session',
+          p.basename(session.path),
+        ]);
+        await follower.waitFor('you> ');
+        expect(follower.output.toString(), contains(sandboxUnavailableNotice));
+        await follower.send('/status');
+        await follower.waitFor('you> ', occurrences: 2);
+        expect(follower.output.toString(), contains('OS sandbox: unavailable'));
+        final toggleStart = follower.output.length;
+        await follower.send('/sandbox');
+        await follower.waitFor('you> ', occurrences: 3);
+        expect(
+          follower.output.toString().substring(toggleStart),
+          contains('OS sandbox: disabled'),
+        );
+        await follower.exit();
+      } finally {
+        final restore = await Process.run('chmod', ['u+w', workspace.path]);
+        expect(restore.exitCode, 0, reason: restore.stderr.toString());
+      }
+
+      await command('seatbelt restored');
+      expect(await command('/status'), contains('OS sandbox: seatbelt'));
+      expect(notices(), 1);
+      await cli.exit();
+      expect(SessionStore(store).list().map((d) => d.path), [session.path]);
+      final history = Session.history(session);
+      final isolation = history
+          .where((e) => e['type'] == 'configSnapshot')
+          .map((e) => e['command']['osIsolation'] as Json)
+          .toList();
+      expect(isolation.map((e) => e['mechanism']), [
+        'seatbelt',
+        'none',
+        'none',
+        'seatbelt',
+      ]);
+      expect(isolation.map((e) => e['enabled']), everyElement(isTrue));
+      expect(isolation.map((e) => e['available']), [true, false, false, true]);
+      expect(isolation[1]['reason'], 'probeFailed');
+      expect(history.where((e) => e['type'] == 'approvalRequested'), isEmpty);
+      expect(
+        history.singleWhere(
+          (e) => e['type'] == 'toolFinished',
+        )['result']['stdout'],
+        'fallback-shell',
+      );
+    },
+    skip: Platform.isMacOS ? false : 'Requires the macOS sandbox probe',
+  );
+
+  test(
     'authenticated schedule.add rejects execution flags before persistence',
     () async {
       final bootstrap = await Process.run(binary, [
