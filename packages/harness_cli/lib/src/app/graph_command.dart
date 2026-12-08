@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_agent_harness/graph.dart';
 import 'package:flutter_agent_harness/graph_io.dart';
+import 'package:flutter_agent_harness/orchestrator.dart';
 import 'package:flutter_agent_harness/memory.dart';
 import 'package:flutter_agent_harness/policy_host.dart';
 import 'package:flutter_agent_harness/runtime.dart' show ToolFailure, newId;
@@ -10,6 +11,9 @@ import 'package:flutter_agent_harness/workspace.dart';
 import 'package:path/path.dart' as p;
 
 import 'host.dart';
+import 'catalog.dart';
+import 'config.dart';
+import 'controller.dart' show resolveModelSelection;
 
 const _consumers = {
   'consumer',
@@ -255,6 +259,15 @@ Future<int> runGraphCommand(
     ),
   };
   final withMemory = flags.containsKey('--memory');
+  if (flags.containsKey('--model') && flags.containsKey('--profile')) {
+    throw const FormatException('Choose one graph model or profile');
+  }
+  final modelSpec = flags['--profile'] ?? flags['--model'];
+  final settings = modelSpec == null ? null : Settings(host, flags);
+  final catalog = settings == null ? null : Catalog(settings);
+  final profile = modelSpec == null
+      ? null
+      : resolveModelSelection(settings!, catalog!, modelSpec);
   if (withMemory && !(Platform.isMacOS || Platform.isLinux)) {
     throw ToolFailure('memoryStorageUnavailable');
   }
@@ -262,6 +275,9 @@ Future<int> runGraphCommand(
     '--id',
     '--store',
     ...options,
+    '--model',
+    '--profile',
+    '--config',
     if (withMemory) ...{'--memory', '--workspace', '--tier'},
   });
   String require(String option) =>
@@ -295,10 +311,27 @@ Future<int> runGraphCommand(
       ? null
       : Input.of(host.terminal, echoToError: true);
   Future<void> approvalQueue = Future.value();
-  final graph = GraphStore(
+  final graph = Orchestrator.staticWorkflow(
     Directory(p.join(root.path, 'graphs')),
     _policy,
-    {for (final role in _policy.roles.keys) role: _work},
+    {
+      for (final role in _policy.roles.entries)
+        role.key: profile == null
+            ? _work
+            : Orchestrator.modelGraphWorker(
+                () => catalog!.build(profile),
+                role.value.outputs.keys.toSet(),
+                redact: settings!.redact,
+              ),
+    },
+    workerBinding: profile == null
+        ? null
+        : digest({
+            'worker': 'model-graph-1',
+            'provider': profile['provider'],
+            'model': profile['model'],
+            'baseUrl': profile['baseUrl'],
+          }),
     effects:
         effects ??
         OfflineGraphEffects(Directory(p.join(root.path, 'graph-effects'))),

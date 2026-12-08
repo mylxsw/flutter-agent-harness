@@ -1,6 +1,8 @@
 # Run and recover local task graphs
 
-The CLI runs static graphs with offline roles and a local effect recorder. A
+The CLI can run static graph roles as model-backed subagents. Pass `--model CONNECTION/MODEL` or `--profile ALIAS` with the same selection on `graph run`, `status`, `resume`, and `resolve`. Each model receives the admitted snapshot and bound inputs, then produces the role's declared output artifacts. The graph journal pins the model executor on admission and reuses completed worker receipts on replay.
+
+Invocations without a model selection use the offline roles and local effect recorder. A
 Dart host can supply its own trusted roles, workers, and effect adapter through
 `lib/graph.dart` and `lib/graph_io.dart`. The graph code has no dependency
 on the terminal UI.
@@ -80,9 +82,7 @@ published state and reserves their fixed units against a single budget before
 dispatch. Each new worker attempt has its own reservation. Completion or
 conflict settles the reservation, and retrying an incomplete worker attempt
 charges its previous bound. Uncertain reservations remain in the journal
-across restart. This budget covers fixed-cost graph workers and the recorder
-contract. A host with metered tools or providers must supply enforceable
-per-attempt bounds and account for all charges on a keyed operation.
+across restart. The graph budget counts role admissions and effect-recorder units. Model-backed roles also incur the configured provider’s token charges.
 
 | Last durable point | What resume does |
 | --- | --- |

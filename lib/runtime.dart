@@ -121,6 +121,14 @@ class ToolFailure implements Exception {
 
 class Conflict implements Exception {}
 
+/// A tool checkpoint releases the active run and can be replayed with its
+/// original call ID when the host observes the supplied readiness condition.
+final class ToolSuspension implements Exception {
+  const ToolSuspension(this.reason, this.details);
+  final String reason;
+  final Json details;
+}
+
 /// The tool may have performed an effect. Stop the turn without retrying.
 final class EffectOutcomeUnknown implements Exception {
   final String reason;
@@ -170,6 +178,7 @@ class ToolContext {
 
   /// Metadata from the model-visible tool registry for this run.
   final List<Json> toolInventory;
+  final Json? checkpoint;
   ToolContext(
     this.cancellation,
     this.emit, [
@@ -177,6 +186,7 @@ class ToolContext {
     this.effectiveTimeoutMs,
     this.invocation,
     this.toolInventory = const [],
+    this.checkpoint,
   ]);
 }
 
@@ -201,6 +211,7 @@ class Tool {
   final Json modelSchema;
   final ToolMeta? meta;
   final Future<Json> Function(Json, ToolContext)? start;
+  final void Function(Json, ToolContext)? prepare;
   ToolMeta metaFor(String name) =>
       meta ??
       ToolMeta(
@@ -228,6 +239,7 @@ class Tool {
     Json? modelSchema,
     this.meta,
     this.start,
+    this.prepare,
     this.diff,
     this.proposedVersion,
     this.resolveExpectedVersion,
@@ -303,6 +315,7 @@ class Run {
   final Json? inputReceipt;
   final FutureOr<void> Function(String)? onFinished;
   final List<Json> checkpointCalls;
+  final Json? toolCheckpoint;
   final bool resumed;
   final Json Function(String, String, Object)? saveContinuation;
   final Future<Json?> Function(Json)? respond;
@@ -316,6 +329,7 @@ class Run {
   final int? maxTurns;
   final Map<String, Tool> _tools;
   final String? parentRunId;
+  final Json approvalContext;
   late Map<String, Json> _schemas = _snapshotSchemas();
   Map<String, Json> _snapshotSchemas() => Map.unmodifiable(
     Map.fromEntries(
@@ -361,6 +375,7 @@ class Run {
     this.inputReceipt,
     this.onFinished,
     this.checkpointCalls = const [],
+    this.toolCheckpoint,
     this.resumed = false,
     this.saveContinuation,
     this.respond,
@@ -376,6 +391,7 @@ class Run {
     this.evidenceCredentials,
     this.redactCredentialEvidence,
     this.parentRunId,
+    this.approvalContext = const {},
     this.observe,
   }) : now = clock ?? DateTime.now,
        cancellation = cancellation ?? Cancellation(),
@@ -568,7 +584,7 @@ class Run {
       Json next = const {'kind': 'modelRequest'},
       Json details = const {},
     }) async {
-      if (nonInteractive)
+      if (nonInteractive && reason != 'awaitingTasks')
         return finish('failed', {'reason': reason, ...details});
       await (onPause ?? shutdown)?.call();
       if (hooks != null) {
@@ -839,6 +855,7 @@ class Run {
               };
               final request = {
                 ...call,
+                ...approvalContext,
                 if (remainingEditPaths.isNotEmpty)
                   'remainingEditPaths': remainingEditPaths.toList(),
                 'runId': runId,
@@ -945,6 +962,7 @@ class Run {
                   });
                 emit('approvalDecided', {
                   ...call,
+                  ...approvalContext,
                   if (ticket != null) ...ticket.envelope,
                   if (ticket != null) 'approvalStatus': ticket.status.name,
                   'approved': allowed,
@@ -1048,6 +1066,25 @@ class Run {
                     : null;
                 if (effectiveTimeout != null && effectiveTimeout <= 0)
                   return await pauseCalls('deadline');
+                final context = ToolContext(
+                  cancellation,
+                  (type, data) =>
+                      emit(type, {'toolCallId': call['toolCallId'], ...data}),
+                  resource,
+                  effectiveTimeout,
+                  (
+                    sessionId: log.sessionId,
+                    runId: runId!,
+                    toolCallId: call['toolCallId'] as String,
+                    workspace: proposal?['workspace'] as String?,
+                    role: gate?.role,
+                  ),
+                  _inventory,
+                  toolCheckpoint?['toolCallId'] == call['toolCallId']
+                      ? toolCheckpoint
+                      : null,
+                );
+                tool.prepare?.call(arguments, context);
                 started = true;
                 emit('toolStarted', {
                   if (effectiveTimeout != null)
@@ -1069,29 +1106,22 @@ class Run {
                     answer ??
                     (tool.start == null
                         ? tool.execute(arguments)
-                        : await tool.start!(
-                            arguments,
-                            ToolContext(
-                              cancellation,
-                              (type, data) => emit(type, {
-                                'toolCallId': call['toolCallId'],
-                                ...data,
-                              }),
-                              resource,
-                              effectiveTimeout,
-                              (
-                                sessionId: log.sessionId,
-                                runId: runId!,
-                                toolCallId: call['toolCallId'] as String,
-                                workspace: proposal?['workspace'] as String?,
-                                role: gate?.role,
-                              ),
-                              _inventory,
-                            ),
-                          ));
+                        : await tool.start!(arguments, context));
                 if (tool.diff != null) afterEffect?.call(call);
               }
             }
+          } on ToolSuspension catch (e) {
+            return pause(
+              e.reason,
+              details: e.details,
+              next: {
+                'kind': 'toolCalls',
+                'calls': calls.sublist(index),
+                'toolCallIds': [
+                  for (final c in calls.skip(index)) c['toolCallId'],
+                ],
+              },
+            );
           } on EffectOutcomeUnknown catch (e) {
             unknownEffect = true;
             result = {'status': 'unknown', 'reason': e.reason};

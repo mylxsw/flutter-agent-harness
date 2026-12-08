@@ -95,6 +95,7 @@ class GraphStore {
   final GraphEffects? effects;
   final GraphCheckpoint? checkpoint;
   final GraphMemory? memory;
+  final String? workerBinding;
 
   GraphStore(
     this.directory,
@@ -103,6 +104,7 @@ class GraphStore {
     this.effects,
     this.checkpoint,
     this.memory,
+    this.workerBinding,
   }) : _workers = Map.unmodifiable(workers);
 
   Directory _run(String id) =>
@@ -159,6 +161,7 @@ class GraphStore {
         'manifest': plan.manifest,
         'planDigest': plan.digest,
         'authority': plan.authority,
+        if (workerBinding != null) 'workerBinding': workerBinding,
         if (memory case final config?) 'memory': config._binding,
         'snapshot': {
           for (final entry in captured.entries)
@@ -237,6 +240,11 @@ class GraphStore {
       if (plan.authority != start['authority']) {
         throw const FormatException(
           'Graph role authority changed since admission',
+        );
+      }
+      if (start['workerBinding'] != workerBinding) {
+        throw const FormatException(
+          'Graph model executor differs from admission',
         );
       }
       if (graphJson(start['memory']) != graphJson(memory?._binding)) {

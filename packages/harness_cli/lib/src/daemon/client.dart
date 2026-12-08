@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/runtime.dart'
@@ -57,6 +58,39 @@ Future<int> daemonCommand(
       }
     default:
       throw const FormatException('Use harness daemon serve, status or stop.');
+  }
+}
+
+Future<int> runTaskCommand(
+  HarnessHost host,
+  Map<String, String> flags,
+  List<String> args,
+) async {
+  final owner = flags['--session'];
+  final params = switch (args) {
+    ['list'] => <String, dynamic>{},
+    ['status' || 'cancel', final id] => {'taskId': id},
+    ['merge', final id, final tree] => {'taskId': id, 'reviewedTree': tree},
+    _ => throw const FormatException(
+      'Use task list, status ID, cancel ID or merge ID REVIEWED_TREE.',
+    ),
+  };
+  if (owner == null || owner.isEmpty) {
+    throw const FormatException('Task commands require --session ID.');
+  }
+  final config = Settings(host, flags);
+  final connection = await DaemonEndpoint(
+    canonicalStorePath(config.store),
+  ).ensureRunning(start: true);
+  try {
+    final result = await connection.call('task.${args.first}', {
+      'sessionId': owner,
+      ...params,
+    });
+    host.terminal.write('${jsonEncode(result)}\n');
+    return 0;
+  } finally {
+    connection.close();
   }
 }
 

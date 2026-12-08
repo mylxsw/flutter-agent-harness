@@ -94,6 +94,10 @@ class Repl extends AgentController implements AgentView, RemotePromptView {
   void dismissRemotePrompt() => input.interrupt();
   @override
   Future<ApprovalDecision> approve(Json event) async {
+    if (event['taskTitle'] case final String title) {
+      final name = jsonEncode(title);
+      line(l('Task approval for $name', '子任务审批：$name'));
+    }
     final decision = await approval(event);
     _detachOnPromptEof();
     return decision;
@@ -101,6 +105,10 @@ class Repl extends AgentController implements AgentView, RemotePromptView {
 
   @override
   Future<Json?> ask(Json value) async {
+    if (value['taskTitle'] case final String title) {
+      final name = jsonEncode(title);
+      line(l('Task input for $name', '子任务输入：$name'));
+    }
     final answer = await question(value);
     if (answer == null) _detachOnPromptEof();
     return answer;

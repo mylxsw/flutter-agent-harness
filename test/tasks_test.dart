@@ -1,0 +1,642 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_agent_harness/budget.dart';
+import 'package:flutter_agent_harness/engine.dart';
+import 'package:flutter_agent_harness/durable.dart';
+import 'package:flutter_agent_harness/policy_host.dart';
+import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/workspace.dart';
+import 'package:flutter_agent_harness/model.dart';
+import 'package:flutter_agent_harness/runtime.dart'
+    show PolicyGate, ToolFailure, newId;
+import 'package:flutter_agent_harness/sandbox.dart';
+import 'package:path/path.dart' as p;
+import 'package:test/test.dart';
+
+void main() {
+  late Directory root, store, workspace;
+  late HarnessEngine engine;
+  late Orchestrator runtime;
+  late String session, run;
+
+  setUp(() {
+    root = Directory.systemTemp.createTempSync('task-runtime-');
+    store = Directory(p.join(root.path, 'store'));
+    workspace = Directory(p.join(root.path, 'workspace'))..createSync();
+    engine = HarnessEngine(taskDirectory: store);
+    runtime = engine.orchestrator!;
+    session = newId();
+    run = newId();
+  });
+
+  tearDown(() async {
+    await engine.close();
+    root.deleteSync(recursive: true);
+  });
+
+  TaskScope scope(
+    ModelClient Function() model, {
+    TreeBudget? budget,
+    String tier = 'safe',
+    Set<String> tools = const {
+      'read_file',
+      'write_file',
+      'list_dir',
+      'ask_user',
+      ...taskToolNames,
+    },
+    bool externalApprovals = false,
+    PolicyGate? gate,
+    void Function(Json)? observe,
+  }) => TaskScope(
+    sessionId: session,
+    runId: run,
+    budget: budget ?? TreeBudget(),
+    environment: TaskEnvironment(
+      workspace: workspace.resolveSymbolicLinksSync(),
+      model: model,
+      tier: tier,
+      sandbox: SandboxMode.workspaceWrite,
+      tools: tools,
+      event: observe,
+      policy: gate,
+      externalApprovals: externalApprovals,
+      outputReserve: 32,
+    ),
+  );
+
+  Future<Json> settled(TaskRecord task) async {
+    await runtime
+        .wait(session, {
+          'taskIds': [task.id],
+        }, Cancellation())
+        .timeout(const Duration(seconds: 5));
+    return runtime.statusFor(session, task.id);
+  }
+
+  test(
+    'idempotency is scoped, routing failure is terminal, and the ledger repairs its index',
+    () async {
+      final owner = scope(
+        () => throw StateError('Unavailable route must never build a model'),
+      );
+      final first = runtime.dispatch(
+        owner,
+        request('first', target: 'cli:codex'),
+      );
+      expect(
+        runtime.dispatch(owner, request('first', target: 'cli:codex')).id,
+        first.id,
+      );
+      expect(
+        () => runtime.dispatch(owner, request('first', target: 'acp:claude')),
+        throwsA(reason('taskIdempotencyConflict')),
+      );
+      expect(
+        () => runtime.statusFor('other-session', first.id),
+        throwsA(reason('unknownTask')),
+      );
+      final result = await settled(first);
+      expect(result, containsPair('state', 'failed'));
+      expect(result, containsPair('retryable', false));
+      expect(result, containsPair('executor', 'cli:codex'));
+      expect(result, containsPair('pollCount', 0));
+      final log = File(p.join(store.path, 'tasks', first.id, 'events.jsonl'));
+      final rows = log
+          .readAsLinesSync()
+          .map((line) => jsonDecode(line) as Json)
+          .toList();
+      expect(rows.map((row) => row['schemaVersion']), everyElement(1));
+      expect(rows.map((row) => row['state']), [
+        'queued',
+        'dispatching',
+        'failed',
+      ]);
+      expect(log.readAsStringSync(), isNot(contains('private prompt')));
+      expect(
+        () => runtime.tasks.transition(first.id, TaskState.running),
+        throwsStateError,
+      );
+      expect(() => TaskStore(store), throwsA(isA<Exception>()));
+
+      await engine.close();
+      log.writeAsStringSync('{"truncated":', mode: FileMode.append);
+      final index = File(p.join(store.path, 'tasks', 'index.json'))
+        ..deleteSync();
+      final reopened = Orchestrator(store, approvals: ApprovalCoordinator());
+      try {
+        expect(reopened.statusFor(session, first.id), result);
+        expect(log.readAsLinesSync(), hasLength(3));
+        expect(jsonDecode(index.readAsStringSync())['tasks'], [result]);
+      } finally {
+        await reopened.close();
+      }
+    },
+  );
+
+  test(
+    'parent tier, tool intersection, input response and deadline are enforced',
+    () async {
+      final questionSeen = Completer<Json>();
+      final model = _Model((history, schemas, cancel) async* {
+        expect(schemas.keys, unorderedEquals(['ask_user', 'read_file']));
+        if (history.last['role'] != 'tool') {
+          yield call('ask_user', {
+            'question': 'Choose one',
+            'options': [
+              {'id': 'a', 'label': 'First'},
+            ],
+          });
+        } else {
+          yield TextDelta(jsonEncode(history.last['result']));
+          yield AttemptCompleted('endTurn', 'stop');
+        }
+      });
+      final owner = scope(
+        () => model,
+        tools: const {'ask_user', 'read_file', 'write_file'},
+        observe: (row) {
+          if (row['type'] == 'questionAsked') questionSeen.complete(row);
+        },
+      );
+      final child = runtime.dispatch(
+        owner,
+        request(
+          'question',
+          extra: {
+            'tier': 'yolo',
+            'outputSchema': {
+              'type': 'object',
+              'required': ['choiceIds'],
+            },
+          },
+        ),
+      );
+      final visible = await questionSeen.future.timeout(
+        const Duration(seconds: 5),
+      );
+      expect(visible['taskId'], child.id);
+      expect((await settled(child))['state'], 'waiting_input');
+      expect(runtime.status(owner, child.id), containsPair('tier', 'safe'));
+      expect(
+        () => runtime.message(session, child.id, {
+          'questionId': 'wrong',
+          'answer': {'choice': 'a'},
+        }),
+        throwsA(reason('taskInputUnavailable')),
+      );
+      runtime.message(session, child.id, {
+        'questionId': visible['questionId'],
+        'answer': {'choice': 'a'},
+      });
+      // Let the pending response resume before waiting for another signal.
+      await Future<void>.delayed(Duration.zero);
+      expect((await settled(child))['output'], {
+        'status': 'answered',
+        'choiceIds': ['a'],
+      });
+
+      final waiting = scope(
+        () => _Model((_, _, cancel) async* {
+          await cancel.signal;
+        }),
+      );
+      final deadline = runtime.dispatch(
+        waiting,
+        request(
+          'deadline',
+          extra: {
+            'watch': {
+              'deadlineMs': 25,
+              'stallAfterMs': 10,
+              'pollIntervalMs': 2,
+            },
+          },
+        ),
+      );
+      expect((await settled(deadline))['state'], 'timed_out');
+    },
+  );
+
+  for (final expected in [
+    TaskState.timedOut,
+    TaskState.cancelled,
+    TaskState.failed,
+  ]) {
+    test('child deadline ordering preserves ${expected.wire}', () async {
+      final started = Completer<void>();
+      var deadlineTimers = 0;
+      var attemptDeadlineFired = false;
+      final owner = scope(
+        () => _Model((_, _, cancel) async* {
+          started.complete();
+          if (expected == TaskState.failed) throw const ModelError('deadline');
+          await cancel.signal;
+        }),
+      );
+      final outcome = await runZoned(
+        () async {
+          final task = runtime.dispatch(
+            owner,
+            request(
+              'child-deadline',
+              extra: {
+                'watch': {
+                  'deadlineMs': const Duration(hours: 1).inMilliseconds,
+                },
+              },
+            ),
+          );
+          await started.future.timeout(const Duration(seconds: 5));
+          if (expected == TaskState.cancelled) {
+            return runtime.cancel(session, task.id);
+          }
+          return settled(task);
+        },
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, delay, callback) {
+            // Keep the task-wide timer pending and deliver the child attempt
+            // deadline first, regardless of wall-clock or scheduler jitter.
+            if (delay > const Duration(minutes: 1) && ++deadlineTimers == 2) {
+              return parent.createTimer(zone, Duration.zero, () {
+                attemptDeadlineFired = true;
+                callback();
+              });
+            }
+            return parent.createTimer(zone, delay, callback);
+          },
+        ),
+      );
+      expect(deadlineTimers, 2);
+      expect(attemptDeadlineFired, expected == TaskState.timedOut);
+      expect(outcome['state'], expected.wire);
+      expect(
+        outcome['reason'],
+        expected == TaskState.failed ? 'deadline' : expected.wire,
+      );
+    });
+  }
+
+  test(
+    'tree admission is shared and cancellation releases capacity before returning',
+    () async {
+      final blocked = scope(
+        () => _Model((_, _, cancel) async* {
+          await cancel.signal;
+        }),
+        budget: TreeBudget(maxConcurrency: 1),
+      );
+      final first = runtime.dispatch(blocked, request('one'));
+      expect(
+        () => runtime.dispatch(blocked, request('two')),
+        throwsA(reason('taskConcurrencyLimit')),
+      );
+      expect((await runtime.cancel(session, first.id))['state'], 'cancelled');
+      final second = runtime.dispatch(blocked, request('two'));
+      await Future<void>.delayed(Duration.zero);
+      expect((await runtime.cancel(session, second.id))['state'], 'cancelled');
+      expect(runtime.hasLiveTasks(session), isFalse);
+
+      final tree = TreeBudget(maxDepth: 2);
+      expect(() => tree.admit(3), throwsA(reason('taskDepthLimit')));
+    },
+  );
+
+  test(
+    'a real descendant cannot dispatch beyond the root depth limit',
+    () async {
+      final model = _Model((history, schemas, cancel) async* {
+        final last = history.last;
+        if (last['role'] == 'tool') {
+          final result = last['result'] as Json;
+          yield TextDelta(
+            result['reason'] as String? ?? result['output'] as String,
+          );
+          yield AttemptCompleted('endTurn', 'stop');
+          return;
+        }
+        final prompt = history.first['text'] as String;
+        yield call('task_dispatch', {
+          'target': 'subagent:reviewer',
+          'title': 'nested $prompt',
+          'prompt': 'descendant',
+          'workspaceMode': 'inherit_readonly',
+          'wait': true,
+        });
+      });
+      final owner = scope(() => model);
+      final first = runtime.dispatch(owner, request('root'));
+      expect((await settled(first))['output'], 'taskDepthLimit');
+      final records = runtime.list(owner);
+      expect(records, hasLength(2));
+      expect(records.last['parentTaskId'], first.id);
+      expect(records.last['rootRunId'], run);
+      expect(records.last['state'], 'succeeded');
+    },
+  );
+
+  for (final kind in ['tokenBudget', 'costBudget']) {
+    test(
+      'reopened session accounts for delegated $kind claims and settlements once',
+      () async {
+        const prices = {'inputPerMillion': 1, 'outputPerMillion': 1};
+        final sessions = SessionStore(store);
+        final directory = sessions.create(workspace);
+        DurableSession open() =>
+            DurableSession(directory, store: sessions, engine: engine);
+        var durable = open();
+        await durable.setBudget(
+          newId(),
+          kind == 'tokenBudget' ? 300 : null,
+          kind == 'costBudget' ? 300 : null,
+          prices,
+        );
+
+        final started = Completer<void>(), finish = Completer<void>();
+        final child = _Counted(200, (_, _, cancel) async* {
+          started.complete();
+          await Future.any([finish.future, cancel.signal]);
+          yield UsageReported({'inputTokens': 190, 'outputTokens': 10});
+          yield TextDelta('done');
+          yield AttemptCompleted('endTurn', 'stop');
+        });
+        TaskEnvironment environment(
+          Set<String> tools,
+          PolicyGate? gate,
+          DateTime? deadline,
+        ) => TaskEnvironment(
+          workspace: workspace.resolveSymbolicLinksSync(),
+          model: () => child,
+          tier: 'safe',
+          sandbox: SandboxMode.readOnly,
+          tools: const {'read_file'},
+          outputReserve: 10,
+        );
+        Future<TurnOutcome> send(ModelClient client) => durable.submit(
+          newId(),
+          'run',
+          null,
+          (_) async => false,
+          client: client,
+          outputReserve: 10,
+          prices: prices,
+          taskEnvironment: environment,
+          strictLimits: true,
+        );
+        try {
+          final first = await send(
+            _Counted(40, (history, _, _) async* {
+              yield UsageReported({'inputTokens': 10, 'outputTokens': 10});
+              if (history.last['role'] != 'tool') {
+                yield call('task_dispatch', {
+                  'target': 'subagent:reviewer',
+                  'title': 'detached',
+                  'prompt': 'review',
+                  'workspaceMode': 'inherit_readonly',
+                });
+              } else {
+                yield TextDelta('dispatched');
+                yield AttemptCompleted('endTurn', 'stop');
+              }
+            }),
+          );
+          expect(first.status, 'completed');
+          await started.future.timeout(const Duration(seconds: 5));
+          await durable.close();
+          durable = open();
+          void checkUsage(int expected) {
+            final used = Orchestrator.sessionUsage(
+              runtime.tasks.directory,
+              Session.history(directory),
+            );
+            expect(used, (tokens: expected, costMicros: expected));
+          }
+
+          checkUsage(250);
+          var attempted = false;
+          final second = _Counted(80, (_, _, _) async* {
+            attempted = true;
+            yield TextDelta('unexpected');
+            yield AttemptCompleted('endTurn', 'stop');
+          });
+          final blocked = await send(second);
+          expect(blocked.status, 'incomplete');
+          expect(durable.transcript.finishes[blocked.turnId]?['limit'], kind);
+          expect(attempted, isFalse);
+          finish.complete();
+          final owner = p.basename(directory.path);
+          final id = runtime.listSession(owner).single['taskId'] as String;
+          await runtime
+              .wait(owner, {
+                'taskIds': [id],
+              }, Cancellation())
+              .timeout(const Duration(seconds: 5));
+          checkUsage(240);
+
+          await durable.close();
+          await engine.close();
+          engine = HarnessEngine(taskDirectory: store);
+          runtime = engine.orchestrator!;
+          durable = open();
+          checkUsage(240);
+          final reopened = await send(second);
+          expect(reopened.status, 'incomplete');
+          expect(durable.transcript.finishes[reopened.turnId]?['limit'], kind);
+          expect(attempted, isFalse);
+        } finally {
+          if (!finish.isCompleted) finish.complete();
+          await durable.close();
+        }
+      },
+    );
+  }
+
+  test(
+    'child approval is rejected when parent preflight tightens a still-asking tier',
+    () async {
+      void git(List<String> args) {
+        final result = Process.runSync(
+          '/usr/bin/git',
+          args,
+          workingDirectory: workspace.path,
+        );
+        expect(result.exitCode, 0, reason: result.stderr.toString());
+      }
+
+      git(['init', '-q']);
+      git([
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@localhost',
+        'commit',
+        '--allow-empty',
+        '-qm',
+        'base',
+      ]);
+      final proposed = Completer<Json>();
+      var checked = false;
+      late final HarnessPolicy gate;
+      gate = createPolicy(
+        PolicyOptions(tier: 'semi_auto'),
+        Workspace(workspace),
+        null,
+        store,
+        const [],
+        (_) {},
+        check: (_) async {
+          checked = true;
+          gate.tier = 'safe';
+        },
+      );
+      final model = _Model((history, _, _) async* {
+        if (history.last['role'] != 'tool') {
+          yield call('write_file', {
+            'path': 'denied.txt',
+            'content': 'rejected',
+          });
+        } else {
+          yield TextDelta(jsonEncode(history.last['result']));
+          yield AttemptCompleted('endTurn', 'stop');
+        }
+      });
+      final owner = scope(
+        () => model,
+        gate: gate,
+        externalApprovals: true,
+        observe: (event) {
+          if (event['type'] == 'approvalRequested') proposed.complete(event);
+        },
+      );
+      final child = runtime.dispatch(
+        owner,
+        request(
+          'write',
+          target: 'subagent:coder',
+          extra: {'workspaceMode': 'worktree'},
+        ),
+      );
+      final approval = await proposed.future.timeout(
+        const Duration(seconds: 5),
+      );
+      expect(gate.tier, 'semi_auto');
+      final origin = approval['origin'] as Json;
+      expect(
+        engine.approvals.submit(
+          approvalId: approval['approvalId'],
+          payloadDigest: approval['payloadDigest'],
+          origin: (
+            sessionId: origin['sessionId'],
+            runId: origin['runId'],
+            toolCallId: origin['toolCallId'],
+          ),
+          response: (grant: 'once', reason: null),
+        ),
+        ApprovalReceipt.applied,
+      );
+      await Future<void>.delayed(Duration.zero);
+      final outcome = await settled(child);
+      expect(checked, isTrue);
+      expect(
+        jsonDecode(outcome['output']),
+        containsPair('cause', 'tierTightened'),
+      );
+      expect(outcome['artifacts']['changedFiles'], isEmpty);
+    },
+    skip: !Platform.isMacOS,
+  );
+
+  test(
+    'shared token and USD reservations survive replay and reject competing spend',
+    () async {
+      final rootLedger = BudgetLedger(
+        'turn',
+        100,
+        (_, _) {},
+        const [],
+        costLimit: 121,
+        prices: const {'inputPerMillion': 1, 'outputPerMillion': 2},
+      );
+      final tree = runtime.budget(run, rootLedger);
+      final childLedger = BudgetLedger(
+        'child',
+        null,
+        (_, _) {},
+        const [],
+        shared: tree.ledger,
+      );
+      expect(rootLedger.reserve('root', 80, output: 20), isTrue);
+      expect(childLedger.reserve('child', 15, output: 15), isFalse);
+      expect(childLedger.shortfall, 'costBudget');
+      expect(childLedger.reserve('child', 21), isFalse);
+      expect(childLedger.shortfall, 'tokenBudget');
+      rootLedger.settle('root', 80, output: 20);
+      expect(childLedger.reserve('child', 20), isTrue);
+      childLedger.settle('child', 20);
+      expect(
+        () => runtime.dispatch(
+          scope(() => throw StateError('unexpected'), budget: tree),
+          request('over'),
+        ),
+        throwsA(reason('tokenBudget')),
+      );
+      runtime.releaseBudget(run);
+      final replay = runtime.budget(run, rootLedger);
+      expect(replay.ledger!.settled, 100);
+      expect(replay.ledger!.spent, 120);
+    },
+  );
+}
+
+Matcher reason(String code) =>
+    isA<ToolFailure>().having((e) => e.reason, 'reason', code);
+
+TaskRequest request(
+  String key, {
+  String target = 'subagent:reviewer',
+  Json extra = const {},
+}) => TaskRequest({
+  'target': target,
+  'title': key,
+  'prompt': 'private prompt',
+  'workspaceMode': 'inherit_readonly',
+  ...extra,
+}, defaultKey: key);
+
+typedef _Script =
+    Stream<ModelDelta> Function(List<Json>, Map<String, Json>, Cancellation);
+
+class _Model implements ModelClient {
+  _Model(this.script);
+  final _Script script;
+  @override
+  String get adapter => 'task-test';
+
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) => script(history, schemas, cancel).expand(
+    (event) => event is CallFragment
+        ? [event, AttemptCompleted('toolUse', 'tool_calls')]
+        : [event],
+  );
+}
+
+CallFragment call(String name, Json args) =>
+    CallFragment(0, jsonEncode(args), name: name, id: newId());
+
+class _Counted extends _Model implements TokenCounter {
+  _Counted(this.count, super.script);
+  final int count;
+
+  @override
+  Future<int> countInput(
+    List<Json> messages,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async => count;
+}

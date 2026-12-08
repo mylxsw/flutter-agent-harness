@@ -9,8 +9,7 @@ import 'host.dart' show IoTerminal;
 import 'package:path/path.dart' as p;
 import 'package:flutter_agent_harness/credential_redaction.dart';
 import 'package:flutter_agent_harness/durable.dart';
-import 'package:flutter_agent_harness/engine.dart' show HarnessEngine;
-import 'package:flutter_agent_harness/model.dart';
+import 'package:flutter_agent_harness/engine.dart';
 import 'package:flutter_agent_harness/local_capabilities.dart';
 import 'package:flutter_agent_harness/input_policy.dart';
 import 'package:flutter_agent_harness/policy.dart';
@@ -161,6 +160,24 @@ class AgentController {
   final Settings config;
   final ExecOptions? execution;
   final HarnessEngine? engine;
+  late final HarnessEngine _localEngine = HarnessEngine(
+    taskDirectory: Directory(canonicalStorePath(config.store)),
+  );
+  bool _openedLocalTasks = false;
+  Orchestrator? get taskRuntime {
+    if (Platform.isWindows || connectSession != null) return null;
+    try {
+      if (engine != null) return engine!.orchestrator;
+      final runtime = _localEngine.orchestrator;
+      _openedLocalTasks = runtime != null;
+      return runtime;
+    } on SessionBusy {
+      // An explicitly standalone invocation can still run normal tools while
+      // the daemon owns the shared task ledger.
+      return null;
+    }
+  }
+
   final ConnectSession? connectSession;
   RemoteSession? _remote;
   Object? _remotePrompt;
@@ -346,7 +363,7 @@ class AgentController {
     deferredPause = false;
     final bound = session = DurableSession(
       d,
-      engine: engine,
+      engine: execution == null ? engine : null,
       store: store,
       suppliedWorkspace: workspace,
       redactJournal: journalRedactor ?? config.redact,
@@ -368,7 +385,11 @@ class AgentController {
     try {
       await closeSession();
     } finally {
-      await capabilities.close();
+      try {
+        await capabilities.close();
+      } finally {
+        if (_openedLocalTasks) await _localEngine.close();
+      }
     }
   }
 
@@ -736,52 +757,98 @@ class AgentController {
           }
         }
       }
-      outcome = await s.submit(
-        id,
-        message,
-        null,
-        (_) async => false,
-        client: client,
-        images: images,
-        redactInputEvidence: client is ScriptedClient
-            ? (text, found) => redactScriptedMcpInput(
-                text,
-                found,
-                (value) => redactApprovalValue(value) != value,
-                knownScalar: isApprovalCredentialScalar,
-              )
-            : null,
-        logDeltas: config.secrets.isEmpty && validateAnswer == null,
-        cancel: token,
-        policy: policy,
-        resume: resume,
-        outputReserve: profile['maxOutputTokens'],
-        contextWindow: profile['contextWindow'],
-        tokenBudget: profile['limits']?['turnTokens'],
-        costLimit: cliBudget ?? micros(profile['limits']?['turnCost']),
-        prices: prices == null ? null : {...prices, 'key': modelName},
-        hooks: _hooks,
-        validateAnswer: validateAnswer,
-        maxTurns: execution?.maxTurns,
-        nonInteractive: execution != null,
-        strictLimits: execution != null,
-        addTokens: addTokens,
-        addCost: addCost,
-        promptQuestion: execution == null ? view.ask : null,
-        onDelta: (e) {
-          view.delta(e['text']);
-          streamed = true;
-        },
-        onEvent: (e) {
-          if (e['type'] == 'runStarted' && images.isNotEmpty) {
-            pendingImagePaths = const [];
-          }
-          if (e['type'] == 'modelAttemptFailed' ||
-              e['type'] == 'modelAttemptAborted')
-            streamed = false;
-          view.event(e);
-        },
-      );
+      final orchestrator = taskRuntime;
+      final taskProfile = Map<String, dynamic>.of(profile);
+      var request = id;
+      var resuming = resume;
+      while (true) {
+        outcome = await s.submit(
+          request,
+          message,
+          null,
+          (_) async => false,
+          client: client,
+          images: resuming ? const [] : images,
+          redactInputEvidence: client is ScriptedClient
+              ? (text, found) => redactScriptedMcpInput(
+                  text,
+                  found,
+                  (value) => redactApprovalValue(value) != value,
+                  knownScalar: isApprovalCredentialScalar,
+                )
+              : null,
+          logDeltas: config.secrets.isEmpty && validateAnswer == null,
+          cancel: token,
+          policy: policy,
+          resume: resuming,
+          orchestrator: orchestrator,
+          taskEnvironment: orchestrator == null
+              ? null
+              : (tools, gate, deadline) => TaskEnvironment(
+                  workspace: workspace.path,
+                  model: () => catalog.build(taskProfile),
+                  tier: tier,
+                  sandbox: execution?.sandbox ?? SandboxMode.workspaceWrite,
+                  tools: {...tools, ...taskToolNames},
+                  policy: gate,
+                  event: (event) => view.event(event),
+                  approve: execution == null ? view.approve : null,
+                  externalApprovals:
+                      engine?.externalApprovals == true && execution == null,
+                  approvalTtl:
+                      engine?.approvalTtl ?? const Duration(minutes: 15),
+                  outputReserve: profile['maxOutputTokens'] as int? ?? 8192,
+                  redact: redactApprovalValue,
+                  deadline: deadline,
+                  privatePaths: [config.file.absolute.path],
+                ),
+          outputReserve: profile['maxOutputTokens'],
+          contextWindow: profile['contextWindow'],
+          tokenBudget: profile['limits']?['turnTokens'],
+          costLimit: cliBudget ?? micros(profile['limits']?['turnCost']),
+          prices: prices == null ? null : {...prices, 'key': modelName},
+          hooks: _hooks,
+          validateAnswer: validateAnswer,
+          maxTurns: execution?.maxTurns,
+          nonInteractive: execution != null,
+          strictLimits: execution != null,
+          addTokens: request == id ? addTokens : null,
+          addCost: request == id ? addCost : null,
+          promptQuestion: execution == null ? view.ask : null,
+          onDelta: (e) {
+            view.delta(e['text']);
+            streamed = true;
+          },
+          onEvent: (e) {
+            if (e['type'] == 'runStarted' && images.isNotEmpty) {
+              pendingImagePaths = const [];
+            }
+            if (e['type'] == 'modelAttemptFailed' ||
+                e['type'] == 'modelAttemptAborted')
+              streamed = false;
+            view.event(e);
+          },
+        );
+        final pause = s.transcript.pause;
+        if (outcome.status != 'paused' ||
+            outcome.duplicate ||
+            orchestrator == null ||
+            pause?['reason'] != 'awaitingTasks')
+          break;
+        await orchestrator.wait(
+          p.basename(s.directory.path),
+          pause!['taskWait'] as Json,
+          token,
+        );
+        request = newId();
+        resuming = true;
+      }
+      if (token.cancelled) {
+        await orchestrator?.cancelRun(
+          p.basename(s.directory.path),
+          outcome.turnId,
+        );
+      }
       lastTurnStatus = outcome.status;
       view.finishStream();
       if (execution != null ||
@@ -1012,6 +1079,7 @@ class AgentController {
         if (pending() && answer != null) {
           await remote.call('question.submit', {
             'questionId': id,
+            if (value['taskId'] is String) 'taskId': value['taskId'],
             'answer': answer,
           });
         }

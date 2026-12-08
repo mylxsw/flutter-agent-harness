@@ -2,11 +2,11 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
 import 'engine.dart' show HarnessEngine;
+import 'orchestrator.dart';
 import 'hooks.dart';
 import 'model.dart';
 import 'mcp_evidence.dart';
@@ -22,6 +22,7 @@ import 'policy_host.dart';
 import 'command.dart';
 import 'session.dart';
 import 'transcript.dart';
+import 'src/graph_files.dart' show lockGraphDirectory, closeGraphLock;
 import 'workspace.dart';
 
 Json _attemptModel(PolicyOptions? options) => {
@@ -720,6 +721,13 @@ class DurableSession {
     Cancellation? cancel,
     void Function(Json)? onEvent,
     void Function(Json)? afterEffect,
+    Orchestrator? orchestrator,
+    TaskEnvironment Function(
+      Set<String> tools,
+      PolicyGate? gate,
+      DateTime? deadline,
+    )?
+    taskEnvironment,
   }) async {
     if (_closing != null) throw StateError('Session is closed');
     images = List.unmodifiable(images);
@@ -785,6 +793,8 @@ class DurableSession {
     _jobWriter = writer;
     final turnEnded = _turnEnded = Completer<void>();
     var turn = newId();
+    Orchestrator? budgetRuntime;
+    int? standaloneBudgetLock;
     final token = _turnToken = cancel ?? Cancellation();
     Timer? timer;
     InputChannel? inputChannel;
@@ -1039,6 +1049,7 @@ class DurableSession {
           recordBackgroundEvent: (context, type, data) =>
               _recordJobEvent(writer, context, type, data),
           check: (call) async {
+            if (!active) return;
             poll();
             if (Platform.environment['HARNESS_TEST_HOLD_BEFORE'] ==
                 'execution') {
@@ -1046,11 +1057,11 @@ class DurableSession {
               final marker = File(
                 p.join(controls.path, 'held-${call['toolCallId']}'),
               )..createSync();
-              while (marker.existsSync() && !token.cancelled) {
+              while (active && marker.existsSync() && !token.cancelled) {
                 await Future<void>.delayed(const Duration(milliseconds: 50));
               }
             }
-            poll();
+            if (active) poll();
           },
         );
       }
@@ -1092,43 +1103,61 @@ class DurableSession {
                 e['type'] == 'constraintsDeclared' && e['scope'] == 'session',
           )
           .lastOrNull;
-      final otherTurns = state.events.where(
-        (e) => e['runId'] != turn && e['type'] == 'budgetSettled',
-      );
-      int? bound(int? child, int? parent, String field) {
-        if (parent == null) return child;
-        final remaining =
-            parent -
-            otherTurns.fold<int>(
-              0,
-              (sum, e) => sum + (e['actual'][field] as int? ?? 0),
-            );
-        return child == null ? remaining : min(child, remaining);
+      final taskRuntime = budgetRuntime = taskEnvironment == null
+          ? null
+          : orchestrator ?? engine?.orchestrator;
+      final taskDirectory =
+          taskRuntime?.tasks.directory ??
+          (store == null
+              ? null
+              : Directory(p.join(store!.directory.path, 'tasks')));
+      if (client != null &&
+          sessionLimit != null &&
+          taskRuntime == null &&
+          taskDirectory != null &&
+          (Platform.isMacOS || Platform.isLinux)) {
+        // Standalone calls must not race a different process reserving in a
+        // tree. Never admit budgeted work from a stale cross-process snapshot.
+        taskDirectory.createSync(recursive: true);
+        standaloneBudgetLock = lockGraphDirectory(taskDirectory.path);
+      }
+      BudgetCeiling sessionRemaining() {
+        final history = Session.history(directory).toList();
+        final caps = history
+            .where(
+              (row) =>
+                  row['type'] == 'constraintsDeclared' &&
+                  row['scope'] == 'session',
+            )
+            .lastOrNull;
+        if (caps == null) return (tokens: null, costMicros: null);
+        final used = Orchestrator.sessionUsage(taskDirectory, history);
+        final tokenCap = caps['tokenBudget'] as int?;
+        final costCap = caps['costMicros'] as int?;
+        return (
+          tokens: tokenCap == null ? null : tokenCap - used.tokens,
+          costMicros: costCap == null ? null : costCap - used.costMicros,
+        );
       }
 
-      final tokenLimit = bound(
-        tokenBudget == null ? null : tokenBudget + extensions,
-        sessionLimit?['tokenBudget'],
-        'tokens',
-      );
+      final tokenLimit = tokenBudget == null ? null : tokenBudget + extensions;
       final extendedCost = costLimit == null
           ? null
           : costLimit +
                 rows
                     .where((e) => e['type'] == 'budgetExtended')
                     .fold<int>(0, (n, e) => n + (e['costMicros'] as int? ?? 0));
-      final effectiveCost = bound(
-        extendedCost,
-        sessionLimit?['costMicros'],
-        'costMicros',
-      );
       void record(String type, Json data) {
         final e = writer.record({'type': type, 'runId': turn, ...data});
         onEvent?.call(e);
       }
 
       final ledger =
-          client == null || tokenLimit == null && effectiveCost == null
+          client == null ||
+              tokenLimit == null &&
+                  extendedCost == null &&
+                  sessionLimit == null &&
+                  taskRuntime == null
           ? null
           : BudgetLedger(
               'turn:$turn',
@@ -1139,7 +1168,38 @@ class DurableSession {
                   ? null
                   : 'session:${writer.sessionId}',
               prices: prices ?? sessionLimit?['prices'],
-              costLimit: effectiveCost,
+              costLimit: extendedCost,
+              sessionRemaining: sessionLimit != null || taskRuntime != null
+                  ? sessionRemaining
+                  : null,
+            );
+      final baseTools = {
+        ...?gate?.tools,
+        if (gate == null) ...workspace.tools(writable: true),
+        if (client != null) ...{
+          if (!disabled.contains('ask_user')) 'ask_user': askUser,
+          if (!disabled.contains('history_search'))
+            'history_search': historySearch(() => transcript.events),
+        },
+      };
+      final scope = taskRuntime == null || taskEnvironment == null
+          ? null
+          : TaskScope(
+              sessionId: writer.sessionId,
+              runId: turn,
+              environment: taskEnvironment(
+                baseTools.entries
+                    .where(
+                      (entry) =>
+                          entry.value.metaFor(entry.key).visibility ==
+                          ToolVisibility.model,
+                    )
+                    .map((entry) => entry.key)
+                    .toSet(),
+                gate,
+                deadline,
+              ),
+              budget: taskRuntime.budget(turn, ledger),
             );
       final continuations = FileContinuations(directory, redact: redactJournal);
       final run = Run(
@@ -1166,6 +1226,7 @@ class DurableSession {
                 );
               },
         checkpointCalls: checkpointCalls,
+        toolCheckpoint: pause?['taskWait'] as Json?,
         logDeltas: logDeltas,
         onDelta: onDelta,
         respond: promptQuestion == null
@@ -1247,15 +1308,7 @@ class DurableSession {
           restoreContinuation: (e) => continuations.read(e, client?.adapter),
         ),
         requestId: request,
-        tools: {
-          ...?gate?.tools,
-          if (gate == null) ...workspace.tools(writable: true),
-          if (client != null) ...{
-            if (!disabled.contains('ask_user')) 'ask_user': askUser,
-            if (!disabled.contains('history_search'))
-              'history_search': historySearch(() => transcript.events),
-          },
-        },
+        tools: {...baseTools, if (scope != null) ...taskRuntime!.tools(scope)},
         approve: (proposal) async {
           final decision = await approve(proposal);
           if (active) poll();
@@ -1297,7 +1350,12 @@ class DurableSession {
         _turnToken = null;
         _turnEnded = null;
         turnEnded.complete();
-        writer.close();
+        try {
+          writer.close();
+        } finally {
+          budgetRuntime?.releaseBudget(turn);
+          if (standaloneBudgetLock case final lock?) closeGraphLock(lock);
+        }
       }
     }
   }

@@ -89,6 +89,114 @@ void main() {
   ).listSync().where((entry) => entry.path.endsWith('.json')).length;
 
   test(
+    'compiled graph invokes model subagents and reuses committed receipts',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final requests = <Json>[];
+      server.listen((request) async {
+        final body =
+            jsonDecode(await utf8.decoder.bind(request).join()) as Json;
+        final messages = (body['messages'] as List).cast<Json>();
+        final prompt = messages.last['content'] as String;
+        final work =
+            jsonDecode(prompt.substring(prompt.indexOf('\n') + 1)) as Json;
+        requests.add({...work, 'tools': body['tools']});
+        final outputs = work['requiredOutputs'] as List;
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(
+          jsonEncode({
+            'choices': [
+              {
+                'index': 0,
+                'message': {
+                  'role': 'assistant',
+                  'content': jsonEncode({
+                    for (final output in outputs)
+                      output: 'model:${work['task']}',
+                  }),
+                },
+                'finish_reason': 'stop',
+              },
+            ],
+          }),
+        );
+        await request.response.close();
+      });
+      final config = File(p.join(store.path, 'config.json'))
+        ..writeAsStringSync(
+          jsonEncode({
+            'schemaVersion': 2,
+            'connections': {
+              'fixture': {
+                'protocol': 'openai',
+                'baseUrl': 'http://127.0.0.1:${server.port}/v1',
+                'apiKeyEnv': 'GRAPH_TEST_FIXTURE_KEY',
+                'stream': false,
+              },
+            },
+          }),
+        );
+      Future<ProcessResult> cli(
+        String command, [
+        List<String> options = const [],
+      ]) => Process.run(
+        executable,
+        args(command, [
+          '--model',
+          'fixture/graph-test',
+          '--config',
+          config.path,
+          ...options,
+        ]),
+        environment: {'GRAPH_TEST_FIXTURE_KEY': 'fixture-only'},
+      );
+      final paused = await cli('run', [
+        '--manifest',
+        fixture().path,
+        '--pause-after-receipt',
+        'publish-a',
+      ]);
+      expect(paused.exitCode, 1, reason: paused.stderr.toString());
+      expect(output(paused)['state'], 'incomplete');
+      final before = requests.map((work) => work['task']).toList();
+      expect(before, containsAll(['review-a', 'review-b', 'synthesis']));
+      final review = requests.singleWhere((work) => work['task'] == 'review-a');
+      expect(review['tools'] as List? ?? [], isEmpty);
+      expect(
+        review['snapshot']['proposal'],
+        File(p.join(manifest.parent.path, 'proposal.txt')).readAsStringSync(),
+      );
+      final wrongExecutor = await Process.run(executable, args('resume'));
+      expect(wrongExecutor.exitCode, isNot(0));
+      expect(wrongExecutor.stderr, contains('Graph model executor differs'));
+      final done = await cli('resume');
+      expect(done.exitCode, 0, reason: done.stderr.toString());
+      final result = output(done);
+      final recorded = requests.map((work) => work['task']).toList();
+      expect(
+        recorded,
+        unorderedEquals([
+          'review-a',
+          'review-b',
+          'synthesis',
+          'publish-a',
+          'publish-b',
+        ]),
+      );
+      final publish = requests.singleWhere(
+        (work) => work['task'] == 'publish-a',
+      );
+      expect(publish['effectReceipt'], isA<String>());
+      expect(publish['inputs'], {'summary': 'model:synthesis'});
+      expect(output(await cli('resume'))['digest'], result['digest']);
+      expect(requests, hasLength(5));
+      expect(effects(), 1);
+    },
+    skip: Platform.isWindows,
+  );
+
+  test(
     'normal CLI pauses after receipt and publishes exactly once after resume',
     () async {
       Future<ProcessResult> cli(
