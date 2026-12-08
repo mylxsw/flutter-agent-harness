@@ -220,6 +220,65 @@ void main() {
     },
   );
 
+  for (final expected in [
+    TaskState.timedOut,
+    TaskState.cancelled,
+    TaskState.failed,
+  ]) {
+    test('child deadline ordering preserves ${expected.wire}', () async {
+      final started = Completer<void>();
+      var deadlineTimers = 0;
+      var attemptDeadlineFired = false;
+      final owner = scope(
+        () => _Model((_, _, cancel) async* {
+          started.complete();
+          if (expected == TaskState.failed) throw const ModelError('deadline');
+          await cancel.signal;
+        }),
+      );
+      final outcome = await runZoned(
+        () async {
+          final task = runtime.dispatch(
+            owner,
+            request(
+              'child-deadline',
+              extra: {
+                'watch': {
+                  'deadlineMs': const Duration(hours: 1).inMilliseconds,
+                },
+              },
+            ),
+          );
+          await started.future.timeout(const Duration(seconds: 5));
+          if (expected == TaskState.cancelled) {
+            return runtime.cancel(session, task.id);
+          }
+          return settled(task);
+        },
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, delay, callback) {
+            // Keep the task-wide timer pending and deliver the child attempt
+            // deadline first, regardless of wall-clock or scheduler jitter.
+            if (delay > const Duration(minutes: 1) && ++deadlineTimers == 2) {
+              return parent.createTimer(zone, Duration.zero, () {
+                attemptDeadlineFired = true;
+                callback();
+              });
+            }
+            return parent.createTimer(zone, delay, callback);
+          },
+        ),
+      );
+      expect(deadlineTimers, 2);
+      expect(attemptDeadlineFired, expected == TaskState.timedOut);
+      expect(outcome['state'], expected.wire);
+      expect(
+        outcome['reason'],
+        expected == TaskState.failed ? 'deadline' : expected.wire,
+      );
+    });
+  }
+
   test(
     'tree admission is shared and cancellation releases capacity before returning',
     () async {

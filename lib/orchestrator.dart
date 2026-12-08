@@ -533,6 +533,12 @@ final class Orchestrator {
         live.deadline = Timer(remaining, () => _stop(id, TaskState.timedOut));
       }
       result = await _runChild(task, live, provider, lease, childRun);
+      // The child attempt timer can report the deadline before the task-wide
+      // timer fires. Use the same stop path so an existing cancellation wins.
+      if (result case {'status': 'paused', 'reason': 'deadline'}) {
+        _stop(id, TaskState.timedOut);
+        return;
+      }
       outcome = result['status'] == 'completed'
           ? TaskState.succeeded
           : TaskState.failed;
