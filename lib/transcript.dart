@@ -160,6 +160,38 @@ class Transcript {
     return latest?['interventionRequired'] == true ? latest : null;
   }
 
+  /// A later checkpoint can wait on the same task. A durable outcome settles
+  /// only the wake IDs recorded by its continuation.
+  ({Set<String> settled, Set<String> pending}) get externalWakeOutcomes {
+    final active = <Object?, Json>{};
+    final settled = <String>{};
+    for (final event in events) {
+      final run = event['runId'];
+      switch (event['type']) {
+        case 'runResumed' when event['externalWakeIds'] is List:
+          active[run] = event;
+        case 'runPaused' || 'runFinished' || 'externalResumeIntervention':
+          final resume = active[run];
+          if (resume == null ||
+              event['type'] == 'externalResumeIntervention' &&
+                  event['requestId'] != resume['requestId']) {
+            continue;
+          }
+          settled.addAll(
+            (resume['externalWakeIds'] as List).whereType<String>(),
+          );
+          active.remove(run);
+      }
+    }
+    return (
+      settled: settled,
+      pending: {
+        for (final resume in active.values)
+          ...(resume['externalWakeIds'] as List).whereType<String>(),
+      },
+    );
+  }
+
   Iterable<Json> get unfinished =>
       starts.values.where((e) => !finishes.containsKey(e['runId']));
 

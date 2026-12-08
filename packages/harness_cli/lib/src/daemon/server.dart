@@ -91,7 +91,7 @@ final class _Daemon {
   late final _watcher = daemonExternalWatches(store, host.environment);
   StreamSubscription<TaskWake>? _externalEvents;
   final _resuming = <String, Future<void>>{};
-  final _projectedExternalWakes = <String, String>{};
+  final _projectedExternalWakes = <String, ({String owner, String task})>{};
   bool _retryExternal = false;
   late final engine = HarnessEngine(
     externalApprovals: true,
@@ -147,7 +147,7 @@ final class _Daemon {
       try {
         _projectedExternalWakes.putIfAbsent(
           wake.id,
-          () => tasks.applyExternalWake(wake),
+          () => (owner: tasks.applyExternalWake(wake), task: wake.parent),
         );
       } catch (_) {
         _retryExternal = true;
@@ -161,42 +161,70 @@ final class _Daemon {
       }
       try {
         final journal = Directory(p.join(store, owner));
-        if (!journal.existsSync()) continue;
+        if (!journal.existsSync()) {
+          _retryExternal = true;
+          continue;
+        }
         final transcript = Transcript.fold(Session.history(journal));
+        // An outside writer may still be flushing a row we just read.
+        // Wait for it to release the lock before reconciling the journal.
+        if (SessionWriter.active(journal)) {
+          _retryExternal = true;
+          continue;
+        }
         if (transcript.interruptedExternalResume != null &&
             transcript.externalResumeIntervention == null) {
           _resuming[owner] = _recoverExternal(owner, journal);
           continue;
         }
         final pause = transcript.pause;
-        if (pause == null || pause['reason'] != 'awaitingTasks') continue;
-        final spec = pause['taskWait'] as Json;
-        if (spec['hostResume'] case final Json context) {
-          if (tasks.readyToResume(owner, spec)) {
-            _resuming[owner] = _resumeExternal(owner, pause, context);
+        final spec = pause?['reason'] == 'awaitingTasks'
+            ? pause!['taskWait'] as Json
+            : null;
+        final context = spec?['hostResume'];
+        if (context is Json) {
+          if (tasks.readyToResume(owner, spec!)) {
+            _resuming[owner] = _resumeExternal(owner, pause!, context);
+            continue;
           } else if (!_retiring.containsKey(owner)) {
             _session(owner).prepareExternalSandbox(
-              pause['sequence'] as int,
+              pause!['sequence'] as int,
               context['config'] as String,
               store,
             );
           }
         }
+        _acknowledgeProjectedWakes(
+          watcher,
+          owner,
+          transcript,
+          waiting: context is Json ? (spec!['taskIds'] as List).toSet() : {},
+        );
       } catch (_) {
         _retryExternal = true;
         _externalDiagnostic();
       }
     }
-    _acknowledgeProjectedWakes();
   }
 
-  void _acknowledgeProjectedWakes({String? owner}) {
-    final watcher = _watcher!;
-    for (final entry in _projectedExternalWakes.entries.toList()) {
-      // Removing the wake from the watch is cleanup once the task ledger
-      // owns it. Keep that second watch write off the restored turn's path.
-      if (owner != null && entry.value != owner ||
-          _resuming.containsKey(entry.value)) {
+  void _acknowledgeProjectedWakes(
+    TaskWatcher watcher,
+    String owner,
+    Transcript transcript, {
+    required Set<Object?> waiting,
+  }) {
+    final projected = _projectedExternalWakes.entries
+        .where((entry) => entry.value.owner == owner)
+        .toList();
+    if (projected.isEmpty) return;
+    final outcomes = transcript.externalWakeOutcomes;
+    for (final entry in projected) {
+      // Failed attempts leave the checkpoint in place. A later checkpoint
+      // may reuse a task, but only the recorded wake IDs are settled there.
+      if (outcomes.pending.contains(entry.key) ||
+          !outcomes.settled.contains(entry.key) &&
+              waiting.contains(entry.value.task)) {
+        _retryExternal = true;
         continue;
       }
       try {
@@ -229,16 +257,12 @@ final class _Daemon {
           feed.externalIntervention = notice;
           feed.send('externalIntervention', {'value': notice});
         }
-      } else if (state.interruptedExternalResume != null) {
-        // The session writer may be held by another client.
-        _retryExternal = true;
       }
     } catch (_) {
       _externalDiagnostic();
-      _retryExternal = true;
     } finally {
       _resuming.remove(owner);
-      _acknowledgeProjectedWakes(owner: owner);
+      _retryExternal = true;
     }
   }
 
@@ -257,10 +281,9 @@ final class _Daemon {
       );
     } catch (_) {
       _externalDiagnostic();
-      _retryExternal = true;
     } finally {
       _resuming.remove(owner);
-      _acknowledgeProjectedWakes(owner: owner);
+      _retryExternal = true;
     }
   }
 

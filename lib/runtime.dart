@@ -323,6 +323,7 @@ class Run {
   final FutureOr<void> Function(String)? onFinished;
   final List<Json> checkpointCalls;
   final Json? toolCheckpoint;
+  final List<String>? externalWakeIds;
   final bool resumed, batchCheckpointAudit;
   final Json Function(String, String, Object)? saveContinuation;
   final Future<Json?> Function(Json)? respond;
@@ -383,6 +384,7 @@ class Run {
     this.onFinished,
     this.checkpointCalls = const [],
     this.toolCheckpoint,
+    this.externalWakeIds,
     this.resumed = false,
     this.batchCheckpointAudit = false,
     this.saveContinuation,
@@ -635,7 +637,10 @@ class Run {
         },
     ];
     if (resumed) {
-      emit('runResumed', {'requestId': requestId});
+      emit('runResumed', {
+        'requestId': requestId,
+        if (externalWakeIds != null) 'externalWakeIds': externalWakeIds,
+      });
     } else {
       evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
       final messageEvidence = inputEvidence(message);

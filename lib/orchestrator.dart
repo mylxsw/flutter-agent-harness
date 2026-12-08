@@ -578,12 +578,11 @@ final class Orchestrator {
   /// acknowledging it. Returns the owning session on both delivery and replay.
   String applyExternalWake(TaskWake wake) {
     final task = tasks.lookup(wake.parent);
-    if (task == null || task.toJson()['externalWatchId'] != wake.taskId) {
+    if (task == null || task.externalWatchId != wake.taskId) {
       throw StateError('Unbound external wake');
     }
     final serial = int.parse(wake.id.split('/').last);
-    if ((task.toJson()['externalWakeSerial'] as int? ?? 0) >= serial ||
-        task.state.terminal) {
+    if (task.externalWakeSerial >= serial || task.state.terminal) {
       return task.owner;
     }
     final reported = wake.observation.state;
@@ -1191,6 +1190,22 @@ final class Orchestrator {
 
   bool readyToResume(String owner, Json spec) =>
       _ready(_selected(owner, spec), spec);
+
+  /// The pending wakes already reflected in a ready checkpoint's task rows.
+  List<String> readyExternalWakeIds(String owner, Json spec) {
+    final watcher = externalWatches;
+    if (watcher == null) return const [];
+    final selected = _selected(owner, spec);
+    if (!_ready(selected, spec)) return const [];
+    final tasks = {for (final task in selected) task.id: task};
+    return [
+      for (final wake in watcher.pendingWakeups)
+        if (tasks[wake.parent] case final task?
+            when task.externalWatchId == wake.taskId &&
+                task.externalWakeSerial >= int.parse(wake.id.split('/').last))
+          wake.id,
+    ];
+  }
 
   Future<void> wait(String owner, Json spec, Cancellation cancel) async {
     if (_ready(_selected(owner, spec), spec) || cancel.cancelled) return;

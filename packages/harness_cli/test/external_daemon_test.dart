@@ -13,14 +13,48 @@ import 'package:test/test.dart';
 
 import 'task_cli_test.dart' show until, untilAsync;
 
+late String _binary;
+
 void main() {
+  Directory? build;
+  setUpAll(() async {
+    if (Platform.environment['HARNESS_ACCEPTANCE_BINARY'] case final binary?) {
+      _binary = binary;
+      return;
+    }
+    build = Directory.systemTemp.createTempSync('harness-daemon-build-');
+    _binary = p.join(build!.path, 'harness');
+    final built = await Process.run(Platform.resolvedExecutable, [
+      'compile',
+      'exe',
+      'bin/harness.dart',
+      '-o',
+      _binary,
+    ]);
+    expect(built.exitCode, 0, reason: '${built.stdout}\n${built.stderr}');
+  });
+  tearDownAll(() => build?.deleteSync(recursive: true));
   _externalDaemonCase(false);
   _externalDaemonCase(true);
+  _externalDaemonCase(false, hold: _WriterHold.live);
+  _externalDaemonCase(false, hold: _WriterHold.startup);
+  _externalDaemonCase(true, hold: _WriterHold.recovery);
+  _externalDaemonCase(false, invalidConfig: true);
 }
 
-void _externalDaemonCase(bool interruptResume) {
+enum _WriterHold { live, startup, recovery }
+
+void _externalDaemonCase(
+  bool interruptResume, {
+  _WriterHold? hold,
+  bool invalidConfig = false,
+}) {
   test(
-    'compiled daemon recovers external parent (kill during resume: $interruptResume)',
+    invalidConfig
+        ? 'compiled daemon retains pending wake after a failed resume'
+        : hold == null
+        ? 'compiled daemon recovers external parent (kill during resume: $interruptResume)'
+        : 'compiled daemon retains pending wake under ${hold.name} writer contention',
     () async {
       final temp = Directory.systemTemp.createTempSync(
         'harness-external-daemon-',
@@ -31,20 +65,6 @@ void _externalDaemonCase(bool interruptResume) {
       final store = Directory(p.join(root, 'store'));
       final session = p.basename(SessionStore(store).create(workspace).path);
       final journal = Directory(p.join(store.path, session));
-      final binary =
-          Platform.environment['HARNESS_ACCEPTANCE_BINARY'] ??
-          p.join(root, 'harness');
-      if (Platform.environment['HARNESS_ACCEPTANCE_BINARY'] == null) {
-        final built = await Process.run(Platform.resolvedExecutable, [
-          'compile',
-          'exe',
-          'bin/harness.dart',
-          '-o',
-          binary,
-        ]);
-        expect(built.exitCode, 0, reason: '${built.stdout}\n${built.stderr}');
-      }
-
       var getCount = 0, dispatches = 0, modelCalls = 0;
       const cycleMs = 1000;
       var terminal = false;
@@ -188,7 +208,7 @@ void _externalDaemonCase(bool interruptResume) {
 
       Future<(Process, DaemonConnection)> start() async {
         final daemon = await Process.start(
-          binary,
+          _binary,
           ['daemon', 'serve', '--store', store.path],
           environment: {'EXTERNAL_TEST_FIXTURE_KEY': 'fixture-only'},
         );
@@ -248,15 +268,82 @@ void _externalDaemonCase(bool interruptResume) {
       expect(pause['reason'], 'awaitingTasks');
       expect(modelCalls, 1);
       expect(events('runResumed'), isEmpty);
-      expect(first.kill(ProcessSignal.sigkill), true);
-      expect(await first.exitCode, -9);
+      final watch = File(
+        p.join(store.path, 'external-agents', 'watches', '$jobKey.json'),
+      );
+      Json watchRow() => jsonDecode(watch.readAsStringSync()) as Json;
+      SessionWriter? heldWriter;
+      Future<void> holdWriter() async {
+        heldWriter = await SessionWriter.open(journal);
+      }
 
-      final (second, resumedClient) = await start();
+      void releaseWriter() {
+        heldWriter?.close();
+        heldWriter = null;
+      }
+
+      addTearDown(releaseWriter);
+      Future<Json> expectWakeHeld(
+        DaemonConnection connection, {
+        required bool resumed,
+      }) async {
+        await untilAsync(() async {
+          final tasks =
+              await connection.call('task.list', {'sessionId': session})
+                  as List;
+          return tasks.single['state'] == 'succeeded';
+        });
+        // Let the daemon run its retry sweep while the writer stays locked.
+        await Future<void>.delayed(const Duration(milliseconds: 1300));
+        final row = watchRow();
+        expect(row['watch']['active'], false);
+        expect(row['wakes'], hasLength(1));
+        expect(events('runResumed'), hasLength(resumed ? 1 : 0));
+        expect(events('runFinished'), isEmpty);
+        expect(modelCalls, resumed ? 2 : 1);
+        return row;
+      }
+
+      if (hold == _WriterHold.live || hold == _WriterHold.startup) {
+        await holdWriter();
+      }
+      var running = (first, client);
+      final configContents = invalidConfig ? config.readAsStringSync() : null;
+      if (invalidConfig) config.writeAsStringSync('{');
+      if (hold != _WriterHold.live) {
+        expect(first.kill(ProcessSignal.sigkill), true);
+        expect(await first.exitCode, -9);
+        running = await start();
+      }
+      Json? pendingWake;
+      if (configContents != null) {
+        await until(
+          () => output.toString().contains('could not reconcile external work'),
+        );
+        pendingWake = await expectWakeHeld(running.$2, resumed: false);
+        config.writeAsStringSync(configContents);
+      }
+      if (hold == _WriterHold.live || hold == _WriterHold.startup) {
+        pendingWake = await expectWakeHeld(running.$2, resumed: false);
+        if (hold == _WriterHold.startup) {
+          expect(running.$1.kill(ProcessSignal.sigkill), true);
+          expect(await running.$1.exitCode, -9);
+          running = await start();
+          await expectWakeHeld(running.$2, resumed: false);
+        }
+        releaseWriter();
+      }
+      final (second, resumedClient) = running;
       await until(() => events('runResumed').isNotEmpty);
       final journalResumeMs = ready.elapsedMilliseconds;
       expect(ready.isRunning, true);
       final resume = events('runResumed').single;
       expect(resume['runId'], pause['runId']);
+      if (pendingWake != null) {
+        expect(resume['externalWakeIds'], [
+          (pendingWake['wakes'] as List).single['id'],
+        ]);
+      }
       if (interruptResume) {
         await until(() => modelResumeMs != null);
         expect(second.kill(ProcessSignal.sigkill), true);
@@ -294,11 +381,7 @@ void _externalDaemonCase(bool interruptResume) {
       expect(terminalPoll, 11);
       expect(getCount, 11);
       expect(dispatches, 1);
-      final watch = File(
-        p.join(store.path, 'external-agents', 'watches', '$jobKey.json'),
-      );
       expect(watch.statSync().mode & 0x1ff, 0x180);
-      Json watchRow() => jsonDecode(watch.readAsStringSync()) as Json;
       expect(watchRow()['watch']['active'], false);
       if (interruptResume) {
         // The ledger was projected before model execution. Recovery must
@@ -306,14 +389,29 @@ void _externalDaemonCase(bool interruptResume) {
         expect(watchRow()['wakes'], hasLength(1));
       }
       if (!interruptResume) {
+        if (hold == _WriterHold.live) {
+          await until(() => (watchRow()['wakes'] as List).isEmpty);
+        }
         await resumedClient.call('daemon.stop');
         expect(await second.exitCode, 0, reason: output.toString());
+        if (pendingWake != null) {
+          // Simulate a shutdown between the durable result and wake cleanup.
+          watch.writeAsStringSync(jsonEncode(pendingWake), flush: true);
+        }
       }
+      if (hold == _WriterHold.recovery) await holdWriter();
       final (third, finalClient) = await start();
       final tasks =
           await finalClient.call('task.list', {'sessionId': session}) as List;
       expect(tasks.single['watch']['active'], false);
       if (interruptResume) {
+        if (hold == _WriterHold.recovery) {
+          final row = await expectWakeHeld(finalClient, resumed: true);
+          expect(resume['externalWakeIds'], [
+            (row['wakes'] as List).single['id'],
+          ]);
+          releaseWriter();
+        }
         await until(() => events('runFinished').isNotEmpty);
         expect(
           events('runFinished').single,
@@ -358,19 +456,26 @@ void _externalDaemonCase(bool interruptResume) {
       int offset(Object? value) =>
           DateTime.parse(value as String).difference(terminalAt).inMilliseconds;
       print(
-        'Production daemon: SIGKILL=-9 dispatches=$dispatches '
+        '${invalidConfig
+            ? 'Failed resume diagnostic'
+            : hold == null
+            ? 'Production daemon'
+            : 'Writer contention (${hold.name})'}: '
+        'SIGKILL=-9 dispatches=$dispatches '
         'running polls=10 terminal poll=$terminalPoll, model calls before/during/after=1/0/1, '
         'terminal GET in ${terminalGetMs}ms, watch observation at ${offset(settledWatch['lastProgress'])}ms, '
         'task ledger row at ${offset(terminalTask['time'])}ms, journaled resumes=1 in ${journalResumeMs}ms, '
-        'model resumed in ${modelResumeMs}ms (bound < ${cycleMs}ms), '
+        'model resumed in ${modelResumeMs}ms, '
         'outcome=${interruptResume ? 'externalResumeInterrupted' : 'Parent verified external result'}, '
         'watch.active=false',
       );
       final timing =
           'terminal GET at ${terminalGetMs}ms, journal at ${journalResumeMs}ms, '
           'model endpoint at ${modelResumeMs}ms';
-      expect(journalResumeMs, lessThan(cycleMs), reason: timing);
-      expect(modelResumeMs, lessThan(cycleMs), reason: timing);
+      if (hold == null && !invalidConfig) {
+        expect(journalResumeMs, lessThan(cycleMs), reason: timing);
+        expect(modelResumeMs, lessThan(cycleMs), reason: timing);
+      }
     },
     skip: !Platform.isMacOS,
   );

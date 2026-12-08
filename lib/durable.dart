@@ -1240,6 +1240,7 @@ class DurableSession {
               budget: taskRuntime.budget(turn, ledger),
             );
       final continuations = FileContinuations(directory, redact: redactJournal);
+      final taskWait = pause?['taskWait'] as Json?;
       final run = Run(
         hooks: hooks,
         validateAnswer: validateAnswer,
@@ -1264,7 +1265,13 @@ class DurableSession {
                 );
               },
         checkpointCalls: checkpointCalls,
-        toolCheckpoint: pause?['taskWait'] as Json?,
+        toolCheckpoint: taskWait,
+        externalWakeIds:
+            resume &&
+                taskWait?['hostResume'] is Json &&
+                request == externalResumeRequest(pause!)
+            ? taskRuntime?.readyExternalWakeIds(writer.sessionId, taskWait!)
+            : null,
         batchCheckpointAudit: expectedPauseSequence != null,
         logDeltas: logDeltas,
         onDelta: onDelta,

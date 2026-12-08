@@ -119,13 +119,11 @@ final class TaskRecord {
   String get title => _data['taskTitle'] as String;
   String get rootRunId => _data['rootRunId'] as String;
   String? get externalWatchId => _data['externalWatchId'] as String?;
+  int get externalWakeSerial => _data['externalWakeSerial'] as int? ?? 0;
   String? get parentTaskId => _data['parentTaskId'] as String?;
   DateTime? get deadlineAt => DateTime.tryParse(_data['deadlineAt'] ?? '');
-  Json toJson() =>
-      jsonDecode(
-            jsonEncode({..._data, 'state': state.wire, 'sequence': sequence}),
-          )
-          as Json;
+  Json get _projection => {..._data, 'state': state.wire, 'sequence': sequence};
+  Json toJson() => jsonDecode(jsonEncode(_projection)) as Json;
 }
 
 /// The ledger is authoritative. The index is a replaceable projection.
@@ -285,7 +283,7 @@ final class TaskStore {
       temp.writeAsStringSync(
         jsonEncode({
           'schemaVersion': 1,
-          'tasks': [for (final task in _records.values) task.toJson()],
+          'tasks': [for (final task in _records.values) task._projection],
         }),
       );
       temp.renameSync(file.path);
