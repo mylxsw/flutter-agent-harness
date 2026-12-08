@@ -14,8 +14,13 @@ import 'package:test/test.dart';
 import 'task_cli_test.dart' show until, untilAsync;
 
 void main() {
+  _externalDaemonCase(false);
+  _externalDaemonCase(true);
+}
+
+void _externalDaemonCase(bool interruptResume) {
   test(
-    'compiled daemon resumes a real external parent once after SIGKILL',
+    'compiled daemon recovers external parent (kill during resume: $interruptResume)',
     () async {
       final temp = Directory.systemTemp.createTempSync(
         'harness-external-daemon-',
@@ -45,6 +50,10 @@ void main() {
       var terminal = false;
       int? terminalPoll;
       final ready = Stopwatch();
+      final heldResponse = Completer<void>();
+      addTearDown(() {
+        if (!heldResponse.isCompleted) heldResponse.complete();
+      });
       int? modelResumeMs;
       String? jobKey;
       final backend = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -119,6 +128,7 @@ void main() {
           expect(data['state'], 'succeeded');
           expect(data['answer'], 'verified external result');
           modelResumeMs = ready.elapsedMilliseconds;
+          if (interruptResume) await heldResponse.future;
           message = {
             'role': 'assistant',
             'content': 'Parent verified external result',
@@ -237,13 +247,21 @@ void main() {
       final journalResumeMs = ready.elapsedMilliseconds;
       expect(ready.isRunning, true);
       expect(journalResumeMs, lessThan(cycleMs));
-      await until(() => events('runFinished').isNotEmpty);
       final resume = events('runResumed').single;
       expect(resume['runId'], pause['runId']);
-      expect(
-        events('runFinished').single['answer'],
-        'Parent verified external result',
-      );
+      if (interruptResume) {
+        await until(() => modelResumeMs != null);
+        expect(second.kill(ProcessSignal.sigkill), true);
+        expect(await second.exitCode, -9);
+        expect(events('runFinished'), isEmpty);
+        heldResponse.complete();
+      } else {
+        await until(() => events('runFinished').isNotEmpty);
+        expect(
+          events('runFinished').single['answer'],
+          'Parent verified external result',
+        );
+      }
       expect(modelCalls, 2);
       expect(terminalPoll, 11);
       expect(getCount, 11);
@@ -255,13 +273,35 @@ void main() {
       final row = jsonDecode(watch.readAsStringSync()) as Json;
       expect(row['watch']['active'], false);
       expect(row['wakes'], isEmpty);
-      final tasks =
-          await resumedClient.call('task.list', {'sessionId': session}) as List;
-      expect(tasks.single['watch']['active'], false);
-
-      await resumedClient.call('daemon.stop');
-      expect(await second.exitCode, 0, reason: output.toString());
+      if (!interruptResume) {
+        await resumedClient.call('daemon.stop');
+        expect(await second.exitCode, 0, reason: output.toString());
+      }
       final (third, finalClient) = await start();
+      final tasks =
+          await finalClient.call('task.list', {'sessionId': session}) as List;
+      expect(tasks.single['watch']['active'], false);
+      if (interruptResume) {
+        await until(() => events('runFinished').isNotEmpty);
+        expect(
+          events('runFinished').single,
+          allOf(
+            containsPair('requestId', resume['requestId']),
+            containsPair('reason', 'externalResumeInterrupted'),
+            containsPair('status', 'interrupted'),
+            containsPair('interventionRequired', true),
+          ),
+        );
+        expect(events('modelAttemptAborted'), hasLength(1));
+        final readyFrame = await finalClient
+            .events({'sessionId': session})
+            .firstWhere((frame) => frame['kind'] == 'ready')
+            .timeout(const Duration(seconds: 5));
+        expect(
+          readyFrame['externalIntervention'],
+          containsPair('requestId', resume['requestId']),
+        );
+      }
       await Future<void>.delayed(const Duration(milliseconds: cycleMs));
       expect(events('runResumed'), hasLength(1));
       expect(events('runFinished'), hasLength(1));
@@ -273,7 +313,8 @@ void main() {
         'Production daemon: SIGKILL=-9 dispatches=$dispatches '
         'running polls=10 terminal poll=$terminalPoll, model calls before/during/after=1/0/1, '
         'journaled resumes=1 in ${journalResumeMs}ms, model resumed in ${modelResumeMs}ms < ${cycleMs}ms, '
-        'answer=Parent verified external result, watch.active=false',
+        'outcome=${interruptResume ? 'externalResumeInterrupted' : 'Parent verified external result'}, '
+        'watch.active=false',
       );
     },
     skip: !Platform.isMacOS,

@@ -116,42 +116,61 @@ void main() {
     },
   );
 
-  test(
-    'known CLI reservation contention retries exactly one child launch',
-    () async {
-      final adapter = cli();
-      final watcher = TaskWatcher(Directory('${root.path}/watch'), {
-        'cli': adapter,
-      });
-      addTearDown(watcher.close);
-      watcher.start();
-      final lock = lockGraphDirectory('${root.path}/cli')!;
-      late String id;
-      try {
-        id = watcher.dispatch(
-          target: 'cli',
-          parent: 'parent',
-          idempotencyKey: 'contention',
-          prompt: 'read sample',
-          workspace: workspace.path,
-          options: WatchOptions(interval: const Duration(milliseconds: 30)),
+  for (final restart in [false, true]) {
+    test(
+      'known CLI reservation contention retries one child (restart: $restart)',
+      () async {
+        final adapter = cli();
+        final directory = Directory('${root.path}/watch');
+        TaskWatcher open() => TaskWatcher(directory, {'cli': adapter})..start();
+        var watcher = open();
+        addTearDown(() => watcher.close());
+        final lock = lockGraphDirectory('${root.path}/cli')!;
+        late String id;
+        try {
+          id = watcher.dispatch(
+            target: 'cli',
+            parent: 'parent',
+            idempotencyKey: 'contention',
+            prompt: 'read sample',
+            workspace: workspace.path,
+            options: WatchOptions(interval: const Duration(milliseconds: 30)),
+          );
+          final file = File('${directory.path}/$id.json');
+          await _until(
+            () =>
+                (jsonDecode(file.readAsStringSync())
+                        as Json)['retryDispatch'] ==
+                    null
+                ? null
+                : true,
+          );
+          expect(watcher.status(id)!.containsKey('retryDispatch'), false);
+          expect(await adapter.recover(id), isNull);
+          if (restart) watcher.close();
+        } finally {
+          closeGraphLock(lock);
+        }
+        if (restart) watcher = open();
+        addTearDown(() => watcher.cancel(id));
+        final started = File('${workspace.path}/starts');
+        await _until(() => started.existsSync() ? true : null);
+        File('${workspace.path}/finish').createSync();
+        await _until(() => watcher.activeTaskIds.isEmpty ? true : null);
+        expect(started.readAsLinesSync(), ['start']);
+        expect(
+          watcher.pendingWakeups.single.observation.state,
+          TaskState.succeeded,
         );
-        expect(await adapter.recover(id), isNull);
-      } finally {
-        closeGraphLock(lock);
-      }
-      addTearDown(() => watcher.cancel(id));
-      final started = File('${workspace.path}/starts');
-      await _until(() => started.existsSync() ? true : null);
-      File('${workspace.path}/finish').createSync();
-      await _until(() => watcher.activeTaskIds.isEmpty ? true : null);
-      expect(started.readAsLinesSync(), ['start']);
-      expect(
-        watcher.pendingWakeups.single.observation.state,
-        TaskState.succeeded,
-      );
-    },
-  );
+        expect(
+          (jsonDecode(File('${directory.path}/$id.json').readAsStringSync())
+                  as Json)
+              .containsKey('retryDispatch'),
+          false,
+        );
+      },
+    );
+  }
 
   test(
     'SIGKILL and restart restore the existing CLI job and wake the parent once',

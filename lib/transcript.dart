@@ -63,6 +63,9 @@ int completedToolExitCode(Iterable<Json> events) {
   return pending.isEmpty ? 0 : 1;
 }
 
+String externalResumeRequest(Json pause) =>
+    'external-${pause['runId']}-${pause['sequence']}';
+
 class Transcript {
   final jobs = <String, Json>{};
   final List<Json> events;
@@ -117,6 +120,46 @@ class Transcript {
     return last?['type'] == 'runPaused' ? last : null;
   }
 
+  /// Identifies the exact automatic continuation, including older journals
+  /// where the preceding task wait is the durable link to the request ID.
+  Json? get interruptedExternalResume {
+    Json? lastPause, resume;
+    for (final event in events) {
+      switch (event['type']) {
+        case 'runPaused':
+          lastPause = event;
+          resume = null;
+        case 'runResumed':
+          resume =
+              lastPause?['reason'] == 'awaitingTasks' &&
+                  lastPause?['taskWait']?['hostResume'] is Json &&
+                  lastPause?['runId'] == event['runId'] &&
+                  event['requestId'] == externalResumeRequest(lastPause!)
+              ? event
+              : null;
+          lastPause = null;
+        case 'runStarted' || 'runFinished':
+          lastPause = resume = null;
+      }
+    }
+    return starts.containsKey(resume?['runId']) ? resume : null;
+  }
+
+  Json? get externalResumeIntervention {
+    final latest = events
+        .where(
+          (event) => const {
+            'runStarted',
+            'runPaused',
+            'runResumed',
+            'runFinished',
+            'externalResumeIntervention',
+          }.contains(event['type']),
+        )
+        .lastOrNull;
+    return latest?['interventionRequired'] == true ? latest : null;
+  }
+
   Iterable<Json> get unfinished =>
       starts.values.where((e) => !finishes.containsKey(e['runId']));
 
@@ -150,7 +193,12 @@ class Transcript {
   Iterable<Json> recoveryRecords() sync* {
     if (unresolved.isNotEmpty) throw StateError('Unresolved effect');
     final last = interrupted.lastOrNull?['runId'];
+    final resume = interruptedExternalResume;
     for (final run in interrupted) {
+      final external = resume != null && resume['runId'] == run['runId'];
+      final intervention = external
+          ? {'interventionRequired': true, 'requestId': resume['requestId']}
+          : const <String, dynamic>{};
       final awaiting = run['runId'] == last
           ? awaitingApproval(run['runId'])
           : const <Json>[];
@@ -246,6 +294,7 @@ class Transcript {
           'runId': run['runId'],
           'type': 'runPaused',
           'reason': 'awaitingApproval',
+          ...intervention,
           'recovered': true,
           'checkpoint': {
             'next': {
@@ -261,6 +310,8 @@ class Transcript {
         'runId': run['runId'],
         'type': 'runFinished',
         'status': 'interrupted',
+        if (external) 'reason': 'externalResumeInterrupted',
+        ...intervention,
         'recovered': true,
       };
     }

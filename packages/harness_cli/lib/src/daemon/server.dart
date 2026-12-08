@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/engine.dart';
+import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/runtime.dart' show ToolFailure;
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/transcript.dart';
@@ -157,7 +158,13 @@ final class _Daemon {
       try {
         final journal = Directory(p.join(store, owner));
         if (!journal.existsSync()) continue;
-        final pause = Transcript.fold(Session.history(journal)).pause;
+        final transcript = Transcript.fold(Session.history(journal));
+        if (transcript.interruptedExternalResume != null &&
+            transcript.externalResumeIntervention == null) {
+          _resuming[owner] = _recoverExternal(owner, journal);
+          continue;
+        }
+        final pause = transcript.pause;
         if (pause == null || pause['reason'] != 'awaitingTasks') continue;
         final spec = pause['taskWait'] as Json;
         if (spec['hostResume'] case final Json context
@@ -168,6 +175,38 @@ final class _Daemon {
         _retryExternal = true;
         _externalDiagnostic();
       }
+    }
+  }
+
+  Json? _interventionNotice(Json? event) => event == null
+      ? null
+      : {
+          'requestId': event['requestId'],
+          'runId': event['runId'],
+          'reason': event['reason'],
+        };
+
+  Future<void> _recoverExternal(String owner, Directory journal) async {
+    try {
+      await DurableSession(journal).recover(externalResumeOnly: true);
+      final state = Transcript.fold(Session.history(journal));
+      final intervention = state.externalResumeIntervention;
+      if (intervention != null) {
+        final feed = sessions[owner]?.feed;
+        if (feed != null) {
+          final notice = _interventionNotice(intervention);
+          feed.externalIntervention = notice;
+          feed.send('externalIntervention', {'value': notice});
+        }
+      } else if (state.interruptedExternalResume != null) {
+        // The session writer may be held by another client.
+        _retryExternal = true;
+      }
+    } catch (_) {
+      _externalDiagnostic();
+      _retryExternal = true;
+    } finally {
+      _resuming.remove(owner);
     }
   }
 
@@ -377,7 +416,10 @@ final class _Daemon {
       id,
       workspace,
       engine,
-      EventFeed(nextCursor: () => ++_sessionCursor),
+      EventFeed(nextCursor: () => ++_sessionCursor)
+        ..externalIntervention = _interventionNotice(
+          Transcript.fold(history).externalResumeIntervention,
+        ),
     );
   }
 
@@ -805,6 +847,9 @@ final class _Session implements AgentView {
 
   @override
   void event(Json event) {
+    if (event['type'] == 'runStarted' || event['type'] == 'runResumed') {
+      feed.externalIntervention = null;
+    }
     if (const {
       'modelResponded',
       'modelAttemptFailed',

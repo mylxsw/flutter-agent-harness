@@ -7,7 +7,8 @@ import 'dart:io';
 
 import 'package:flutter_agent_harness/adapters/http.dart';
 import 'package:flutter_agent_harness/external_agent.dart';
-import 'package:flutter_agent_harness/runtime.dart' show Json;
+import 'package:flutter_agent_harness/engine.dart';
+import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:flutter_agent_harness/watcher.dart';
 import 'package:test/test.dart';
 
@@ -18,7 +19,7 @@ class _Adapter extends ExternalAgentAdapter {
   ExternalObservation result = const ExternalObservation(TaskState.running);
   Completer<ExternalObservation>? heldPoll;
   Completer<ExternalReceipt>? heldDispatch;
-  bool loseReply = false;
+  bool loseReply = false, contendOnce = false;
   int dispatches = 0, reads = 0, cancels = 0, recoveries = 0;
 
   @override
@@ -27,6 +28,7 @@ class _Adapter extends ExternalAgentAdapter {
   @override
   Future<ExternalReceipt> dispatch(ExternalDispatch request) async {
     dispatches++;
+    if (contendOnce && dispatches == 1) throw const ExternalDispatchContended();
     if (loseReply) throw const HttpException('response lost');
     return heldDispatch?.future ?? ExternalReceipt(request.key);
   }
@@ -157,6 +159,88 @@ void main() {
         'terminal poll=$gets, watch wake=${elapsed.elapsedMilliseconds}ms, '
         'active memory=0 disk=false, dispatches=$puts',
       );
+    },
+  );
+
+  test(
+    'HTTP intervention clearance updates parent status without a wake',
+    () async {
+      var state = 'waiting_input';
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((request) async {
+        await request.drain<void>();
+        if (request.method == 'POST') state = 'running';
+        if (request.method == 'GET') {
+          request.response.write(jsonEncode({'state': state}));
+        }
+        await request.response.close();
+      });
+      watcher = TaskWatcher(Directory('${root.path}/watch'), {
+        'mcp:fixture': HttpAgentAdapter(
+          endpoint: Uri.parse('http://127.0.0.1:${server.port}/jobs'),
+          messages: true,
+        ),
+      });
+      final engine = HarnessEngine(
+        taskDirectory: Directory('${root.path}/engine'),
+        externalWatches: watcher,
+      );
+      addTearDown(engine.close);
+      final orchestrator = engine.orchestrator!;
+      final reasons = <TaskWakeReason>[];
+      final sub = watcher.wakeups.listen((wake) {
+        reasons.add(wake.reason);
+        orchestrator.applyExternalWake(wake);
+        watcher.acknowledge(wake.id);
+      });
+      addTearDown(sub.cancel);
+      watcher.start();
+      final task = orchestrator.dispatch(
+        TaskScope(
+          sessionId: 'owner',
+          runId: 'parent',
+          budget: TreeBudget(),
+          environment: TaskEnvironment(
+            workspace: root.path,
+            model: () => throw StateError('Unexpected model call'),
+            tier: 'safe',
+            sandbox: SandboxMode.readOnly,
+            tools: {},
+            resumeContext: {},
+          ),
+        ),
+        TaskRequest({
+          'target': 'mcp:fixture',
+          'title': 'fixture',
+          'prompt': 'fixture',
+          'workspaceMode': 'remote',
+          'watch': {'pollIntervalMs': 25},
+        }, defaultKey: 'key'),
+      );
+      final watchId = task.toJson()['externalWatchId'] as String;
+      final wait = {
+        'taskIds': [task.id],
+      };
+      await until(
+        () =>
+            orchestrator.statusFor('owner', task.id)['state'] ==
+            'waiting_input',
+      );
+      expect(orchestrator.readyToResume('owner', wait), true);
+      await orchestrator.messageExternal('owner', task.id, {
+        'text': 'continue',
+      });
+      await until(
+        () => watcher.status(watchId)!['observation']['state'] == 'running',
+      );
+      expect(orchestrator.statusFor('owner', task.id)['state'], 'running');
+      expect(orchestrator.tasks.lookup(task.id)!.state, TaskState.running);
+      expect(orchestrator.readyToResume('owner', wait), false);
+      expect(reasons, [TaskWakeReason.intervention]);
+      state = 'succeeded';
+      await until(() => orchestrator.readyToResume('owner', wait));
+      expect(reasons, [TaskWakeReason.intervention, TaskWakeReason.terminal]);
     },
   );
 
@@ -296,6 +380,27 @@ void main() {
       expect(agent.dispatches, 1);
       expect(agent.recoveries, 1);
       expect(watcher.activeTaskIds, isEmpty);
+    },
+  );
+
+  test(
+    'crash during a contention retry reconciles the receipt without another dispatch',
+    () async {
+      final agent = _Adapter()
+        ..contendOnce = true
+        ..heldDispatch = Completer();
+      watcher = TaskWatcher(root, {'fixture': agent})..start();
+      final id = dispatch();
+      await until(() => agent.dispatches == 2);
+      final disk =
+          jsonDecode(File('${root.path}/$id.json').readAsStringSync()) as Json;
+      expect(disk.containsKey('retryDispatch'), false);
+      watcher.close();
+      watcher = TaskWatcher(root, {'fixture': agent})..start();
+      await until(() => agent.recoveries == 1 && agent.reads >= 1);
+      agent.heldDispatch!.complete(ExternalReceipt(id));
+      expect(agent.dispatches, 2);
+      expect(watcher.status(id)!['receipt'], id);
     },
   );
 

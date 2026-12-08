@@ -100,7 +100,7 @@ abstract class ExternalAgentAdapter {
   /// Repeating the key must return the same job or reject conflicting input.
   Future<ExternalReceipt> dispatch(ExternalDispatch request);
 
-  /// Null means no receipt is known. Restart never replays the prompt.
+  /// Null means no receipt is known. A receipt lookup never replays input.
   Future<ExternalReceipt?> recover(String key);
 
   Future<ExternalObservation> poll(ExternalReceipt receipt);

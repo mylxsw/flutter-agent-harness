@@ -602,8 +602,12 @@ class DurableSession {
   /// reason `awaitingApproval`; resuming it proposes the call again and
   /// asks for a fresh decision. Returns false when there was nothing to
   /// recover, another process holds the session, or an effect is
-  /// unresolved.
-  Future<bool> recover({void Function(Json)? onInputStatus}) async {
+  /// unresolved. With [externalResumeOnly], recover only a journaled
+  /// automatic external continuation and record an intervention for unresolved effects.
+  Future<bool> recover({
+    void Function(Json)? onInputStatus,
+    bool externalResumeOnly = false,
+  }) async {
     await _idleJobFlush;
     if (SessionWriter.active(directory)) return false;
     final SessionWriter writer;
@@ -615,7 +619,22 @@ class DurableSession {
     try {
       _flushJobEvents(writer);
       final state = transcript;
-      if (unresolvedEffects(state).isNotEmpty) return false;
+      final resume = state.interruptedExternalResume;
+      if (externalResumeOnly && resume == null) return false;
+      if (unresolvedEffects(state).isNotEmpty) {
+        if (!externalResumeOnly ||
+            resume == null ||
+            state.externalResumeIntervention != null)
+          return false;
+        writer.record({
+          'type': 'externalResumeIntervention',
+          'runId': resume['runId'],
+          'requestId': resume['requestId'],
+          'reason': 'externalResumeUnresolvedEffects',
+          'interventionRequired': true,
+        });
+        return true;
+      }
       final inbox = InputInbox(
         directory,
         onStatus: onInputStatus,

@@ -311,3 +311,10 @@ input, and retain cancellation tombstones. `messages: true` enables
 request token from `task.status`, then call the daemon's `task.approve` RPC with
 `sessionId`, `taskId`, `requestId` and `optionId`. A null option declines the
 request. An ACP transport loss is surfaced as an intervention.
+
+A paused parent can continue after a daemon restart. If the daemon stops after
+the continuation was journaled and before the turn finished, session history
+and reconnect events show an intervention with the original resume ID. An
+uncertain model request is left for operator review. For external admissions,
+a proven pre-reservation conflict can be retried after restart. An ambiguous
+admission is reconciled by its existing key.

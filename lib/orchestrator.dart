@@ -416,6 +416,7 @@ final class Orchestrator {
     final now = timestamp ?? DateTime.now();
     for (final task in tasks.records) {
       final data = task.toJson();
+      _refreshExternalIntervention(task);
       final expiry = DateTime.tryParse(data['artifactsExpireAt'] ?? '');
       if (task.state.terminal &&
           (task.state != TaskState.succeeded ||
@@ -1022,6 +1023,31 @@ final class Orchestrator {
     return const {'status': 'cancelled'};
   }
 
+  // The watch observation is committed before it is visible here. Only clear
+  // an existing intervention; entering one and terminal results use the
+  // durable wake path. A clear advances the state without notifying waiters.
+  TaskRecord _refreshExternalIntervention(TaskRecord task) {
+    if (!task.state.intervention || externalWatches == null) return task;
+    final data = task.toJson();
+    final watchId = data['externalWatchId'] as String?;
+    if (watchId == null) return task;
+    final watch = externalWatches!.status(watchId);
+    if (watch == null) return task;
+    final observation = watch['observation'] as Json;
+    if (!const {
+      'queued',
+      'dispatching',
+      'running',
+    }.contains(observation['state'])) {
+      return task;
+    }
+    return tasks.transition(task.id, TaskState.running, {
+      'external': observation,
+      'externalReason': null,
+      'pollCount': watch['pollCount'],
+    });
+  }
+
   TaskRecord _owned(String owner, String id, [String? parent]) {
     final task = tasks.lookup(id);
     if (task == null ||
@@ -1029,13 +1055,13 @@ final class Orchestrator {
         parent != null && task.parentTaskId != parent) {
       throw ToolFailure('unknownTask');
     }
-    return task;
+    return _refreshExternalIntervention(task);
   }
 
   Json statusFor(String owner, String id) => _owned(owner, id).toJson();
   List<Json> listSession(String owner) => [
     for (final task in tasks.records)
-      if (task.owner == owner) task.toJson(),
+      if (task.owner == owner) _refreshExternalIntervention(task).toJson(),
   ];
 
   Future<void> cancelRun(String owner, String runId) async {
@@ -1059,7 +1085,7 @@ final class Orchestrator {
       if (task.owner == scope.sessionId &&
           (scope.parentTaskId == null ||
               scope.parentTaskId == task.parentTaskId))
-        task.toJson(),
+        _refreshExternalIntervention(task).toJson(),
   ];
 
   void _stop(String id, TaskState terminal) {

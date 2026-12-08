@@ -156,9 +156,6 @@ Json resolveModelSelection(
   }
 }
 
-String externalResumeRequest(Json pause) =>
-    'external-${pause['runId']}-${pause['sequence']}';
-
 class AgentController {
   final Settings config;
   final ExecOptions? execution;
@@ -1032,12 +1029,28 @@ class AgentController {
     }
   }
 
+  String? _reportedExternalIntervention;
+
+  void _reportExternalIntervention(Json event) {
+    final id = event['requestId'] as String;
+    if (_reportedExternalIntervention == id) return;
+    _reportedExternalIntervention = id;
+    view.notice(
+      'External continuation $id was interrupted. Review the session before continuing.',
+    );
+  }
+
   void _remoteEvent(RemoteSession remote, Json event) {
     switch (event['kind']) {
       case 'ready':
+        if (event['externalIntervention'] case final Json recovery) {
+          _reportExternalIntervention(recovery);
+        }
         if (event['requestId'] case final String id) _remoteActive(remote, id);
         if (event['prompt'] case final Json prompt)
           _remoteEvent(remote, prompt);
+      case 'externalIntervention':
+        _reportExternalIntervention(event['value'] as Json);
       case 'started':
         _remoteActive(remote, event['requestId'] as String);
       case 'ended':

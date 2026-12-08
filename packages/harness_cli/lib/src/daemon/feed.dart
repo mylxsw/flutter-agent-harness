@@ -18,7 +18,7 @@ final class EventFeed {
   int cursor;
   int _historyBytes = 0;
   String? requestId;
-  Json? prompt;
+  Json? prompt, externalIntervention;
   void Function()? onEmpty;
   bool get attached => _clients.isNotEmpty;
 
@@ -54,7 +54,12 @@ final class EventFeed {
         // Reconnect shows the currently open prompt from ready, even if the
         // replay window contains older requests that have since closed.
         if (event.cursor > (after ?? 0) &&
-            !const {'approval', 'question', 'dismiss'}.contains(event.kind)) {
+            !const {
+              'approval',
+              'question',
+              'dismiss',
+              'externalIntervention',
+            }.contains(event.kind)) {
           sink.add(event);
         }
       }
@@ -64,6 +69,8 @@ final class EventFeed {
           'cursor': cursor,
           'prompt': prompt,
           'requestId': requestId,
+          if (externalIntervention != null)
+            'externalIntervention': externalIntervention,
         }),
       );
       await sink.done;

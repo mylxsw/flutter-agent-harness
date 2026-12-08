@@ -70,7 +70,16 @@ final class _Watch {
   Future<void>? cancelling;
   Timer? cancelRetry;
   Duration cancelDelay = const Duration(milliseconds: 200);
-  ExternalDispatch? retryDispatch;
+  ExternalDispatch? get retryDispatch {
+    final staged = row['retryDispatch'] as Json?;
+    return staged == null
+        ? null
+        : ExternalDispatch(
+            key: id,
+            prompt: staged['prompt'] as String,
+            workspace: staged['workspace'] as String,
+          );
+  }
 
   String get target => row['target'] as String;
   ExternalReceipt? get receipt =>
@@ -131,7 +140,10 @@ final class TaskWatcher {
   Set<String> get activeTaskIds => Set.unmodifiable(_active.keys);
   Json? status(String id) {
     final watch = _records[id];
-    return watch == null ? null : readExternalJson(_file(id));
+    // The private retry intent may contain the original prompt.
+    return watch == null
+        ? null
+        : (readExternalJson(_file(id))?..remove('retryDispatch'));
   }
 
   Iterable<TaskWake> get pendingWakeups => [
@@ -305,12 +317,23 @@ final class TaskWatcher {
     watch.busy = true;
     _arm(watch);
     try {
+      // Consume the proof before invoking the adapter. A crash after this
+      // write leaves an ambiguous admission, so recovery only queries receipts.
+      if (watch.retryDispatch != null) {
+        _commit(watch, {...watch.row}..remove('retryDispatch'));
+      }
       ExternalReceipt? receipt;
       try {
         receipt = await _adapters[watch.target]!.dispatch(request);
       } on ExternalDispatchContended {
         if (_isActive(watch)) {
-          watch.retryDispatch = request;
+          _commit(watch, {
+            ...watch.row,
+            'retryDispatch': {
+              'prompt': request.prompt,
+              'workspace': request.workspace,
+            },
+          });
           watch.nextPoll = DateTime.now().add(watch.options.interval);
         }
         return;
@@ -407,8 +430,8 @@ final class TaskWatcher {
       _arm(watch);
       return;
     }
-    if (watch.retryDispatch case final request?) {
-      watch.retryDispatch = null;
+    if (watch.retryDispatch case final request?
+        when _adapters.containsKey(watch.target)) {
       watch.nextPoll = null;
       await _dispatch(watch, request);
       return;
@@ -520,7 +543,7 @@ final class TaskWatcher {
           'observation': safe,
         },
     ];
-    _commit(watch, {
+    final row = <String, dynamic>{
       ...watch.row,
       'watch': {
         ...watch.options.toJson(),
@@ -535,7 +558,9 @@ final class TaskWatcher {
       if (newMilestone) 'milestones': [...seen, milestone],
       if (wakes.isNotEmpty) 'wakes': [...watch.row['wakes'] as List, ...wakes],
       if (cancelPending) 'cancelPending': true,
-    });
+    };
+    if (observation.state.terminal) row.remove('retryDispatch');
+    _commit(watch, row);
     if (observation.state.terminal) _unregister(watch);
     for (final wake in wakes) {
       _wakes.add(_wake(watch, wake));
@@ -552,7 +577,6 @@ final class TaskWatcher {
 
   void _unregister(_Watch watch) {
     _active.remove(watch.id);
-    watch.retryDispatch = null;
     watch.timer?.cancel();
     watch.timer = null;
     if (watch.subscription case final subscription?) {
