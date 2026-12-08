@@ -87,6 +87,11 @@ final class ExternalObservation {
   }
 }
 
+/// An adapter can prove that it stopped before reserving or launching the key.
+final class ExternalDispatchContended implements Exception {
+  const ExternalDispatchContended();
+}
+
 /// Adapters are configured by the host. Poll and receipt lookup are reads
 /// against an existing job. They must never submit a prompt or call a model.
 abstract class ExternalAgentAdapter {

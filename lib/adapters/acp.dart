@@ -6,7 +6,8 @@ import 'package:path/path.dart' as p;
 
 import '../external_agent.dart';
 import '../policy_host.dart' show digest;
-import '../runtime.dart' show Json;
+import '../runtime.dart' show Json, newId;
+import '../session.dart' show SessionBusy;
 import '../src/graph_files.dart';
 import 'storage.dart';
 
@@ -51,7 +52,12 @@ final class AcpAgentAdapter extends ExternalAgentAdapter {
       'workspace': request.workspace,
       'prompt': request.prompt,
     });
-    final lock = lockGraphDirectory(_directory.path)!;
+    final int lock;
+    try {
+      lock = lockGraphDirectory(_directory.path)!;
+    } on SessionBusy {
+      throw const ExternalDispatchContended();
+    }
     try {
       final old = readExternalJson(file);
       if (old != null) {
@@ -361,11 +367,11 @@ final class _AcpTurn {
       if (params['options'] is! List || params['toolCall'] is! Json) {
         throw const FormatException('Invalid ACP permission request');
       }
-      final requestId = jsonEncode(id);
-      if (permissions.containsKey(requestId)) {
+      if ((id is! String && id is! int) ||
+          permissions.values.any((permission) => permission.id == id)) {
         throw const FormatException('Duplicate ACP permission request');
       }
-      permissions[requestId] = (id: id as Object, params: params);
+      permissions[newId()] = (id: id, params: params);
       publish(durable: true);
     } else if (id != null) {
       send({

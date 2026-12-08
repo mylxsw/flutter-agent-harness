@@ -156,6 +156,9 @@ Json resolveModelSelection(
   }
 }
 
+String externalResumeRequest(Json pause) =>
+    'external-${pause['runId']}-${pause['sequence']}';
+
 class AgentController {
   final Settings config;
   final ExecOptions? execution;
@@ -699,6 +702,9 @@ class AgentController {
     Cancellation? cancellation,
     void Function(String requestId, Cancellation token)? onTurnStarted,
     String Function(String)? validateAnswer,
+    Json? taskResumeContext,
+    bool Function()? detaching,
+    int? expectedPauseSequence,
     bool resume = false,
     int? addTokens,
     int? addCost,
@@ -731,7 +737,7 @@ class AgentController {
     final rate = usageRate;
     final turnConnection = using;
     final token = active = cancellation ?? Cancellation();
-    var streamed = false;
+    var streamed = false, detachedExternal = false;
     late TurnOutcome outcome;
     ({String text, String evidence, String requestId})? queued;
     try {
@@ -781,6 +787,7 @@ class AgentController {
           cancel: token,
           policy: policy,
           resume: resuming,
+          expectedPauseSequence: expectedPauseSequence,
           orchestrator: orchestrator,
           taskEnvironment: orchestrator == null
               ? null
@@ -801,6 +808,7 @@ class AgentController {
                   redact: redactApprovalValue,
                   deadline: deadline,
                   privatePaths: [config.file.absolute.path],
+                  resumeContext: taskResumeContext,
                 ),
           outputReserve: profile['maxOutputTokens'],
           contextWindow: profile['contextWindow'],
@@ -840,10 +848,18 @@ class AgentController {
           pause!['taskWait'] as Json,
           token,
         );
-        request = newId();
+        final spec = pause['taskWait'] as Json;
+        if (spec['hostResume'] != null && detaching?.call() == true) {
+          detachedExternal = true;
+          break;
+        }
+        expectedPauseSequence = pause['sequence'] as int;
+        request = spec['hostResume'] != null
+            ? externalResumeRequest(pause)
+            : newId();
         resuming = true;
       }
-      if (token.cancelled) {
+      if (token.cancelled && !detachedExternal) {
         await orchestrator?.cancelRun(
           p.basename(s.directory.path),
           outcome.turnId,

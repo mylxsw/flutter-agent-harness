@@ -11,6 +11,7 @@ import 'package:flutter_agent_harness/adapters/http.dart';
 import 'package:flutter_agent_harness/external_agent.dart';
 import 'package:flutter_agent_harness/runtime.dart' show Json;
 import 'package:flutter_agent_harness/watcher.dart';
+import 'package:flutter_agent_harness/src/graph_files.dart';
 import 'package:test/test.dart';
 
 final _fixture = File('test/fixtures/external_agent.dart').absolute.path;
@@ -116,6 +117,43 @@ void main() {
   );
 
   test(
+    'known CLI reservation contention retries exactly one child launch',
+    () async {
+      final adapter = cli();
+      final watcher = TaskWatcher(Directory('${root.path}/watch'), {
+        'cli': adapter,
+      });
+      addTearDown(watcher.close);
+      watcher.start();
+      final lock = lockGraphDirectory('${root.path}/cli')!;
+      late String id;
+      try {
+        id = watcher.dispatch(
+          target: 'cli',
+          parent: 'parent',
+          idempotencyKey: 'contention',
+          prompt: 'read sample',
+          workspace: workspace.path,
+          options: WatchOptions(interval: const Duration(milliseconds: 30)),
+        );
+        expect(await adapter.recover(id), isNull);
+      } finally {
+        closeGraphLock(lock);
+      }
+      addTearDown(() => watcher.cancel(id));
+      final started = File('${workspace.path}/starts');
+      await _until(() => started.existsSync() ? true : null);
+      File('${workspace.path}/finish').createSync();
+      await _until(() => watcher.activeTaskIds.isEmpty ? true : null);
+      expect(started.readAsLinesSync(), ['start']);
+      expect(
+        watcher.pendingWakeups.single.observation.state,
+        TaskState.succeeded,
+      );
+    },
+  );
+
+  test(
     'SIGKILL and restart restore the existing CLI job and wake the parent once',
     () async {
       Future<Process> start(String mode) {
@@ -206,16 +244,28 @@ void main() {
       expect(approval.data['sessionId'], 'fixture-acp');
       expect(approval.data['answer'], 'ready');
       final item = (approval.data['approvals'] as List).single as Json;
-      expect(item['requestId'], '"approve-1"');
+      final first = item['requestId'] as String;
       await expectLater(
         adapter.answerApproval(receipt, 'stale', 'yes'),
         throwsStateError,
       );
       await expectLater(
-        adapter.answerApproval(receipt, '"approve-1"', 'always'),
+        adapter.answerApproval(receipt, first, 'always'),
         throwsArgumentError,
       );
-      await adapter.answerApproval(receipt, '"approve-1"', 'yes');
+      await adapter.answerApproval(receipt, first, 'yes');
+      final second = await _until<String>(() async {
+        final update = await adapter.poll(receipt);
+        final approvals = update.data['approvals'] as List?;
+        return approvals?.single['requestId'] as String?;
+      });
+      expect(second, isNot(first));
+      await expectLater(
+        adapter.answerApproval(receipt, first, 'yes'),
+        throwsStateError,
+      );
+      expect(File('${workspace.path}/acp-second-choice').existsSync(), isFalse);
+      await adapter.answerApproval(receipt, second, 'yes');
       final complete = await pending(adapter, receipt, TaskState.succeeded);
       expect(complete.data['stopReason'], 'end_turn');
       expect(

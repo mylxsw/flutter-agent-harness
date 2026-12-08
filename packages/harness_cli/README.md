@@ -271,3 +271,43 @@ A schema 1 file (`profiles`, `defaultProfile`) is upgraded the first time a sess
 ## Language
 
 The interface is English or Chinese. It follows `ui.language` in the config (`auto`, `en` or `zh`), then `HARNESS_LANG`, then a `zh` locale in `LANG`/`LC_*`. Some CJK fonts draw ambiguous-width symbols (●, ·, ⇧) double-width, which can shift columns. A font such as DejaVu Sans Mono or one that treats them as single-width avoids that.
+
+### External delegated tasks
+
+A daemon can load an operator-managed `external-agents.json` from its private
+session store. Start or restart the daemon after editing this file. Entries
+are keyed by the task target.
+
+```json
+{
+  "mcp:jobs": {
+    "endpoint": "https://jobs.example.com/v1/jobs",
+    "headerEnv": {"Authorization": "JOBS_AUTHORIZATION"},
+    "messages": true
+  },
+  "cli:codex": {
+    "protocol": "codex",
+    "executable": "/opt/harness/bin/codex",
+    "workspace": "/srv/harness/codex-work"
+  },
+  "acp:codex": {
+    "executable": "/opt/harness/bin/codex-acp",
+    "workspace": "/srv/harness/acp-work"
+  }
+}
+```
+
+Use `workspaceMode: "remote"` with a configured target in `task_dispatch`.
+`wait: true` suspends the parent until it can act on the task. Keep each local
+agent's workspace separate from the parent project. The daemon operator
+controls the executable, arguments, workspace and agent policy. For a Harness
+CLI child, use `protocol: "harness"` and set its model and separate session
+store in `arguments`. Local CLI execution requires POSIX and Python 3.
+
+The HTTP service accepts keyed `PUT`, status-only `GET`, and `DELETE` under
+the configured endpoint. It must reserve keys atomically, reject conflicting
+input, and retain cancellation tombstones. `messages: true` enables
+`POST <key>/messages`. For ACP approval, read the pending option and its
+request token from `task.status`, then call the daemon's `task.approve` RPC with
+`sessionId`, `taskId`, `requestId` and `optionId`. A null option declines the
+request. An ACP transport loss is surfaced as an intervention.

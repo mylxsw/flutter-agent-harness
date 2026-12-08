@@ -24,6 +24,16 @@ def cli():
 def acp():
     cancelled = False
     prompt_id = None
+    approvals = 0
+
+    def ask(title):
+        emit(jsonrpc="2.0", id="approve-1",
+             method="session/request_permission", params={
+                 "sessionId": "fixture-acp",
+                 "toolCall": {"toolCallId": title, "title": title},
+                 "options": [{"optionId": "yes", "name": "Allow once", "kind": "allow_once"}],
+             })
+
     for line in sys.stdin:
         row = json.loads(line)
         request_id = row.get("id")
@@ -39,17 +49,17 @@ def acp():
                 "update": {"sessionUpdate": "agent_message_chunk",
                            "content": {"type": "text", "text": "ready"}},
             })
-            emit(jsonrpc="2.0", id="approve-1",
-                 method="session/request_permission", params={
-                     "sessionId": "fixture-acp",
-                     "toolCall": {"toolCallId": "fixture-call", "title": "Read fixture"},
-                     "options": [{"optionId": "yes", "name": "Allow once", "kind": "allow_once"}],
-                 })
+            ask("Read fixture")
         elif method == "session/cancel":
             cancelled = True
             Path("acp-cancel").write_text(row["params"]["sessionId"])
         elif method is None and request_id == "approve-1":
-            Path("acp-choice").write_text(json.dumps(row["result"]["outcome"]))
+            approvals += 1
+            Path("acp-choice" if approvals == 1 else "acp-second-choice").write_text(
+                json.dumps(row["result"]["outcome"]))
+            if not cancelled and approvals == 1:
+                ask("Read a different fixture")
+                continue
             emit(jsonrpc="2.0", id=prompt_id,
                  result={"stopReason": "cancelled" if cancelled else "end_turn"})
             return

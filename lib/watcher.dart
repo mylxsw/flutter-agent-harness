@@ -68,6 +68,9 @@ final class _Watch {
   bool busy = false, dirty = false, retry = false;
   DateTime? nextPoll, readAfter;
   Future<void>? cancelling;
+  Timer? cancelRetry;
+  Duration cancelDelay = const Duration(milliseconds: 200);
+  ExternalDispatch? retryDispatch;
 
   String get target => row['target'] as String;
   ExternalReceipt? get receipt =>
@@ -85,8 +88,10 @@ final class TaskWatcher {
     Directory directory,
     Map<String, ExternalAgentAdapter> adapters, {
     String Function(String)? redact,
+    Map<String, String> workspaces = const {},
   }) : _directory = privateDirectory(directory),
        _adapters = Map.unmodifiable(adapters),
+       _workspaces = Map.unmodifiable(workspaces),
        _redact = redact {
     _lock = lockGraphDirectory(_directory.path);
     if (_lock == null) throw UnsupportedError('Watch store requires POSIX');
@@ -110,6 +115,7 @@ final class TaskWatcher {
 
   final Directory _directory;
   final Map<String, ExternalAgentAdapter> _adapters;
+  final Map<String, String> _workspaces;
   final String Function(String)? _redact;
   final _records = <String, _Watch>{};
   final _active = <String, _Watch>{};
@@ -118,6 +124,10 @@ final class TaskWatcher {
   bool _started = false;
 
   Stream<TaskWake> get wakeups => _wakes.stream;
+  bool supports(String target) => _adapters.containsKey(target);
+
+  static String taskId(String parent, String idempotencyKey) =>
+      externalKey(parent, idempotencyKey);
   Set<String> get activeTaskIds => Set.unmodifiable(_active.keys);
   Json? status(String id) {
     final watch = _records[id];
@@ -184,8 +194,9 @@ final class TaskWatcher {
     ].any((s) => s.trim().isEmpty)) {
       throw ArgumentError('External task fields must be nonempty');
     }
-    final id = externalKey(parent, idempotencyKey);
+    final id = taskId(parent, idempotencyKey);
     final settings = options ?? WatchOptions();
+    workspace = _workspaces[target] ?? workspace;
     final fingerprint = digest({
       'target': target,
       'prompt': prompt,
@@ -264,14 +275,30 @@ final class TaskWatcher {
     return _cancelAdapter(watch);
   }
 
-  Future<void> _cancelAdapter(_Watch watch) => watch.cancelling ??=
-      _requestCancel(watch).whenComplete(() => watch.cancelling = null);
+  Future<void> _cancelAdapter(_Watch watch) {
+    watch.cancelRetry?.cancel();
+    watch.cancelRetry = null;
+    return watch.cancelling ??= _requestCancel(
+      watch,
+    ).whenComplete(() => watch.cancelling = null);
+  }
 
   Future<void> _requestCancel(_Watch watch) async {
     final agent = _adapters[watch.target];
     if (agent == null) return;
-    await agent.cancel(watch.id, watch.receipt);
-    if (_lock != null) _commit(watch, {...watch.row, 'cancelPending': false});
+    try {
+      await agent.cancel(watch.id, watch.receipt);
+      if (_lock != null) _commit(watch, {...watch.row, 'cancelPending': false});
+    } on Exception {
+      if (_lock == null) return;
+      // Cleanup has its own backoff and never reactivates status observation.
+      watch.cancelRetry = Timer(watch.cancelDelay, () {
+        _background(_cancelAdapter(watch));
+      });
+      watch.cancelDelay = Duration(
+        milliseconds: (watch.cancelDelay.inMilliseconds * 2).clamp(200, 30000),
+      );
+    }
   }
 
   Future<void> _dispatch(_Watch watch, ExternalDispatch request) async {
@@ -281,6 +308,12 @@ final class TaskWatcher {
       ExternalReceipt? receipt;
       try {
         receipt = await _adapters[watch.target]!.dispatch(request);
+      } on ExternalDispatchContended {
+        if (_isActive(watch)) {
+          watch.retryDispatch = request;
+          watch.nextPoll = DateTime.now().add(watch.options.interval);
+        }
+        return;
       } on Exception {
         // The request may have reached the agent. Reconcile by key.
       }
@@ -372,6 +405,12 @@ final class TaskWatcher {
     }
     if (watch.busy || watch.nextPoll?.isAfter(now) != false) {
       _arm(watch);
+      return;
+    }
+    if (watch.retryDispatch case final request?) {
+      watch.retryDispatch = null;
+      watch.nextPoll = null;
+      await _dispatch(watch, request);
       return;
     }
     // Claim the task before any await. Changes during a read are coalesced.
@@ -513,6 +552,7 @@ final class TaskWatcher {
 
   void _unregister(_Watch watch) {
     _active.remove(watch.id);
+    watch.retryDispatch = null;
     watch.timer?.cancel();
     watch.timer = null;
     if (watch.subscription case final subscription?) {
@@ -546,6 +586,9 @@ final class TaskWatcher {
     if (lock == null) return;
     for (final watch in _active.values.toList()) {
       _unregister(watch);
+    }
+    for (final watch in _records.values) {
+      watch.cancelRetry?.cancel();
     }
     _lock = null;
     closeGraphLock(lock);

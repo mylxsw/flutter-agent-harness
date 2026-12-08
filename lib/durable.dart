@@ -696,6 +696,7 @@ class DurableSession {
     Future<bool> Function(Json) approve, {
     ModelClient? client,
     bool resume = false,
+    int? expectedPauseSequence,
     List<ImageContent> images = const [],
     bool logDeltas = true,
     SessionHooks? hooks,
@@ -929,6 +930,11 @@ class DurableSession {
       final pause = state.pause;
       List<Json> checkpointCalls = [];
       if (resume && pause == null) throw StateError('No paused turn');
+      if (resume &&
+          expectedPauseSequence != null &&
+          pause!['sequence'] != expectedPauseSequence) {
+        throw StateError('The expected paused turn is unavailable');
+      }
       if (!resume && pause != null)
         return TurnOutcome(
           pause['runId'],

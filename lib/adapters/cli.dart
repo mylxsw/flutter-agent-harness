@@ -51,7 +51,12 @@ final class CliAgentAdapter extends ExternalAgentAdapter {
       'prompt': request.prompt,
       'workspace': request.workspace,
     });
-    final lock = lockGraphDirectory(_directory.path)!;
+    final int lock;
+    try {
+      lock = lockGraphDirectory(_directory.path)!;
+    } on SessionBusy {
+      throw const ExternalDispatchContended();
+    }
     try {
       final previous = readExternalJson(spec);
       if (previous != null && previous['digest'] != fingerprint) {

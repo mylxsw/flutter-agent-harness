@@ -1,0 +1,281 @@
+@Timeout(Duration(minutes: 3))
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_agent_harness/runtime.dart' show Json, newId;
+import 'package:flutter_agent_harness/session.dart';
+import 'package:harness_cli/src/daemon/transport.dart';
+import 'package:path/path.dart' as p;
+import 'package:test/test.dart';
+
+import 'task_cli_test.dart' show until, untilAsync;
+
+void main() {
+  test(
+    'compiled daemon resumes a real external parent once after SIGKILL',
+    () async {
+      final temp = Directory.systemTemp.createTempSync(
+        'harness-external-daemon-',
+      );
+      addTearDown(() => temp.deleteSync(recursive: true));
+      final root = temp.resolveSymbolicLinksSync();
+      final workspace = Directory(p.join(root, 'work'))..createSync();
+      final store = Directory(p.join(root, 'store'));
+      final session = p.basename(SessionStore(store).create(workspace).path);
+      final journal = Directory(p.join(store.path, session));
+      final binary =
+          Platform.environment['HARNESS_ACCEPTANCE_BINARY'] ??
+          p.join(root, 'harness');
+      if (Platform.environment['HARNESS_ACCEPTANCE_BINARY'] == null) {
+        final built = await Process.run(Platform.resolvedExecutable, [
+          'compile',
+          'exe',
+          'bin/harness.dart',
+          '-o',
+          binary,
+        ]);
+        expect(built.exitCode, 0, reason: '${built.stdout}\n${built.stderr}');
+      }
+
+      var getCount = 0, dispatches = 0, modelCalls = 0;
+      const cycleMs = 1000;
+      var terminal = false;
+      int? terminalPoll;
+      final ready = Stopwatch();
+      int? modelResumeMs;
+      String? jobKey;
+      final backend = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => backend.close(force: true));
+      backend.listen((request) async {
+        final body = await utf8.decoder.bind(request).join();
+        final response = request.response;
+        response.headers.contentType = ContentType.json;
+        if (request.uri.path.startsWith('/jobs/')) {
+          final key = request.uri.pathSegments.last;
+          if (request.method == 'PUT') {
+            expect(jsonDecode(body)['prompt'], 'inspect sample');
+            expect(jobKey == null || jobKey == key, true);
+            jobKey = key;
+            dispatches++;
+            response.statusCode = HttpStatus.accepted;
+          } else if (request.method == 'GET' && key == jobKey) {
+            getCount++;
+            if (terminal) terminalPoll ??= getCount;
+            response.write(
+              jsonEncode({
+                'state': terminal ? 'succeeded' : 'running',
+                'progress': '$getCount',
+                if (terminal) 'data': {'answer': 'verified external result'},
+              }),
+            );
+          } else {
+            fail('Unexpected job request ${request.method}');
+          }
+          await response.close();
+          if (getCount == 10 && request.method == 'GET') {
+            await Future<void>.delayed(
+              const Duration(milliseconds: cycleMs ~/ 2),
+            );
+            ready.start();
+            terminal = true;
+          }
+          return;
+        }
+        expect(request.method, 'POST');
+        expect(request.uri.path, '/v1/chat/completions');
+        modelCalls++;
+        final input = jsonDecode(body) as Json;
+        final messages = (input['messages'] as List).cast<Json>();
+        Json message;
+        if (modelCalls == 1) {
+          message = {
+            'role': 'assistant',
+            'tool_calls': [
+              {
+                'id': 'call_external',
+                'type': 'function',
+                'function': {
+                  'name': 'task_dispatch',
+                  'arguments': jsonEncode({
+                    'target': 'mcp:fixture',
+                    'title': 'Inspect fixture',
+                    'prompt': 'inspect sample',
+                    'workspaceMode': 'remote',
+                    'watch': {'pollIntervalMs': cycleMs},
+                    'wait': true,
+                  }),
+                },
+              },
+            ],
+          };
+        } else {
+          expect(modelCalls, 2);
+          expect(terminal, true);
+          final result = messages.where((row) => row['role'] == 'tool').single;
+          final data = jsonDecode(result['content'] as String);
+          expect(data['state'], 'succeeded');
+          expect(data['answer'], 'verified external result');
+          modelResumeMs = ready.elapsedMilliseconds;
+          message = {
+            'role': 'assistant',
+            'content': 'Parent verified external result',
+          };
+        }
+        response.write(
+          jsonEncode({
+            'id': 'model-$modelCalls',
+            'model': 'task-test',
+            'choices': [
+              {
+                'index': 0,
+                'message': message,
+                'finish_reason': modelCalls == 1 ? 'tool_calls' : 'stop',
+              },
+            ],
+            'usage': {
+              'prompt_tokens': 8,
+              'completion_tokens': 4,
+              'total_tokens': 12,
+            },
+          }),
+        );
+        await response.close();
+      });
+      final endpointUrl = 'http://127.0.0.1:${backend.port}';
+      File(p.join(store.path, 'external-agents.json')).writeAsStringSync(
+        jsonEncode({
+          'mcp:fixture': {'endpoint': '$endpointUrl/jobs'},
+        }),
+      );
+      final config = File(p.join(root, 'config.json'))
+        ..writeAsStringSync(
+          jsonEncode({
+            'schemaVersion': 2,
+            'connections': {
+              'fixture': {
+                'protocol': 'openai',
+                'baseUrl': '$endpointUrl/v1',
+                'apiKeyEnv': 'EXTERNAL_TEST_FIXTURE_KEY',
+                'stream': false,
+              },
+            },
+          }),
+        );
+      final output = StringBuffer();
+      final endpoint = DaemonEndpoint(store.path);
+
+      Future<(Process, DaemonConnection)> start() async {
+        final daemon = await Process.start(
+          binary,
+          ['daemon', 'serve', '--store', store.path],
+          environment: {'EXTERNAL_TEST_FIXTURE_KEY': 'fixture-only'},
+        );
+        daemon.stdout.transform(utf8.decoder).listen(output.write);
+        daemon.stderr.transform(utf8.decoder).listen(output.write);
+        var exited = false;
+        unawaited(daemon.exitCode.then((_) => exited = true));
+        addTearDown(() async {
+          if (!exited) {
+            daemon.kill(ProcessSignal.sigkill);
+            await daemon.exitCode;
+          }
+        });
+        DaemonConnection? result;
+        await untilAsync(() async {
+          if (exited) fail('Daemon exited before readiness. $output');
+          try {
+            final client = await endpoint.ensureRunning(start: false);
+            try {
+              if ((await client.call('daemon.ping'))['pid'] == daemon.pid) {
+                result = client;
+                return true;
+              }
+            } finally {
+              if (result != client) client.close();
+            }
+          } on Exception {
+            // The stale endpoint can remain until the restarted listener binds.
+          }
+          return false;
+        });
+        addTearDown(result!.close);
+        return (daemon, result!);
+      }
+
+      final (first, client) = await start();
+      unawaited(
+        client
+            .call('session.turn', {
+              'sessionId': session,
+              'requestId': newId(),
+              'text': 'delegate an external read',
+              'cwd': workspace.path,
+              'config': config.path,
+              'model': 'fixture/task-test',
+              'tier': 'safe',
+              'resume': false,
+              'images': [],
+            })
+            .then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+      );
+      Iterable<Json> events(String kind) =>
+          Session.history(journal).where((row) => row['type'] == kind);
+
+      await until(() => events('runPaused').isNotEmpty && getCount >= 4);
+      final pause = events('runPaused').single;
+      expect(pause['reason'], 'awaitingTasks');
+      expect(modelCalls, 1);
+      expect(events('runResumed'), isEmpty);
+      expect(first.kill(ProcessSignal.sigkill), true);
+      expect(await first.exitCode, -9);
+
+      final (second, resumedClient) = await start();
+      await until(() => events('runResumed').isNotEmpty);
+      final journalResumeMs = ready.elapsedMilliseconds;
+      expect(ready.isRunning, true);
+      expect(journalResumeMs, lessThan(cycleMs));
+      await until(() => events('runFinished').isNotEmpty);
+      final resume = events('runResumed').single;
+      expect(resume['runId'], pause['runId']);
+      expect(
+        events('runFinished').single['answer'],
+        'Parent verified external result',
+      );
+      expect(modelCalls, 2);
+      expect(terminalPoll, 11);
+      expect(getCount, 11);
+      expect(dispatches, 1);
+      expect(modelResumeMs, lessThan(cycleMs));
+      final watch = File(
+        p.join(store.path, 'external-agents', 'watches', '$jobKey.json'),
+      );
+      final row = jsonDecode(watch.readAsStringSync()) as Json;
+      expect(row['watch']['active'], false);
+      expect(row['wakes'], isEmpty);
+      final tasks =
+          await resumedClient.call('task.list', {'sessionId': session}) as List;
+      expect(tasks.single['watch']['active'], false);
+
+      await resumedClient.call('daemon.stop');
+      expect(await second.exitCode, 0, reason: output.toString());
+      final (third, finalClient) = await start();
+      await Future<void>.delayed(const Duration(milliseconds: cycleMs));
+      expect(events('runResumed'), hasLength(1));
+      expect(events('runFinished'), hasLength(1));
+      expect(modelCalls, 2);
+      expect(getCount, 11);
+      await finalClient.call('daemon.stop');
+      expect(await third.exitCode, 0, reason: output.toString());
+      print(
+        'Production daemon: SIGKILL=-9 dispatches=$dispatches '
+        'running polls=10 terminal poll=$terminalPoll, model calls before/during/after=1/0/1, '
+        'journaled resumes=1 in ${journalResumeMs}ms, model resumed in ${modelResumeMs}ms < ${cycleMs}ms, '
+        'answer=Parent verified external result, watch.active=false',
+      );
+    },
+    skip: !Platform.isMacOS,
+  );
+}

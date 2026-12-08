@@ -87,11 +87,11 @@ void main() {
       );
 
   test(
-    'HTTP does ten read-only polls, then wakes and unregisters within one cycle',
+    'HTTP wakes and unregisters on the first terminal poll after ten running reads',
     () async {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => server.close(force: true));
-      var gets = 0, puts = 0, llmCalls = 0, messages = 0, deletes = 0;
+      var gets = 0, puts = 0, messages = 0, deletes = 0;
       final finish = Completer<void>();
       final paths = <String>{};
       server.listen((request) async {
@@ -117,8 +117,6 @@ void main() {
             });
           case 'DELETE':
             deletes++;
-          case 'MODEL':
-            llmCalls++;
         }
         await reply.close();
       });
@@ -137,7 +135,6 @@ void main() {
       expect(() => dispatch(prompt: 'other'), throwsStateError);
       await until(() => watcher.status(id)!['pollCount'] == 10);
       expect(watcher.status(id)!['pollCount'], 10);
-      expect(llmCalls, 0);
       expect(puts, 1);
       expect(watcher.pendingWakeups, isEmpty);
       await watcher.sendMessage(id, 'note');
@@ -156,8 +153,8 @@ void main() {
       watcher.acknowledge(resumed.id);
       expect(watcher.pendingWakeups, isEmpty);
       print(
-        'HTTP: polls before terminal=10, model calls=$llmCalls, '
-        'terminal poll=$gets, parent resume=${elapsed.elapsedMilliseconds}ms, '
+        'HTTP fixture: polls before terminal=10, '
+        'terminal poll=$gets, watch wake=${elapsed.elapsedMilliseconds}ms, '
         'active memory=0 disk=false, dispatches=$puts',
       );
     },
@@ -222,6 +219,60 @@ void main() {
       );
     },
   );
+
+  for (final timeout in [false, true]) {
+    test(
+      'HTTP cancellation drains after a 503 with its status watch stopped ($timeout)',
+      () async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        var cancels = 0;
+        final second = Completer<void>();
+        server.listen((request) async {
+          await request.drain<void>();
+          final response = request.response;
+          if (request.method == 'DELETE') {
+            cancels++;
+            if (cancels == 1) {
+              response.statusCode = HttpStatus.serviceUnavailable;
+            } else {
+              await second.future;
+              response.statusCode = HttpStatus.noContent;
+            }
+          } else if (request.method == 'GET') {
+            response.write('{"state":"running"}');
+          }
+          await response.close();
+        });
+        watcher = TaskWatcher(root, {
+          'fixture': HttpAgentAdapter(
+            endpoint: Uri.parse('http://127.0.0.1:${server.port}/jobs'),
+          ),
+        })..start();
+        final id = dispatch(
+          settings: options(
+            deadline: timeout
+                ? DateTime.now().add(const Duration(milliseconds: 300))
+                : null,
+          ),
+        );
+        try {
+          if (!timeout) await watcher.cancel(id);
+          await until(() => cancels == 1);
+          expect(watcher.activeTaskIds, isEmpty);
+          expect(watcher.status(id)!['watch']['active'], false);
+          expect(watcher.status(id)!['cancelPending'], true);
+          final pollCount = watcher.status(id)!['pollCount'];
+          await until(() => cancels == 2);
+          second.complete();
+          await until(() => watcher.status(id)!['cancelPending'] == false);
+          expect(watcher.status(id)!['pollCount'], pollCount);
+        } finally {
+          if (!second.isCompleted) second.complete();
+        }
+      },
+    );
+  }
 
   test(
     'receipt recovery never resubmits and durable terminal wake can be replayed',
