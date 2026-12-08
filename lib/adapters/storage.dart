@@ -26,13 +26,18 @@ Json? readExternalJson(File file) =>
 
 void writeExternalJson(File file, Json data) {
   final temp = File(p.join(file.parent.path, '.${newId()}.tmp'));
+  var created = false;
   try {
     temp.createSync(exclusive: true);
+    created = true;
     restrictPrivateFile(temp);
     temp.writeAsStringSync(jsonEncode(data), flush: true);
     temp.renameSync(file.path);
+    // After rename there is no temporary file left to remove, even if the
+    // directory sync fails.
+    created = false;
     syncStorageDirectory(file.parent.path);
   } finally {
-    if (temp.existsSync()) temp.deleteSync();
+    if (created && temp.existsSync()) temp.deleteSync();
   }
 }

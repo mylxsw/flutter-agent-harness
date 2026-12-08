@@ -8,6 +8,7 @@ import 'dart:io';
 import 'package:flutter_agent_harness/adapters/acp.dart';
 import 'package:flutter_agent_harness/adapters/cli.dart';
 import 'package:flutter_agent_harness/adapters/http.dart';
+import 'package:flutter_agent_harness/adapters/storage.dart';
 import 'package:flutter_agent_harness/external_agent.dart';
 import 'package:flutter_agent_harness/runtime.dart' show Json;
 import 'package:flutter_agent_harness/watcher.dart';
@@ -70,6 +71,25 @@ void main() {
   ) => _until(() async {
     final row = await adapter.poll(receipt);
     return row.state == state ? row : null;
+  });
+
+  test('watch storage replaces private records and cleans a failed rename', () {
+    final store = privateDirectory(Directory('${root.path}/watch'));
+    final watch = File('${store.path}/record.json');
+    writeExternalJson(watch, {'state': 'running'});
+    writeExternalJson(watch, {'state': 'succeeded'});
+    expect(readExternalJson(watch), {'state': 'succeeded'});
+    expect(watch.statSync().mode & 0x1ff, 0x180);
+
+    final directory = Directory('${store.path}/occupied')..createSync();
+    expect(
+      () => writeExternalJson(File(directory.path), {'state': 'failed'}),
+      throwsA(isA<FileSystemException>()),
+    );
+    expect(
+      store.listSync().map((entry) => entry.path),
+      unorderedEquals([watch.path, directory.path]),
+    );
   });
 
   test(
