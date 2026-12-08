@@ -1,0 +1,89 @@
+name: Standalone release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: standalone-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: macos-arm64, runner: macos-15, arch: arm64}
+          - {target: macos-x64, runner: macos-15-intel, arch: x64}
+          - {target: linux-x64, runner: ubuntu-22.04, arch: x64}
+          - {target: linux-arm64, runner: ubuntu-22.04-arm, arch: arm64}
+          - {target: windows-x64, runner: windows-2025, arch: x64}
+    runs-on: ${{ matrix.runner }}
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      RELEASE_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.14.2
+          architecture: ${{ matrix.arch }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: dart pub get --enforce-lockfile
+      - run: dart pub get --enforce-lockfile
+        working-directory: packages/harness_cli
+      - name: Compile, smoke-test and package
+        shell: bash
+        run: python tool/release_assets.py build --target "$RELEASE_TARGET" --tag "$RELEASE_TAG" --output dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/harness-*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate and verify release metadata
+        run: |
+          python tool/release_assets.py prepare --tag "$RELEASE_TAG" --output dist
+          python tool/release_assets.py verify --tag "$RELEASE_TAG" --output dist
+          (cd dist && sha256sum --strict --check SHA256SUMS)
+          ruby -c dist/harness.rb
+      - name: Publish GitHub release
+        shell: bash
+        run: |
+          set -euo pipefail
+          opts=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then opts+=(--prerelease); fi
+          # Stage every asset on the draft before making it downloadable.
+          if gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft > draft-state; then
+            if [[ $(< draft-state) != true ]]; then
+              echo "Release $RELEASE_TAG is already published." >&2
+              exit 1
+            fi
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --draft --generate-notes "${opts[@]}"
+          fi
+          gh release upload "$RELEASE_TAG" --clobber dist/harness-* dist/SHA256SUMS dist/install.sh dist/install.ps1 dist/harness.rb
+          gh release edit "$RELEASE_TAG" --draft=false

@@ -117,37 +117,52 @@ Future<void> mcpCommand(
       final sources =
           capabilities ?? workspaceLocalCapabilities(config, workspace);
       try {
-        final gate = createPolicy(
-          PolicyOptions(
-            capabilities: sources.tools,
-            block: Set<String>.from(config.data['policy']?['block'] ?? []),
-          ),
-          Workspace(Directory(workspace)),
-          config.store,
-          config.store,
-          [],
-          (_) {},
-        );
-        final tool = gate.tools['mcp_discover']!;
-        final args = {'id': 'mcp:$name'};
-        final decision = gate.decision('mcp_discover', tool, args);
-        if (decision['verdict'] == 'deny') throw ToolFailure('mcpSourceDenied');
-        final result = await tool.start!(
-          args,
-          ToolContext(Cancellation(), (_, _) {}, decision['resource'], 5000, (
-            workspace: workspace,
-            role: gate.role,
-            sessionId: 'operator',
-            runId: 'test',
-            toolCallId: 'discover',
-          )),
-        );
-        final count = (result['tools'] as List).length;
+        final count = await probeMcp(config, workspace, name, sources);
         line(l('$name connected ($count tools).', '$name 已连接（$count 个工具）。'));
       } finally {
         if (capabilities == null) await sources.close();
       }
     default:
       throw FormatException(usage);
+  }
+}
+
+/// Initializes the trusted MCP source and lists tools without calling one.
+Future<int> probeMcp(
+  Settings config,
+  String workspace,
+  String name,
+  LocalCapabilities sources,
+) async {
+  final cancellation = Cancellation();
+  try {
+    final gate = createPolicy(
+      PolicyOptions(
+        capabilities: sources.tools,
+        block: Set<String>.from(config.data['policy']?['block'] ?? []),
+      ),
+      Workspace(Directory(workspace)),
+      config.store,
+      config.store,
+      [],
+      (_) {},
+    );
+    final tool = gate.tools['mcp_discover']!;
+    final args = {'id': 'mcp:$name'};
+    final decision = gate.decision('mcp_discover', tool, args);
+    if (decision['verdict'] == 'deny') throw ToolFailure('mcpSourceDenied');
+    final result = await tool.start!(
+      args,
+      ToolContext(cancellation, (_, _) {}, decision['resource'], 5000, (
+        workspace: workspace,
+        role: gate.role,
+        sessionId: 'operator',
+        runId: 'test',
+        toolCallId: 'discover',
+      )),
+    );
+    return (result['tools'] as List).length;
+  } finally {
+    cancellation.cancel();
   }
 }

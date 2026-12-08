@@ -1,5 +1,6 @@
 import 'src/app/args.dart';
 import 'src/app/exec_command.dart';
+import 'src/app/doctor.dart';
 import 'src/app/hook_commands.dart';
 import 'src/app/mode.dart';
 import 'src/tui/run_tui.dart';
@@ -40,6 +41,7 @@ class Harness {
         host.terminal.write(
           'harness [--plain] [--workspace DIR] [--store DIR] [--config FILE] [--model CONNECTION/MODEL | --model ALIAS | --profile ALIAS] [--tier TIER] [--image FILE] [-c | --resume | --session ID]\n'
           'harness exec | -p [--json] [--schema FILE] [--sandbox read_only|workspace_write|danger_full_access] [--max-turns N] [--budget-usd USD] [--tier TIER] [--session ID | -c] [PROMPT]\n'
+          'harness doctor [--json] [--workspace DIR] [--config FILE] [--store DIR] [--model MODEL | --profile ALIAS]\n'
           'harness hooks list | hooks trust FINGERPRINT\n'
           'harness init [--provider NAME --model MODEL --name ALIAS --api-key-env VAR --base-url URL --stream on|off --tier TIER --default --force --non-interactive]\n'
           'harness connect list [--json] | connect add NAME --base-url URL [--protocol P] [--key-env VAR] [--models A,B] [--no-discovery] | connect remove NAME\n'
@@ -59,6 +61,14 @@ class Harness {
               ? positional.skip(1).toList()
               : positional,
           images,
+        );
+      }
+      if (positional.firstOrNull == 'doctor') {
+        return await runDoctor(
+          host,
+          flags,
+          positional,
+          hasImages: images.isNotEmpty,
         );
       }
       if (const [
@@ -207,6 +217,9 @@ class Harness {
         imagePaths: [],
         rejectInvalid: false,
       );
+      if (positional.firstOrNull == 'doctor' && !flags.containsKey('-p')) {
+        return doctorArgumentError(host.terminal, flags.containsKey('--json'));
+      }
       if (flags.containsKey('--json') &&
           (flags.containsKey('-p') || positional.firstOrNull == 'exec')) {
         return execArgumentError(

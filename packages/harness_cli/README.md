@@ -1,6 +1,8 @@
 # Harness terminal agent
 
-From the repository root, run `dart pub global activate --source path packages/harness_cli`. Add the pub cache bin directory to your PATH.
+For a standalone binary, see [Install and release Harness](../../docs/distribution.md).
+
+For a source install, run `dart pub global activate --source path packages/harness_cli` from the repository root. Add the pub cache bin directory to your PATH.
 
 ## First run
 
@@ -37,6 +39,36 @@ When a list cannot be fetched, harness says why and what to do:
 Typed IDs can be checked with one short request each (at most 16 output tokens, with one tool definition so a model without tool calls is caught). That is billed, so it only happens when you choose **Check**; the default is **Skip**. A failed ID can be edited, removed or kept. If only streaming fails, streaming is turned off for that connection. Redirects are never followed, so a key only goes to its own connection's URL. For a local server, Ollama's `/api/show` supplies context lengths.
 
 On start, a welcome card shows the workspace, git state, model, permission tier, and whether `AGENTS.md` or `CLAUDE.md` was loaded as project instructions. It also lists recent sessions in this directory.
+
+## Diagnose the installation
+
+Run `harness doctor` from a workspace after `harness init`. Use
+`harness doctor --json` for one JSON object with `status`, `exitCode` and an
+array of checks. Both formats return the same exit status.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Every applicable check passed. |
+| 1 | Warnings only. Examples include missing Git or ripgrep, sandbox downgrade, offline model selection or a project MCP server that still needs trust. |
+| 2 | A check failed or the arguments are invalid. Check the indicated configuration, directory or connection. |
+
+Doctor runs the same Seatbelt or bubblewrap self-test as a session. When
+the host cannot sandbox commands, interactive shell calls require approval
+and default non-interactive execution disables subprocess tools. A missing
+ripgrep uses the built-in Dart search fallback. The daemon row is reserved
+for Phase 2 and has status `skipped`. Skipped rows do not change the exit code.
+
+Doctor checks directory writability with temporary files. It leaves the config
+and session store in place. The selected model receives one short completion
+request that can incur a charge. Doctor initializes configured, trusted MCP
+servers and lists their tools. It does not invoke an MCP tool. MCP entries in
+the report use their positions in the sorted source list to keep names,
+endpoints and credentials out of the report. Use `harness mcp list` for
+source names and trust information.
+
+Use `--workspace DIR`, `--config FILE` and `--store DIR` to check a different
+workspace or installation. `--model CONNECTION/MODEL` or `--profile ALIAS`
+checks a specific model without changing the default.
 
 ## Working
 
