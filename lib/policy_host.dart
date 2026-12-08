@@ -24,12 +24,10 @@ String digest(Json value) {
 class PolicyOptions {
   final CommandOutputFilter? filterOutput;
   final Map<String, Tool> Function(HarnessPolicy)? capabilities;
-  final String tier, role, decisionSource;
+  final String permissionMode, role, decisionSource;
   final Directory? policyHome;
   final SandboxVerification? sandbox;
 
-  /// Require shell and local subprocess tools to honor the selected sandbox.
-  final bool enforceSandbox;
   final Iterable<String> privatePaths;
   final Set<String> passEnv, block;
   final Json model;
@@ -38,11 +36,10 @@ class PolicyOptions {
   PolicyOptions({
     this.filterOutput,
     this.capabilities,
-    String tier = 'safe',
+    String permissionMode = 'default',
     this.role = 'coding',
     this.policyHome,
     this.sandbox,
-    this.enforceSandbox = false,
     this.privatePaths = const [],
     this.passEnv = const {},
     this.block = const {},
@@ -50,7 +47,7 @@ class PolicyOptions {
     this.decisionSource = 'prompt',
     this.decide,
     this.decideWithReason,
-  }) : tier = parseTier(tier);
+  }) : permissionMode = parsePermissionMode(permissionMode);
 }
 
 class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
@@ -72,14 +69,14 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
   final List<Json> grants;
   final void Function(Json) record;
   final Future<void> Function(Json)? check;
-  late String _tier = options.tier;
+  late String _permissionMode = options.permissionMode;
   int tighteningRevision = 0;
-  String get tier => _tier;
-  set tier(String value) {
-    const order = ['safe', 'semi_auto', 'yolo'];
-    parseTier(value);
-    if (order.indexOf(value) < order.indexOf(_tier)) tighteningRevision++;
-    _tier = value;
+  String get permissionMode => _permissionMode;
+  set permissionMode(String value) {
+    if (permissionModeRank(value) < permissionModeRank(_permissionMode)) {
+      tighteningRevision++;
+    }
+    _permissionMode = value;
   }
 
   HarnessPolicy(
@@ -138,8 +135,6 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
           ),
         ),
         'match': 'exact',
-        if (const {'write_file', 'edit_file', 'delete_file'}.contains(name))
-          'sandbox': commands.sandbox.verified,
       };
     } catch (_) {
       throw ToolFailure('outsideWorkspace');
@@ -173,10 +168,10 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
     ];
     final command = capability?.command;
     final decision = evaluate(
-      tier,
+      permissionMode,
       role,
       name,
-      tool.metaFor(name).sideEffect.name,
+      policyEffect(name, tool.metaFor(name).sideEffect.name, permissionMode),
       command?['blocked'] == true ? {...target, 'blocked': true} : target,
       [
         for (final rule in active)
@@ -194,33 +189,18 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
       major: tool.metaFor(name).major,
       blocklist: commands.blocklist,
     );
-    if (options.enforceSandbox &&
-        decision['verdict'] != 'deny' &&
-        commands.sandbox.policy.mode != SandboxMode.dangerFullAccess) {
-      final reason = switch ((tool.metaFor(name).sideEffect, target['kind'])) {
-        (SideEffect.write, _)
-            when commands.sandbox.policy.mode == SandboxMode.readOnly =>
-          'readOnly',
-        (_, 'command' || 'shell') when !commands.sandbox.verified =>
-          'sandboxUnavailable',
-        _ when command != null => 'unsandboxedCapability',
-        _ => null,
-      };
-      if (reason != null) {
-        decision['verdict'] = 'deny';
-        decision['deciding'] = {'code': reason};
-      }
-    }
     if (capability?.requiresApproval == true &&
+        permissionMode != 'bypassPermissions' &&
         decision['verdict'] == 'allow') {
       decision['verdict'] = 'ask';
       decision['deciding'] = {'code': 'capabilityConsent'};
     }
-    if (capability?.trustedSkill == true && decision['verdict'] != 'deny') {
-      decision['verdict'] = tier == 'safe' ? 'ask' : 'allow';
-      decision['deciding'] = {
-        'code': tier == 'safe' ? 'capabilityConsent' : 'trustedSkill',
-      };
+    // A pinned Skill only loads reviewed local text.
+    if (capability?.trustedSkill == true &&
+        permissionMode == 'acceptEdits' &&
+        decision['verdict'] == 'ask') {
+      decision['verdict'] = 'allow';
+      decision['deciding'] = {'code': 'trustedSkill'};
     }
     if (target['kind'] == 'job' && decision['verdict'] != 'deny') {
       decision['verdict'] = 'allow';
@@ -233,7 +213,7 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
       'principal': Principal.agent(role).toJson(),
       'workspace': workspace.root,
       'ruleStore': rules?.file.path,
-      'tierRevision': tighteningRevision,
+      'permissionModeRevision': tighteningRevision,
       'ruleRevision': rows.length,
       'reasons': [
         decision['deciding'],
@@ -252,9 +232,9 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
         'role': role,
         'tool': name,
         'toolVersion': tool.metaFor(name).version,
-        'resource': target,
+        'resource': Map.of(target)..remove('isolation'),
         if (path != null) 'readPath': path,
-        if (command != null) 'command': command,
+        if (command != null) 'command': Map.of(command)..remove('isolation'),
         'argumentsSha256': digest(args),
       }),
     };
@@ -349,14 +329,14 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
           'endpointOrigin': Uri.parse(options.model['endpointOrigin']).origin,
       },
       'policy': {
-        'tier': tier,
+        'permissionMode': permissionMode,
         'matrix': {
-          'read': 'allow',
-          'write':
-              tier == 'yolo' || tier == 'semi_auto' && commands.sandbox.verified
-              ? 'allow'
-              : 'ask',
-          'exec': tier == 'yolo' ? 'allow' : 'ask',
+          for (final effect in ['read', 'write', 'exec'])
+            effect: modeVerdict(
+              permissionMode,
+              effect,
+              workspaceEdit: effect == 'write',
+            ),
         },
         'decisionSource': options.decisionSource,
         'blocklist': commands.blocklist.toList()..sort(),
@@ -379,7 +359,6 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
           'workspacePathResolution',
           'symlinkRejection',
           'cwdContainment',
-          if (!commands.sandbox.verified) 'argumentPathHeuristic',
           'environmentAllowlist',
           'executableResolution',
           'blocklist',

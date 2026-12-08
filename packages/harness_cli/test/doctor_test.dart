@@ -118,7 +118,7 @@ void main() {
       jsonEncode({
         'schemaVersion': 2,
         'defaultModel': 'operator',
-        'policy': {'defaultTier': 'yolo'},
+        'policy': {'defaultPermissionMode': 'bypassPermissions'},
         'connections': {
           'operator': {
             'protocol': adapter,
@@ -281,7 +281,7 @@ void main() {
     () async {
       configure(
         extra: {
-          'policy': {'defaultTier': 'safe'},
+          'policy': {'defaultPermissionMode': 'default'},
           'mcpServers': {'sensitive-name': serverConfig()},
         },
       );
@@ -353,22 +353,22 @@ void main() {
   });
 
   test(
-    'MCP discovery follows the selected alias tier in both directions',
+    'MCP discovery follows the selected alias permissionMode in both directions',
     () async {
-      void useTier(String defaultTier, String aliasTier) => configure(
+      void useTier(String defaultPermissionMode, String aliasTier) => configure(
         extra: {
-          'policy': {'defaultTier': defaultTier},
+          'policy': {'defaultPermissionMode': defaultPermissionMode},
           'aliases': {
             'operator': {
               'model': 'operator/sensitive-model-id',
-              'tier': aliasTier,
+              'permissionMode': aliasTier,
             },
           },
           'mcpServers': {'sensitive-name': serverConfig()},
         },
       );
 
-      useTier('yolo', 'safe');
+      useTier('bypassPermissions', 'default');
       final restricted = await run([
         'doctor',
         '--json',
@@ -378,7 +378,7 @@ void main() {
       expect(status(restricted.output, 'mcp.1'), 'warning');
       expect(mcpRequests, isEmpty);
 
-      useTier('safe', 'yolo');
+      useTier('default', 'bypassPermissions');
       final permitted = await run([
         'doctor',
         '--json',
@@ -389,7 +389,7 @@ void main() {
       expect(mcpRequests, contains('tools/list'));
 
       mcpRequests.clear();
-      useTier('yolo', 'yolo');
+      useTier('bypassPermissions', 'bypassPermissions');
       final unknown = await run(['doctor', '--json', '--profile', 'unknown']);
       expect(status(unknown.output, 'model'), 'error');
       expect(status(unknown.output, 'mcp.1'), 'warning');

@@ -26,7 +26,7 @@ class _TestController extends AgentController {
 
   bool forceSandboxFallback = false;
   late final _fallback = SandboxVerification.detect(
-    SandboxPolicy(workspace.path, mode: SandboxMode.dangerFullAccess),
+    SandboxPolicy(workspace.path, enabled: false),
   );
 
   @override
@@ -143,17 +143,6 @@ void main() {
     }
     await t.pump();
     expect(ready(), isTrue, reason: t.terminalState.getText());
-  }
-
-  Future<void> approveFallbackWrite(NoctermTester tester) async {
-    await waitFor(tester, () {
-      final approval = screen.picker;
-      return approval != null &&
-          approval.kind == PickerKind.approval &&
-          !DateTime.now().isBefore(approval.armed);
-    });
-    expect(screen.picker!.request?['deciding']?['code'], 'sandboxUnavailable');
-    await tester.enterText('1');
   }
 
   test('live tasks show approvals, results and one-click cancel', () async {
@@ -693,11 +682,10 @@ void main() {
     () => testNocterm('tool card replay', (t) async {
       File('${project.path}/note.txt').writeAsStringSync('Status: draft\n');
       agent.forceSandboxFallback = true;
-      agent.tier = 'semi_auto';
+      agent.permissionMode = 'acceptEdits';
       await t.pumpComponent(HarnessApp(screen, (_) {}));
       await t.enterText('edit note.txt draft ready');
       await t.sendEnter();
-      await approveFallbackWrite(t);
       await waitFor(t, () => agent.active == null);
       expect(t.terminalState, containsText('✓ edit_file'));
       expect(t.terminalState, containsText('+1 −1'));
@@ -994,14 +982,14 @@ void main() {
     }),
   );
   test(
-    'YOLO permission badge stays conspicuous',
-    () => testNocterm('tier style', (t) async {
-      agent.tier = 'yolo';
+    'bypassPermissions permission badge stays conspicuous',
+    () => testNocterm('permissionMode style', (t) async {
+      agent.permissionMode = 'bypassPermissions';
       await t.pumpComponent(HarnessApp(screen, (_) {}));
       expect(
         t.terminalState,
         hasStyledText(
-          'yolo',
+          'bypassPermissions',
           const TextStyle(color: red, fontWeight: FontWeight.bold),
         ),
       );
@@ -1214,55 +1202,47 @@ void main() {
     }),
   );
   test(
-    'layout and tier picker',
-    () => testNocterm(
-      'first frame names workspace, permissions and composer status',
-      (tester) async {
-        await tester.pumpComponent(HarnessApp(screen, (_) {}));
-        for (final label in ['safe', '⇧Tab', '? for keys', 'Describe a task']) {
-          expect(tester.terminalState, containsText(label));
-        }
-        for (final command in ['/permissions', '/tier']) {
-          await tester.enterText(command);
-          await tester.sendEnter();
-          await waitFor(tester, () => screen.picker?.kind == PickerKind.list);
-          expect(tester.terminalState, containsText('Permission tier'));
-          expect(tester.terminalState, containsText('● safe'));
-          await tester.sendEnter();
-          await waitFor(tester, () => screen.picker == null);
-          expect(agent.tier, 'safe');
-        }
-        await tester.enterText('/tier');
+    'permission picker selects with arrows and Enter and cancels with Escape',
+    () => testNocterm('permission picker', (tester) async {
+      await tester.pumpComponent(HarnessApp(screen, (_) {}));
+      Future<void> open() async {
+        await tester.enterText('/permissions');
         await tester.sendEnter();
         await waitFor(tester, () => screen.picker?.kind == PickerKind.list);
-        await tester.sendKey(LogicalKey.end);
-        await tester.sendEnter();
-        await waitFor(tester, () => screen.picker == null);
-        expect(agent.tier, 'yolo');
-      },
-    ),
+      }
+
+      await open();
+      expect(screen.picker!.options.map((o) => o.value), [
+        'default',
+        'acceptEdits',
+        'plan',
+        'bypassPermissions',
+      ]);
+      await tester.sendArrowDown();
+      await tester.sendEscape();
+      await waitFor(tester, () => screen.picker == null);
+      expect(agent.permissionMode, 'default');
+      await open();
+      await tester.sendArrowDown();
+      await tester.sendEnter();
+      await waitFor(tester, () => screen.picker == null);
+      expect(agent.permissionMode, 'acceptEdits');
+      await tester.enterText('/permissions acceptedits');
+      await tester.sendEnter();
+      await tester.pump();
+      expect(tester.terminalState, containsText('Choose --permission-mode'));
+      expect(agent.permissionMode, 'acceptEdits');
+      await tester.enterText('/tier');
+      await tester.sendEnter();
+      await tester.pump();
+      expect(tester.terminalState, containsText('Unknown command /tier.'));
+    }),
   );
   test(
-    'permission commands share inline validation and set the next tier while busy',
-    () => testNocterm('permission command aliases', (tester) async {
+    'permission changes while busy apply to the next turn',
+    () => testNocterm('permission changes between turns', (tester) async {
       agent.forceSandboxFallback = true;
       await tester.pumpComponent(HarnessApp(screen, (_) {}));
-      await tester.enterText('/');
-      expect(tester.terminalState, containsText('/permissions'));
-      expect(tester.terminalState, isNot(containsText('/tier')));
-      await tester.sendKey(LogicalKey.escape);
-      for (final command in ['/permissions', '/tier']) {
-        await tester.enterText('$command "yolo"');
-        await tester.sendEnter();
-        await waitFor(tester, () => agent.tier == 'yolo');
-        expect(screen.picker, isNull);
-        await tester.enterText('$command invalid');
-        await tester.sendEnter();
-        await tester.pump();
-        expect(tester.terminalState, containsText('Choose --tier'));
-        expect(agent.tier, 'yolo');
-        agent.tier = 'safe';
-      }
       await tester.enterText('stream 1000 slow');
       await tester.sendEnter();
       await waitFor(
@@ -1271,43 +1251,27 @@ void main() {
       );
       final active = agent.active;
       expect(active, isNotNull);
-      for (final command in ['/permissions', '/tier']) {
-        await tester.enterText('$command yolo');
-        await tester.sendEnter();
-        await waitFor(tester, () => agent.tier == 'yolo');
-        await tester.enterText(command);
-        await tester.sendEnter();
-        await waitFor(tester, () => screen.picker?.kind == PickerKind.list);
-        expect(tester.terminalState, containsText('● YOLO'));
-        await tester.sendKey(LogicalKey.home);
-        await tester.sendEnter();
-        await waitFor(
-          tester,
-          () => screen.picker == null && agent.tier == 'safe',
-        );
-        expect(agent.active, same(active));
-      }
-      await tester.enterText('/tier semi_auto');
+      await tester.enterText('/permissions acceptEdits');
       await tester.sendEnter();
-      await waitFor(tester, () => agent.tier == 'semi_auto');
+      await waitFor(tester, () => agent.permissionMode == 'acceptEdits');
+      expect(agent.active, same(active));
       await tester.enterText('/rules revoke fixture');
       await tester.sendEnter();
       await tester.pump();
       expect(tester.terminalState, containsText('Wait for the turn to finish'));
-      expect(screen.picker, isNull);
-      await tester.sendKey(LogicalKey.escape);
+      await tester.sendEscape();
       await waitFor(tester, () => agent.active == null);
       await tester.enterText('write next.txt ready');
       await tester.sendEnter();
-      await approveFallbackWrite(tester);
       final next = File('${project.path}/next.txt');
       await waitFor(tester, () => next.existsSync() && agent.active == null);
+      expect(screen.picker, isNull);
       expect(next.readAsStringSync(), 'ready');
       expect(
         agent.rows
             .where((e) => e['type'] == 'configSnapshot')
-            .map((e) => e['policy']['tier']),
-        ['safe', 'semi_auto'],
+            .map((e) => e['policy']['permissionMode']),
+        ['default', 'acceptEdits'],
       );
     }),
   );
@@ -1372,7 +1336,7 @@ void main() {
   }
 
   test(
-    'welcome card names workspace, model, tier and project instructions',
+    'welcome card names workspace, model, permissionMode and project instructions',
     () => testNocterm('welcome', (t) async {
       File(
         '${project.path}/AGENTS.md',
@@ -1385,7 +1349,7 @@ void main() {
         'harness $harnessVersion',
         'workspace',
         'model      scripted/test',
-        'tier       safe',
+        'mode       default',
         'AGENTS.md (2 lines) loaded',
         'You could start with',
       ]) {
@@ -1590,55 +1554,24 @@ void main() {
     }),
   );
   test(
-    'Shift+Tab confirms YOLO with arrows and Enter or the existing shortcuts',
-    () => testNocterm('tier keys', (t) async {
+    'Shift+Tab cycles all four permission modes without a modal',
+    () => testNocterm('permission mode keys', (t) async {
       await t.pumpComponent(HarnessApp(screen, (_) {}));
       const backTab = KeyboardEvent(
         logicalKey: LogicalKey.tab,
         modifiers: ModifierKeys(shift: true),
       );
-      await t.sendKeyEvent(backTab);
-      await t.pump();
-      expect(agent.tier, 'semi_auto');
-      expect(
-        t.terminalState,
-        containsText(
-          agent.sandbox.verified
-              ? 'auto-approve writes and offline shell'
-              : 'no sandbox',
-        ),
-      );
-
-      Future<void> openConfirmation() async {
+      for (final mode in [
+        'acceptEdits',
+        'plan',
+        'bypassPermissions',
+        'default',
+      ]) {
         await t.sendKeyEvent(backTab);
-        await waitFor(t, () => screen.picker?.kind == PickerKind.confirm);
-        expect(agent.tier, 'semi_auto');
-        expect(t.terminalState, containsText('❯ n  Keep current setting'));
+        await t.pump();
+        expect(agent.permissionMode, mode);
+        expect(screen.picker, isNull);
       }
-
-      for (final key in [LogicalKey.keyN, LogicalKey.escape]) {
-        await openConfirmation();
-        await t.sendArrowDown();
-        await t.sendKey(key);
-        await waitFor(t, () => screen.picker == null);
-        expect(agent.tier, 'semi_auto');
-      }
-
-      await openConfirmation();
-      await t.sendArrowDown();
-      expect(t.terminalState, containsText('❯ y  Confirm'));
-      await t.sendEnter();
-      await t.pump();
-      expect(screen.picker, isNull);
-      expect(agent.tier, 'yolo');
-
-      await t.sendKeyEvent(backTab);
-      await t.pump();
-      expect(agent.tier, 'safe');
-      await t.sendKeyEvent(backTab);
-      await openConfirmation();
-      await t.sendKey(LogicalKey.keyY);
-      await waitFor(t, () => agent.tier == 'yolo');
     }),
   );
 }

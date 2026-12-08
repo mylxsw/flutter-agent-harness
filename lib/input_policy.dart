@@ -196,14 +196,7 @@ class InputPolicy {
     if (binding?['mode'] != 'bound') throw _unavailable;
     final (workspace, data) = _requirePolicy(() {
       final workspace =
-          rows
-                  .where(
-                    (row) => [
-                      'sessionCreated',
-                      'sessionAttached',
-                    ].contains(row['type']),
-                  )
-                  .last['workspace']
+          rows.where((row) => row['type'] == 'sessionCreated').last['workspace']
               as String;
       return (
         workspace,

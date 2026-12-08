@@ -140,14 +140,14 @@ Future<int?> probeMcp(
   String workspace,
   String name,
   LocalCapabilities sources, {
-  String tier = 'safe',
+  String permissionMode = 'default',
   bool operatorApproved = false,
 }) async {
   final cancellation = Cancellation();
   try {
     final gate = createPolicy(
       PolicyOptions(
-        tier: tier,
+        permissionMode: permissionMode,
         capabilities: sources.tools,
         block: Set<String>.from(config.data['policy']?['block'] ?? []),
       ),

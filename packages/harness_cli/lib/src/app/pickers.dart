@@ -30,8 +30,6 @@ String pauseLabel(String reason, [Lang l = Lang.en]) => switch (reason) {
   _ => reason,
 };
 
-String tierName(String tier) => tier == 'semi_auto' ? 'semi' : tier;
-
 /// Keys shown by `?` and `/help`.
 String keyHelp(Lang l) {
   final rows = [
@@ -54,8 +52,8 @@ String keyHelp(Lang l) {
     (
       'Shift+Tab',
       l(
-        'Cycle safe → semi → YOLO (confirm before entering YOLO)',
-        '切换 safe → semi → YOLO（进入 YOLO 前需确认）',
+        'Cycle default → acceptEdits → plan → bypassPermissions',
+        '切换 default → acceptEdits → plan → bypassPermissions',
       ),
     ),
     (
@@ -74,10 +72,10 @@ String keyHelp(Lang l) {
     for (final c in slashUsage.keys.where((c) => c != '/quit'))
       '${padCells(slashUsage[c]!, usage + 2)}${slashHelp(c, l)}',
     '',
-    l('safe: file writes and commands ask by default.', 'safe：写文件和执行命令默认需审批。'),
+    l('default asks before file writes and commands.', 'default：写文件和执行命令前需确认。'),
     l(
-      'Select YOLO in /permissions and press Enter once to apply it to the next turn.',
-      '在 /permissions 菜单选中 YOLO，按一次 Enter 即可应用到下一轮。',
+      'Select bypassPermissions in /permissions and press Enter once to apply it to the next turn.',
+      '在 /permissions 菜单选中 bypassPermissions，按一次 Enter 即可应用到下一轮。',
     ),
   ].join('\n');
 }
@@ -111,11 +109,7 @@ extension ConversationActions on ConversationScreen {
       }
     }
     if (words.first == '/permissions') {
-      await agent.permissions(
-        TuiSetupUi(this),
-        mode: words.elementAtOrNull(1),
-        showRules: () => command('/rules'),
-      );
+      await agent.permissions(TuiSetupUi(this), mode: words.elementAtOrNull(1));
       return;
     }
     if (words.length == 1 || words.first == '/rules' && words.length == 2) {
@@ -252,7 +246,12 @@ extension ConversationActions on ConversationScreen {
         return;
       case '/config':
         final data = jsonDecode(
-          agent.config.show(active: {...agent.description, 'tier': agent.tier}),
+          agent.config.show(
+            active: {
+              ...agent.description,
+              'permissionMode': agent.permissionMode,
+            },
+          ),
         );
         info(l('Configuration', '配置'), data);
         return;
@@ -297,7 +296,7 @@ extension ConversationActions on ConversationScreen {
       );
       return;
     }
-    if (selected.startsWith('/rules revoke ') && !await confirm(false)) return;
+    if (selected.startsWith('/rules revoke ') && !await confirmRevoke()) return;
     await agent.slash(selected);
     if (selected.startsWith('/resume ')) replay();
   }
@@ -372,15 +371,10 @@ extension ConversationActions on ConversationScreen {
     notice(l('Opened branch session $id.', '已打开分支会话 $id。'));
   }
 
-  Future<bool> confirm(bool yolo) async =>
+  Future<bool> confirmRevoke() async =>
       await choose(
         Picker(
-          yolo
-              ? l(
-                  'Allow writes and direct commands without asking?',
-                  '允许写入和直接执行免确认？',
-                )
-              : l('Revoke this permission?', '撤销这条授权？'),
+          l('Revoke this permission?', '撤销这条授权？'),
           [
             Option(l('Keep current setting', '保持不变'), 'no', key: 'n'),
             Option(l('Confirm', '确认'), 'yes', key: 'y'),

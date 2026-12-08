@@ -278,7 +278,7 @@ Future<int> runGraphCommand(
     '--model',
     '--profile',
     '--config',
-    if (withMemory) ...{'--memory', '--workspace', '--tier'},
+    if (withMemory) ...{'--memory', '--workspace', '--permission-mode'},
   });
   String require(String option) =>
       flags[option] ??
@@ -304,8 +304,10 @@ Future<int> runGraphCommand(
       throw ToolFailure('invalidMemoryLocation');
     }
   }
-  final memoryTier = withMemory
-      ? PolicyOptions(tier: flags['--tier'] ?? 'safe').tier
+  final memoryPermissionMode = withMemory
+      ? PolicyOptions(
+          permissionMode: flags['--permission-mode'] ?? 'default',
+        ).permissionMode
       : null;
   final input = workspace == null || command == 'status' || command == 'resolve'
       ? null
@@ -343,7 +345,7 @@ Future<int> runGraphCommand(
             Directory(workspace.root),
             {'reviewer', 'synthesizer'},
             policyFor: (role, session) => createPolicy(
-              PolicyOptions(role: role, tier: memoryTier!),
+              PolicyOptions(role: role, permissionMode: memoryPermissionMode!),
               workspace,
               root,
               session,

@@ -3,23 +3,21 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
-enum SandboxMode { readOnly, workspaceWrite, dangerFullAccess }
-
 final class SandboxPolicy {
   final String workspace;
-  final SandboxMode mode;
+  final bool enabled;
   final bool network;
   final String? scratch;
   final Set<String> maskedPaths;
 
   SandboxPolicy(
     this.workspace, {
-    this.mode = SandboxMode.workspaceWrite,
+    this.enabled = true,
     this.network = false,
     Iterable<String> privatePaths = const [],
   }) : scratch = null,
        maskedPaths = Set.unmodifiable({
-         for (final path in _privatePaths(privatePaths)) ...[
+         for (final path in privatePaths) ...[
            p.normalize(p.absolute(path)),
            _canonical(path),
          ],
@@ -27,51 +25,27 @@ final class SandboxPolicy {
 
   SandboxPolicy._(
     this.workspace,
-    this.mode,
+    this.enabled,
     this.network,
     this.maskedPaths,
     this.scratch,
   );
 
   SandboxPolicy withNetwork(bool network) =>
-      SandboxPolicy._(workspace, mode, network, maskedPaths, scratch);
+      SandboxPolicy._(workspace, enabled, network, maskedPaths, scratch);
 
   /// Allow a host-created temporary directory without changing workspace access.
-  SandboxPolicy withScratch(String path, {required String runnerDirectory}) =>
+  SandboxPolicy withScratch(String path, {String? runnerDirectory}) =>
       SandboxPolicy._(
         workspace,
-        mode,
+        enabled,
         network,
-        Set.unmodifiable({...maskedPaths, _canonical(runnerDirectory)}),
+        Set.unmodifiable({
+          ...maskedPaths,
+          if (runnerDirectory != null) _canonical(runnerDirectory),
+        }),
         _canonical(path),
       );
-
-  static Iterable<String> _privatePaths(Iterable<String> extra) sync* {
-    final env = Platform.environment;
-    final home = env['HOME'];
-    if (home != null && p.isAbsolute(home)) {
-      for (final relative in [
-        '.ssh',
-        '.aws',
-        '.gnupg',
-        '.config/flutter-agent-harness',
-        '.local/share/flutter-agent-harness',
-      ]) {
-        yield p.join(home, relative);
-      }
-    }
-    for (final key in ['XDG_CONFIG_HOME', 'XDG_DATA_HOME']) {
-      final base = env[key];
-      if (base != null && p.isAbsolute(base)) {
-        yield p.join(base, 'flutter-agent-harness');
-      }
-    }
-    for (final key in ['HARNESS_CONFIG', 'HARNESS_STORE']) {
-      final path = env[key];
-      if (path != null && p.isAbsolute(path)) yield path;
-    }
-    yield* extra;
-  }
 }
 
 /// Canonicalize the existing prefix so aliases such as /var on macOS receive
@@ -126,16 +100,12 @@ final class SeatbeltSandbox implements SandboxBackend {
     String executable,
     List<String> arguments,
   ) {
-    if (policy.mode == SandboxMode.dangerFullAccess) {
-      return (executable: executable, arguments: arguments);
-    }
     final profile = [
       '(version 1)',
       '(allow default)',
       '(deny file-write*)',
       '(allow file-write-data (literal "/dev/null"))',
-      if (policy.mode == SandboxMode.workspaceWrite)
-        '(allow file-write* (subpath ${jsonEncode(policy.workspace)}))',
+      '(allow file-write* (subpath ${jsonEncode(policy.workspace)}))',
       if (policy.scratch case final scratch?)
         '(allow file-write* (subpath ${jsonEncode(scratch)}))',
       for (final path in policy.maskedPaths)
@@ -176,9 +146,6 @@ final class BubblewrapSandbox implements SandboxBackend {
     String executable,
     List<String> arguments,
   ) {
-    if (policy.mode == SandboxMode.dangerFullAccess) {
-      return (executable: executable, arguments: arguments);
-    }
     final maskedDirectories = policy.maskedPaths
         .where((path) => Directory(path).existsSync())
         .toSet();
@@ -198,11 +165,7 @@ final class BubblewrapSandbox implements SandboxBackend {
         '--proc', '/proc',
         // Hide host Unix sockets in the common per-user runtime directory.
         '--tmpfs', '/run',
-        if (policy.mode == SandboxMode.workspaceWrite) ...[
-          '--bind',
-          policy.workspace,
-          policy.workspace,
-        ],
+        '--bind', policy.workspace, policy.workspace,
         if (policy.scratch case final scratch?) ...['--bind', scratch, scratch],
         // A parent mask already hides its descendants. Bubblewrap cannot
         // create another mount point inside that empty, read-only directory.
@@ -227,6 +190,9 @@ final class BubblewrapSandbox implements SandboxBackend {
   }
 }
 
+const sandboxUnavailableNotice =
+    'OS sandbox unavailable. Continuing without it.';
+
 final class SandboxVerification {
   final SandboxBackend backend;
   final SandboxPolicy policy;
@@ -239,17 +205,16 @@ final class SandboxVerification {
   Map<String, dynamic> toJson() => {
     'available': verified,
     'mechanism': backend.mechanism,
-    'mode': verified ? policy.mode.name : SandboxMode.dangerFullAccess.name,
+    'enabled': policy.enabled,
     if (failure != null) 'reason': failure,
-    if (!verified)
-      'warning': 'OS sandbox unavailable. Shell commands require confirmation.',
+    if (policy.enabled && !verified) 'warning': sandboxUnavailableNotice,
   };
 
   static SandboxVerification detect(
     SandboxPolicy policy, {
     SandboxBackend? candidate,
   }) {
-    if (policy.mode == SandboxMode.dangerFullAccess) {
+    if (!policy.enabled) {
       return SandboxVerification._(
         const UnsandboxedFallback(),
         policy,
@@ -333,13 +298,10 @@ final class SandboxVerification {
           environment: const {'PATH': '/usr/bin:/bin'},
           includeParentEnvironment: false,
         );
-        final writable = policy.mode == SandboxMode.workspaceWrite;
         if (result.exitCode != 0 ||
-            result.stdout != (writable ? 'write' : 'read') ||
+            result.stdout != 'write' ||
             file.readAsStringSync() != 'unchanged' ||
-            (writable
-                ? insideFile.readAsStringSync() != 'workspace'
-                : insideFile.existsSync())) {
+            insideFile.readAsStringSync() != 'workspace') {
           return false;
         }
       }

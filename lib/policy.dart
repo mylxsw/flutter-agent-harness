@@ -23,17 +23,51 @@ const launchers = {
   'script',
   'busybox',
 };
-String parseTier(String tier) {
-  if (!['safe', 'semi_auto', 'yolo'].contains(tier))
-    throw FormatException('Choose --tier safe, semi_auto or yolo');
-  return tier;
+const permissionModes = ['default', 'acceptEdits', 'plan', 'bypassPermissions'];
+
+String parsePermissionMode(String mode) {
+  if (!permissionModes.contains(mode)) {
+    throw FormatException(
+      'Choose --permission-mode ${permissionModes.join(', ')}',
+    );
+  }
+  return mode;
 }
+
+int permissionModeRank(String mode) => const [
+  'plan',
+  'default',
+  'acceptEdits',
+  'bypassPermissions',
+].indexOf(parsePermissionMode(mode));
+
+String modeVerdict(String mode, String effect, {required bool workspaceEdit}) {
+  parsePermissionMode(mode);
+  if (effect == 'read' || mode == 'bypassPermissions') return 'allow';
+  if (mode == 'plan') return 'deny';
+  return mode == 'acceptEdits' && workspaceEdit ? 'allow' : 'ask';
+}
+
+String policyEffect(String tool, String effect, String mode) =>
+    mode == 'plan' &&
+        const {
+          'task_dispatch',
+          'task_message',
+          'task_cancel',
+          'job_cancel',
+        }.contains(tool)
+    ? 'exec'
+    : effect;
 
 bool bounded(Json scope) {
   bool wild(String s) => s.contains('*') || s.contains('?');
   if (scope['kind'] == 'path')
     return !['.', './', '/', ''].contains(scope['path']) &&
         !wild(scope['path']);
+  if (scope['kind'] == 'shell') {
+    return scope['command'] is String &&
+        (scope['command'] as String).trim().isNotEmpty;
+  }
   if (scope['kind'] != 'command') return false;
   final args = scope['argsPrefix'] as List;
   final name = (scope['executable'] as String).toLowerCase().replaceFirst(
@@ -86,7 +120,7 @@ bool matches(
     return false;
   final s = rule['scope'];
   if (s['kind'] == 'any') {
-    return resource['kind'] != 'command' || rule['effect'] != 'allow';
+    return rule['effect'] == 'deny';
   }
   if (s['kind'] != resource['kind']) return false;
   if (s['kind'] == 'path') {
@@ -97,15 +131,14 @@ bool matches(
     }
     return s['match'] == 'prefix' ? path.startsWith(pattern) : path == pattern;
   }
-  if (s['kind'] != 'command') return false;
-  // Old grants carry no proof of which confinement was approved.
-  if (rule['effect'] == 'allow' &&
-      (resource['overrides'] == true ||
-          s['isolation'] == null ||
-          s['isolation'] != resource['isolation'] ||
-          s['sandboxMode'] != resource['sandboxMode'])) {
-    return false;
+  if (s['kind'] == 'shell') {
+    return s['command'] == resource['command'] &&
+        s['cwd'] == resource['cwd'] &&
+        (rule['effect'] == 'deny' ||
+            (s['network'] == true) == (resource['network'] == true));
   }
+  if (s['kind'] != 'command') return false;
+  if (rule['effect'] == 'allow' && resource['overrides'] == true) return false;
   String? canonical(dynamic value) =>
       foldCase ? (value as String?)?.toLowerCase() : value;
   if (canonical(s['resolved']) != canonical(resource['resolved']) ||
@@ -119,7 +152,7 @@ bool matches(
 }
 
 Json evaluate(
-  String tier,
+  String permissionMode,
   String role,
   String tool,
   String sideEffect,
@@ -159,54 +192,35 @@ Json evaluate(
   final blocked =
       resource['blocked'] == true ||
       resource['kind'] == 'command' && blocklist.contains(executable);
-  final shell = resource['kind'] == 'shell';
-  final shellConsent =
-      shell &&
-      (resource['sandbox'] != true &&
-              !(resource['unsandboxedByRequest'] == true && tier == 'yolo') ||
-          resource['network'] == true ||
-          resource['outsideWorkspace'] == true);
-  final unverifiedWrite =
-      tier == 'semi_auto' &&
-      sideEffect == 'write' &&
-      resource['sandbox'] != true;
-  final verdict = blocked || deny != null
-      ? 'deny'
-      : shellConsent || unverifiedWrite && winner == null
-      ? 'ask'
-      : winner != null ||
-            sideEffect == 'read' ||
-            tier == 'yolo' ||
-            tier == 'semi_auto' && (sideEffect == 'write' || shell)
-      ? 'allow'
-      : 'ask';
+  final baseline = modeVerdict(
+    permissionMode,
+    sideEffect,
+    workspaceEdit: sideEffect == 'write' && resource['kind'] == 'path',
+  );
+  final modeBlocks = baseline == 'deny';
   return {
-    'tier': tier,
-    'verdict': verdict,
+    'permissionMode': permissionMode,
+    'verdict': blocked || deny != null || modeBlocks
+        ? 'deny'
+        : winner != null
+        ? 'allow'
+        : baseline,
     'deciding': {
       'code': blocked
           ? 'blocklisted'
           : deny != null
           ? 'ruleDeny'
-          : shellConsent
-          ? resource['sandbox'] != true
-                ? 'sandboxUnavailable'
-                : 'shellElevation'
-          : unverifiedWrite && winner == null
-          ? 'sandboxUnavailable'
+          : modeBlocks
+          ? 'planMode'
           : winner == null
-          ? 'tierDefault'
+          ? 'modeDefault'
           : winner.containsKey('grantId')
           ? 'sessionGrant'
           : 'ruleAllow',
-      if (!blocked &&
-          (!shellConsent || deny != null) &&
-          winner?['ruleId'] != null)
-        'ruleId': winner!['ruleId'],
-      if (!blocked &&
-          (!shellConsent || deny != null) &&
-          winner?['grantId'] != null)
-        'grantId': winner!['grantId'],
+      if (!blocked && (!modeBlocks || deny != null)) ...{
+        if (winner?['ruleId'] != null) 'ruleId': winner!['ruleId'],
+        if (winner?['grantId'] != null) 'grantId': winner!['grantId'],
+      },
     },
     'matches': [
       for (final r in hits)
@@ -228,9 +242,12 @@ Json ruleScope(Json resource) => resource['kind'] == 'command'
           'resolved',
           'cwd',
           'argsPrefix',
-          'isolation',
-          'sandboxMode',
         ])
           if (resource.containsKey(key)) key: resource[key],
       }
-    : (Map.of(resource)..remove('sandbox'));
+    : resource['kind'] == 'shell'
+    ? {
+        for (final key in ['kind', 'command', 'cwd', 'network'])
+          key: resource[key],
+      }
+    : Map.of(resource);

@@ -8,6 +8,7 @@ import 'dart:io';
 import 'package:flutter_agent_harness/runtime.dart' show Json, newId;
 import 'package:flutter_agent_harness/session.dart';
 import 'package:harness_cli/src/daemon/transport.dart';
+import 'package:harness_cli/src/app/providers.dart' show providers;
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
@@ -155,7 +156,7 @@ void main() {
                 'cwd': workspace.path,
                 'config': config.path,
                 'model': 'fixture/task-test',
-                'tier': 'safe',
+                'permissionMode': 'default',
                 'resume': false,
                 'images': [],
               })
@@ -196,7 +197,8 @@ void main() {
         (task) => task['taskTitle'] == 'research',
       );
       expect(research, containsPair('state', 'succeeded'));
-      expect(research, containsPair('sandbox', 'readOnly'));
+      expect(research, containsPair('workspaceMode', 'inherit_readonly'));
+      expect(research, containsPair('permissionMode', 'plan'));
       expect(research, containsPair('output', 'reviewed original'));
       final writers = waiting
           .where((task) => task['state'] == 'waiting_approval')
@@ -206,7 +208,10 @@ void main() {
         final approval = task['approval'] as Json;
         expect(approval['taskId'], task['taskId']);
         expect(approval['taskTitle'], task['taskTitle']);
-        expect(task['tier'], 'safe'); // A model asked for yolo.
+        expect(
+          task['permissionMode'],
+          'default',
+        ); // A model asked for bypassPermissions.
         return {
           'sessionId': session,
           'approvalId': approval['approvalId'],
@@ -352,7 +357,9 @@ void main() {
       expect((process.stdout as String).trim(), isNot(binary));
       expect(endpoint.file('daemon.pid').existsSync(), isFalse);
     },
-    skip: !Platform.isMacOS,
+    skip: !providers.containsKey('openai')
+        ? 'Requires the OpenAI Chat loopback fixture.'
+        : !Platform.isMacOS,
   );
 }
 
@@ -406,7 +413,7 @@ Future<Json> reply(Json input, Future<void> reviewer) async {
       'title': title,
       'prompt': prompt,
       'workspaceMode': readOnly ? 'inherit_readonly' : 'worktree',
-      'tier': 'yolo',
+      'permissionMode': readOnly ? 'plan' : 'bypassPermissions',
     });
   }
 

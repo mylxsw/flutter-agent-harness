@@ -30,11 +30,16 @@ void main() {
         final config = File('${root.path}/config.json')
           ..writeAsStringSync(
             jsonEncode({
-              'schemaVersion': 1,
-              'profiles': {
-                'live': {...profile, 'stream': true},
+              'schemaVersion': 2,
+              'connections': {
+                'live': {
+                  'protocol': name,
+                  'apiKeyEnv': profile['apiKeyEnv'],
+                  'baseUrl': profile['baseUrl'],
+                  'stream': true,
+                },
               },
-              'defaultProfile': 'live',
+              'defaultModel': "live/${profile['model']}",
             }),
           );
         final store = SessionStore(Directory('${root.path}/store'));
@@ -58,7 +63,7 @@ void main() {
         };
         final code = await Harness(
           HarnessHost(terminal, Platform.operatingSystem, env, work),
-        ).run(['--tier', 'semi_auto']);
+        ).run(['--permission-mode', 'acceptEdits']);
         expect(code, 0);
         expect(note.readAsStringSync(), 'Status: ready\n');
         final finished = Session.history(

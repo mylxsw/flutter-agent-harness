@@ -11,11 +11,16 @@ extension _Prompts on Repl {
     input.interrupt();
     discard();
     final offers = event['offers'] as List, resource = event['resource'];
-    final scope = resource['kind'] == 'path'
-        ? 'exact path ${resource['path']}'
-        : 'executable ${resource['resolved']}, arguments starting with ${jsonEncode(resource['argsPrefix'])}, cwd ${resource['cwd']}';
+    final scope = event['offeredScope'] ?? resource;
+    final scopeText = switch (scope['kind']) {
+      'path' => 'exact path ${scope['path']}',
+      'shell' =>
+        'exact shell command ${jsonEncode(scope['command'])}, cwd ${jsonEncode(scope['cwd'])}, network ${scope['network']}',
+      _ =>
+        'executable ${scope['resolved']}, arguments starting with ${jsonEncode(scope['argsPrefix'])}, cwd ${scope['cwd']}',
+    };
     line(
-      "  ! approval required\n    role      ${event['role']}\n    tool      ${event['name']}\n    target    ${jsonEncode(resource)}\n    tier      $tier",
+      "  ! approval required\n    role      ${event['role']}\n    tool      ${event['name']}\n    target    ${jsonEncode(resource)}\n    permissions  $permissionMode",
     );
     final arguments = mcpApprovalPreview(
       event,
@@ -34,10 +39,10 @@ extension _Prompts on Repl {
     }
     line('    [y] once');
     if (offers.contains('session'))
-      line('    [s] session  allow $scope for this session');
+      line('    [s] session  allow $scopeText for this session');
     if (offers.contains('workspace'))
       line(
-        "    [a] always   allow $scope in ${event['workspace']} until revoked",
+        "    [a] always   allow $scopeText in ${event['workspace']} until revoked",
       );
     if (event['remainingEditPaths'] case final List paths) {
       line('    Other proposed files in this response:');

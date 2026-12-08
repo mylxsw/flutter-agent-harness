@@ -6,7 +6,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/inputs.dart';
+import 'package:flutter_agent_harness/rules.dart';
 import 'package:flutter_agent_harness/runtime.dart' show Json, newId;
+import 'package:flutter_agent_harness/sandbox.dart'
+    show sandboxUnavailableNotice;
 import 'package:flutter_agent_harness/session.dart';
 import 'package:harness_cli/src/daemon/transport.dart';
 import 'package:path/path.dart' as p;
@@ -79,6 +82,382 @@ void main() {
     addTearDown(cli.close);
     return cli;
   }
+
+  test(
+    'RPC permission modes and sandbox override use the same policy',
+    () async {
+      final bootstrap = await Process.run(binary, [
+        'exec',
+        ...options(),
+        'bootstrap',
+      ]);
+      expect(bootstrap.exitCode, 0, reason: bootstrap.stderr.toString());
+      final client = await DaemonEndpoint(
+        store.path,
+      ).ensureRunning(start: false);
+      addTearDown(client.close);
+      final session = SessionStore(store).create(workspace);
+      final params = {
+        'sessionId': p.basename(session.path),
+        'cwd': workspace.path,
+        'config': config,
+        'model': 'scripted:test',
+        'images': <String>[],
+        'resume': false,
+      };
+      Future<dynamic> turn(String mode, String text, Object enabled) =>
+          client.call('session.turn', {
+            ...params,
+            'requestId': newId(),
+            'text': text,
+            'permissionMode': mode,
+            'sandboxEnabled': enabled,
+          });
+
+      for (final invalid in ['safe', 'semi_auto', 'yolo', 'Plan']) {
+        await expectLater(
+          turn(invalid, 'hello', false),
+          throwsA(isA<DaemonError>()),
+        );
+      }
+      await expectLater(
+        turn('default', 'hello', 'false'),
+        throwsA(isA<DaemonError>()),
+      );
+
+      await turn('plan', 'write blocked.txt no', false);
+      expect(File(p.join(workspace.path, 'blocked.txt')).existsSync(), isFalse);
+      for (final enabled in [false, true]) {
+        await turn('acceptEdits', 'write note-$enabled.txt ready', enabled);
+        expect(
+          File(p.join(workspace.path, 'note-$enabled.txt')).readAsStringSync(),
+          'ready',
+        );
+      }
+      if (!Platform.isWindows) {
+        await turn('bypassPermissions', 'shell printf rpc-shell', false);
+        expect(
+          Session.history(session).any(
+            (e) =>
+                e['type'] == 'toolFinished' &&
+                e['result']?['stdout'] == 'rpc-shell',
+          ),
+          isTrue,
+        );
+      }
+      RuleStore(
+        Directory(p.join(store.path, 'policy')),
+        workspace.resolveSymbolicLinksSync(),
+      ).add({
+        'effect': 'deny',
+        'tool': 'write_file',
+        'scope': {'kind': 'path', 'path': 'deny.txt', 'match': 'exact'},
+      }, newId());
+      await turn('bypassPermissions', 'write deny.txt forbidden', true);
+      expect(File(p.join(workspace.path, 'deny.txt')).existsSync(), isFalse);
+      final rows = Session.history(session);
+      expect(rows.where((e) => e['type'] == 'approvalRequested'), isEmpty);
+      expect(
+        rows
+            .where((e) => e['type'] == 'policyEvaluated')
+            .map((e) => e['deciding']['code']),
+        containsAll(['planMode', 'ruleDeny']),
+      );
+      expect(
+        rows
+            .where((e) => e['type'] == 'configSnapshot')
+            .map((e) => e['command']['osIsolation']['enabled']),
+        containsAll([false, true]),
+      );
+    },
+  );
+
+  test(
+    'RPC exec.run rejects invalid flags before creating a session',
+    () async {
+      final endpoint = DaemonEndpoint(store.path);
+      final daemon = await Process.start(binary, [
+        'daemon',
+        'serve',
+        '--store',
+        store.path,
+      ]);
+      final errors = daemon.stderr.transform(utf8.decoder).join();
+      final output = daemon.stdout.drain<void>();
+      DaemonConnection? connection;
+      try {
+        await _until(() => endpoint.file('daemon.json').existsSync());
+        final client = connection = await endpoint.ensureRunning(start: false);
+        final sessions = SessionStore(store);
+        final edit = File(p.join(workspace.path, 'rpc-exec.txt'));
+        final execId = newId();
+        Future<dynamic> run(String id, Object flags) =>
+            client.call('exec.run', {
+              'execId': id,
+              'cwd': workspace.path,
+              'flags': flags,
+              'words': ['write rpc-exec.txt accepted'],
+              'images': <String>[],
+            });
+        final flags = {
+          '--config': config,
+          '--store': store.path,
+          '--workspace': workspace.path,
+          '--model': 'scripted:test',
+          '--permission-mode': 'acceptEdits',
+          '--max-turns': '3',
+          '--json': 'true',
+        };
+        for (final invalid in [
+          {...flags, '--tier': 'safe'},
+          {...flags, '--sandbox': 'read_only'},
+          {...flags, '--no-sandbox': 'false'},
+          {...flags, '--sandbox': true},
+          {...flags, '--json': ''},
+          {...flags, '--sandbox': 'true', '--no-sandbox': 'true'},
+          for (final mode in ['safe', 'semi_auto', 'yolo', 'Plan'])
+            {...flags, '--permission-mode': mode},
+          <String>[],
+        ]) {
+          await expectLater(
+            run(execId, invalid),
+            throwsA(isA<DaemonError>().having((e) => e.code, 'code', -32602)),
+          );
+          expect(sessions.list(), isEmpty);
+          expect(edit.existsSync(), isFalse);
+        }
+
+        expect(
+          await run(execId, {...flags, '--sandbox': 'true'}),
+          containsPair('code', 0),
+        );
+        expect(edit.readAsStringSync(), 'accepted');
+        expect(
+          await run(newId(), {
+            ...flags,
+            '--permission-mode': 'plan',
+            '--no-sandbox': 'true',
+            '--continue': 'true',
+          }),
+          containsPair('code', 2),
+        );
+        final history = Session.history(sessions.list().single);
+        final snapshots = history.where((e) => e['type'] == 'configSnapshot');
+        expect(snapshots.map((e) => e['policy']['permissionMode']), [
+          'acceptEdits',
+          'plan',
+        ]);
+        expect(snapshots.map((e) => e['command']['osIsolation']['enabled']), [
+          true,
+          false,
+        ]);
+      } finally {
+        if (connection == null) {
+          daemon.kill();
+        } else {
+          try {
+            await connection.call('daemon.stop');
+          } finally {
+            connection.close();
+          }
+        }
+        final code = await daemon.exitCode.timeout(const Duration(seconds: 10));
+        await output;
+        if (connection != null) expect(code, 0, reason: await errors);
+      }
+    },
+  );
+
+  for (final (choice, lifetime) in [('s', 'session'), ('a', 'workspace')]) {
+    test('plain shell approval shows and retains the $lifetime scope', () async {
+      final cli = await start(['--no-sandbox']);
+      const command = 'printf "%s" \'shell scope\'';
+      const scope = {
+        'kind': 'shell',
+        'command': command,
+        'cwd': '.',
+        'network': false,
+      };
+      final preview =
+          'exact shell command ${jsonEncode(command)}, cwd ".", network false';
+      await cli.waitFor('you> ');
+      await cli.send('shell $command');
+      await cli.waitFor('approve> ');
+      expect(
+        cli.output.toString(),
+        contains('[s] session  allow $preview for this session'),
+      );
+      expect(
+        cli.output.toString(),
+        contains(
+          '[a] always   allow $preview in ${workspace.resolveSymbolicLinksSync()} until revoked',
+        ),
+      );
+      await cli.send(choice);
+      await cli.waitFor('you> ', occurrences: 2);
+      await cli.send('/sandbox');
+      await cli.waitFor('you> ', occurrences: 3);
+      await cli.send('shell $command');
+      await cli.waitFor('you> ', occurrences: 4);
+      await cli.exit();
+
+      final history = Session.history(SessionStore(store).list().single);
+      final approval = history.singleWhere(
+        (e) => e['type'] == 'approvalRequested',
+      );
+      final saved = lifetime == 'session'
+          ? history.singleWhere((e) => e['type'] == 'grantRecorded')
+          : RuleStore(
+              Directory(p.join(store.path, 'policy')),
+              workspace.resolveSymbolicLinksSync(),
+            ).list().single;
+      expect(approval['offeredScope'], scope);
+      expect(saved['scope'], scope);
+      expect(
+        history
+            .where((e) => e['type'] == 'toolFinished')
+            .map((e) => e['result']['stdout']),
+        ['shell scope', 'shell scope'],
+      );
+      expect(
+        history
+            .where((e) => e['type'] == 'configSnapshot')
+            .map((e) => e['command']['osIsolation']['enabled']),
+        [false, true],
+      );
+    }, skip: Platform.isWindows ? 'Requires POSIX shell' : false);
+  }
+
+  test(
+    'daemon plain reports sandbox fallback only at startup and re-enable',
+    () async {
+      final makeReadOnly = await Process.run('chmod', ['u-w', workspace.path]);
+      expect(makeReadOnly.exitCode, 0, reason: makeReadOnly.stderr.toString());
+      try {
+        final cli = await start(['--sandbox']);
+        int notices() =>
+            sandboxUnavailableNotice.allMatches(cli.output.toString()).length;
+        await cli.waitFor('you> ');
+        expect(notices(), 1);
+        for (final count in [2, 3]) {
+          await cli.send('hello $count');
+          await cli.waitFor('you> ', occurrences: count);
+          expect(notices(), 1);
+        }
+        await cli.send('/sandbox');
+        await cli.waitFor('OS sandbox: disabled');
+        await cli.waitFor('you> ', occurrences: 4);
+        expect(notices(), 1);
+        await cli.send('/sandbox');
+        await cli.waitFor('you> ', occurrences: 5);
+        expect(notices(), 2);
+        await cli.send('after re-enable');
+        await cli.waitFor('you> ', occurrences: 6);
+        await cli.exit();
+        expect(notices(), 2);
+        expect(cli.output.toString(), contains('You said: after re-enable'));
+      } finally {
+        final restore = await Process.run('chmod', ['u+w', workspace.path]);
+        expect(restore.exitCode, 0, reason: restore.stderr.toString());
+      }
+    },
+    skip: Platform.isMacOS ? false : 'Requires the macOS sandbox probe',
+  );
+
+  test(
+    'daemon plain reports a failed sandbox probe between turns once',
+    () async {
+      final cli = await start([
+        '--sandbox',
+        '--permission-mode',
+        'bypassPermissions',
+      ]);
+      int prompts = 1;
+      await cli.waitFor('you> ');
+      int notices() =>
+          sandboxUnavailableNotice.allMatches(cli.output.toString()).length;
+      Future<String> command(String input) async {
+        final start = cli.output.length;
+        await cli.send(input);
+        await cli.waitFor('you> ', occurrences: ++prompts);
+        return cli.output.toString().substring(start);
+      }
+
+      await command('first turn');
+      expect(await command('/status'), contains('OS sandbox: seatbelt'));
+      expect(notices(), 0);
+      final session = SessionStore(store).list().single;
+      final makeReadOnly = await Process.run('chmod', ['u-w', workspace.path]);
+      expect(makeReadOnly.exitCode, 0, reason: makeReadOnly.stderr.toString());
+      try {
+        expect(
+          await command('second turn'),
+          contains(sandboxUnavailableNotice),
+        );
+        final status = await command('/status');
+        expect(status, contains('OS sandbox: unavailable'));
+        expect(status, isNot(contains('OS sandbox: seatbelt')));
+        expect(
+          await command('shell printf fallback-shell'),
+          contains('fallback-shell'),
+        );
+        expect(await command('/status'), contains('OS sandbox: unavailable'));
+        expect(notices(), 1);
+
+        // An attachment made after the replay window was cleared sees the
+        // daemon's latest state even with a different local startup setting.
+        final follower = await start([
+          '--no-sandbox',
+          '--session',
+          p.basename(session.path),
+        ]);
+        await follower.waitFor('you> ');
+        expect(follower.output.toString(), contains(sandboxUnavailableNotice));
+        await follower.send('/status');
+        await follower.waitFor('you> ', occurrences: 2);
+        expect(follower.output.toString(), contains('OS sandbox: unavailable'));
+        final toggleStart = follower.output.length;
+        await follower.send('/sandbox');
+        await follower.waitFor('you> ', occurrences: 3);
+        expect(
+          follower.output.toString().substring(toggleStart),
+          contains('OS sandbox: disabled'),
+        );
+        await follower.exit();
+      } finally {
+        final restore = await Process.run('chmod', ['u+w', workspace.path]);
+        expect(restore.exitCode, 0, reason: restore.stderr.toString());
+      }
+
+      await command('seatbelt restored');
+      expect(await command('/status'), contains('OS sandbox: seatbelt'));
+      expect(notices(), 1);
+      await cli.exit();
+      expect(SessionStore(store).list().map((d) => d.path), [session.path]);
+      final history = Session.history(session);
+      final isolation = history
+          .where((e) => e['type'] == 'configSnapshot')
+          .map((e) => e['command']['osIsolation'] as Json)
+          .toList();
+      expect(isolation.map((e) => e['mechanism']), [
+        'seatbelt',
+        'none',
+        'none',
+        'seatbelt',
+      ]);
+      expect(isolation.map((e) => e['enabled']), everyElement(isTrue));
+      expect(isolation.map((e) => e['available']), [true, false, false, true]);
+      expect(isolation[1]['reason'], 'probeFailed');
+      expect(history.where((e) => e['type'] == 'approvalRequested'), isEmpty);
+      expect(
+        history.singleWhere(
+          (e) => e['type'] == 'toolFinished',
+        )['result']['stdout'],
+        'fallback-shell',
+      );
+    },
+    skip: Platform.isMacOS ? false : 'Requires the macOS sandbox probe',
+  );
 
   test(
     'authenticated schedule.add rejects execution flags before persistence',
@@ -419,17 +798,23 @@ void main() {
     'invalid exec options fail before reading an open stdin or starting a daemon',
     () async {
       for (final (flags, message) in [
-        (['--sandbox', 'invalid'], 'Unknown sandbox mode'),
+        (
+          ['--sandbox', '--no-sandbox'],
+          'Choose either --sandbox or --no-sandbox',
+        ),
         (['--max-turns', '0'], '--max-turns must be a positive integer'),
         (['--budget-usd', '-1'], '--budget-usd must be a nonnegative decimal'),
         (
           ['--schema', p.join(root.path, 'absent.json')],
           'Could not load a valid JSON Schema',
         ),
-        (['--tier', 'invalid'], 'Choose --tier'),
+        (['--permission-mode', 'invalid'], 'Choose --permission-mode'),
         (['--session', ''], 'Expected a session ID'),
         (['--continue', '--session', 'conflict'], 'Conflicting options'),
-        (['--local', '--sandbox', 'invalid'], 'Unknown sandbox mode'),
+        (
+          ['--local', '--sandbox', '--no-sandbox'],
+          'Choose either --sandbox or --no-sandbox',
+        ),
       ]) {
         final process = await Process.start(binary, [
           'exec',
@@ -475,7 +860,7 @@ void main() {
       Future<Json> turn(
         Directory session,
         String text, {
-        String tier = 'safe',
+        String permissionMode = 'default',
       }) async =>
           await client.call('session.turn', {
                 'sessionId': p.basename(session.path),
@@ -484,7 +869,7 @@ void main() {
                 'cwd': workspace.path,
                 'config': config,
                 'model': 'scripted:test',
-                'tier': tier,
+                'permissionMode': permissionMode,
                 'images': <String>[],
                 'resume': false,
               })
@@ -508,7 +893,7 @@ void main() {
         final job = await turn(
           jobSession,
           'shell-bg while [ ! -f finish ]; do sleep 0.1; done',
-          tier: 'yolo',
+          permissionMode: 'bypassPermissions',
         );
         expect(job['status'], 'completed');
         expect(
@@ -527,7 +912,11 @@ void main() {
         expect(outcome['status'], 'completed');
       }
       if (jobSession != null) {
-        final jobs = await turn(jobSession, 'jobs', tier: 'yolo');
+        final jobs = await turn(
+          jobSession,
+          'jobs',
+          permissionMode: 'bypassPermissions',
+        );
         final rows =
             (jsonDecode(jobs['answer'] as String) as Json)['jobs'] as List;
         expect(rows.single, containsPair('status', 'running'));
@@ -740,8 +1129,8 @@ final class _Cli {
   final output = StringBuffer(), diagnostics = StringBuffer();
   late final StreamSubscription<String> _stdout, _stderr;
 
-  Future<void> waitFor(String text) => _until(
-    () => output.toString().contains(text),
+  Future<void> waitFor(String text, {int occurrences = 1}) => _until(
+    () => text.allMatches(output.toString()).length >= occurrences,
     describe: () =>
         'Expected $text. Output: $output\nDiagnostics: $diagnostics',
   );

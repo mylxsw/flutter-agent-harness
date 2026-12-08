@@ -18,7 +18,7 @@ void main() {
 
   Future<MemoryLog> run(
     SessionHooks hooks, {
-    String tier = 'yolo',
+    String permissionMode = 'bypassPermissions',
     String name = 'write_file',
     Json arguments = const {'path': 'source.txt', 'content': 'updated'},
     Future<ApprovalDecision> Function(Json)? approval,
@@ -26,9 +26,9 @@ void main() {
     final log = MemoryLog();
     final policy = createPolicy(
       PolicyOptions(
-        tier: tier,
+        permissionMode: permissionMode,
         sandbox: SandboxVerification.detect(
-          SandboxPolicy(workspace.path, mode: SandboxMode.dangerFullAccess),
+          SandboxPolicy(workspace.path, enabled: false),
         ),
       ),
       Workspace(workspace),
@@ -82,7 +82,7 @@ void main() {
           onTaskStateChanged: (event, _) =>
               order.add('state:${event['status']}'),
         ),
-        tier: 'safe',
+        permissionMode: 'default',
         approval: (event) async {
           order.add('approval');
           expect(event['resource']['path'], 'target.txt');
@@ -160,7 +160,7 @@ void main() {
   test('a hook can omit the version observed by an earlier read', () async {
     final log = MemoryLog();
     final policy = createPolicy(
-      PolicyOptions(tier: 'yolo'),
+      PolicyOptions(permissionMode: 'bypassPermissions'),
       Workspace(workspace),
       null,
       root,

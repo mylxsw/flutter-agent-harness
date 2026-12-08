@@ -1,8 +1,8 @@
+import 'package:harness_cli/src/app/providers.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:harness_cli/harness_cli.dart';
-import 'package:harness_cli/src/app/providers.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:test/test.dart';
 import '../../tool/model_fixture.dart' show geminiUsageFrames;
@@ -151,17 +151,19 @@ void main() {
             }
             await req.response.close();
           });
-          final profile = {
-            ...defaults('openai'),
-            'apiKeyEnv': 'OPENAI_API_KEY',
-            'baseUrl': 'http://127.0.0.1:${server.port}',
-            'stream': streaming,
-          };
           final config = File('${root.path}/c.json')
             ..writeAsStringSync(
               jsonEncode({
-                'schemaVersion': 1,
-                'profiles': {'test': profile},
+                'schemaVersion': 2,
+                'connections': {
+                  'fixture': {
+                    'protocol': 'openai',
+                    'apiKeyEnv': 'OPENAI_API_KEY',
+                    'baseUrl': 'http://127.0.0.1:${server.port}',
+                    'stream': streaming,
+                  },
+                },
+                'defaultModel': 'fixture/gpt-4.1',
               }),
             );
           final env = {

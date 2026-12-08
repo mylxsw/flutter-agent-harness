@@ -41,12 +41,12 @@ void main() {
 
   HarnessPolicy makePolicy({
     String role = 'coding',
-    String tier = 'safe',
+    String permissionMode = 'default',
     Map<String, Tool> Function(HarnessPolicy)? capabilities,
   }) => createPolicy(
     PolicyOptions(
       role: role,
-      tier: tier,
+      permissionMode: permissionMode,
       capabilities: capabilities ?? sources.tools,
     ),
     workspace,
@@ -128,14 +128,15 @@ void main() {
         ))['trust'],
         'trusted',
       );
-      for (final tier in ['semi_auto', 'yolo']) {
-        gate.tier = tier;
+      for (final permissionMode in ['acceptEdits', 'bypassPermissions']) {
+        gate.permissionMode = permissionMode;
         final result = await call(
           'skill_activate',
           args,
           tools,
           gate: gate,
-          approval: (_) async => fail('trusted Skill prompted in $tier'),
+          approval: (_) async =>
+              fail('trusted Skill prompted in $permissionMode'),
         );
         expect(result['trust'], 'trusted');
       }
@@ -144,7 +145,7 @@ void main() {
         'skills': {'pinned': '.agents/skills/pinned'},
       }, environment: {});
       final explicitGate = makePolicy(
-        tier: 'semi_auto',
+        permissionMode: 'acceptEdits',
         capabilities: explicit.tools,
       );
       expect(
@@ -174,7 +175,7 @@ void main() {
           'pinned': sha256.convert(file.readAsBytesSync()).toString(),
         },
       };
-      gate.tier = 'safe';
+      gate.permissionMode = 'default';
       final stale = await call(
         'skill_activate',
         args,
@@ -192,7 +193,10 @@ void main() {
   test(
     'restricted roles have no opaque sources and cannot reuse coding tools',
     () async {
-      final reviewer = makePolicy(role: 'reviewer', tier: 'yolo');
+      final reviewer = makePolicy(
+        role: 'reviewer',
+        permissionMode: 'bypassPermissions',
+      );
       final coding = makePolicy();
       expect(reviewer.tools, contains('read_file'));
       expect(reviewer.tools, isNot(contains('capability_discover')));
@@ -209,7 +213,7 @@ void main() {
   );
 
   test('path deny hides the header and blocks Skill activation', () async {
-    final gate = makePolicy(tier: 'yolo');
+    final gate = makePolicy(permissionMode: 'bypassPermissions');
     gate.rules!.add({
       'effect': 'deny',
       'tool': 'read_file',
@@ -298,7 +302,7 @@ void main() {
         ),
       );
       final gate = makePolicy(
-        tier: 'yolo',
+        permissionMode: 'bypassPermissions',
         capabilities: (_) => {name: native},
       );
       gate.rules!.add({
@@ -616,7 +620,7 @@ void main() {
 
   test('unknown policy resource kinds and collisions fail closed', () async {
     final tool = Tool((_) => fail('untyped extension ran'));
-    final gate = makePolicy(tier: 'yolo');
+    final gate = makePolicy(permissionMode: 'bypassPermissions');
     final result = await call('unknown', {}, {'unknown': tool}, gate: gate);
     expect(result['reason'], 'unknownResource');
     expect(

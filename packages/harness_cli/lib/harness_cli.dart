@@ -41,20 +41,21 @@ class Harness {
       }
       if (flags.containsKey('--help') || flags.containsKey('-h')) {
         host.terminal.write(
-          'harness [--plain] [--standalone] [--workspace DIR] [--store DIR] [--config FILE] [--model CONNECTION/MODEL | --model ALIAS | --profile ALIAS] [--tier TIER] [--image FILE] [-c | --resume | --session ID]\n'
-          'harness exec | -p [--local] [--json] [--schema FILE] [--sandbox read_only|workspace_write|danger_full_access] [--max-turns N] [--budget-usd USD] [--tier TIER] [--session ID | -c] [PROMPT]\n'
+          'harness [--plain] [--standalone] [--workspace DIR] [--store DIR] [--config FILE] [--model CONNECTION/MODEL | --model ALIAS | --profile ALIAS] [--permission-mode MODE] [--sandbox | --no-sandbox] [--image FILE] [-c | --resume | --session ID]\n'
+          'harness exec | -p [--local] [--json] [--schema FILE] [--sandbox | --no-sandbox] [--max-turns N] [--budget-usd USD] [--permission-mode MODE] [--session ID | -c] [PROMPT]\n'
           'harness daemon serve|status|stop [--store DIR]\n'
           'harness tasks [list]|status ID|cancel ID|approve ID REQUEST [OPTION]|merge ID REVIEWED_TREE --session ID [--store DIR]\n'
           'harness schedule list|add --every SECONDS --max-runs N PROMPT|pause ID|delete ID [--workspace DIR] [--store DIR]\n'
           'harness doctor [--json] [--workspace DIR] [--config FILE] [--store DIR] [--model MODEL | --profile ALIAS]\n'
           'harness hooks list | hooks trust FINGERPRINT\n'
-          'harness init [--provider NAME --model MODEL --name ALIAS --api-key-env VAR --base-url URL --stream on|off --tier TIER --default --force --non-interactive]\n'
+          'harness init [--provider NAME --model MODEL --name ALIAS --api-key-env VAR --base-url URL --stream on|off --permission-mode MODE --default --force --non-interactive]\n'
           'harness connect list [--json] | connect add NAME --base-url URL [--protocol P] [--key-env VAR] [--models A,B] [--no-discovery] | connect remove NAME\n'
           'harness mcp list | add NAME URL|COMMAND [ARGS] [--key-env VAR] | test NAME | remove NAME | trust NAME FINGERPRINT\n'
           'harness models [CONNECTION] [WORDS] [--refresh] [--json]\n'
           'harness graph run|status|resume|resolve --id ID --store DIR [--manifest FILE] [--memory [--workspace DIR]] [--model MODEL | --profile ALIAS]\n'
           'harness memory remember|recall|correct|forget|replay|derive|maintain --session ID [--workspace DIR] [--store DIR]\n'
-          'harness config set default CONNECTION/MODEL|ALIAS | providers | config path | config show\n',
+          'harness config set default CONNECTION/MODEL|ALIAS | providers | config path | config show\n'
+          'Permission modes: default, acceptEdits, plan, bypassPermissions.\n',
         );
         return 0;
       }
@@ -108,7 +109,6 @@ class Harness {
       }
       if (const [
         '--schema',
-        '--sandbox',
         '--max-turns',
         '--budget-usd',
       ].any(flags.containsKey)) {
@@ -189,16 +189,6 @@ class Harness {
             config.data['ui']?['mode'] ?? 'auto',
             host.environment['TERM'],
           );
-          // The first start of this version upgrades a schema 1 file,
-          // keeping the original next to it.
-          String? upgraded;
-          if (config.upgrade()) {
-            upgraded = config.lang(
-              'Upgraded the configuration to schema 2; the previous file is at ${config.backup}.',
-              '配置已升级为 schemaVersion 2，原文件备份在 ${config.backup}。',
-            );
-            if (!tui) host.terminal.writeError('$upgraded\n');
-          }
           // Nothing configured: the full-screen UI opens with setup over the
           // offline demo, so nothing is saved unless a model is chosen.
           final firstRun = tui && !hasModel(config);
@@ -213,7 +203,7 @@ class Harness {
                           'No model is configured yet. Choose a connection to get started.',
                           '还没有可用的模型。请先选择一个连接。',
                         )
-                      : upgraded;
+                      : null;
             try {
               return await tuiRunner(controller);
             } on TuiUnavailable {

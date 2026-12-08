@@ -18,7 +18,7 @@ PolicyOptions policyOptions(
   Set<String> names(String key) => o[key]?.split(',').toSet() ?? {};
   final live = o['--model'] == 'live';
   return PolicyOptions(
-    tier: o['--tier'] ?? 'safe',
+    permissionMode: o['--permission-mode'] ?? 'default',
     role: o['--role'] ?? 'coding',
     policyHome: o['--policy-home'] == null
         ? null
@@ -59,15 +59,16 @@ Future<bool> policyAction(
     });
     return true;
   }
-  if (!['config', 'policy', 'rules', 'tier'].contains(action)) return false;
+  if (!['config', 'policy', 'rules', 'permission-mode'].contains(action))
+    return false;
   final dir = o['--session'] != null
       ? Directory(o['--session']!)
       : o['--id'] == null
       ? null
       : store?.resolveId(need('--id'));
   final history = dir == null ? <Json>[] : Session.history(dir).toList();
-  if (action == 'tier') {
-    final tier = parseTier(need('--set'));
+  if (action == 'permission-mode') {
+    final permissionMode = parsePermissionMode(need('--set'));
     final turn = history
         .where((e) => e['type'] == 'runStarted')
         .lastOrNull?['runId'];
@@ -79,11 +80,13 @@ Future<bool> policyAction(
     final folder = Directory(p.join(dir.path, 'control'))..createSync();
     final temp = File(p.join(folder.path, newId()))
       ..writeAsStringSync(
-        jsonEncode({'tier': tier, 'requestId': req}),
+        jsonEncode({'permissionMode': permissionMode, 'requestId': req}),
         flush: true,
       );
-    temp.renameSync(p.join(folder.path, 'tier-$turn-${digest({'id': req})}'));
-    print('Tier change requested for turn $turn');
+    temp.renameSync(
+      p.join(folder.path, 'permissionMode-$turn-${digest({'id': req})}'),
+    );
+    print('Permission mode change requested for turn $turn');
     return true;
   }
   if (action == 'config' && dir != null) {
@@ -128,7 +131,7 @@ Future<bool> policyAction(
       'tool': meta == null ? name : '$name@${meta['version']}',
       'sideEffect': meta?['sideEffect'],
       'principal': proposal?['principal'],
-      'tier': proposal?['tier'],
+      'permissionMode': proposal?['permissionMode'],
       'resource': proposal?['resource'],
       'proposal': verdict(proposal),
       'execution': verdict(execution),
@@ -144,7 +147,6 @@ Future<bool> policyAction(
             },
       'outcome': event('toolFinished')?['result'],
       'isolation': event('toolStarted')?['isolation'],
-      'legacy': policy.isEmpty,
       'sequences': rows.map((e) => e['sequence']).toList(),
     });
     return true;
@@ -221,16 +223,18 @@ Future<bool> policyAction(
     final unscoped = !o.containsKey('--path') && !o.containsKey('--command');
     final scope = name == null || unscoped && effect == 'deny'
         ? {'kind': 'any'}
-        : gate.resource(
-            name,
-            name == 'run_command'
-                ? {
-                    'executable': need('--command'),
-                    'args': jsonDecode(o['--args'] ?? '[]'),
-                    'cwd': o['--cwd'] ?? '.',
-                  }
-                : {'path': need('--path')},
-          );
+        : gate.resource(name, switch (name) {
+            'run_command' => {
+              'executable': need('--command'),
+              'args': jsonDecode(o['--args'] ?? '[]'),
+              'cwd': o['--cwd'] ?? '.',
+            },
+            'run_shell' => {
+              'command': need('--command'),
+              'cwd': o['--cwd'] ?? '.',
+            },
+            _ => {'path': need('--path')},
+          });
     if (o.containsKey('--prefix')) {
       if (scope['kind'] != 'path' || scope['path'] == '.' && effect != 'deny')
         throw FormatException('Invalid path prefix');
@@ -258,7 +262,7 @@ Future<bool> policyAction(
               ...rule,
               'wouldSave': true,
               'simulation': evaluate(
-                gate.tier,
+                gate.permissionMode,
                 gate.role,
                 name ?? 'read_file',
                 gate.tools[name]?.metaFor(name!).sideEffect.name ?? 'read',

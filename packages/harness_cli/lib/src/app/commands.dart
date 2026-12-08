@@ -1,22 +1,15 @@
 part of 'controller.dart';
 
-String tierSummary(String tier, Lang l, {bool? sandboxVerified}) =>
-    switch (tier) {
-      'safe' => l('Ask before writes and commands', '写文件、执行命令前先问你'),
-      'semi_auto' when sandboxVerified == true => l(
-        'Allow writes and offline shell, confirm direct commands',
-        '写入和离线 Shell 免确认，直接执行需确认',
-      ),
-      'semi_auto' when sandboxVerified == false => l(
-        'Ask before writes and commands while the sandbox is unavailable',
-        '沙箱不可用时，写文件和执行命令均需确认',
-      ),
-      'semi_auto' => l('Allow writes, confirm commands', '写文件免确认，运行命令需确认'),
-      _ => l(
-        'Allow writes and direct commands. Shell elevation requires approval.',
-        '写入和直接执行免确认。Shell 权限提升需确认。',
-      ),
-    };
+String permissionModeSummary(String mode, Lang l) => switch (mode) {
+  'default' => l('Ask before writes and commands', '写文件、执行命令前先确认'),
+  'acceptEdits' => l(
+    'Allow workspace edits, ask before commands',
+    '允许编辑工作区，执行命令前先确认',
+  ),
+  'plan' => l('Read-only planning', '只读规划'),
+  'bypassPermissions' => l('Skip permission prompts', '跳过权限确认'),
+  _ => throw StateError('Unknown permission mode'),
+};
 
 extension AgentCommands on AgentController {
   /// Why a connection's list may be out of date, for listings.
@@ -65,171 +58,37 @@ extension AgentCommands on AgentController {
     Directory(p.join(store.directory.path, 'policy')),
     workspace.path,
   );
-  List<Json> get activePermissions => [...rules.list(), ...sessionGrants(rows)];
-
-  List<Choice> get permissionTiers => [
-    for (final value in ['safe', 'semi_auto', 'yolo'])
-      Choice(
-        value,
-        value,
-        detail: tierSummary(value, l, sandboxVerified: sandbox.verified),
-      ),
-  ];
-
-  void applyPermissionTier(String value) {
-    final next = parseTier(value);
-    if (next == tier) return;
-    tier = next;
-    line(
-      l(
-        'Permission tier: $tier — ${tierSummary(tier, l, sandboxVerified: sandbox.verified)}. Applies from the next message.',
-        '权限档：$tier，${tierSummary(tier, l, sandboxVerified: sandbox.verified)}。从下一条消息起生效。',
-      ),
-    );
+  void applyPermissionMode(String value) {
+    permissionMode = parsePermissionMode(value);
+    line(l('Permission mode: $permissionMode', '权限模式：$permissionMode'));
   }
 
-  Future<void> permissions(
-    SetupUi? ui, {
-    String? mode,
-    Future<void> Function()? showRules,
-  }) async {
+  Future<void> permissions(SetupUi? ui, {String? mode}) async {
     if (mode != null) {
-      applyPermissionTier(mode);
+      applyPermissionMode(mode);
       return;
     }
-    if (ui == null) return;
+    if (ui == null) {
+      line(l('Permission mode: $permissionMode', '权限模式：$permissionMode'));
+      return;
+    }
     await ui.session(() async {
-      final ask = l('Ask', '询问');
-      final allow = l('Allow', '允许');
       final next = await ui.pick(
-        l('Permission tier', '权限档'),
+        l('Permission mode', '权限模式'),
         [
-          for (final choice in permissionTiers)
-            Choice(
-              '${tier == choice.value ? '● ' : '  '}${choice.value == 'yolo' ? 'YOLO' : choice.value}',
-              choice.value,
-              detail: [
-                choice.value == 'yolo' ||
-                        choice.value == 'semi_auto' && sandbox.verified
-                    ? allow
-                    : ask,
-                choice.value == 'yolo' ? allow : ask,
-                choice.value != 'safe' && sandbox.verified ? allow : ask,
-              ].join('/'),
-            ),
-          if (activePermissions.isNotEmpty)
-            Choice(l('Saved permissions', '已保存的授权'), 'rules', key: 'r'),
+          for (final value in permissionModes)
+            Choice(value, value, detail: permissionModeSummary(value, l)),
         ],
-        initial: tier,
-        subtitle: l(
-          'Writes / direct commands / offline shell',
-          '写文件 / 直接执行 / 离线 Shell',
-        ),
+        initial: permissionMode,
         arrowKeys: true,
       );
-      if (next == 'rules') {
-        await (showRules?.call() ?? pickSavedPermission(ui));
-      } else if (next != null) {
-        applyPermissionTier(next);
-      }
+      if (next != null) applyPermissionMode(next);
     });
-  }
-
-  List<Choice> savedPermissionChoices(List<Json> saved) => [
-    for (final rule in saved)
-      Choice(
-        '${rule.containsKey('ruleId') ? 'workspace' : 'session'} ${rule['effect'] ?? 'allow'} ${rule['tool']}',
-        '/rules revoke ${rule['ruleId'] ?? rule['grantId']}',
-        detail:
-            "${resourceLabel(rule['scope'] ?? {})}  ${(rule['ruleId'] ?? rule['grantId']).toString().split('-').first}",
-      ),
-  ];
-
-  Future<bool> confirmPermission(SetupUi ui, String title) async =>
-      await ui.pick(title, [
-        Choice(l('Keep current setting', '保持不变'), 'no', key: 'n'),
-        Choice(l('Confirm', '确认'), 'yes', key: 'y'),
-      ], arrowKeys: config.host.terminal.inputIsTerminal) ==
-      'yes';
-
-  Future<void> revokePickedPermission(SetupUi ui, String action) async {
-    if (await confirmPermission(ui, l('Revoke this permission?', '撤销这条授权？'))) {
-      await slash(action);
-    }
-  }
-
-  Future<void> pickSavedPermission(SetupUi ui) async {
-    final selected = await ui.pick(
-      l('Saved permissions', '已保存的授权'),
-      [
-        ...savedPermissionChoices(activePermissions),
-        Choice(l('Close', '关闭'), 'close', key: 'q'),
-      ],
-      initial: 'close',
-      arrowKeys: true,
-    );
-    if (selected != null && selected != 'close') {
-      await revokePickedPermission(ui, selected);
-    }
-  }
-
-  // Preserve the prompts that callers can answer via piped input.
-  Future<void> pipedPermissions(SetupUi? ui) async {
-    if (ui == null) {
-      pipedTier(null);
-      await slash('/rules list');
-      line('Manage saved permissions with /rules revoke ID.');
-      return;
-    }
-    await ui.session(() async {
-      final saved = activePermissions;
-      final selected = await ui.pick(
-        l('Permissions', '权限'),
-        [
-          Choice(l('Close', '关闭'), 'close', key: 'q'),
-          Choice(l('Change permission tier', '更改权限档'), 'tier'),
-          Choice(l('Saved permissions', '已保存的授权'), '', heading: true),
-          if (saved.isEmpty)
-            Choice(
-              l('No active rules or grants.', '没有有效的规则或授权。'),
-              '',
-              heading: true,
-            ),
-          ...savedPermissionChoices(saved),
-        ],
-        subtitle: l('Current tier: $tier', '当前权限档：$tier'),
-        initial: 'close',
-      );
-      if (selected == null || selected == 'close') return;
-      if (selected == 'tier') {
-        final next = await ui.pick(
-          l('Permission tier', '权限档'),
-          permissionTiers,
-          initial: tier,
-        );
-        if (next == null || next == tier) return;
-        if (await confirmPermission(
-          ui,
-          l('Change permission tier to $next?', '将权限档改为 $next？'),
-        )) {
-          pipedTier(next);
-        }
-      } else {
-        await revokePickedPermission(ui, selected);
-      }
-    });
-  }
-
-  void pipedTier(String? mode) {
-    if (mode != null) tier = parseTier(mode);
-    line(
-      "Tier: $tier (write: ${tier == 'yolo' || tier == 'semi_auto' && sandbox.verified ? 'allow' : 'ask'}, exec: ${tier == 'yolo' ? 'allow' : 'ask'})${mode == null ? '' : '. Applies from the next message.'}",
-    );
   }
 
   void showSkills() {
     final gate = createPolicy(
-      PolicyOptions(tier: tier, sandbox: sandbox),
+      PolicyOptions(permissionMode: permissionMode, sandbox: sandbox),
       Workspace(workspace),
       config.store,
       session?.directory ?? config.store,
@@ -295,7 +154,7 @@ extension AgentCommands on AgentController {
 
   Future<void> slash(String message) async {
     final interactive = config.host.terminal.inputIsTerminal;
-    final words = parseSlash(message, piped: !interactive);
+    final words = parseSlash(message);
     final cmd = words.first, arg = words.skip(1).firstOrNull;
     switch (cmd) {
       case '/exit' || '/quit':
@@ -405,15 +264,9 @@ extension AgentCommands on AgentController {
         select(spec);
         line('Active model: $modelName. Applies from the next message.');
       case '/permissions':
-        if (arg != null && !interactive) {
-          throw const FormatException('Usage: /permissions');
-        }
-        final ui = setupUi?.call();
-        if (interactive && (ui != null || arg != null)) {
-          await permissions(ui, mode: arg);
-        } else {
-          await pipedPermissions(ui);
-        }
+        await permissions(interactive ? setupUi?.call() : null, mode: arg);
+      case '/sandbox':
+        toggleSandbox();
       case '/mcp':
         await mcpCommand(
           config,
@@ -426,10 +279,12 @@ extension AgentCommands on AgentController {
         showSkills();
       case '/memory':
         await memoryCommand(arg);
-      case '/tier':
-        pipedTier(arg);
       case '/config':
-        line(config.show(active: {...description, 'tier': tier}));
+        line(
+          config.show(
+            active: {...description, 'permissionMode': permissionMode},
+          ),
+        );
       case '/usage':
         await showSessionUsage();
       case '/status':
@@ -451,7 +306,7 @@ extension AgentCommands on AgentController {
             ? 'n/a (mixed models or missing usage)'
             : '$estimate (estimate)';
         line(
-          "workspace: ${workspace.path}\nstore: ${store.directory.path}\nsession: ${session == null ? 'none yet' : p.basename(session!.directory.path)}\nprofile: ${profile['profile'] ?? 'ad hoc'}\nmodel: $modelName\nconnection: ${using ?? 'none'} (${protocolNames[profile['provider']] ?? profile['provider']})\nendpoint: $endpoint ${description['endpointKind'] ?? ''}\ncompaction: $compaction\ncost: $cost\nstreaming: ${profile['stream']}\ntier: $tier\nrules: ${rules.file.path} (${rules.list().length})\ngrants: ${sessionGrants(rows).length}\ntokens: $tokens\n$sandboxStatus",
+          "workspace: ${workspace.path}\nstore: ${store.directory.path}\nsession: ${session == null ? 'none yet' : p.basename(session!.directory.path)}\nprofile: ${profile['profile'] ?? 'ad hoc'}\nmodel: $modelName\nconnection: ${using ?? 'none'} (${protocolNames[profile['provider']] ?? profile['provider']})\nendpoint: $endpoint ${description['endpointKind'] ?? ''}\ncompaction: $compaction\ncost: $cost\nstreaming: ${profile['stream']}\npermission mode: $permissionMode\nrules: ${rules.file.path} (${rules.list().length})\ngrants: ${sessionGrants(rows).length}\ntokens: $tokens\n$sandboxStatus",
         );
       case '/rules':
         final grants = sessionGrants(rows), saved = rules.list();

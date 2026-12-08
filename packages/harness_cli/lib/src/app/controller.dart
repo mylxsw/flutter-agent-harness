@@ -22,7 +22,6 @@ import 'package:flutter_agent_harness/transcript.dart';
 import 'package:flutter_agent_harness/workspace.dart';
 import 'package:flutter_agent_harness/http_transport.dart';
 import 'catalog.dart';
-import 'approval_preview.dart' show resourceLabel;
 import 'config.dart';
 import 'init.dart';
 import 'l10n.dart';
@@ -51,7 +50,8 @@ const commands = '''/help                         Show commands.
 /model [MODEL|ALIAS]          List or switch models (words match by name).
 /provider [NAME]              List connections or switch to one.
 /connect [NAME]               Add a connection or replace its API key.
-/permissions [TIER]           Choose a tier or review saved permissions.
+/permissions [MODE]           Choose a permission mode.
+/sandbox                      Toggle the OS sandbox for this session.
 /mcp                          Manage MCP servers.
 /skills                       List available skills and sources.
 /memory [show|refresh]        Edit, show or refresh project memory.
@@ -68,9 +68,9 @@ const commands = '''/help                         Show commands.
 /resolve CALL [--terminate]   Reconcile an interrupted effect.
 /exit, /quit                  Leave harness.
 
-safe: file writes and commands ask by default.
-Select YOLO in /permissions and press Enter once to apply it to the next turn.
-In full-screen mode, Shift+Tab asks before switching to YOLO.''';
+default asks before file writes and commands.
+Select bypassPermissions in /permissions and press Enter once to apply it to the next turn.
+In the full-screen UI, Shift+Tab cycles default, acceptEdits, plan and bypassPermissions.''';
 
 /// `/model` matched more than one model.
 class AmbiguousModel extends FormatException {
@@ -81,7 +81,7 @@ class AmbiguousModel extends FormatException {
       );
 }
 
-typedef ExecOptions = ({SandboxMode sandbox, int? maxTurns, int? budgetMicros});
+typedef ExecOptions = ({int? maxTurns, int? budgetMicros});
 
 Json? executionPrices(Json profile, int? cliBudget) {
   final prices =
@@ -126,7 +126,7 @@ Json resolveModelSelection(
     return {
       'provider': 'scripted',
       'model': spec == 'scripted' ? 'demo' : 'test',
-      'tier': 'safe',
+      'permissionMode': config.defaultPermissionMode,
       'stream': true,
       'uiLanguage': config.lang.zh ? 'zh' : 'en',
     };
@@ -161,9 +161,12 @@ SandboxPolicy controllerSandboxPolicy(
   String workspace, {
   required String configPath,
   required String storePath,
-  SandboxMode mode = SandboxMode.workspaceWrite,
-}) =>
-    SandboxPolicy(workspace, mode: mode, privatePaths: [configPath, storePath]);
+  bool enabled = true,
+}) => SandboxPolicy(
+  workspace,
+  enabled: enabled,
+  privatePaths: [configPath, storePath],
+);
 
 class AgentController {
   final Settings config;
@@ -226,29 +229,83 @@ class AgentController {
   late final store = SessionStore(config.store);
   late final LocalCapabilities capabilities;
   final SandboxVerification Function(SandboxPolicy)? sandboxVerifier;
-  late final sandbox = (sandboxVerifier ?? SandboxVerification.detect)(
-    controllerSandboxPolicy(
-      workspace.path,
-      mode: execution?.sandbox ?? SandboxMode.workspaceWrite,
-      configPath: config.file.path,
-      storePath: config.store.path,
-    ),
-  );
-  String? get sandboxWarning => sandbox.verified
-      ? null
-      : l(
-          'OS sandbox unavailable. Each shell command requires approval.',
-          '系统沙箱不可用。每条 Shell 命令都需要确认。',
-        );
-  String get sandboxStatus =>
-      sandboxWarning ??
-      l(
-        'OS sandbox: ${sandbox.backend.mechanism}',
-        '系统沙箱：${sandbox.backend.mechanism}',
+  late bool sandboxEnabled = config.sandboxEnabled;
+  SandboxVerification? _sandbox;
+  SandboxVerification get sandbox =>
+      _sandbox ??= (sandboxVerifier ?? SandboxVerification.detect)(
+        controllerSandboxPolicy(
+          workspace.path,
+          enabled: sandboxEnabled,
+          configPath: config.file.path,
+          storePath: config.store.path,
+        ),
       );
+
+  ({bool enabled, bool available, String mechanism})? _remoteSandbox;
+  bool _reportedSandboxFallback = false;
+
+  ({bool enabled, bool available, String mechanism}) get _sandboxState {
+    if (_remoteSandbox case final state?) return state;
+    final verification = sandbox;
+    return (
+      enabled: verification.policy.enabled,
+      available: verification.verified,
+      mechanism: verification.backend.mechanism,
+    );
+  }
+
+  bool get sandboxAvailable => _sandboxState.available;
+
+  void toggleSandbox() {
+    sandboxEnabled = !(_remoteSandbox?.enabled ?? sandboxEnabled);
+    _sandbox = null;
+    _remoteSandbox = null;
+    line(_sandboxTransitionNotice() ?? sandboxStatus);
+  }
+
+  String? _sandboxTransitionNotice() {
+    final (:enabled, :available, mechanism: _) = _sandboxState;
+    final fallback = enabled && !available;
+    final enteringFallback = fallback && !_reportedSandboxFallback;
+    _reportedSandboxFallback = fallback;
+    return enteringFallback
+        ? l(sandboxUnavailableNotice, '系统沙箱不可用，继续运行。')
+        : null;
+  }
+
+  String get sandboxStatus => switch (_sandboxState) {
+    (enabled: false, available: _, mechanism: _) => l(
+      'OS sandbox: disabled',
+      '系统沙箱：已禁用',
+    ),
+    (enabled: true, available: false, mechanism: _) => l(
+      'OS sandbox: unavailable',
+      '系统沙箱：不可用',
+    ),
+    (:final mechanism, enabled: true, available: true) => l(
+      'OS sandbox: $mechanism',
+      '系统沙箱：$mechanism',
+    ),
+  };
+
+  void _updateRemoteSandbox(Object? value) {
+    if (value case {
+      'enabled': final bool enabled,
+      'available': final bool available,
+      'mechanism': final String mechanism,
+    }) {
+      _remoteSandbox = (
+        enabled: enabled,
+        available: available,
+        mechanism: mechanism,
+      );
+      if (_sandboxTransitionNotice() case final warning?) line(warning);
+    }
+  }
+
   DurableSession? session;
   late Json profile;
-  late String tier;
+  late String permissionMode;
   ModelClient? client;
   Cancellation? active;
   Cancellation? get interruptibleTurn => active ?? _submittingCancellation;
@@ -287,14 +344,16 @@ class AgentController {
 
   late AgentView view;
   List<String> pendingImagePaths = const [];
-  late final _hooks = configuredHooks(
-    config: config,
-    workspace: workspace,
-    sandbox: sandbox,
-    diagnostic: line,
-    redact: redactApprovalValue,
-    knownScalar: isApprovalCredentialScalar,
-  );
+  get _hooks => permissionMode == 'plan'
+      ? null
+      : configuredHooks(
+          config: config,
+          workspace: workspace,
+          sandbox: sandbox,
+          diagnostic: line,
+          redact: redactApprovalValue,
+          knownScalar: isApprovalCredentialScalar,
+        );
   AgentController(
     this.config,
     Directory workspace, {
@@ -358,9 +417,7 @@ class AgentController {
       capabilities.configuration,
       environment: environment,
     );
-    final savedConnections = document['schemaVersion'] == 1
-        ? document['profiles']
-        : document['connections'];
+    final savedConnections = document['connections'];
     if (savedConnections != null && savedConnections is! Json) {
       throw const FormatException();
     }
@@ -418,6 +475,8 @@ class AgentController {
     _detachRemote();
     await session?.close();
     session = null;
+    _remoteSandbox = null;
+    _reportedSandboxFallback = false;
   }
 
   Future<void> close() async {
@@ -564,7 +623,9 @@ class AgentController {
       line(e.message);
     }
     select(spec, startup: true);
-    tier = parseTier(flags['--tier'] ?? profile['tier']);
+    permissionMode = parsePermissionMode(
+      flags['--permission-mode'] ?? profile['permissionMode'],
+    );
     if (flags['--session'] != null) {
       bind(findSession(flags['--session']!));
       recoveryNotice();
@@ -584,20 +645,13 @@ class AgentController {
         recoveryNotice();
       }
     }
-    if (execution != null) {
-      if (!sandbox.verified && sandbox.failure != 'disabled') {
-        line(
-          l(
-            'OS sandbox unavailable. Subprocess tools are disabled for this run.',
-            '系统沙箱不可用，本次运行已禁用子进程工具。',
-          ),
-        );
-      }
-      return;
+    if (sessionNotices && (execution != null || !banner)) {
+      if (_sandboxTransitionNotice() case final warning?) line(warning);
     }
+    if (execution != null) return;
     if (banner)
       line(
-        'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${session!.transcript.starts.length} turns)'}\n  model      $modelName\n  tier       $tier\n  store      ${store.directory.path}\n  note       $sandboxStatus\nType a message, or /help.',
+        'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${session!.transcript.starts.length} turns)'}\n  model      $modelName\n  permissions $permissionMode\n  store      ${store.directory.path}\n  note       ${_sandboxTransitionNotice() ?? sandboxStatus}\nType a message, or /help.',
       );
     if (client == null && banner) line(catalog.keyRequired(using));
     if (!sessionNotices) return;
@@ -637,9 +691,8 @@ class AgentController {
     },
   };
   PolicyOptions get policy => PolicyOptions(
-    tier: tier,
+    permissionMode: permissionMode,
     sandbox: sandbox,
-    enforceSandbox: execution != null,
     privatePaths: [config.file.path],
     capabilities: capabilities.tools,
     decideWithReason: execution == null ? view.approve : null,
@@ -830,8 +883,7 @@ class AgentController {
               : (tools, gate, deadline) => TaskEnvironment(
                   workspace: workspace.path,
                   model: () => catalog.build(taskProfile),
-                  tier: tier,
-                  sandbox: execution?.sandbox ?? SandboxMode.workspaceWrite,
+                  permissionMode: permissionMode,
                   tools: {...tools, ...taskToolNames},
                   policy: gate,
                   event: (event) => view.event(event),
@@ -1047,7 +1099,8 @@ class AgentController {
                 'model': profile['provider'] == 'scripted'
                     ? (demo ? 'scripted' : 'scripted:test')
                     : profile['profile'] ?? modelName,
-                'tier': tier,
+                'permissionMode': permissionMode,
+                'sandboxEnabled': sandboxEnabled,
                 'images': pendingImagePaths,
                 'addTokens': addTokens,
                 'addCost': addCost,
@@ -1082,12 +1135,15 @@ class AgentController {
   void _remoteEvent(RemoteSession remote, Json event) {
     switch (event['kind']) {
       case 'ready':
+        _updateRemoteSandbox(event['sandbox']);
         if (event['externalIntervention'] case final Json recovery) {
           _reportExternalIntervention(recovery);
         }
         if (event['requestId'] case final String id) _remoteActive(remote, id);
         if (event['prompt'] case final Json prompt)
           _remoteEvent(remote, prompt);
+      case 'sandbox':
+        _updateRemoteSandbox(event['sandbox']);
       case 'externalIntervention':
         _reportExternalIntervention(event['value'] as Json);
       case 'started':

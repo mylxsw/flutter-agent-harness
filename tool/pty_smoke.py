@@ -167,7 +167,7 @@ def setup_termination(executable, directory):
 
 def first_run(executable, directory):
     """With no model configured, harness starts with setup. Session flags
-    such as --tier yolo must not end up in the saved configuration."""
+    such as --permission-mode bypassPermissions must not end up in the saved configuration."""
     print("PTY smoke: first run", flush=True)
     work = Path(directory, "first-work")
     work.mkdir()
@@ -178,7 +178,7 @@ def first_run(executable, directory):
     from pty_models import Fixture, ScreenTerminal, settle, type_slowly
     fixture = Fixture(Path(directory, "first-requests.jsonl"))
     terminal = ScreenTerminal([executable, "--workspace", str(work), "--store", directory + "/first-store",
-                               "--config", str(config), "--tier", "yolo"], setup_env())
+                               "--config", str(config), "--permission-mode", "bypassPermissions"], setup_env())
     try:
         # Setup opens inside the full-screen UI, over the offline demo.
         terminal.see("Choose a connection")
@@ -212,7 +212,7 @@ def first_run(executable, directory):
     saved = json.loads(config.read_text())
     assert saved["defaultModel"] == "fixture/acme/coder-large", saved
     assert saved["connections"]["fixture"]["credential"]["key"] == "gw-key", saved
-    assert '"tier"' not in config.read_text(), saved
+    assert '"permissionMode"' not in config.read_text(), saved
 
 
 def pending_approval(executable, directory):
@@ -403,7 +403,7 @@ def steering_workflow(executable, directory):
     store = Path(directory, "steer-store")
     args = [executable, "--workspace", str(work), "--store", str(store),
             "--config", str(Path(directory, "steer-config.json")),
-            "--model", "scripted:test", "--tier", "yolo"]
+            "--model", "scripted:test", "--permission-mode", "bypassPermissions"]
     message = "Keep the old API."
     later = "A later steering line."
     terminal = ScreenTerminal(args)
@@ -470,7 +470,7 @@ def branch_workflow(executable, directory):
     store = Path(directory, "branch-store")
     args = [executable, "--workspace", str(work), "--store", str(store),
             "--config", str(Path(directory, "branch-config.json")),
-            "--model", "scripted:test", "--tier", "yolo"]
+            "--model", "scripted:test", "--permission-mode", "bypassPermissions"]
 
     def exit_cli(terminal):
         submit(terminal, "/exit")
@@ -610,7 +610,7 @@ def main(executable):
             (["--model", "scripted:test"], True),
         ]:
             print(f"PTY smoke: {args}", flush=True)
-            terminal = Terminal(base + args + (["--store", directory + "/interactive", "--tier", "yolo"] if interactive else []),
+            terminal = Terminal(base + args + (["--store", directory + "/interactive", "--permission-mode", "bypassPermissions"] if interactive else []),
                                 setup_env() if args[0] == "init" else None)
             try:
                 if args[0] == "init":

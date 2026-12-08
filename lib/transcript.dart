@@ -77,7 +77,7 @@ class Transcript {
   Transcript.fold(Iterable<Json> rows) : events = rows.toList() {
     for (final e in events) {
       switch (e['type']) {
-        case 'sessionCreated' || 'sessionAttached':
+        case 'sessionCreated':
           workspace = e['workspace'];
         case 'runStarted':
           starts[e['runId']] = e;

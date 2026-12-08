@@ -29,9 +29,9 @@ class Palette {
         fontWeight: bold ? FontWeight.bold : null,
       );
 
-  Color? tier(String tier) => switch (tier) {
-    'safe' => green,
-    'yolo' => red,
+  Color? permissionMode(String permissionMode) => switch (permissionMode) {
+    'default' => green,
+    'bypassPermissions' => red,
     _ => amber,
   };
 }

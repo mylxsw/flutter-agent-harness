@@ -22,16 +22,20 @@ void main() {
         'role': null,
         'scope': {'kind': 'path', 'match': 'prefix', 'path': 'SRC/'},
       };
-      final green = evaluate('safe', 'coding', 'edit_file', 'write', path, [
+      final green = evaluate('default', 'coding', 'edit_file', 'write', path, [
         allow,
         grant,
       ]);
       expect(green['deciding']['code'], 'sessionGrant');
-      final blocked = evaluate('yolo', 'coding', 'edit_file', 'write', path, [
-        allow,
-        grant,
-        deny,
-      ], foldCase: true);
+      final blocked = evaluate(
+        'bypassPermissions',
+        'coding',
+        'edit_file',
+        'write',
+        path,
+        [allow, grant, deny],
+        foldCase: true,
+      );
       expect(blocked['deciding']['code'], 'ruleDeny');
       expect(
         blocked['matches'].where((r) => r['overriddenBy'] == 'deny').length,
@@ -39,7 +43,7 @@ void main() {
       );
     },
   );
-  test('saved command allows match only their approved confinement', () {
+  test('saved commands match across sandbox states and plan blocks them', () {
     const command = {
       'kind': 'command',
       'executable': 'dart',
@@ -47,49 +51,41 @@ void main() {
       'argsPrefix': ['check.dart'],
       'cwd': '.',
     };
-    const verified = {
-      ...command,
-      'isolation': 'seatbelt',
-      'sandboxMode': 'workspaceWrite',
+    final allow = {
+      'effect': 'allow',
+      'ruleId': 'saved',
+      'scope': ruleScope({...command, 'isolation': 'seatbelt'}),
     };
-    const fallback = {...command, 'isolation': 'none'};
-    Map<String, dynamic> verdict(
-      Map<String, Object> resource,
-      Map<String, Object> rule,
-    ) => evaluate('safe', 'coding', 'run_command', 'exec', resource, [rule]);
-    for (final id in ['grantId', 'ruleId']) {
-      final allow = {
-        'effect': 'allow',
-        id: 'saved',
-        'scope': ruleScope(verified),
-      };
-      expect(verdict(verified, allow)['verdict'], 'allow');
-      expect(verdict(fallback, allow)['verdict'], 'ask');
+    for (final isolation in ['seatbelt', 'bubblewrap', 'none']) {
+      final resource = {...command, 'isolation': isolation};
       expect(
-        verdict({...verified, 'isolation': 'bubblewrap'}, allow)['verdict'],
-        'ask',
-      );
-      final readOnly = {...verified, 'sandboxMode': 'readOnly'};
-      expect(
-        verdict(verified, {...allow, 'scope': ruleScope(readOnly)})['verdict'],
-        'ask',
-      );
-
-      final legacy = {...allow, 'scope': command};
-      expect(verdict(verified, legacy)['verdict'], 'ask');
-      expect(verdict(fallback, legacy)['verdict'], 'ask');
-      expect(
-        verdict(fallback, {...allow, 'scope': ruleScope(fallback)})['verdict'],
+        evaluate('default', 'coding', 'run_command', 'exec', resource, [
+          allow,
+        ])['verdict'],
         'allow',
       );
       expect(
-        verdict(fallback, {...legacy, 'effect': 'deny'})['verdict'],
+        evaluate('plan', 'coding', 'run_command', 'exec', resource, [
+          allow,
+        ])['verdict'],
         'deny',
       );
-      expect(
-        verdict(fallback, {...allow, 'effect': 'deny'})['verdict'],
-        'deny',
-      );
+    }
+  });
+
+  test('permission mode names are case-sensitive', () {
+    for (final mode in permissionModes) {
+      expect(parsePermissionMode(mode), mode);
+    }
+    for (final mode in [
+      'safe',
+      'semi_auto',
+      'yolo',
+      'Plan',
+      'acceptedits',
+      '',
+    ]) {
+      expect(() => parsePermissionMode(mode), throwsFormatException);
     }
   });
 

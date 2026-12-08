@@ -29,14 +29,12 @@ The [local task graph guide](docs/task-graphs.md) shows how to run a graph, veri
 
 ## Project controls
 
-In a terminal, `/permissions` lists `safe`, `semi_auto` and `YOLO` with the
-current tier selected. In `safe`, file writes and commands ask for approval
-by default. Use ↑/↓ to highlight a tier and press Enter once to apply it to the
-next turn, including YOLO, or press Esc to cancel. You can also name a tier
-directly, for example
-`/permissions semi_auto`. Open **Saved permissions** to review or revoke a rule
-or grant. Revocation asks for confirmation. `/rules` still lists saved
-permissions, and Shift+Tab still asks before switching to YOLO.
+In a terminal, `/permissions` opens a picker with the
+current mode selected. Use ↑/↓ and Enter to select it or Esc to cancel. Use
+`/permissions MODE` to set it directly. In the full-screen UI, Shift+Tab cycles
+the four modes.
+Use `/rules` to review or revoke saved rules and `/sandbox` to toggle OS
+sandboxing for the session.
 
 Use `/skills` to inspect standard and configured Skills before activation.
 See the [local capability guide](docs/local-capabilities.md) for precedence and consent.
@@ -67,7 +65,8 @@ Run these commands from the repository root with Dart 3.14.2 and a POSIX shell. 
 d=$(mktemp -d)
 mkdir "$d/work"
 printf 'Status: draft\n' > "$d/work/note.txt"
-h() { dart run example/harness.dart "$@"; }
+dart compile exe example/harness.dart -o "$d/harness" >/dev/null
+h() { "$d/harness" "$@"; }
 id=$(h new --store "$d/store" --workspace "$d/work")
 turn() { h send --store "$d/store" --id "$id" "$@"; }
 
@@ -93,7 +92,6 @@ dart run example/harness.dart cancel --store "$store" --id "$id" --request-id st
 
 One writer owns a session for the turn. Exit 6 means a writer is busy or the request is already active. Cancellation exits 3. Denial exits 2 and a version conflict exits 4. After a writer dies, `show` displays the durable history. A started write without a recorded result blocks further work in that session and other sessions in the store bound to the same workspace (exit 5). Inspect the reported versions and use `h resolve --store "$d/store" --id "$id" --call "$callId"` to record an observation. The outcome is `applied`, `notApplied`, or `diverged`, based on current bytes. A fresh turn and approval are required for another edit.
 
-For a milestone 1 directory, use `h show --session "$legacy"` or `h events --session "$legacy"`. To continue, run `h send --session "$legacy" --workspace "$workspace" --message report` once. Later sends use the recorded workspace.
 
 See [scoped long-term memory](docs/memory.md) for local session memory,
 revision checks, and graph artifact imports.
@@ -107,55 +105,6 @@ turn --model live --provider openai --request-id inspect-live \
   --message 'Find references to ready and read their surrounding text.'
 turn --model live --provider openai --request-id edit-live \
   --message 'Use that evidence to propose changing the status to shipped.'
-```
-
-## First milestone
-
-From a Dart CLI, ask an agent to find text in a workspace, read the matching file, and propose an edit. The user can approve or deny the write. After a restart, the CLI can show what happened without repeating the edit. The scripted demo exercises this path using real workspace tools.
-
-| Increment | Acceptance example |
-| --- | --- |
-| Observe a run | A scripted model requests a file. The runtime passes the tool result back to the model and emits the final answer. An incomplete response never appears as a completed answer. |
-| Explore a workspace | An agent can list directories, search text, and read matching lines. A read-only agent cannot acquire write access. Paths resolving outside its workspace are rejected. |
-| Change a file | An approved write creates a file; an approved edit changes the expected version. Denial, cancellation before execution, or a stale version leaves the file untouched. |
-| Recover a session | Reopening a session reproduces its recorded history. A completed write runs once. A write interrupted before its outcome was recorded is reported as unresolved. |
-| Integrate a model | One real provider completes the same read-and-edit scenario through the CLI. Runtime tests use a deterministic model and require no credentials. |
-
-Runs and tool calls need stable identifiers so future agents can exchange results without merging private histories. Additional model protocols, orchestration, shell execution, and Flutter bindings can build on this first end-to-end path.
-
-## Run the offline CLI demo
-
-Use Dart 3.14.2 and a POSIX shell from the repository root. Fetch locked dependencies once. The scripted runs and replay then work offline. Each sample has its own workspace and single-run session directory.
-
-```sh
-dart pub get --enforce-lockfile
-sample=$(mktemp -d)
-dart run example/demo.dart init --workspace "$sample/approved" --session "$sample/session-a"
-printf 'y\n' | dart run example/demo.dart run --workspace "$sample/approved" --session "$sample/session-a"
-cat "$sample/approved/note.txt"
-dart run example/demo.dart replay --session "$sample/session-a"
-cat "$sample/approved/note.txt"
-
-dart run example/demo.dart init --workspace "$sample/denied" --session "$sample/session-b"
-printf 'n\n' | dart run example/demo.dart run --workspace "$sample/denied" --session "$sample/session-b" || test "$?" -eq 2
-cat "$sample/denied/note.txt"
-dart run example/demo.dart replay --session "$sample/session-b"
-cat "$sample/denied/note.txt"
-```
-
-Both runs list files, search for `draft`, read the matching note and display a full-file diff. The approved note reads `Status: ready` both times. The denied note reads `Status: draft` both times. Remove the `printf` pipeline to answer the prompt interactively. Enter `cancel` to cancel. Automation can pass `--decision approve`, `--decision deny`, or `--cancel-at-approval`. Exit codes are 0 for completion, 1 for error, 2 for denial, 3 for cancellation and 4 for a version conflict.
-
-Replay only opens the session log. A write with a durable start and missing outcome is displayed as unresolved with the path and expected version. Inspect the file before deciding what to do.
-
-## Optional OpenAI mode
-
-Set `OPENAI_API_KEY` in the environment and optionally `OPENAI_MODEL` (default `gpt-4.1-mini`). Set `OPENAI_BASE_URL` to use an OpenAI-compatible HTTPS API. It defaults to `https://api.openai.com/v1`. Include any gateway or version prefix in the base URL. The adapter appends `/chat/completions` and accepts a trailing slash. Live mode sends the bearer key, task, tool arguments and tool results to the configured endpoint. Redirects return an error. Use a fresh sample.
-
-```sh
-live=$(mktemp -d)
-dart run example/demo.dart init --workspace "$live/work" --session "$live/session"
-dart run example/demo.dart run --workspace "$live/work" --session "$live/session" --model live --provider openai
-cat "$live/work/note.txt"
 ```
 
 ## Runtime choices
@@ -178,7 +127,8 @@ Run the following from the repository root with Dart on your PATH and package de
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 cp -R test/fixtures/phase3 "$d/work"
-h() { dart run example/harness.dart "$@"; }
+dart compile exe example/harness.dart -o "$d/harness" >/dev/null
+h() { "$d/harness" "$@"; }
 id=$(h new --store "$d/store" --workspace "$d/work")
 turn() { h send --store "$d/store" --id "$id" "$@"; }
 rules() { h rules "$@" --store "$d/store" --workspace "$d/work"; }
@@ -193,9 +143,9 @@ rules revoke --rule "$ruleId"
 code=0
 turn --message 'run dart check.dart' --decision deny || code=$?
 test "$code" -eq 2
-printf 'y\n' | turn --tier semi_auto --message 'replace a + b with b + a'
+turn --permission-mode acceptEdits --message 'replace a + b with b + a'
 
-turn --tier yolo --message 'run dart slow.dart' >"$d/long-turn" &
+turn --permission-mode bypassPermissions --message 'run dart slow.dart' >"$d/long-turn" &
 holder=$!
 while ! grep -q '"type":"jobProgress"' "$d/long-turn"; do
   kill -0 "$holder" || exit 1
@@ -211,35 +161,32 @@ h config --store "$d/store" --id "$id"
 h capabilities
 ```
 
-| Turn tier | Read files | Write or edit files | Run direct commands | Run offline shell in workspace |
-| --- | --- | --- | --- | --- |
-| `safe` (default) | Allow | Ask | Ask | Ask |
-| `semi_auto` | Allow | Allow with verified sandbox | Ask | Allow with verified sandbox |
-| `yolo` | Allow | Allow | Allow | Allow with verified sandbox |
+| Permission mode | Reads | Workspace file creation, edits and deletion | Shell and direct commands |
+| --- | --- | --- | --- |
+| `default` | Allow | Ask | Ask |
+| `acceptEdits` | Allow | Allow | Ask |
+| `plan` | Allow | Block | Block |
+| `bypassPermissions` | Allow | Allow | Allow |
 
-The standalone CLI verifies macOS Seatbelt or Linux Bubblewrap with a kernel
-write probe. Commands can write in the workspace and run offline by default.
-The sandbox masks `~/.ssh`, `~/.aws`, `~/.gnupg`, and private Harness settings
-and session data. Some SDK launchers update their installation on every run.
-Use an already initialized SDK binary directly to run those tools offline
-inside the workspace.
+Set the mode with `--permission-mode MODE` or `policy.defaultPermissionMode`
+in the config. The mode and saved rules apply independently of the OS sandbox.
+Explicit deny rules take precedence in every mode. Path rules apply to the
+file tools. Use a command or shell rule to control subprocess requests.
 
-Use `run_command` for an executable and argument list or `run_shell` for
-pipelines and redirection. Shell requests that enable network access or set a
-working directory outside the workspace require one-time approval in every
-tier. Writes remain confined to the workspace. When no verified sandbox is
-available, the CLI shows a warning and asks for approval on each shell call.
-Fallback shell syntax is limited to literal words, simple pipes and
-redirections, with workspace path checks.
+Harness enables OS sandboxing by default. Set `sandbox.enabled` to `false`
+in the config or override it with `--sandbox` or `--no-sandbox`. With Seatbelt
+on macOS or Bubblewrap on Linux active, commands can read ordinary host files
+and write in the workspace and a per-command temporary directory. The sandbox
+restricts network access by default. A shell call can request network access
+with `network: true`. If the enabled sandbox fails its startup probe or is
+unavailable, Harness shows a notice and continues in the selected permission mode.
 
-Deny rules and tool policy still apply. Answer `y` to approve once, `s` for this
-session, or `a` for this workspace when offered. A workspace rule binds the role
-and tool to a file path or a resolved executable, working directory and argument
-prefix. Saved command approvals also bind to the sandbox mechanism and mode.
-Approve a fresh command if its confinement changes or if its saved approval
-predates confinement binding. Use `rules list --all` to inspect revoked rules.
-An execution check reloads rules before each call. File replacements also recheck the expected
-whole-file version.
+Use `run_command` for an executable and argument list or `run_shell` for shell
+syntax. When offered, answer `y` to approve once, `s` for the session, or `a`
+for the workspace. An allow rule binds the role and tool to a file path, a
+resolved executable and argument prefix in a working directory, or an exact
+shell command, working directory and network setting. Harness rechecks rules
+before execution and file versions before replacement.
 
 Pass `background: true` to keep a job running through turn completion and
 pause within the same process. Use `job_list`, `job_status` or `job_cancel` in
@@ -259,7 +206,8 @@ set -eu
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 cp -R test/fixtures/phase4 "$d/work"
-h() { dart run example/harness.dart "$@"; }
+dart compile exe example/harness.dart -o "$d/harness" >/dev/null
+h() { "$d/harness" "$@"; }
 id=$(h new --store "$d/store" --workspace "$d/work")
 turn() { h send --store "$d/store" --id "$id" --model scripted-stream "$@"; }
 wait_for() {

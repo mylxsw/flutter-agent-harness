@@ -176,13 +176,13 @@ Future<int> runDoctor(
     _utility(host, 'rg', 'Dart search fallback will be used.'),
     _utility(host, 'git', 'Git-aware workspace features may be unavailable.'),
   ]);
-  final (modelCheck, tier) = await model;
+  final (modelCheck, permissionMode) = await model;
   return _report(host.terminal, json, [
     ...checks,
     sandbox,
     ...utilities,
     modelCheck,
-    ...await _mcp(settings, workspace, tier),
+    ...await _mcp(settings, workspace, permissionMode),
     _check('daemon', _Status.skipped, 'Reserved for Phase 2.'),
   ]);
 }
@@ -214,6 +214,7 @@ _Check _sandbox(Directory? workspace, Settings? settings) {
   final result = SandboxVerification.detect(
     SandboxPolicy(
       workspace.path,
+      enabled: settings?.sandboxEnabled ?? true,
       privatePaths: [
         if (settings != null) ...[settings.file.path, settings.store.path],
       ],
@@ -226,6 +227,9 @@ _Check _sandbox(Directory? workspace, Settings? settings) {
       '${result.backend.mechanism} self-test passed.',
     );
   }
+  if (!result.policy.enabled) {
+    return _check('sandbox', _Status.skipped, 'OS sandbox disabled.');
+  }
   final expected = Platform.isMacOS
       ? 'Seatbelt'
       : Platform.isLinux
@@ -235,7 +239,7 @@ _Check _sandbox(Directory? workspace, Settings? settings) {
     'sandbox',
     _Status.warning,
     '$expected ${result.failure == 'probeFailed' ? 'self-test failed' : 'unavailable'}. '
-        'Interactive shell requires approval. Default exec disables subprocess tools.',
+        'Harness continues without the OS sandbox.',
   );
 }
 
@@ -304,10 +308,10 @@ Future<(_Check, String?)> _model(Settings? settings) async {
   }
   final catalog = Catalog(settings);
   final Json profile;
-  final String tier;
+  final String permissionMode;
   try {
     profile = resolveModelSelection(settings, catalog, spec);
-    tier = parseTier(profile['tier']);
+    permissionMode = parsePermissionMode(profile['permissionMode']);
   } catch (_) {
     return (
       _check(
@@ -318,7 +322,7 @@ Future<(_Check, String?)> _model(Settings? settings) async {
       null,
     );
   }
-  return (await _probeModel(catalog, profile), tier);
+  return (await _probeModel(catalog, profile), permissionMode);
 }
 
 Future<_Check> _probeModel(Catalog catalog, Json profile) async {
@@ -392,7 +396,7 @@ Future<_Check> _probeModel(Catalog catalog, Json profile) async {
 Future<List<_Check>> _mcp(
   Settings? settings,
   Directory? workspace,
-  String? tier,
+  String? permissionMode,
 ) async {
   if (settings == null || workspace == null) {
     return [
@@ -453,12 +457,12 @@ Future<List<_Check>> _mcp(
           );
           continue;
         }
-        if (tier == null) {
+        if (permissionMode == null) {
           checks.add(
             _check(
               id,
               _Status.warning,
-              'Discovery is pending until the model permission tier can be resolved.',
+              'Discovery is pending until the model permission mode can be resolved.',
             ),
           );
           continue;
@@ -469,7 +473,7 @@ Future<List<_Check>> _mcp(
             workspace.path,
             name,
             sources,
-            tier: tier,
+            permissionMode: permissionMode,
           );
           checks.add(
             count == null

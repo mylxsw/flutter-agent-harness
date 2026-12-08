@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/engine.dart';
+import 'package:flutter_agent_harness/policy.dart' show parsePermissionMode;
 import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/runtime.dart' show ToolFailure, newId;
 import 'package:flutter_agent_harness/schedule.dart';
@@ -22,6 +23,46 @@ import '../app/workspace_info.dart';
 import 'external_agents.dart';
 import 'feed.dart';
 import 'transport.dart';
+
+Map<String, String> _execFlags(Json rawFlags) {
+  const switches = {
+    '-p',
+    '--plain',
+    '--standalone',
+    '--local',
+    '--color',
+    '--no-color',
+    '--continue',
+    '--json',
+    '--sandbox',
+    '--no-sandbox',
+  };
+  const options = {
+    '--config',
+    '--workspace',
+    '--store',
+    '--model',
+    '--profile',
+    '--permission-mode',
+    '--schema',
+    '--max-turns',
+    '--budget-usd',
+    '--session',
+  };
+  final flags = <String, String>{};
+  for (final MapEntry(:key, :value) in rawFlags.entries) {
+    if (!(switches.contains(key) && value == 'true' ||
+        options.contains(key) && value is String)) {
+      throw const DaemonError('Invalid exec flags.', -32602);
+    }
+    flags[key] = value as String;
+  }
+  if (flags.containsKey('--sandbox') && flags.containsKey('--no-sandbox')) {
+    throw const DaemonError('Choose either --sandbox or --no-sandbox.', -32602);
+  }
+  if (flags['--permission-mode'] case final mode?) parsePermissionMode(mode);
+  return flags;
+}
 
 Future<void> serveDaemon(String store, HarnessHost host) async {
   final listener = await DaemonListener.bind(store);
@@ -172,8 +213,7 @@ final class _Daemon {
   Map<String, String> _scheduleFlags(Json job) => {
     '--store': store,
     '--workspace': job['workspace'] as String,
-    '--sandbox': 'read_only',
-    '--tier': 'safe',
+    '--permission-mode': 'plan',
     if (job['config'] case final String config) '--config': config,
     if (job['model'] case final String model) '--model': model,
     if (job['profile'] case final String profile) '--profile': profile,
@@ -300,6 +340,7 @@ final class _Daemon {
               pause!['sequence'] as int,
               context['config'] as String,
               store,
+              enabled: context['sandboxEnabled'] as bool? ?? true,
             );
           }
         }
@@ -411,10 +452,15 @@ final class _Daemon {
       '--workspace': session.workspace,
       '--config': configPath.path,
       '--model': params['model'] as String,
-      '--tier': params['tier'] as String,
+      '--permission-mode': parsePermissionMode(
+        params['permissionMode'] as String,
+      ),
+      if (params['sandboxEnabled'] case final bool enabled)
+        enabled ? '--sandbox' : '--no-sandbox': 'true',
     };
+    final config = Settings(workHost, flags);
     return session.turn(
-      Settings(workHost, flags),
+      config,
       params,
       resumeContext: _watcher == null
           ? null
@@ -422,7 +468,8 @@ final class _Daemon {
               'config': File(p.absolute(cwd.path, configPath.path)).path,
               'cwd': cwd.absolute.path,
               'model': flags['--model'],
-              'tier': flags['--tier'],
+              'permissionMode': flags['--permission-mode'],
+              'sandboxEnabled': config.sandboxEnabled,
             },
     );
   }
@@ -741,6 +788,10 @@ final class _Daemon {
         return {'accepted': true};
 
       case 'session.turn':
+        if (params.containsKey('sandboxEnabled') &&
+            params['sandboxEnabled'] is! bool) {
+          throw const FormatException('sandboxEnabled must be true or false.');
+        }
         // The expected pause sequence is internal to the auto-resume path.
         return _withSession(
           params['sessionId'] as String,
@@ -799,31 +850,28 @@ final class _Daemon {
             ) ??
             false;
       case 'exec.run':
-        final execution = _execution(params['execId'] as String);
-        final flags = Map<String, String>.from(params['flags'] as Json);
-        final execHost = HarnessHost(
-          execution.terminal,
-          host.os,
-          host.environment,
-          Directory(params['cwd'] as String),
-          clients: host.clients,
-        );
-        final config = Settings(execHost, flags);
-        if (canonicalStorePath(config.store) != store) {
-          throw const DaemonError('Exec store mismatch.', -32602);
-        }
-        flags['--store'] = store;
+        final id = params['execId'] as String;
+        final flags = _execFlags(params['flags'] as Json);
+        final cwd = Directory(params['cwd'] as String);
+        final words = List<String>.from(params['words']);
+        final images = List<String>.from(params['images']);
+        final execution = _execution(id);
         try {
-          return await execution.run(
-            execHost,
-            flags,
-            List<String>.from(params['words']),
-            List<String>.from(params['images']),
-            engine,
+          final execHost = HarnessHost(
+            execution.terminal,
+            host.os,
+            host.environment,
+            cwd,
+            clients: host.clients,
           );
+          final config = Settings(execHost, flags);
+          if (canonicalStorePath(config.store) != store) {
+            throw const DaemonError('Exec store mismatch.', -32602);
+          }
+          flags['--store'] = store;
+          return await execution.run(execHost, flags, words, images, engine);
         } finally {
-          if (!execution.feed.attached)
-            _releaseExecution(params['execId'] as String);
+          if (!execution.feed.attached) _releaseExecution(id);
         }
       case 'exec.cancel':
         executions[params['execId'] as String]?.terminal.interrupt();
@@ -869,8 +917,9 @@ final class _Session implements AgentView {
   void prepareExternalSandbox(
     int sequence,
     String configPath,
-    String storePath,
-  ) {
+    String storePath, {
+    required bool enabled,
+  }) {
     if (_preparedSandbox?.sequence == sequence) return;
     // On restart the old controller is gone. Verify the paused turn's policy
     // while the external task is still pending, before the resume needs it.
@@ -881,6 +930,7 @@ final class _Session implements AgentView {
           workspace,
           configPath: configPath,
           storePath: storePath,
+          enabled: enabled,
         ),
       ),
     );
@@ -895,7 +945,7 @@ final class _Session implements AgentView {
     if (prepared != null && prepared.sequence == sequence) {
       final checked = prepared.verification.policy;
       if (checked.workspace == policy.workspace &&
-          checked.mode == policy.mode &&
+          checked.enabled == policy.enabled &&
           checked.network == policy.network &&
           checked.scratch == policy.scratch &&
           checked.maskedPaths.length == policy.maskedPaths.length &&
@@ -964,6 +1014,8 @@ final class _Session implements AgentView {
         }
         controller = agent;
         if (old != null) await old.capabilities.close();
+        feed.sandbox = agent.sandbox.toJson();
+        feed.send('sandbox', {'sandbox': feed.sandbox});
         agent.pendingImagePaths = images;
         _deltaRedactor = StreamRedactor(config.secrets);
         final outcome = await agent.turn(

@@ -5,8 +5,9 @@ import 'assistant_markdown.dart';
 import 'demo.dart';
 import 'theme.dart';
 import 'package:nocterm/nocterm.dart';
+import 'package:flutter_agent_harness/policy.dart' show permissionModes;
 import '../app/approval_preview.dart';
-import '../app/controller.dart' show harnessVersion, tierSummary;
+import '../app/controller.dart' show harnessVersion, permissionModeSummary;
 import '../app/conversation.dart';
 import '../app/pickers.dart';
 import '../app/history.dart';
@@ -469,10 +470,7 @@ class _HarnessState extends State<HarnessApp> {
 
   List<String> get matches {
     final q = composer.text;
-    if (!q.startsWith('/') ||
-        q.contains(' ') ||
-        q.startsWith('//') ||
-        canonicalSlash(q.toLowerCase()) != q.toLowerCase()) {
+    if (!q.startsWith('/') || q.contains(' ') || q.startsWith('//')) {
       return [];
     }
     final prefix = slashUsage.keys

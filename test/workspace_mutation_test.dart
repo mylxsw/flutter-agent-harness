@@ -31,7 +31,7 @@ void main() {
     String tool,
     Json args, {
     Future<String> Function(Json)? decide,
-    String tier = 'safe',
+    String permissionMode = 'default',
     SandboxVerification? sandbox,
   }) => DurableSession(session).submit(
     request,
@@ -45,7 +45,11 @@ void main() {
           : Reply.answer('finished');
     },
     (_) async => false,
-    policy: PolicyOptions(tier: tier, sandbox: sandbox, decide: decide),
+    policy: PolicyOptions(
+      permissionMode: permissionMode,
+      sandbox: sandbox,
+      decide: decide,
+    ),
   );
 
   test(
@@ -166,21 +170,22 @@ void main() {
     },
   );
 
-  for (final (label, tier, verified, verdict, reason) in [
-    ('verified semi_auto', 'semi_auto', true, 'allow', 'tierDefault'),
-    ('fallback semi_auto', 'semi_auto', false, 'ask', 'sandboxUnavailable'),
-    ('verified safe', 'safe', true, 'ask', 'tierDefault'),
+  for (final (label, permissionMode, verified, verdict, reason) in [
+    ('verified acceptEdits', 'acceptEdits', true, 'allow', 'modeDefault'),
+    (
+      'disabled sandbox with acceptEdits',
+      'acceptEdits',
+      false,
+      'allow',
+      'modeDefault',
+    ),
+    ('verified default', 'default', true, 'ask', 'modeDefault'),
   ]) {
     test('delete applies workspace-write policy in $label', () async {
       const path = {'path': 'note.txt'};
       final workspace = Workspace(work);
       final sandbox = SandboxVerification.detect(
-        SandboxPolicy(
-          workspace.root,
-          mode: verified
-              ? SandboxMode.workspaceWrite
-              : SandboxMode.dangerFullAccess,
-        ),
+        SandboxPolicy(workspace.root, enabled: verified),
       );
       expect(sandbox.verified, verified);
       if (verified) expect(sandbox.backend.mechanism, 'seatbelt');
@@ -197,7 +202,7 @@ void main() {
           'path': '../outside.txt',
           'expectedVersion': workspace.observe('note.txt'),
         },
-        tier: tier,
+        permissionMode: permissionMode,
         sandbox: sandbox,
         decide: unexpectedApproval,
       );
@@ -209,7 +214,7 @@ void main() {
         'stale',
         'delete_file',
         path,
-        tier: tier,
+        permissionMode: permissionMode,
         sandbox: sandbox,
         decide: unexpectedApproval,
       );
@@ -221,7 +226,7 @@ void main() {
         'delete',
         'delete_file',
         path,
-        tier: tier,
+        permissionMode: permissionMode,
         sandbox: sandbox,
         decide: (_) async => 'once',
       );
@@ -233,7 +238,7 @@ void main() {
       final proposal = events.singleWhere(
         (e) => e['type'] == 'policyEvaluated' && e['phase'] == 'proposal',
       );
-      expect(proposal['resource'], containsPair('sandbox', verified));
+      expect(proposal['resource'], isNot(contains('sandbox')));
       expect(proposal['verdict'], verdict);
       expect(proposal['deciding']['code'], reason);
       expect(

@@ -4,8 +4,7 @@ import 'dart:io';
 
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/engine.dart' show HarnessEngine;
-import 'package:flutter_agent_harness/policy.dart' show parseTier;
-import 'package:flutter_agent_harness/sandbox.dart';
+import 'package:flutter_agent_harness/policy.dart' show parsePermissionMode;
 import 'package:json_schema/json_schema.dart';
 import 'package:path/path.dart' as p;
 
@@ -55,14 +54,6 @@ validateExecOptions(Settings config) {
   if (flags['--session']?.trim().isEmpty == true) {
     throw const FormatException('Expected a session ID.');
   }
-  final mode = switch (flags['--sandbox']) {
-    null || 'workspace_write' => SandboxMode.workspaceWrite,
-    'read_only' => SandboxMode.readOnly,
-    'danger_full_access' => SandboxMode.dangerFullAccess,
-    _ => throw const FormatException(
-      'Unknown sandbox mode. See harness --help.',
-    ),
-  };
   final maxTurns = int.tryParse(flags['--max-turns'] ?? '');
   if (flags.containsKey('--max-turns') && (maxTurns == null || maxTurns < 1)) {
     throw const FormatException('--max-turns must be a positive integer.');
@@ -75,11 +66,11 @@ validateExecOptions(Settings config) {
   final spec = configuredModelSpec(config);
   if (spec == null) throw FormatException(noModelMessage(config.lang));
   final profile = resolveModelSelection(config, Catalog(config), spec);
-  parseTier(flags['--tier'] ?? profile['tier']);
+  parsePermissionMode(flags['--permission-mode'] ?? profile['permissionMode']);
   executionPrices(profile, budgetMicros);
   return (
     workspace: commandWorkspace(config),
-    execution: (sandbox: mode, maxTurns: maxTurns, budgetMicros: budgetMicros),
+    execution: (maxTurns: maxTurns, budgetMicros: budgetMicros),
     schema: schema,
   );
 }
@@ -124,8 +115,6 @@ Future<int> runExec(
         AgentController(config, workspace, execution: execution, engine: engine)
           ..view = view
           ..pendingImagePaths = images;
-    if (config.upgrade())
-      view.notice('Upgraded the configuration to schema 2.\n');
     controller.initialize(banner: false);
     view.responseRedactor = StreamRedactor(config.secrets);
     final session = controller.ensure(

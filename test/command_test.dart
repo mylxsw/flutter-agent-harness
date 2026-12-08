@@ -44,24 +44,6 @@ void main() {
         ({'cwd': '..'}, 'outsideWorkspace'),
         (
           {
-            'args': ['--input=/etc/hosts'],
-          },
-          'argumentEscapesWorkspace',
-        ),
-        (
-          {
-            'args': ['../work/check.dart'],
-          },
-          'argumentEscapesWorkspace',
-        ),
-        (
-          {
-            'args': [r'C:\outside'],
-          },
-          'argumentEscapesWorkspace',
-        ),
-        (
-          {
             'env': {'Path': 'injected'},
           },
           'blockedEnv',
@@ -83,52 +65,6 @@ void main() {
       expect(events, isEmpty);
     },
   );
-  test(
-    'fallback shell validates whole pipe and file redirection operators',
-    () {
-      final fallback = CommandTools(
-        commands.workspace,
-        commands.spool,
-        sandbox: SandboxVerification.detect(
-          SandboxPolicy(
-            commands.workspace.root,
-            mode: SandboxMode.dangerFullAccess,
-          ),
-        ),
-      );
-      for (final command in [
-        'echo left | cat > file',
-        'echo left|cat>>file',
-        if (!Platform.isWindows) 'cat < file',
-      ]) {
-        expect(fallback.resolveShell({'command': command})['command'], command);
-      }
-      for (final command in [
-        'echo left || echo right',
-        'echo left | | echo right',
-        'echo left >>> file',
-        'echo left > < file',
-        'echo left >',
-        '| echo right',
-        'echo left |',
-        'cat << file',
-        'echo first\necho second',
-      ]) {
-        expect(
-          () => fallback.resolveShell({'command': command}),
-          throwsA(
-            isA<ToolFailure>().having(
-              (e) => e.reason,
-              'reason',
-              'unsupportedFallbackShellSyntax',
-            ),
-          ),
-          reason: command,
-        );
-      }
-    },
-  );
-
   test(
     'command environment reaches the confined child through closed stdin',
     () async {

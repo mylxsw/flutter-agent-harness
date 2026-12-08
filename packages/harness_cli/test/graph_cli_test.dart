@@ -6,6 +6,7 @@ import 'package:flutter_agent_harness/session.dart';
 import 'package:harness_cli/harness_cli.dart';
 import 'package:harness_cli/src/app/args.dart';
 import 'package:harness_cli/src/app/graph_command.dart';
+import 'package:harness_cli/src/app/providers.dart' show providers;
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
@@ -193,7 +194,9 @@ void main() {
       expect(requests, hasLength(5));
       expect(effects(), 1);
     },
-    skip: Platform.isWindows,
+    skip: !providers.containsKey('openai')
+        ? 'Requires the OpenAI Chat loopback fixture.'
+        : Platform.isWindows,
   );
 
   test(

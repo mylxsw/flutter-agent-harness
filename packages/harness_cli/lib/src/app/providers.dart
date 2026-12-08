@@ -45,7 +45,7 @@ Json defaults(String provider) {
     'model': entry.$3,
     'baseUrl': entry.$2,
     'stream': provider != 'openai',
-    'tier': 'safe',
+    'permissionMode': 'default',
   };
 }
 
