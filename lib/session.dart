@@ -45,9 +45,12 @@ class Session implements EventLog {
   static Iterable<Json> history(Directory dir) sync* {
     final bytes = File('${dir.path}/events.jsonl').readAsBytesSync();
     // Newline commits the record. A crash can leave a partial UTF-8 tail.
-    final end = bytes.lastIndexOf(10);
+    yield* _rows(bytes, bytes.lastIndexOf(10) + 1);
+  }
+
+  static Iterable<Json> _rows(List<int> bytes, int end) sync* {
     for (final line in const LineSplitter().convert(
-      utf8.decode(bytes.sublist(0, end + 1)),
+      utf8.decode(bytes.sublist(0, end)),
     )) {
       yield jsonDecode(line) as Json;
     }
@@ -59,7 +62,7 @@ class SessionBusy implements Exception {
   String toString() => 'Session busy';
 }
 
-class SessionWriter implements EventLog {
+class SessionWriter implements CheckpointAuditLog {
   static final _claimed = <String>{};
   final String key;
   final String Function(String)? redact;
@@ -94,6 +97,7 @@ class SessionWriter implements EventLog {
   static Future<SessionWriter> open(
     Directory dir, {
     String Function(String)? redact,
+    void Function(List<Json>)? onVerifiedHistory,
   }) async {
     final key = dir.resolveSymbolicLinksSync();
     if (!_claimed.add(key)) throw SessionBusy();
@@ -110,20 +114,21 @@ class SessionWriter implements EventLog {
         }
       }
       final file = File('$key/events.jsonl');
-      final rows = Session.history(dir).toList();
+      final bytes = file.readAsBytesSync();
+      final end = bytes.lastIndexOf(10) + 1;
+      final rows = Session._rows(bytes, end).toList();
       for (var i = 0; i < rows.length; i++) {
         if (rows[i]['sequence'] != i + 1 ||
             rows[i]['sessionId'] != rows.first['sessionId'])
           throw FormatException('Corrupt journal at sequence ${i + 1}');
       }
-      final bytes = file.readAsBytesSync();
       journal = file.openSync(mode: FileMode.append);
-      final end = bytes.lastIndexOf(10) + 1;
       if (end < bytes.length) {
         journal.truncateSync(end);
         journal.setPositionSync(end);
         journal.flushSync();
       }
+      onVerifiedHistory?.call(rows);
       return SessionWriter._(
         key,
         redact,
@@ -140,8 +145,22 @@ class SessionWriter implements EventLog {
     }
   }
 
+  bool _auditPending = false;
+
   @override
-  void append(Json event) {
+  void append(Json event) => _append(event, sync: true);
+
+  @override
+  void appendCheckpointAudit(Json event) => _append(event, sync: false);
+
+  @override
+  void syncCheckpointAudit() {
+    if (!_auditPending) return;
+    journal.flushSync();
+    _auditPending = false;
+  }
+
+  void _append(Json event, {required bool sync}) {
     Object? sanitized(Object? value) => switch (value) {
       String text => redact!(text),
       List items => items.map(sanitized).toList(),
@@ -168,7 +187,8 @@ class SessionWriter implements EventLog {
       row['inputTextSha256'] = identity;
     }
     journal.writeStringSync('${jsonEncode(row)}\n');
-    journal.flushSync();
+    _auditPending = true;
+    if (sync) syncCheckpointAudit();
     length++;
   }
 
@@ -185,7 +205,11 @@ class SessionWriter implements EventLog {
 
   void close() {
     try {
-      journal.closeSync();
+      try {
+        syncCheckpointAudit();
+      } finally {
+        journal.closeSync();
+      }
     } finally {
       lock.closeSync();
       _claimed.remove(key);

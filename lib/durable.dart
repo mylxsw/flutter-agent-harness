@@ -777,24 +777,32 @@ class DurableSession {
       );
     }
 
-    final resumedAlready = duplicateResume(
-      transcript,
-      SessionWriter.active(directory),
-    );
+    final initial = transcript;
+    final writerActive = SessionWriter.active(directory);
+    final resumedAlready = duplicateResume(initial, writerActive);
     if (resumedAlready != null) return resumedAlready;
     final previous = duplicate(
-      transcript,
+      initial,
       request,
       task,
       images: images,
-      active: SessionWriter.active(directory),
+      active: writerActive,
     );
     if (previous != null) return previous;
-    await _idleJobFlush;
-    files(transcript);
+    if (_idleJobFlush case final flush?) await flush;
+    // The automatically resumed turn validates its workspace under the
+    // writer lock below, using the same history as the pause-sequence check.
+    if (expectedPauseSequence == null) files(transcript);
+    List<Json>? verifiedHistory;
     late SessionWriter writer;
     try {
-      writer = await SessionWriter.open(directory, redact: redactJournal);
+      writer = await SessionWriter.open(
+        directory,
+        redact: redactJournal,
+        onVerifiedHistory: expectedPauseSequence == null
+            ? null
+            : (rows) => verifiedHistory = rows,
+      );
     } on SessionBusy {
       final result = duplicate(
         transcript,
@@ -918,7 +926,10 @@ class DurableSession {
 
     try {
       _flushJobEvents(writer);
-      var state = transcript;
+      var state = switch (verifiedHistory) {
+        final rows? when rows.length == writer.length => Transcript.fold(rows),
+        _ => transcript,
+      };
       final prior =
           duplicateResume(state, false) ??
           duplicate(state, request, task, active: false, images: images);
@@ -1056,7 +1067,7 @@ class DurableSession {
             'requestId': request,
           });
       }
-      state = transcript;
+      if (state.events.length != writer.length) state = transcript;
       active = true;
       token.signal.then((_) {
         if (active && seen.isEmpty) recordCancel(newId());
@@ -1147,6 +1158,8 @@ class DurableSession {
         standaloneBudgetLock = lockGraphDirectory(taskDirectory.path);
       }
       BudgetCeiling sessionRemaining() {
+        // A session cap can only be installed by taking the session writer.
+        if (sessionLimit == null) return (tokens: null, costMicros: null);
         final history = Session.history(directory).toList();
         final caps = history
             .where(
@@ -1252,6 +1265,7 @@ class DurableSession {
               },
         checkpointCalls: checkpointCalls,
         toolCheckpoint: pause?['taskWait'] as Json?,
+        batchCheckpointAudit: expectedPauseSequence != null,
         logDeltas: logDeltas,
         onDelta: onDelta,
         respond: promptQuestion == null

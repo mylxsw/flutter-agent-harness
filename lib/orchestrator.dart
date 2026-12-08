@@ -575,8 +575,8 @@ final class Orchestrator {
   }
 
   /// Fold an at-least-once watch delivery into the task ledger before
-  /// acknowledging it. The journal binds the wake to its original task.
-  void applyExternalWake(TaskWake wake) {
+  /// acknowledging it. Returns the owning session on both delivery and replay.
+  String applyExternalWake(TaskWake wake) {
     final task = tasks.lookup(wake.parent);
     if (task == null || task.toJson()['externalWatchId'] != wake.taskId) {
       throw StateError('Unbound external wake');
@@ -584,7 +584,7 @@ final class Orchestrator {
     final serial = int.parse(wake.id.split('/').last);
     if ((task.toJson()['externalWakeSerial'] as int? ?? 0) >= serial ||
         task.state.terminal) {
-      return;
+      return task.owner;
     }
     final reported = wake.observation.state;
     final state = reported.terminal || reported.intervention
@@ -618,6 +618,7 @@ final class Orchestrator {
         _discardIdleBudget(task.rootRunId);
       }
     }
+    return task.owner;
   }
 
   Future<Json?> messageExternal(

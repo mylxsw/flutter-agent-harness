@@ -91,6 +91,7 @@ final class _Daemon {
   late final _watcher = daemonExternalWatches(store, host.environment);
   StreamSubscription<TaskWake>? _externalEvents;
   final _resuming = <String, Future<void>>{};
+  final _projectedExternalWakes = <String, String>{};
   bool _retryExternal = false;
   late final engine = HarnessEngine(
     externalApprovals: true,
@@ -140,12 +141,14 @@ final class _Daemon {
     if (stopped.isCompleted || watcher == null) return;
     final tasks = engine.orchestrator!;
     _retryExternal = false;
-    // Durable task projection comes before acknowledgement. Startup also
-    // scans paused parents, including wakes already acknowledged before a kill.
+    // The task ledger must be durable before the parent can resume. A wake
+    // left behind by a kill can be projected again using its ledger serial.
     for (final wake in watcher.pendingWakeups) {
       try {
-        tasks.applyExternalWake(wake);
-        watcher.acknowledge(wake.id);
+        _projectedExternalWakes.putIfAbsent(
+          wake.id,
+          () => tasks.applyExternalWake(wake),
+        );
       } catch (_) {
         _retryExternal = true;
         _externalDiagnostic();
@@ -184,6 +187,26 @@ final class _Daemon {
         _externalDiagnostic();
       }
     }
+    _acknowledgeProjectedWakes();
+  }
+
+  void _acknowledgeProjectedWakes({String? owner}) {
+    final watcher = _watcher!;
+    for (final entry in _projectedExternalWakes.entries.toList()) {
+      // Removing the wake from the watch is cleanup once the task ledger
+      // owns it. Keep that second watch write off the restored turn's path.
+      if (owner != null && entry.value != owner ||
+          _resuming.containsKey(entry.value)) {
+        continue;
+      }
+      try {
+        watcher.acknowledge(entry.key);
+        _projectedExternalWakes.remove(entry.key);
+      } catch (_) {
+        _retryExternal = true;
+        _externalDiagnostic();
+      }
+    }
   }
 
   Json? _interventionNotice(Json? event) => event == null
@@ -215,6 +238,7 @@ final class _Daemon {
       _retryExternal = true;
     } finally {
       _resuming.remove(owner);
+      _acknowledgeProjectedWakes(owner: owner);
     }
   }
 
@@ -236,6 +260,7 @@ final class _Daemon {
       _retryExternal = true;
     } finally {
       _resuming.remove(owner);
+      _acknowledgeProjectedWakes(owner: owner);
     }
   }
 
@@ -776,7 +801,7 @@ final class _Session implements AgentView {
           );
         }
         controller = agent;
-        await old?.capabilities.close();
+        if (old != null) await old.capabilities.close();
         agent.pendingImagePaths = images;
         _deltaRedactor = StreamRedactor(config.secrets);
         final outcome = await agent.turn(

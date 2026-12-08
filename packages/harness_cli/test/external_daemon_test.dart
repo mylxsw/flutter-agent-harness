@@ -50,11 +50,13 @@ void _externalDaemonCase(bool interruptResume) {
       var terminal = false;
       int? terminalPoll, terminalGetMs;
       final ready = Stopwatch();
+      late DateTime terminalAt;
       final heldResponse = Completer<void>();
       addTearDown(() {
         if (!heldResponse.isCompleted) heldResponse.complete();
       });
       int? modelResumeMs;
+      List<Json>? resumedJournalAtRequest;
       String? jobKey;
       final backend = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => backend.close(force: true));
@@ -91,6 +93,7 @@ void _externalDaemonCase(bool interruptResume) {
             await Future<void>.delayed(
               const Duration(milliseconds: cycleMs ~/ 2),
             );
+            terminalAt = DateTime.now().toUtc();
             ready.start();
             terminal = true;
           }
@@ -131,6 +134,9 @@ void _externalDaemonCase(bool interruptResume) {
           expect(data['state'], 'succeeded');
           expect(data['answer'], 'verified external result');
           modelResumeMs = ready.elapsedMilliseconds;
+          final rows = Session.history(journal).toList();
+          final resumed = rows.indexWhere((row) => row['type'] == 'runResumed');
+          resumedJournalAtRequest = resumed < 0 ? [] : rows.sublist(resumed);
           if (interruptResume) await heldResponse.future;
           message = {
             'role': 'assistant',
@@ -265,6 +271,26 @@ void _externalDaemonCase(bool interruptResume) {
         );
       }
       expect(modelCalls, 2);
+      final replay = resumedJournalAtRequest!;
+      expect(
+        replay.map((row) => row['type']),
+        containsAllInOrder([
+          'runResumed',
+          'toolProposed',
+          'policyEvaluated',
+          'policyEvaluated',
+          'toolStarted',
+          'toolFinished',
+          'budgetReserved',
+          'modelRequested',
+        ]),
+      );
+      expect(
+        replay
+            .where((row) => row['type'] == 'policyEvaluated')
+            .map((row) => row['phase']),
+        ['proposal', 'execution'],
+      );
       expect(terminalPoll, 11);
       expect(getCount, 11);
       expect(dispatches, 1);
@@ -272,9 +298,13 @@ void _externalDaemonCase(bool interruptResume) {
         p.join(store.path, 'external-agents', 'watches', '$jobKey.json'),
       );
       expect(watch.statSync().mode & 0x1ff, 0x180);
-      final row = jsonDecode(watch.readAsStringSync()) as Json;
-      expect(row['watch']['active'], false);
-      expect(row['wakes'], isEmpty);
+      Json watchRow() => jsonDecode(watch.readAsStringSync()) as Json;
+      expect(watchRow()['watch']['active'], false);
+      if (interruptResume) {
+        // The ledger was projected before model execution. Recovery must
+        // tolerate an unacknowledged watch after the daemon is killed.
+        expect(watchRow()['wakes'], hasLength(1));
+      }
       if (!interruptResume) {
         await resumedClient.call('daemon.stop');
         expect(await second.exitCode, 0, reason: output.toString());
@@ -309,12 +339,30 @@ void _externalDaemonCase(bool interruptResume) {
       expect(events('runFinished'), hasLength(1));
       expect(modelCalls, 2);
       expect(getCount, 11);
+      expect(watchRow()['wakes'], isEmpty);
       await finalClient.call('daemon.stop');
       expect(await third.exitCode, 0, reason: output.toString());
+      final settledWatch = watchRow();
+      final terminalTask =
+          File(
+                p.join(
+                  store.path,
+                  'tasks',
+                  settledWatch['parent'] as String,
+                  'events.jsonl',
+                ),
+              )
+              .readAsLinesSync()
+              .map((line) => jsonDecode(line) as Json)
+              .lastWhere((row) => row['state'] == 'succeeded');
+      int offset(Object? value) =>
+          DateTime.parse(value as String).difference(terminalAt).inMilliseconds;
       print(
         'Production daemon: SIGKILL=-9 dispatches=$dispatches '
         'running polls=10 terminal poll=$terminalPoll, model calls before/during/after=1/0/1, '
-        'terminal GET in ${terminalGetMs}ms, journaled resumes=1 in ${journalResumeMs}ms, model resumed in ${modelResumeMs}ms (bound < ${cycleMs}ms), '
+        'terminal GET in ${terminalGetMs}ms, watch observation at ${offset(settledWatch['lastProgress'])}ms, '
+        'task ledger row at ${offset(terminalTask['time'])}ms, journaled resumes=1 in ${journalResumeMs}ms, '
+        'model resumed in ${modelResumeMs}ms (bound < ${cycleMs}ms), '
         'outcome=${interruptResume ? 'externalResumeInterrupted' : 'Parent verified external result'}, '
         'watch.active=false',
       );
