@@ -52,6 +52,11 @@ and submitting a different decision returns `conflict`. Older IDs return
 `harness daemon serve` runs it in the foreground. A global Dart installation
 also provides the `harnessd` command for foreground use. Pass the same
 `--store DIR` to a client or daemon command to choose a specific store.
+Clients starting the same store share one launch. A cold launch has up to two
+minutes to become ready, including Dart compilation in source mode. If the
+launcher exits early, the CLI reports that failure and points to foreground
+`harness daemon serve` for diagnostics.
+
 The daemon inherits the environment of the process that starts it. Restart
 it after changing provider keys or tool environment variables that it reads
 from the environment.

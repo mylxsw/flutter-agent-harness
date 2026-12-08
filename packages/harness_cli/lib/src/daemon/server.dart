@@ -277,9 +277,11 @@ final class _Daemon {
       await session.close();
     } catch (_) {
       // An idle cleanup failure should not stop other sessions or strand IDs.
-      host.terminal.writeError(
-        'Harness daemon could not close an idle session.\n',
-      );
+      if (host.environment[detachedDaemonEnvironment] != '1') {
+        host.terminal.writeError(
+          'Harness daemon could not close an idle session.\n',
+        );
+      }
     } finally {
       _retiring.remove(session.id);
     }

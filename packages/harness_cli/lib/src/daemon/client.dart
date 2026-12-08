@@ -92,6 +92,9 @@ Future<int> runDaemonExec(
         terminal.writeError(event['text'] as String);
     }, (_) {});
     await connection.ready;
+    if (cancellation.cancelled) {
+      return execFailure(terminal, flags, 3, 'Interrupted.');
+    }
     final work = connection.call('exec.run', {
       'flags': {
         ...flags,
@@ -120,6 +123,8 @@ Future<int> runDaemonExec(
       cancellation.cancelled
           ? 'Interrupted.'
           : error is FormatException
+          ? config?.redact(error.message) ?? error.message
+          : error is DaemonStartupError
           ? config?.redact(error.message) ?? error.message
           : error is TypeError
           ? 'Invalid configuration field type.'

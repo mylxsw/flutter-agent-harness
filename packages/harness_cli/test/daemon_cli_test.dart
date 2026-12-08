@@ -398,6 +398,94 @@ void main() {
     },
   );
 
+  Future<ProcessResult> source(
+    List<String> args, {
+    Map<String, String>? environment,
+  }) => Process.run(Platform.resolvedExecutable, [
+    'run',
+    'test/fixtures/delayed_daemon.dart',
+    ...args,
+  ], environment: environment);
+
+  test(
+    'concurrent source execs wait for one delayed daemon and submit once',
+    () async {
+      final results = await Future.wait([
+        for (final prompt in ['first prompt', 'second prompt'])
+          source(['exec', '--json', ...options(), prompt]),
+      ]);
+      for (final (index, result) in results.indexed) {
+        expect(result.exitCode, 0, reason: result.stderr.toString());
+        final events = LineSplitter.split(
+          result.stdout as String,
+        ).map((row) => jsonDecode(row) as Json).toList();
+        expect(
+          events.where((row) => row['type'] == 'session_started'),
+          hasLength(1),
+        );
+        expect(
+          events.last['answer'],
+          'You said: ${index == 0 ? 'first' : 'second'} prompt',
+        );
+      }
+      expect(
+        File(p.join(store.path, 'fixture-launches')).readAsLinesSync(),
+        hasLength(1),
+      );
+      final messages = SessionStore(store)
+          .list()
+          .expand(Session.history)
+          .where((row) => row['type'] == 'runStarted')
+          .map((row) => row['message']);
+      expect(messages, unorderedEquals(['first prompt', 'second prompt']));
+
+      // Both launching clients have exited, and the detached daemon is still serving.
+      final status = await Process.run(binary, [
+        'daemon',
+        'status',
+        '--store',
+        store.path,
+      ]);
+      expect(status.exitCode, 0, reason: status.stderr.toString());
+    },
+  );
+
+  test('source exec preserves a daemon launcher failure diagnostic', () async {
+    final result = await source(
+      ['exec', '--json', ...options(), 'hello'],
+      environment: {'HARNESS_FIXTURE_DAEMON_MODE': 'exit'},
+    );
+    expect(result.exitCode, 1);
+    expect(
+      result.stderr,
+      contains('Harness daemon exited before it was ready'),
+    );
+    expect(result.stderr, contains('harness daemon serve --store DIR'));
+    final event = jsonDecode((result.stdout as String).trim()) as Json;
+    expect(event['type'], 'error');
+    expect(
+      event['message'],
+      contains('Harness daemon exited before it was ready'),
+    );
+    expect(SessionStore(store).list(), isEmpty);
+  });
+
+  test('a launcher that remains unready hits the bounded deadline', () async {
+    final result = await source(
+      ['wait-for-daemon', store.path, '3000'],
+      environment: {'HARNESS_FIXTURE_DAEMON_DELAY': '60000'},
+    );
+    expect(result.exitCode, 1);
+    expect(
+      result.stderr,
+      contains('Harness daemon did not become ready within 3 seconds'),
+    );
+    expect(
+      DaemonEndpoint(store.path).file('daemon.json').existsSync(),
+      isFalse,
+    );
+  });
+
   test(
     'standalone and exec local bypass daemon discovery; default exec streams',
     () async {

@@ -13,6 +13,8 @@ const maxRequestBytes = 8 * 1024 * 1024;
 const _authHeader = 'x-harness-auth';
 const _proofHeader = 'x-harness-proof';
 const _window = Duration(minutes: 1);
+const detachedDaemonEnvironment = 'HARNESS_DAEMON_DETACHED';
+const _startupPollInterval = Duration(milliseconds: 50);
 
 String _mac(String key, String message) =>
     Hmac(sha256, utf8.encode(key)).convert(utf8.encode(message)).toString();
@@ -32,6 +34,7 @@ bool _equal(String? actual, String expected) {
 final class DaemonEndpoint {
   DaemonEndpoint(this.store);
   final String store;
+  static final _localStarts = <String>{};
   File file(String name) => File(p.join(store, name));
 
   DaemonConnection? connect() {
@@ -62,44 +65,175 @@ final class DaemonEndpoint {
     }
   }
 
-  Future<DaemonConnection> ensureRunning({required bool start}) async {
-    Future<DaemonConnection?> probe() async {
-      final connection = connect();
-      if (connection == null) return null;
-      try {
-        await connection
-            .call('daemon.ping')
-            .timeout(const Duration(seconds: 2));
-        return connection;
-      } on Exception {
-        connection.close();
-        return null;
-      }
+  Future<DaemonConnection?> _probe(Duration timeout) async {
+    final connection = connect();
+    if (connection == null) return null;
+    try {
+      await connection.call('daemon.ping').timeout(timeout);
+      return connection;
+    } on Exception {
+      connection.close();
+      return null;
     }
+  }
 
-    final existing = await probe();
+  Future<DaemonConnection> ensureRunning({
+    required bool start,
+    Duration startupTimeout = const Duration(minutes: 2),
+  }) async {
+    final existing = await _probe(const Duration(seconds: 2));
     if (existing != null) return existing;
     if (!start) throw const DaemonError('No running harness daemon.');
+
+    final watch = Stopwatch()..start();
+    Duration remaining() => startupTimeout - watch.elapsed;
+    Future<DaemonConnection?> probe() async {
+      final budget = remaining();
+      if (budget <= Duration.zero) return null;
+      const limit = Duration(seconds: 2);
+      return _probe(budget < limit ? budget : limit);
+    }
+
+    try {
+      Directory(store).createSync(recursive: true);
+      while (remaining() > Duration.zero) {
+        if (!_localStarts.contains(store)) {
+          final lock = _tryStartLock();
+          if (lock != null) {
+            _localStarts.add(store);
+            try {
+              // A client can have published the endpoint since our first probe.
+              final running = await probe();
+              if (running != null) return running;
+              if (remaining() <= Duration.zero) break;
+              return await _launchAndWait(probe, remaining, startupTimeout);
+            } finally {
+              try {
+                lock.closeSync();
+              } finally {
+                _localStarts.remove(store);
+              }
+            }
+          }
+        }
+        final running = await probe();
+        if (running != null) return running;
+        final delay = remaining();
+        if (delay > Duration.zero) {
+          await Future<void>.delayed(
+            delay < _startupPollInterval ? delay : _startupPollInterval,
+          );
+        }
+      }
+    } on FileSystemException {
+      throw const DaemonStartupError(
+        'Could not access the daemon store. Check its permissions or pass --store DIR.',
+      );
+    }
+    throw _startupTimedOut(startupTimeout);
+  }
+
+  RandomAccessFile? _tryStartLock() {
+    final lock = file('daemon.start.lock').openSync(mode: FileMode.append);
+    try {
+      lock.lockSync(FileLock.exclusive);
+      return lock;
+    } on FileSystemException {
+      lock.closeSync();
+      return null;
+    }
+  }
+
+  Future<DaemonConnection> _launchAndWait(
+    Future<DaemonConnection?> Function() probe,
+    Duration Function() remaining,
+    Duration startupTimeout,
+  ) async {
     final script = Platform.script;
     final dart =
         p.basenameWithoutExtension(Platform.resolvedExecutable) == 'dart';
-    await Process.start(Platform.resolvedExecutable, [
-      if (dart) script.toFilePath(),
-      'daemon',
-      'serve',
-      '--store',
-      store,
-    ], mode: ProcessStartMode.detached);
-    final wait = Stopwatch()..start();
-    while (wait.elapsed < const Duration(seconds: 20)) {
-      final connection = await probe();
-      if (connection != null) return connection;
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+    final Process child;
+    try {
+      child = await Process.start(
+        Platform.resolvedExecutable,
+        [if (dart) script.toFilePath(), 'daemon', 'serve', '--store', store],
+        environment: {detachedDaemonEnvironment: '1'},
+        mode: ProcessStartMode.detachedWithStdio,
+      );
+    } on ProcessException catch (error) {
+      throw DaemonStartupError(
+        'Could not launch harness daemon: ${error.message}. Try harness daemon serve --store DIR.',
+      );
     }
-    throw const DaemonError(
-      'Could not start harness daemon. Try harness daemon serve --store DIR.',
+
+    // A detached child has no exitCode. EOF on both output pipes tells us
+    // when the launcher has gone away, even if Dart hasn't loaded the CLI.
+    final exited = Completer<void>();
+    var openPipes = 2;
+    void pipeClosed() {
+      if (--openPipes == 0) exited.complete();
+    }
+
+    final stdout = child.stdout.listen(
+      null,
+      onDone: pipeClosed,
+      onError: (Object _) {},
     );
+    final stderr = child.stderr.listen(
+      null,
+      onDone: pipeClosed,
+      onError: (Object _) {},
+    );
+    unawaited(child.stdin.close().then<void>((_) {}, onError: (Object _) {}));
+    try {
+      while (remaining() > Duration.zero) {
+        final connection = await probe();
+        if (connection != null) return connection;
+        if (exited.isCompleted) {
+          final replacement = await probe();
+          if (replacement != null) return replacement;
+          throw const DaemonStartupError(
+            'Harness daemon exited before it was ready. Run harness daemon serve --store DIR to see the startup error.',
+          );
+        }
+        final delay = remaining();
+        if (delay <= Duration.zero) break;
+        await Future.any([
+          exited.future,
+          Future<void>.delayed(
+            delay < _startupPollInterval ? delay : _startupPollInterval,
+          ),
+        ]);
+      }
+      // The published daemon may already be in use, even if our last probe
+      // timed out. Stop only our own launcher before it has published a PID.
+      if (!exited.isCompleted && !_publishedPid(child.pid)) {
+        child.kill(ProcessSignal.sigkill);
+        try {
+          await exited.future.timeout(const Duration(seconds: 1));
+        } on TimeoutException {
+          // Keep the caller's failure bounded.
+        }
+      }
+      throw _startupTimedOut(startupTimeout);
+    } finally {
+      await stdout.cancel();
+      await stderr.cancel();
+    }
   }
+
+  bool _publishedPid(int pid) {
+    try {
+      return int.tryParse(file('daemon.pid').readAsStringSync().trim()) == pid;
+    } on FileSystemException {
+      return false;
+    }
+  }
+
+  DaemonStartupError _startupTimedOut(Duration timeout) => DaemonStartupError(
+    'Harness daemon did not become ready within ${timeout.inSeconds} seconds. '
+    'Check harness daemon status --store DIR or try harness daemon serve --store DIR.',
+  );
 }
 
 final class DaemonError implements Exception {
@@ -108,6 +242,10 @@ final class DaemonError implements Exception {
   final int code;
   @override
   String toString() => message;
+}
+
+final class DaemonStartupError extends DaemonError {
+  const DaemonStartupError(super.message);
 }
 
 final class DaemonConnection {
