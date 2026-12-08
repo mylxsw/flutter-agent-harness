@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter_agent_harness/http_transport.dart';
 import 'package:flutter_agent_harness/local_capabilities.dart';
 import 'package:flutter_agent_harness/model.dart';
+import 'package:flutter_agent_harness/policy.dart';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:path/path.dart' as p;
@@ -170,18 +171,18 @@ Future<int> runDoctor(
   }
 
   final sandbox = _sandbox(workspace, settings);
+  final model = _model(settings);
   final utilities = await Future.wait([
     _utility(host, 'rg', 'Dart search fallback will be used.'),
     _utility(host, 'git', 'Git-aware workspace features may be unavailable.'),
-    if (settings != null) _model(settings),
   ]);
+  final (modelCheck, tier) = await model;
   return _report(host.terminal, json, [
     ...checks,
     sandbox,
     ...utilities,
-    if (settings == null)
-      _check('model', _Status.skipped, 'Configuration could not be loaded.'),
-    ...await _mcp(settings, workspace),
+    modelCheck,
+    ...await _mcp(settings, workspace, tier),
     _check('daemon', _Status.skipped, 'Reserved for Phase 2.'),
   ]);
 }
@@ -283,19 +284,46 @@ Future<_Check> _utility(HarnessHost host, String name, String fallback) async {
   );
 }
 
-Future<_Check> _model(Settings settings) async {
+Future<(_Check, String?)> _model(Settings? settings) async {
+  if (settings == null) {
+    return (
+      _check('model', _Status.skipped, 'Configuration could not be loaded.'),
+      null,
+    );
+  }
   final spec = configuredModelSpec(settings);
   if (spec == null) {
-    return _check(
-      'model',
-      _Status.error,
-      'No model selected. Run harness init or pass --model.',
+    return (
+      _check(
+        'model',
+        _Status.error,
+        'No model selected. Run harness init or pass --model.',
+      ),
+      null,
     );
   }
   final catalog = Catalog(settings);
+  final Json profile;
+  final String tier;
+  try {
+    profile = resolveModelSelection(settings, catalog, spec);
+    tier = parseTier(profile['tier']);
+  } catch (_) {
+    return (
+      _check(
+        'model',
+        _Status.error,
+        'Model selection is invalid. Check the model or profile name.',
+      ),
+      null,
+    );
+  }
+  return (await _probeModel(catalog, profile), tier);
+}
+
+Future<_Check> _probeModel(Catalog catalog, Json profile) async {
   final cancellation = Cancellation();
   try {
-    final profile = resolveModelSelection(settings, catalog, spec);
     if (profile['provider'] == 'scripted') {
       return _check(
         'model',
@@ -361,7 +389,11 @@ Future<_Check> _model(Settings settings) async {
   );
 }
 
-Future<List<_Check>> _mcp(Settings? settings, Directory? workspace) async {
+Future<List<_Check>> _mcp(
+  Settings? settings,
+  Directory? workspace,
+  String? tier,
+) async {
   if (settings == null || workspace == null) {
     return [
       _check(
@@ -421,8 +453,24 @@ Future<List<_Check>> _mcp(Settings? settings, Directory? workspace) async {
           );
           continue;
         }
+        if (tier == null) {
+          checks.add(
+            _check(
+              id,
+              _Status.warning,
+              'Discovery is pending until the model permission tier can be resolved.',
+            ),
+          );
+          continue;
+        }
         try {
-          final count = await probeMcp(settings, workspace.path, name, sources);
+          final count = await probeMcp(
+            settings,
+            workspace.path,
+            name,
+            sources,
+            tier: tier,
+          );
           checks.add(
             count == null
                 ? _check(

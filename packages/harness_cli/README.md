@@ -61,7 +61,8 @@ for Phase 2 and has status `skipped`. Skipped rows do not change the exit code.
 Doctor checks directory writability with temporary files. It leaves the config
 and session store in place. The selected model receives one short completion
 request that can incur a charge. Doctor initializes trusted MCP servers and
-lists their tools when the configured permission policy allows discovery.
+lists their tools when the selected model or profile’s permission tier and
+workspace policy allow discovery.
 When the policy asks for approval, the report directs you to the explicit
 `harness mcp test NAME` command. Doctor does not invoke MCP tools. MCP entries
 in the report use their positions in the sorted source list to keep names,

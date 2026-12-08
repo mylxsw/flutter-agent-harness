@@ -353,6 +353,51 @@ void main() {
   });
 
   test(
+    'MCP discovery follows the selected alias tier in both directions',
+    () async {
+      void useTier(String defaultTier, String aliasTier) => configure(
+        extra: {
+          'policy': {'defaultTier': defaultTier},
+          'aliases': {
+            'operator': {
+              'model': 'operator/sensitive-model-id',
+              'tier': aliasTier,
+            },
+          },
+          'mcpServers': {'sensitive-name': serverConfig()},
+        },
+      );
+
+      useTier('yolo', 'safe');
+      final restricted = await run([
+        'doctor',
+        '--json',
+        '--profile',
+        'operator',
+      ]);
+      expect(status(restricted.output, 'mcp.1'), 'warning');
+      expect(mcpRequests, isEmpty);
+
+      useTier('safe', 'yolo');
+      final permitted = await run([
+        'doctor',
+        '--json',
+        '--profile',
+        'operator',
+      ]);
+      expect(status(permitted.output, 'mcp.1'), 'ok');
+      expect(mcpRequests, contains('tools/list'));
+
+      mcpRequests.clear();
+      useTier('yolo', 'yolo');
+      final unknown = await run(['doctor', '--json', '--profile', 'unknown']);
+      expect(status(unknown.output, 'model'), 'error');
+      expect(status(unknown.output, 'mcp.1'), 'warning');
+      expect(mcpRequests, isEmpty);
+    },
+  );
+
+  test(
     'reports malformed config and unusable directory as structured errors',
     () async {
       config.writeAsStringSync('invalid config with sensitive-text');
