@@ -3,6 +3,44 @@ import 'package:flutter_agent_harness/transcript.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('external outcomes settle only the wake IDs bound to that resume', () {
+    final rows = <Json>[
+      {
+        'type': 'runResumed',
+        'runId': 'parent',
+        'requestId': 'first',
+        'externalWakeIds': ['watch/1'],
+      },
+      {'type': 'runPaused', 'runId': 'parent', 'reason': 'awaitingTasks'},
+      {
+        'type': 'runResumed',
+        'runId': 'parent',
+        'requestId': 'second',
+        'externalWakeIds': ['watch/2'],
+      },
+      {
+        'type': 'externalResumeIntervention',
+        'runId': 'parent',
+        'requestId': 'first',
+        'interventionRequired': true,
+      },
+      {'type': 'runFinished', 'runId': 'unrelated'},
+    ];
+    expect(Transcript.fold(rows).externalWakeOutcomes.settled, {'watch/1'});
+    expect(Transcript.fold(rows).externalWakeOutcomes.pending, {'watch/2'});
+    rows.add({
+      'type': 'externalResumeIntervention',
+      'runId': 'parent',
+      'requestId': 'second',
+      'interventionRequired': true,
+    });
+    expect(Transcript.fold(rows).externalWakeOutcomes.settled, {
+      'watch/1',
+      'watch/2',
+    });
+    expect(Transcript.fold(rows).externalWakeOutcomes.pending, isEmpty);
+  });
+
   test('completed exit codes recognize a corrected workspace observation', () {
     Json result(
       String status, {

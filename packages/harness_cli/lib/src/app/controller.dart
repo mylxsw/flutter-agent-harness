@@ -156,6 +156,14 @@ Json resolveModelSelection(
   }
 }
 
+SandboxPolicy controllerSandboxPolicy(
+  String workspace, {
+  required String configPath,
+  required String storePath,
+  SandboxMode mode = SandboxMode.workspaceWrite,
+}) =>
+    SandboxPolicy(workspace, mode: mode, privatePaths: [configPath, storePath]);
+
 class AgentController {
   final Settings config;
   final ExecOptions? execution;
@@ -190,11 +198,13 @@ class AgentController {
   final Directory workspace;
   late final store = SessionStore(config.store);
   late final LocalCapabilities capabilities;
-  late final sandbox = SandboxVerification.detect(
-    SandboxPolicy(
+  final SandboxVerification Function(SandboxPolicy)? sandboxVerifier;
+  late final sandbox = (sandboxVerifier ?? SandboxVerification.detect)(
+    controllerSandboxPolicy(
       workspace.path,
       mode: execution?.sandbox ?? SandboxMode.workspaceWrite,
-      privatePaths: [config.file.path, config.store.path],
+      configPath: config.file.path,
+      storePath: config.store.path,
     ),
   );
   String? get sandboxWarning => sandbox.verified
@@ -264,6 +274,7 @@ class AgentController {
     this.execution,
     this.engine,
     this.connectSession,
+    this.sandboxVerifier,
   }) : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
     capabilities = workspaceLocalCapabilities(
       config,
@@ -699,6 +710,9 @@ class AgentController {
     Cancellation? cancellation,
     void Function(String requestId, Cancellation token)? onTurnStarted,
     String Function(String)? validateAnswer,
+    Json? taskResumeContext,
+    bool Function()? detaching,
+    int? expectedPauseSequence,
     bool resume = false,
     int? addTokens,
     int? addCost,
@@ -731,7 +745,7 @@ class AgentController {
     final rate = usageRate;
     final turnConnection = using;
     final token = active = cancellation ?? Cancellation();
-    var streamed = false;
+    var streamed = false, detachedExternal = false;
     late TurnOutcome outcome;
     ({String text, String evidence, String requestId})? queued;
     try {
@@ -781,6 +795,7 @@ class AgentController {
           cancel: token,
           policy: policy,
           resume: resuming,
+          expectedPauseSequence: expectedPauseSequence,
           orchestrator: orchestrator,
           taskEnvironment: orchestrator == null
               ? null
@@ -801,6 +816,7 @@ class AgentController {
                   redact: redactApprovalValue,
                   deadline: deadline,
                   privatePaths: [config.file.absolute.path],
+                  resumeContext: taskResumeContext,
                 ),
           outputReserve: profile['maxOutputTokens'],
           contextWindow: profile['contextWindow'],
@@ -840,10 +856,18 @@ class AgentController {
           pause!['taskWait'] as Json,
           token,
         );
-        request = newId();
+        final spec = pause['taskWait'] as Json;
+        if (spec['hostResume'] != null && detaching?.call() == true) {
+          detachedExternal = true;
+          break;
+        }
+        expectedPauseSequence = pause['sequence'] as int;
+        request = spec['hostResume'] != null
+            ? externalResumeRequest(pause)
+            : newId();
         resuming = true;
       }
-      if (token.cancelled) {
+      if (token.cancelled && !detachedExternal) {
         await orchestrator?.cancelRun(
           p.basename(s.directory.path),
           outcome.turnId,
@@ -1016,12 +1040,28 @@ class AgentController {
     }
   }
 
+  String? _reportedExternalIntervention;
+
+  void _reportExternalIntervention(Json event) {
+    final id = event['requestId'] as String;
+    if (_reportedExternalIntervention == id) return;
+    _reportedExternalIntervention = id;
+    view.notice(
+      'External continuation $id was interrupted. Review the session before continuing.',
+    );
+  }
+
   void _remoteEvent(RemoteSession remote, Json event) {
     switch (event['kind']) {
       case 'ready':
+        if (event['externalIntervention'] case final Json recovery) {
+          _reportExternalIntervention(recovery);
+        }
         if (event['requestId'] case final String id) _remoteActive(remote, id);
         if (event['prompt'] case final Json prompt)
           _remoteEvent(remote, prompt);
+      case 'externalIntervention':
+        _reportExternalIntervention(event['value'] as Json);
       case 'started':
         _remoteActive(remote, event['requestId'] as String);
       case 'ended':

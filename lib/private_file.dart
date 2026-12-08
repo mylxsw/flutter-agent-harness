@@ -1,10 +1,29 @@
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 
+import 'package:ffi/ffi.dart';
 import 'package:path/path.dart' as p;
 
+// Darwin's mode_t is uint16_t. Keep a process spawn off the journal path.
+final _chmodDarwin = DynamicLibrary.process()
+    .lookupFunction<
+      Int32 Function(Pointer<Utf8>, Uint16),
+      int Function(Pointer<Utf8>, int)
+    >('chmod');
+
 void restrictPrivateFile(File temp) {
-  if (!Platform.isWindows) {
+  if (Platform.isMacOS) {
+    if (temp.path.contains('\x00')) {
+      throw const FormatException('Could not make the file private.');
+    }
+    final path = temp.path.toNativeUtf8();
+    try {
+      if (_chmodDarwin(path, 0x180) == 0) return; // 0600
+    } finally {
+      malloc.free(path);
+    }
+  } else if (!Platform.isWindows) {
     if (Process.runSync('/bin/chmod', ['600', temp.path]).exitCode == 0) {
       return;
     }

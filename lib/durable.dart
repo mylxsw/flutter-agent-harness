@@ -602,8 +602,12 @@ class DurableSession {
   /// reason `awaitingApproval`; resuming it proposes the call again and
   /// asks for a fresh decision. Returns false when there was nothing to
   /// recover, another process holds the session, or an effect is
-  /// unresolved.
-  Future<bool> recover({void Function(Json)? onInputStatus}) async {
+  /// unresolved. With [externalResumeOnly], recover only a journaled
+  /// automatic external continuation and record an intervention for unresolved effects.
+  Future<bool> recover({
+    void Function(Json)? onInputStatus,
+    bool externalResumeOnly = false,
+  }) async {
     await _idleJobFlush;
     if (SessionWriter.active(directory)) return false;
     final SessionWriter writer;
@@ -615,7 +619,22 @@ class DurableSession {
     try {
       _flushJobEvents(writer);
       final state = transcript;
-      if (unresolvedEffects(state).isNotEmpty) return false;
+      final resume = state.interruptedExternalResume;
+      if (externalResumeOnly && resume == null) return false;
+      if (unresolvedEffects(state).isNotEmpty) {
+        if (!externalResumeOnly ||
+            resume == null ||
+            state.externalResumeIntervention != null)
+          return false;
+        writer.record({
+          'type': 'externalResumeIntervention',
+          'runId': resume['runId'],
+          'requestId': resume['requestId'],
+          'reason': 'externalResumeUnresolvedEffects',
+          'interventionRequired': true,
+        });
+        return true;
+      }
       final inbox = InputInbox(
         directory,
         onStatus: onInputStatus,
@@ -696,6 +715,7 @@ class DurableSession {
     Future<bool> Function(Json) approve, {
     ModelClient? client,
     bool resume = false,
+    int? expectedPauseSequence,
     List<ImageContent> images = const [],
     bool logDeltas = true,
     SessionHooks? hooks,
@@ -757,32 +777,39 @@ class DurableSession {
       );
     }
 
-    final resumedAlready = duplicateResume(
-      transcript,
-      SessionWriter.active(directory),
-    );
-    if (resumedAlready != null) return resumedAlready;
-    final previous = duplicate(
-      transcript,
-      request,
-      task,
-      images: images,
-      active: SessionWriter.active(directory),
-    );
-    if (previous != null) return previous;
-    await _idleJobFlush;
-    files(transcript);
+    if (expectedPauseSequence == null) {
+      final initial = transcript;
+      final writerActive = SessionWriter.active(directory);
+      final previous =
+          duplicateResume(initial, writerActive) ??
+          duplicate(
+            initial,
+            request,
+            task,
+            images: images,
+            active: writerActive,
+          );
+      if (previous != null) return previous;
+    }
+    if (_idleJobFlush case final flush?) await flush;
+    // Automatic resumes check duplicates, workspace, and pause sequence
+    // against the verified snapshot under the writer lock.
+    if (expectedPauseSequence == null) files(transcript);
+    List<Json>? verifiedHistory;
     late SessionWriter writer;
     try {
-      writer = await SessionWriter.open(directory, redact: redactJournal);
-    } on SessionBusy {
-      final result = duplicate(
-        transcript,
-        request,
-        task,
-        active: true,
-        images: images,
+      writer = await SessionWriter.open(
+        directory,
+        redact: redactJournal,
+        onVerifiedHistory: expectedPauseSequence == null
+            ? null
+            : (rows) => verifiedHistory = rows,
       );
+    } on SessionBusy {
+      final state = transcript;
+      final result =
+          duplicateResume(state, true) ??
+          duplicate(state, request, task, active: true, images: images);
       if (result != null) return result;
       rethrow;
     }
@@ -898,7 +925,10 @@ class DurableSession {
 
     try {
       _flushJobEvents(writer);
-      var state = transcript;
+      var state = switch (verifiedHistory) {
+        final rows? when rows.length == writer.length => Transcript.fold(rows),
+        _ => transcript,
+      };
       final prior =
           duplicateResume(state, false) ??
           duplicate(state, request, task, active: false, images: images);
@@ -929,6 +959,11 @@ class DurableSession {
       final pause = state.pause;
       List<Json> checkpointCalls = [];
       if (resume && pause == null) throw StateError('No paused turn');
+      if (resume &&
+          expectedPauseSequence != null &&
+          pause!['sequence'] != expectedPauseSequence) {
+        throw StateError('The expected paused turn is unavailable');
+      }
       if (!resume && pause != null)
         return TurnOutcome(
           pause['runId'],
@@ -1031,7 +1066,7 @@ class DurableSession {
             'requestId': request,
           });
       }
-      state = transcript;
+      if (state.events.length != writer.length) state = transcript;
       active = true;
       token.signal.then((_) {
         if (active && seen.isEmpty) recordCancel(newId());
@@ -1122,6 +1157,8 @@ class DurableSession {
         standaloneBudgetLock = lockGraphDirectory(taskDirectory.path);
       }
       BudgetCeiling sessionRemaining() {
+        // A session cap can only be installed by taking the session writer.
+        if (sessionLimit == null) return (tokens: null, costMicros: null);
         final history = Session.history(directory).toList();
         final caps = history
             .where(
@@ -1202,6 +1239,7 @@ class DurableSession {
               budget: taskRuntime.budget(turn, ledger),
             );
       final continuations = FileContinuations(directory, redact: redactJournal);
+      final taskWait = pause?['taskWait'] as Json?;
       final run = Run(
         hooks: hooks,
         validateAnswer: validateAnswer,
@@ -1226,7 +1264,14 @@ class DurableSession {
                 );
               },
         checkpointCalls: checkpointCalls,
-        toolCheckpoint: pause?['taskWait'] as Json?,
+        toolCheckpoint: taskWait,
+        externalWakeIds:
+            resume &&
+                taskWait?['hostResume'] is Json &&
+                request == externalResumeRequest(pause!)
+            ? taskRuntime?.readyExternalWakeIds(writer.sessionId, taskWait!)
+            : null,
+        batchCheckpointAudit: expectedPauseSequence != null,
         logDeltas: logDeltas,
         onDelta: onDelta,
         respond: promptQuestion == null

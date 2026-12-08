@@ -271,6 +271,13 @@ abstract interface class EventLog {
   void append(Json event);
 }
 
+/// A session journal can commit adjacent checkpoint audit rows together.
+/// Other appends commit any pending rows before returning.
+abstract interface class CheckpointAuditLog implements EventLog {
+  void appendCheckpointAudit(Json event);
+  void syncCheckpointAudit();
+}
+
 class MemoryLog implements EventLog {
   @override
   final String sessionId = newId();
@@ -316,7 +323,8 @@ class Run {
   final FutureOr<void> Function(String)? onFinished;
   final List<Json> checkpointCalls;
   final Json? toolCheckpoint;
-  final bool resumed;
+  final List<String>? externalWakeIds;
+  final bool resumed, batchCheckpointAudit;
   final Json Function(String, String, Object)? saveContinuation;
   final Future<Json?> Function(Json)? respond;
   final DateTime? deadline;
@@ -376,7 +384,9 @@ class Run {
     this.onFinished,
     this.checkpointCalls = const [],
     this.toolCheckpoint,
+    this.externalWakeIds,
     this.resumed = false,
+    this.batchCheckpointAudit = false,
     this.saveContinuation,
     this.respond,
     this.deadline,
@@ -494,7 +504,11 @@ class Run {
       return sanitized;
     }
 
-    void emit(String type, [Json data = const {}]) {
+    void emit(
+      String type, [
+      Json data = const {},
+      CheckpointAuditLog? auditLog,
+    ]) {
       final event = {
         'schemaVersion': 1,
         if (parentRunId != null) 'parentRunId': parentRunId,
@@ -513,7 +527,11 @@ class Run {
         ...data,
       };
       final safe = evidence(event);
-      log.append(safe);
+      if (auditLog == null) {
+        log.append(safe);
+      } else {
+        auditLog.appendCheckpointAudit(safe);
+      }
       observe?.call(
         type == 'runStarted' ||
                 type == 'modelResponded' ||
@@ -619,7 +637,10 @@ class Run {
         },
     ];
     if (resumed) {
-      emit('runResumed', {'requestId': requestId});
+      emit('runResumed', {
+        'requestId': requestId,
+        if (externalWakeIds != null) 'externalWakeIds': externalWakeIds,
+      });
     } else {
       evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
       final messageEvidence = inputEvidence(message);
@@ -651,9 +672,9 @@ class Run {
         });
       }
     }
-    await notify(hooks?.onTaskStateChanged, 'taskStateChanged', {
-      'status': 'running',
-    });
+    if (hooks?.onTaskStateChanged case final callback?) {
+      await notify(callback, 'taskStateChanged', {'status': 'running'});
+    }
 
     Future<String?> dispatch(List<Json> calls) async {
       var revise = false;
@@ -686,7 +707,20 @@ class Run {
               : pauseCalls(exhausted);
         }
         var arguments = call['arguments'] as Json;
-        emit('toolProposed', {
+        // The resume is already durable. Group the read-only policy audit
+        // until prepare/execute, or until an approval or result is recorded.
+        final auditLog = switch (log) {
+          final CheckpointAuditLog journal
+              when batchCheckpointAudit &&
+                  resumed &&
+                  hooks == null &&
+                  toolCheckpoint?['hostResume'] is Json &&
+                  toolCheckpoint?['toolCallId'] == call['toolCallId'] =>
+            journal,
+          _ => null,
+        };
+        void audit(String type, Json data) => emit(type, data, auditLog);
+        audit('toolProposed', {
           ...call,
           if (policy != null && _tools[call['name']] != null)
             'tool': _tools[call['name']]!.metaFor(call['name']).toJson(),
@@ -733,7 +767,7 @@ class Run {
               try {
                 return gate?.decision(name, tool, arguments);
               } on ToolFailure catch (e) {
-                emit('policyEvaluated', {
+                audit('policyEvaluated', {
                   ...call,
                   'phase': phase,
                   'verdict': 'deny',
@@ -820,7 +854,7 @@ class Run {
                         key: proposal['deciding'][key],
                   };
             if (proposal != null)
-              emit('policyEvaluated', {
+              audit('policyEvaluated', {
                 'binding': binding,
                 ...call,
                 ...proposal,
@@ -984,7 +1018,7 @@ class Run {
               final execution = decidePhase('execution')!;
               resource = execution['resource'];
               final stale = _stale(proposal!, execution, saved, human: ask);
-              emit('policyEvaluated', {
+              audit('policyEvaluated', {
                 ...call,
                 ...execution,
                 'phase': 'execution',
@@ -1084,7 +1118,10 @@ class Run {
                       ? toolCheckpoint
                       : null,
                 );
-                tool.prepare?.call(arguments, context);
+                if (tool.prepare case final prepare?) {
+                  auditLog?.syncCheckpointAudit();
+                  prepare(arguments, context);
+                }
                 started = true;
                 emit('toolStarted', {
                   if (effectiveTimeout != null)
@@ -1152,8 +1189,8 @@ class Run {
           };
         }
         emit('toolFinished', {...call, 'result': result});
-        if (started) {
-          await notify(hooks?.afterToolCall, 'afterToolCall', {
+        if (started && hooks?.afterToolCall != null) {
+          await notify(hooks!.afterToolCall, 'afterToolCall', {
             ...call,
             'result': result,
           });

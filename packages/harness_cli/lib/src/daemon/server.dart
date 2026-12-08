@@ -3,8 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/engine.dart';
+import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/runtime.dart' show ToolFailure;
+import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/transcript.dart';
+import 'package:flutter_agent_harness/watcher.dart';
 import 'package:path/path.dart' as p;
 
 import '../app/config.dart';
@@ -14,6 +18,7 @@ import '../app/host.dart';
 import '../app/interactions.dart';
 import '../app/redaction.dart';
 import '../app/workspace_info.dart';
+import 'external_agents.dart';
 import 'feed.dart';
 import 'transport.dart';
 
@@ -45,7 +50,24 @@ Future<void> serveDaemon(String store, HarnessHost host) async {
 
 final class _Daemon {
   _Daemon(this.listener, this.store, this.host) {
-    if (!Platform.isWindows && Directory(p.join(store, 'tasks')).existsSync()) {
+    final watcher = _watcher;
+    if (watcher != null) {
+      try {
+        engine.orchestrator;
+        _externalEvents = watcher.wakeups.listen(
+          (_) => _drainExternal(),
+          onError: (Object _, StackTrace _) => _externalDiagnostic(),
+        );
+        watcher.start();
+        _drainExternal();
+      } catch (_) {
+        watcher.close();
+        rethrow;
+      }
+    }
+    if (watcher == null &&
+        !Platform.isWindows &&
+        Directory(p.join(store, 'tasks')).existsSync()) {
       try {
         engine.orchestrator;
       } on SessionBusy {
@@ -56,6 +78,7 @@ final class _Daemon {
     _sessionSweep = Timer.periodic(const Duration(seconds: 1), (_) {
       _trimSessions();
       engine.sweepTasks();
+      if (_retryExternal) _drainExternal();
     });
   }
 
@@ -65,9 +88,15 @@ final class _Daemon {
   final String store;
   final HarnessHost host;
   final stopped = Completer<void>();
+  late final _watcher = daemonExternalWatches(store, host.environment);
+  StreamSubscription<TaskWake>? _externalEvents;
+  final _resuming = <String, Future<void>>{};
+  final _projectedExternalWakes = <String, ({String owner, String task})>{};
+  bool _retryExternal = false;
   late final engine = HarnessEngine(
     externalApprovals: true,
     taskDirectory: Platform.isWindows ? null : Directory(store),
+    externalWatches: _watcher,
   );
   final sessions = <String, _Session>{};
   final _retiring = <String, Future<void>>{};
@@ -81,16 +110,212 @@ final class _Daemon {
 
   Future<void> close() async {
     _sessionSweep.cancel();
+    await _externalEvents?.cancel();
     final outstanding = executions.values.toList();
     for (final execution in outstanding) {
       execution.terminal.interrupt();
     }
-    await Future.wait([
-      engine.close(),
-      ..._retiring.values,
-      ...sessions.values.map((session) => session.close()),
-      ...outstanding.map((execution) => execution.close()),
-    ]);
+    try {
+      await Future.wait([
+        ..._retiring.values,
+        ...sessions.values.map((session) => session.close()),
+        ...outstanding.map((execution) => execution.close()),
+        ..._resuming.values,
+      ]);
+    } finally {
+      _watcher?.close();
+      await engine.close();
+    }
+  }
+
+  void _externalDiagnostic() {
+    if (host.environment[detachedDaemonEnvironment] != '1') {
+      host.terminal.writeError(
+        'Harness daemon could not reconcile external work.\n',
+      );
+    }
+  }
+
+  void _drainExternal() {
+    final watcher = _watcher;
+    if (stopped.isCompleted || watcher == null) return;
+    final tasks = engine.orchestrator!;
+    _retryExternal = false;
+    // The task ledger must be durable before the parent can resume. A wake
+    // left behind by a kill can be projected again using its ledger serial.
+    for (final wake in watcher.pendingWakeups) {
+      try {
+        _projectedExternalWakes.putIfAbsent(
+          wake.id,
+          () => (owner: tasks.applyExternalWake(wake), task: wake.parent),
+        );
+      } catch (_) {
+        _retryExternal = true;
+        _externalDiagnostic();
+      }
+    }
+    for (final owner in tasks.externalOwners) {
+      if (sessions[owner]?.running == true || _resuming.containsKey(owner)) {
+        _retryExternal = true;
+        continue;
+      }
+      try {
+        final journal = Directory(p.join(store, owner));
+        if (!journal.existsSync()) {
+          _retryExternal = true;
+          continue;
+        }
+        final transcript = Transcript.fold(Session.history(journal));
+        // An outside writer may still be flushing a row we just read.
+        // Wait for it to release the lock before reconciling the journal.
+        if (SessionWriter.active(journal)) {
+          _retryExternal = true;
+          continue;
+        }
+        if (transcript.interruptedExternalResume != null &&
+            transcript.externalResumeIntervention == null) {
+          _resuming[owner] = _recoverExternal(owner, journal);
+          continue;
+        }
+        final pause = transcript.pause;
+        final spec = pause?['reason'] == 'awaitingTasks'
+            ? pause!['taskWait'] as Json
+            : null;
+        final context = spec?['hostResume'];
+        if (context is Json) {
+          if (tasks.readyToResume(owner, spec!)) {
+            _resuming[owner] = _resumeExternal(owner, pause!, context);
+            continue;
+          } else if (!_retiring.containsKey(owner)) {
+            _session(owner).prepareExternalSandbox(
+              pause!['sequence'] as int,
+              context['config'] as String,
+              store,
+            );
+          }
+        }
+        _acknowledgeProjectedWakes(
+          watcher,
+          owner,
+          transcript,
+          waiting: context is Json ? (spec!['taskIds'] as List).toSet() : {},
+        );
+      } catch (_) {
+        _retryExternal = true;
+        _externalDiagnostic();
+      }
+    }
+  }
+
+  void _acknowledgeProjectedWakes(
+    TaskWatcher watcher,
+    String owner,
+    Transcript transcript, {
+    required Set<Object?> waiting,
+  }) {
+    final projected = _projectedExternalWakes.entries
+        .where((entry) => entry.value.owner == owner)
+        .toList();
+    if (projected.isEmpty) return;
+    final outcomes = transcript.externalWakeOutcomes;
+    for (final entry in projected) {
+      // Failed attempts leave the checkpoint in place. A later checkpoint
+      // may reuse a task, but only the recorded wake IDs are settled there.
+      if (outcomes.pending.contains(entry.key) ||
+          !outcomes.settled.contains(entry.key) &&
+              waiting.contains(entry.value.task)) {
+        _retryExternal = true;
+        continue;
+      }
+      try {
+        watcher.acknowledge(entry.key);
+        _projectedExternalWakes.remove(entry.key);
+      } catch (_) {
+        _retryExternal = true;
+        _externalDiagnostic();
+      }
+    }
+  }
+
+  Json? _interventionNotice(Json? event) => event == null
+      ? null
+      : {
+          'requestId': event['requestId'],
+          'runId': event['runId'],
+          'reason': event['reason'],
+        };
+
+  Future<void> _recoverExternal(String owner, Directory journal) async {
+    try {
+      await DurableSession(journal).recover(externalResumeOnly: true);
+      final state = Transcript.fold(Session.history(journal));
+      final intervention = state.externalResumeIntervention;
+      if (intervention != null) {
+        final feed = sessions[owner]?.feed;
+        if (feed != null) {
+          final notice = _interventionNotice(intervention);
+          feed.externalIntervention = notice;
+          feed.send('externalIntervention', {'value': notice});
+        }
+      }
+    } catch (_) {
+      _externalDiagnostic();
+    } finally {
+      _resuming.remove(owner);
+      _retryExternal = true;
+    }
+  }
+
+  Future<void> _resumeExternal(String owner, Json pause, Json context) async {
+    try {
+      await _withSession(
+        owner,
+        (session) => _sessionTurn(session, {
+          ...context,
+          'requestId': externalResumeRequest(pause),
+          'expectedPauseSequence': pause['sequence'],
+          'text': '',
+          'images': <String>[],
+          'resume': true,
+        }),
+      );
+    } catch (_) {
+      _externalDiagnostic();
+    } finally {
+      _resuming.remove(owner);
+      _retryExternal = true;
+    }
+  }
+
+  Future<Json> _sessionTurn(_Session session, Json params) {
+    final configPath = File(params['config'] as String);
+    final cwd = Directory(params['cwd'] as String);
+    final workHost = HarnessHost(
+      host.terminal,
+      host.os,
+      host.environment,
+      cwd,
+      clients: host.clients,
+    );
+    final flags = {
+      '--store': store,
+      '--workspace': session.workspace,
+      '--config': configPath.path,
+      '--model': params['model'] as String,
+      '--tier': params['tier'] as String,
+    };
+    return session.turn(
+      Settings(workHost, flags),
+      params,
+      resumeContext: _watcher == null
+          ? null
+          : {
+              'config': File(p.absolute(cwd.path, configPath.path)).path,
+              'cwd': cwd.absolute.path,
+              'model': flags['--model'],
+              'tier': flags['--tier'],
+            },
+    );
   }
 
   Future<void> handle(HttpRequest request) async {
@@ -247,7 +472,10 @@ final class _Daemon {
       id,
       workspace,
       engine,
-      EventFeed(nextCursor: () => ++_sessionCursor),
+      EventFeed(nextCursor: () => ++_sessionCursor)
+        ..externalIntervention = _interventionNotice(
+          Transcript.fold(history).externalResumeIntervention,
+        ),
     );
   }
 
@@ -350,32 +578,38 @@ final class _Daemon {
         if (id == null) throw const DaemonError('Expected task ID.', -32602);
         return switch (method) {
           'task.status' => tasks.statusFor(owner, id),
-          'task.message' => tasks.message(owner, id, params),
+          'task.message' =>
+            await tasks.messageExternal(owner, id, params) ??
+                tasks.message(owner, id, params),
           'task.cancel' => await tasks.cancel(owner, id),
           _ => {
             'commit': tasks.merge(owner, id, params['reviewedTree'] as String),
           },
         };
 
+      case 'task.approve':
+        final tasks = engine.orchestrator;
+        if (tasks == null)
+          throw const DaemonError('Task orchestration is unavailable.');
+        final owner = params['sessionId'] as String;
+        _session(owner);
+        await tasks.answerExternalApproval(
+          owner,
+          params['taskId'] as String,
+          params['requestId'] as String,
+          params['optionId'] as String?,
+        );
+        return {'accepted': true};
+
       case 'session.turn':
-        return _withSession(params['sessionId'] as String, (session) {
-          final workdir = params['cwd'] as String;
-          final flags = {
-            '--store': store,
-            '--workspace': session.workspace,
-            '--config': params['config'] as String,
-            '--model': params['model'] as String,
-            '--tier': params['tier'] as String,
-          };
-          final workHost = HarnessHost(
-            host.terminal,
-            host.os,
-            host.environment,
-            Directory(workdir),
-            clients: host.clients,
-          );
-          return session.turn(Settings(workHost, flags), params);
-        });
+        // The expected pause sequence is internal to the auto-resume path.
+        return _withSession(
+          params['sessionId'] as String,
+          (session) => _sessionTurn(
+            session,
+            {...params}..remove('expectedPauseSequence'),
+          ),
+        );
       case 'session.cancel':
         final session = sessions[params['sessionId'] as String];
         final requestId = params['requestId'] as String;
@@ -491,6 +725,48 @@ final class _Session implements AgentView {
     if (prompt != null) feed.send(prompt['kind'] as String, {'value': value});
   }
 
+  ({int sequence, SandboxVerification verification})? _preparedSandbox;
+
+  void prepareExternalSandbox(
+    int sequence,
+    String configPath,
+    String storePath,
+  ) {
+    if (_preparedSandbox?.sequence == sequence) return;
+    // On restart the old controller is gone. Verify the paused turn's policy
+    // while the external task is still pending, before the resume needs it.
+    _preparedSandbox = (
+      sequence: sequence,
+      verification: SandboxVerification.detect(
+        controllerSandboxPolicy(
+          workspace,
+          configPath: configPath,
+          storePath: storePath,
+        ),
+      ),
+    );
+  }
+
+  SandboxVerification _verifyExternalSandbox(
+    int sequence,
+    SandboxPolicy policy,
+  ) {
+    final prepared = _preparedSandbox;
+    _preparedSandbox = null;
+    if (prepared != null && prepared.sequence == sequence) {
+      final checked = prepared.verification.policy;
+      if (checked.workspace == policy.workspace &&
+          checked.mode == policy.mode &&
+          checked.network == policy.network &&
+          checked.scratch == policy.scratch &&
+          checked.maskedPaths.length == policy.maskedPaths.length &&
+          checked.maskedPaths.containsAll(policy.maskedPaths)) {
+        return prepared.verification;
+      }
+    }
+    return SandboxVerification.detect(policy);
+  }
+
   bool get running => _work != null;
 
   String redact(String text) => controller?.redactApprovalValue(text) ?? text;
@@ -505,7 +781,7 @@ final class _Session implements AgentView {
     }
   }
 
-  Future<Json> turn(Settings config, Json params) {
+  Future<Json> turn(Settings config, Json params, {Json? resumeContext}) {
     if (_work != null)
       throw const DaemonError(
         'A turn is already running in this session.',
@@ -515,6 +791,7 @@ final class _Session implements AgentView {
     final requestId = params['requestId'] as String;
     final images = List<String>.from(params['images']);
     final resume = params['resume'] as bool;
+    final expectedPauseSequence = params['expectedPauseSequence'] as int?;
     final addTokens = params['addTokens'] as int?;
     final addCost = params['addCost'] as int?;
     final old = controller;
@@ -526,8 +803,15 @@ final class _Session implements AgentView {
       try {
         // Keep the session object across turns so background jobs survive.
         // Reload caller settings and capabilities for each new turn.
-        agent = AgentController(config, Directory(workspace), engine: engine)
-          ..view = this;
+        agent = AgentController(
+          config,
+          Directory(workspace),
+          engine: engine,
+          sandboxVerifier: expectedPauseSequence == null
+              ? null
+              : (policy) =>
+                    _verifyExternalSandbox(expectedPauseSequence, policy),
+        )..view = this;
         agent.initialize(banner: false, sessionNotices: false);
         if (old != null) {
           agent.session = old.session;
@@ -540,13 +824,16 @@ final class _Session implements AgentView {
           );
         }
         controller = agent;
-        await old?.capabilities.close();
+        if (old != null) await old.capabilities.close();
         agent.pendingImagePaths = images;
         _deltaRedactor = StreamRedactor(config.secrets);
         final outcome = await agent.turn(
           text,
           requestId: requestId,
           resume: resume,
+          taskResumeContext: resumeContext,
+          detaching: () => _closing,
+          expectedPauseSequence: expectedPauseSequence,
           addTokens: addTokens,
           addCost: addCost,
           cancellation: token,
@@ -666,6 +953,9 @@ final class _Session implements AgentView {
 
   @override
   void event(Json event) {
+    if (event['type'] == 'runStarted' || event['type'] == 'runResumed') {
+      feed.externalIntervention = null;
+    }
     if (const {
       'modelResponded',
       'modelAttemptFailed',

@@ -4,6 +4,7 @@ import 'approval_coordinator.dart';
 import 'model.dart';
 import 'orchestrator.dart';
 import 'runtime.dart';
+import 'watcher.dart';
 
 export 'approval_coordinator.dart';
 export 'orchestrator.dart';
@@ -27,18 +28,24 @@ final class HarnessEngine {
   HarnessEngine({
     ApprovalCoordinator? approvals,
     this.taskDirectory,
+    this.externalWatches,
     this.externalApprovals = false,
     this.approvalTtl = const Duration(minutes: 15),
   }) : approvals = approvals ?? ApprovalCoordinator();
 
   final ApprovalCoordinator approvals;
   final Directory? taskDirectory;
+  final TaskWatcher? externalWatches;
   Orchestrator? _orchestrator;
   bool _closed = false;
 
   Orchestrator? get orchestrator => _closed || taskDirectory == null
       ? null
-      : _orchestrator ??= Orchestrator(taskDirectory!, approvals: approvals);
+      : _orchestrator ??= Orchestrator(
+          taskDirectory!,
+          approvals: approvals,
+          externalWatches: externalWatches,
+        );
 
   bool hasLiveTasks(String sessionId) =>
       _orchestrator?.hasLiveTasks(sessionId) ?? false;

@@ -182,6 +182,14 @@ void main() {
         writer.close();
       }
       final file = File('${dir.path}/events.jsonl');
+      final committed = file.readAsBytesSync();
+      file.writeAsBytesSync([123, 34, 0xc3], mode: FileMode.append);
+      expect((await Session.historyAsync(dir)).map((row) => row['sequence']), [
+        1,
+        2,
+        3,
+      ]);
+      file.writeAsBytesSync(committed);
       file.writeAsStringSync(
         '${jsonEncode({'sequence': 7})}\n',
         mode: FileMode.append,

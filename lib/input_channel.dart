@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
+import 'private_file.dart';
 import 'runtime.dart' show Json, newId;
 
 const _deadline = Duration(seconds: 2);
@@ -54,7 +55,9 @@ class InputChannel {
     try {
       endpoint.parent.createSync(recursive: true);
       temp.createSync(exclusive: true);
-      if (!Platform.isWindows &&
+      if (Platform.isMacOS) {
+        restrictPrivateFile(temp);
+      } else if (!Platform.isWindows &&
           (await Process.run('/bin/chmod', ['600', temp.path])).exitCode != 0) {
         throw const FileSystemException('Could not restrict input endpoint');
       }
