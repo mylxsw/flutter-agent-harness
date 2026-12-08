@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter_agent_harness/engine.dart';
 import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/runtime.dart' show ToolFailure;
+import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/transcript.dart';
 import 'package:flutter_agent_harness/watcher.dart';
@@ -167,9 +168,16 @@ final class _Daemon {
         final pause = transcript.pause;
         if (pause == null || pause['reason'] != 'awaitingTasks') continue;
         final spec = pause['taskWait'] as Json;
-        if (spec['hostResume'] case final Json context
-            when tasks.readyToResume(owner, spec)) {
-          _resuming[owner] = _resumeExternal(owner, pause, context);
+        if (spec['hostResume'] case final Json context) {
+          if (tasks.readyToResume(owner, spec)) {
+            _resuming[owner] = _resumeExternal(owner, pause, context);
+          } else if (!_retiring.containsKey(owner)) {
+            _session(owner).prepareExternalSandbox(
+              pause['sequence'] as int,
+              context['config'] as String,
+              store,
+            );
+          }
         }
       } catch (_) {
         _retryExternal = true;
@@ -669,6 +677,48 @@ final class _Session implements AgentView {
     if (prompt != null) feed.send(prompt['kind'] as String, {'value': value});
   }
 
+  ({int sequence, SandboxVerification verification})? _preparedSandbox;
+
+  void prepareExternalSandbox(
+    int sequence,
+    String configPath,
+    String storePath,
+  ) {
+    if (_preparedSandbox?.sequence == sequence) return;
+    // On restart the old controller is gone. Verify the paused turn's policy
+    // while the external task is still pending, before the resume needs it.
+    _preparedSandbox = (
+      sequence: sequence,
+      verification: SandboxVerification.detect(
+        controllerSandboxPolicy(
+          workspace,
+          configPath: configPath,
+          storePath: storePath,
+        ),
+      ),
+    );
+  }
+
+  SandboxVerification _verifyExternalSandbox(
+    int sequence,
+    SandboxPolicy policy,
+  ) {
+    final prepared = _preparedSandbox;
+    _preparedSandbox = null;
+    if (prepared != null && prepared.sequence == sequence) {
+      final checked = prepared.verification.policy;
+      if (checked.workspace == policy.workspace &&
+          checked.mode == policy.mode &&
+          checked.network == policy.network &&
+          checked.scratch == policy.scratch &&
+          checked.maskedPaths.length == policy.maskedPaths.length &&
+          checked.maskedPaths.containsAll(policy.maskedPaths)) {
+        return prepared.verification;
+      }
+    }
+    return SandboxVerification.detect(policy);
+  }
+
   bool get running => _work != null;
 
   String redact(String text) => controller?.redactApprovalValue(text) ?? text;
@@ -693,6 +743,7 @@ final class _Session implements AgentView {
     final requestId = params['requestId'] as String;
     final images = List<String>.from(params['images']);
     final resume = params['resume'] as bool;
+    final expectedPauseSequence = params['expectedPauseSequence'] as int?;
     final addTokens = params['addTokens'] as int?;
     final addCost = params['addCost'] as int?;
     final old = controller;
@@ -704,8 +755,15 @@ final class _Session implements AgentView {
       try {
         // Keep the session object across turns so background jobs survive.
         // Reload caller settings and capabilities for each new turn.
-        agent = AgentController(config, Directory(workspace), engine: engine)
-          ..view = this;
+        agent = AgentController(
+          config,
+          Directory(workspace),
+          engine: engine,
+          sandboxVerifier: expectedPauseSequence == null
+              ? null
+              : (policy) =>
+                    _verifyExternalSandbox(expectedPauseSequence, policy),
+        )..view = this;
         agent.initialize(banner: false, sessionNotices: false);
         if (old != null) {
           agent.session = old.session;
@@ -727,7 +785,7 @@ final class _Session implements AgentView {
           resume: resume,
           taskResumeContext: resumeContext,
           detaching: () => _closing,
-          expectedPauseSequence: params['expectedPauseSequence'] as int?,
+          expectedPauseSequence: expectedPauseSequence,
           addTokens: addTokens,
           addCost: addCost,
           cancellation: token,

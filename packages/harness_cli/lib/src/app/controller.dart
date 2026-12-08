@@ -156,6 +156,14 @@ Json resolveModelSelection(
   }
 }
 
+SandboxPolicy controllerSandboxPolicy(
+  String workspace, {
+  required String configPath,
+  required String storePath,
+  SandboxMode mode = SandboxMode.workspaceWrite,
+}) =>
+    SandboxPolicy(workspace, mode: mode, privatePaths: [configPath, storePath]);
+
 class AgentController {
   final Settings config;
   final ExecOptions? execution;
@@ -190,11 +198,13 @@ class AgentController {
   final Directory workspace;
   late final store = SessionStore(config.store);
   late final LocalCapabilities capabilities;
-  late final sandbox = SandboxVerification.detect(
-    SandboxPolicy(
+  final SandboxVerification Function(SandboxPolicy)? sandboxVerifier;
+  late final sandbox = (sandboxVerifier ?? SandboxVerification.detect)(
+    controllerSandboxPolicy(
       workspace.path,
       mode: execution?.sandbox ?? SandboxMode.workspaceWrite,
-      privatePaths: [config.file.path, config.store.path],
+      configPath: config.file.path,
+      storePath: config.store.path,
     ),
   );
   String? get sandboxWarning => sandbox.verified
@@ -264,6 +274,7 @@ class AgentController {
     this.execution,
     this.engine,
     this.connectSession,
+    this.sandboxVerifier,
   }) : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
     capabilities = workspaceLocalCapabilities(
       config,

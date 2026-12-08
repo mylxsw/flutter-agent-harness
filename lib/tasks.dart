@@ -118,6 +118,7 @@ final class TaskRecord {
   String get owner => _data['sessionId'] as String;
   String get title => _data['taskTitle'] as String;
   String get rootRunId => _data['rootRunId'] as String;
+  String? get externalWatchId => _data['externalWatchId'] as String?;
   String? get parentTaskId => _data['parentTaskId'] as String?;
   DateTime? get deadlineAt => DateTime.tryParse(_data['deadlineAt'] ?? '');
   Json toJson() =>
@@ -279,12 +280,13 @@ final class TaskStore {
     try {
       temp.createSync(exclusive: true);
       restrictPrivateFile(temp);
+      // Only the journal is durable. Readers get an atomic projection and
+      // opening the ledger rebuilds it after a crash.
       temp.writeAsStringSync(
         jsonEncode({
           'schemaVersion': 1,
           'tasks': [for (final task in _records.values) task.toJson()],
         }),
-        flush: true,
       );
       temp.renameSync(file.path);
       indexDirty = false;

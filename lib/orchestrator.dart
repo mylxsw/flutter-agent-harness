@@ -84,9 +84,13 @@ final class TreeBudget {
   final BudgetLedger? ledger;
   int _active = 0;
 
-  void admit(int depth) {
+  void admit(int depth) => _admit(depth, 0);
+
+  void _admit(int depth, int restored) {
     if (depth > maxDepth) throw ToolFailure('taskDepthLimit');
-    if (_active >= maxConcurrency) throw ToolFailure('taskConcurrencyLimit');
+    if (_active + restored >= maxConcurrency) {
+      throw ToolFailure('taskConcurrencyLimit');
+    }
     if (ledger?.exhausted case final reason?) throw ToolFailure(reason);
     _active++;
   }
@@ -490,22 +494,18 @@ final class Orchestrator {
             watchDeadline != null && watchDeadline.isBefore(env.deadline!)
         ? watchDeadline
         : env.deadline;
-    if (external) {
-      // Recovered external tasks have no live in-memory reservation.
-      final recovered = tasks.records
-          .where(
-            (task) =>
-                task.rootRunId == scope.rootRunId &&
-                !task.state.terminal &&
-                task.toJson()['externalWatchId'] != null &&
-                !_externalBudgets.containsKey(task.id),
-          )
-          .length;
-      if (scope.budget._active + recovered >= scope.budget.maxConcurrency) {
-        throw ToolFailure('taskConcurrencyLimit');
-      }
-    }
-    scope.budget.admit(scope.depth + 1);
+    // Live tasks already hold reservations in the shared TreeBudget.
+    // Restored external jobs hold slots through their nonterminal ledger rows.
+    final restored = tasks.records
+        .where(
+          (task) =>
+              task.rootRunId == scope.rootRunId &&
+              !task.state.terminal &&
+              task.externalWatchId != null &&
+              !_externalBudgets.containsKey(task.id),
+        )
+        .length;
+    scope.budget._admit(scope.depth + 1, restored);
     try {
       final task = tasks.enqueue(
         request,
@@ -602,7 +602,7 @@ final class Orchestrator {
       'externalReason': wake.reason.name,
       'external': observation,
       'watch': {...task.toJson()['watch'] as Json, 'active': !state.terminal},
-      'pollCount': externalWatches?.status(wake.taskId)?['pollCount'] ?? 0,
+      'pollCount': externalWatches?.pollCount(wake.taskId) ?? 0,
       if (state == TaskState.succeeded)
         'answer': wake.observation.data['answer'],
     };

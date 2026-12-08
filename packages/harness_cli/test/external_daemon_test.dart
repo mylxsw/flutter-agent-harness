@@ -48,7 +48,7 @@ void _externalDaemonCase(bool interruptResume) {
       var getCount = 0, dispatches = 0, modelCalls = 0;
       const cycleMs = 1000;
       var terminal = false;
-      int? terminalPoll;
+      int? terminalPoll, terminalGetMs;
       final ready = Stopwatch();
       final heldResponse = Completer<void>();
       addTearDown(() {
@@ -72,7 +72,10 @@ void _externalDaemonCase(bool interruptResume) {
             response.statusCode = HttpStatus.accepted;
           } else if (request.method == 'GET' && key == jobKey) {
             getCount++;
-            if (terminal) terminalPoll ??= getCount;
+            if (terminal) {
+              terminalPoll ??= getCount;
+              terminalGetMs ??= ready.elapsedMilliseconds;
+            }
             response.write(
               jsonEncode({
                 'state': terminal ? 'succeeded' : 'running',
@@ -246,7 +249,6 @@ void _externalDaemonCase(bool interruptResume) {
       await until(() => events('runResumed').isNotEmpty);
       final journalResumeMs = ready.elapsedMilliseconds;
       expect(ready.isRunning, true);
-      expect(journalResumeMs, lessThan(cycleMs));
       final resume = events('runResumed').single;
       expect(resume['runId'], pause['runId']);
       if (interruptResume) {
@@ -266,10 +268,10 @@ void _externalDaemonCase(bool interruptResume) {
       expect(terminalPoll, 11);
       expect(getCount, 11);
       expect(dispatches, 1);
-      expect(modelResumeMs, lessThan(cycleMs));
       final watch = File(
         p.join(store.path, 'external-agents', 'watches', '$jobKey.json'),
       );
+      expect(watch.statSync().mode & 0x1ff, 0x180);
       final row = jsonDecode(watch.readAsStringSync()) as Json;
       expect(row['watch']['active'], false);
       expect(row['wakes'], isEmpty);
@@ -312,10 +314,15 @@ void _externalDaemonCase(bool interruptResume) {
       print(
         'Production daemon: SIGKILL=-9 dispatches=$dispatches '
         'running polls=10 terminal poll=$terminalPoll, model calls before/during/after=1/0/1, '
-        'journaled resumes=1 in ${journalResumeMs}ms, model resumed in ${modelResumeMs}ms < ${cycleMs}ms, '
+        'terminal GET in ${terminalGetMs}ms, journaled resumes=1 in ${journalResumeMs}ms, model resumed in ${modelResumeMs}ms (bound < ${cycleMs}ms), '
         'outcome=${interruptResume ? 'externalResumeInterrupted' : 'Parent verified external result'}, '
         'watch.active=false',
       );
+      final timing =
+          'terminal GET at ${terminalGetMs}ms, journal at ${journalResumeMs}ms, '
+          'model endpoint at ${modelResumeMs}ms';
+      expect(journalResumeMs, lessThan(cycleMs), reason: timing);
+      expect(modelResumeMs, lessThan(cycleMs), reason: timing);
     },
     skip: !Platform.isMacOS,
   );

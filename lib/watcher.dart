@@ -138,6 +138,7 @@ final class TaskWatcher {
   static String taskId(String parent, String idempotencyKey) =>
       externalKey(parent, idempotencyKey);
   Set<String> get activeTaskIds => Set.unmodifiable(_active.keys);
+  int? pollCount(String id) => _records[id]?.row['pollCount'] as int?;
   Json? status(String id) {
     final watch = _records[id];
     // The private retry intent may contain the original prompt.
@@ -471,19 +472,22 @@ final class TaskWatcher {
         retry = true;
       }
       if (!_isActive(watch)) return;
-      if (_expired(watch, DateTime.now())) {
+      final observedAt = DateTime.now();
+      if (_expired(watch, observedAt)) {
         _background(_stop(watch, TaskState.timedOut));
         return;
       }
       _observe(watch, observation, pollCount: count + (polled ? 1 : 0));
       if (!_isActive(watch)) return;
-      watch.readAfter = DateTime.now().add(watch.options.interval);
+      // The next poll is due relative to the observation, so persisting this
+      // result does not add disk time to every polling interval.
+      watch.readAfter = observedAt.add(watch.options.interval);
       if (watch.dirty) {
         watch.nextPoll = watch.readAfter;
       } else if (retry ||
           watch.retry ||
           agent?.capabilities.mode != ExternalAgentMode.push) {
-        watch.nextPoll = DateTime.now().add(watch.delay);
+        watch.nextPoll = observedAt.add(watch.delay);
       }
     } finally {
       watch.busy = false;

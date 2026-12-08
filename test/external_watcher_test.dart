@@ -9,6 +9,7 @@ import 'package:flutter_agent_harness/adapters/http.dart';
 import 'package:flutter_agent_harness/external_agent.dart';
 import 'package:flutter_agent_harness/engine.dart';
 import 'package:flutter_agent_harness/sandbox.dart';
+import 'package:flutter_agent_harness/runtime.dart' show ToolFailure;
 import 'package:flutter_agent_harness/watcher.dart';
 import 'package:test/test.dart';
 
@@ -87,6 +88,111 @@ void main() {
         workspace: root.path,
         options: settings ?? options(),
       );
+
+  test(
+    'restored external jobs share the root concurrency limit with new jobs',
+    () async {
+      final agent = _Adapter();
+      final directory = Directory('${root.path}/ledger');
+      const target = 'mcp:fixture';
+      Orchestrator open() {
+        watcher = TaskWatcher(Directory('${root.path}/watch'), {target: agent})
+          ..start();
+        return Orchestrator(
+          directory,
+          approvals: ApprovalCoordinator(),
+          externalWatches: watcher,
+        );
+      }
+
+      var runtime = open();
+      addTearDown(() => runtime.close());
+      final owner = 'owner';
+      final run = 'a' * 32, otherRun = 'b' * 32;
+      TaskScope scope(String id) => TaskScope(
+        sessionId: owner,
+        runId: id,
+        budget: runtime.budget(id, null),
+        environment: TaskEnvironment(
+          workspace: root.path,
+          model: () => throw StateError('Local fixture'),
+          tier: 'safe',
+          sandbox: SandboxMode.readOnly,
+          tools: {},
+          resumeContext: {},
+        ),
+      );
+      TaskRecord submit(TaskScope scope, String key, {bool local = false}) =>
+          runtime.dispatch(
+            scope,
+            TaskRequest({
+              'target': local ? 'subagent:reviewer' : target,
+              'title': key,
+              'prompt': key,
+              'workspaceMode': local ? 'inherit_readonly' : 'remote',
+              'watch': {'pollIntervalMs': 25},
+            }, defaultKey: key),
+          );
+      final denied = throwsA(
+        isA<ToolFailure>().having(
+          (e) => e.toString(),
+          'reason',
+          'taskConcurrencyLimit',
+        ),
+      );
+      final initial = scope(run);
+      final jobs = [for (var i = 0; i < 4; i++) submit(initial, 'restored-$i')];
+      await until(
+        () => jobs.every(
+          (job) =>
+              (watcher.status(job.externalWatchId!)!['pollCount'] as int) > 0,
+        ),
+      );
+      await runtime.close();
+      watcher.close();
+
+      runtime = open();
+      final restored = scope(run), other = scope(otherRun);
+      expect(
+        jobs.map((job) => runtime.tasks.lookup(job.id)!.state),
+        everyElement(TaskState.running),
+      );
+      expect(() => submit(restored, 'local', local: true), denied);
+      expect(() => submit(restored, 'external'), denied);
+      for (var i = 0; i < 4; i++) {
+        expect(submit(other, 'other-$i').state, TaskState.running);
+      }
+      expect(() => submit(other, 'other overflow', local: true), denied);
+
+      Future<TaskWake> release(TaskRecord job) async {
+        await watcher.cancel(job.externalWatchId!);
+        final wake = watcher.pendingWakeups.singleWhere(
+          (wake) => wake.parent == job.id,
+        );
+        runtime.applyExternalWake(wake);
+        watcher.acknowledge(wake.id);
+        return wake;
+      }
+
+      final duplicate = await release(jobs.first);
+      expect(runtime.tasks.lookup(jobs.first.id)!.state, TaskState.cancelled);
+      final local = submit(restored, 'local', local: true);
+      expect(local.state, TaskState.queued);
+      runtime.applyExternalWake(duplicate);
+      expect(() => submit(restored, 'external'), denied);
+      expect(() => submit(other, 'other overflow'), denied);
+      await until(() => runtime.tasks.lookup(local.id)!.state.terminal);
+
+      await release(jobs[1]);
+      expect(submit(restored, 'replacement').state, TaskState.running);
+      expect(
+        submit(restored, 'local replacement', local: true).state,
+        TaskState.queued,
+      );
+      expect(() => submit(restored, 'restored overflow'), denied);
+      expect(() => submit(other, 'other overflow'), denied);
+    },
+  );
 
   test(
     'HTTP wakes and unregisters on the first terminal poll after ten running reads',
