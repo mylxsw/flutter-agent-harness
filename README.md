@@ -21,6 +21,17 @@ To build a standalone executable from the repository root:
 dart compile exe packages/harness_cli/bin/harness.dart -o harness
 ```
 
+Run `make build` (or `make`) to write the native binary to `dist/harness`
+(`dist/harness.exe` on Windows). Run `make install` to install it in
+`~/.local/bin`, or set `INSTALL_DIR` to choose another directory.
+The single executable includes the built-in daemon and runs without a Dart SDK
+on the target machine.
+
+Run `make dist` for a native archive and `dist/SHA256SUMS`, or set a target
+with `make dist TARGET=linux-x64`. Run `make dist-all` to package the native
+target and all Linux targets supported by Dart cross-compilation from your
+host. Windows packaging uses Bash and `zip`. Run `make help` for all options.
+
 See the [terminal agent guide](packages/harness_cli/README.md) for keys, permissions and session commands.
 
 The [local capability guide](docs/local-capabilities.md) covers Skill activation and stdio MCP discovery in the CLI.
