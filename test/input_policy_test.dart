@@ -45,7 +45,9 @@ void main() {
     workspace = Directory('${root.path}/work')..createSync();
     workspace = Directory(workspace.resolveSymbolicLinksSync());
     config = File('${root.path}/settings.json');
-    session = SessionStore(Directory('${root.path}/store')).create(workspace);
+    session = SessionStore(
+      Directory('${workspace.path}/store'),
+    ).create(workspace);
   });
 
   tearDown(() => root.deleteSync(recursive: true));

@@ -14,14 +14,6 @@ class ProjectMemory {
 
   File get file {
     final home = canonicalStorePath(store);
-    if ([
-      home,
-      p.normalize(store.absolute.path),
-    ].any((path) => p.equals(root.path, path) || p.isWithin(root.path, path))) {
-      throw const FormatException(
-        'Project memory requires a store outside the project root.',
-      );
-    }
     final relative = 'project-memory/${workspaceKey(root.path)}/MEMORY.md';
     final path = p.joinAll([home, ...relative.split('/')]);
     if (!Directory(home).existsSync()) return File(path);

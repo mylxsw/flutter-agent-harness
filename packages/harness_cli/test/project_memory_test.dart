@@ -15,13 +15,13 @@ void main() {
     project = Directory(p.join(temp.path, 'repo'));
     subdir = Directory(p.join(project.path, 'sub'))
       ..createSync(recursive: true);
-    store = Directory(p.join(temp.path, 'store'));
+    store = Directory(p.join(project.path, 'store'));
     Directory(p.join(project.path, '.git')).createSync();
   });
 
   tearDown(() => temp.deleteSync(recursive: true));
 
-  test('subdirectories share memory and linked worktrees are isolated', () {
+  test('nested project stores share memory per worktree', () {
     final linked = Directory(p.join(temp.path, 'linked'))..createSync();
     File(p.join(linked.path, '.git')).writeAsStringSync('gitdir: fixture\n');
     final first = ProjectMemory(store, projectRoot(subdir));
@@ -40,16 +40,12 @@ void main() {
     expect(projectRoot(temp).path, temp.path);
   });
 
-  test('an invalid, oversized or project-controlled file fails closed', () {
+  test('invalid UTF-8 and oversized project memory fail closed', () {
     final memory = ProjectMemory(store, projectRoot(subdir));
     final file = memory.forEditing()..writeAsBytesSync([255]);
     expect(memory.read, throwsFormatException);
     file.writeAsStringSync('a' * (64 * 1024 + 1));
     expect(memory.read, throwsFormatException);
-    expect(
-      ProjectMemory(Directory(p.join(project.path, 'store')), project).read,
-      throwsFormatException,
-    );
   });
 
   test(

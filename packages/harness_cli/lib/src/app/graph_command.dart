@@ -298,9 +298,7 @@ Future<int> runGraphCommand(
         ? workspace.root.toLowerCase()
         : workspace.root;
     final storage = Platform.isMacOS ? target.toLowerCase() : target;
-    if (p.equals(local, storage) ||
-        p.isWithin(local, storage) ||
-        p.isWithin(storage, local)) {
+    if (p.equals(local, storage) || p.isWithin(storage, local)) {
       throw ToolFailure('invalidMemoryLocation');
     }
   }

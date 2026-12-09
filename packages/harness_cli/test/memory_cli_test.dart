@@ -18,7 +18,7 @@ void main() {
     addTearDown(() => root.deleteSync(recursive: true));
     final workspace = Directory(p.join(root.path, 'workspace'))..createSync();
     final foreign = Directory(p.join(root.path, 'foreign'))..createSync();
-    final store = SessionStore(Directory(p.join(root.path, 'store')));
+    final store = SessionStore(Directory(p.join(workspace.path, 'store')));
     final config = p.join(root.path, 'config.json');
     final executable = p.join(root.path, 'harness');
     const declaredSecret = 'synthetic-mcp-hidden-setting';

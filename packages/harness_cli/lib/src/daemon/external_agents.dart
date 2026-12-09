@@ -10,7 +10,7 @@ import 'package:flutter_agent_harness/runtime.dart' show Json;
 import 'package:flutter_agent_harness/watcher.dart';
 import 'package:path/path.dart' as p;
 
-/// Installed by the daemon operator in the private store outside the project.
+/// Installed by the daemon operator in the private store.
 /// Only entries in this file can be selected by a task tool.
 TaskWatcher? daemonExternalWatches(
   String store,

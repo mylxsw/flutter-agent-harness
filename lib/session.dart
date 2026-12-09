@@ -267,7 +267,7 @@ class SessionStore {
     final path = workspace.resolveSymbolicLinksSync();
     if (!Directory(path).existsSync())
       throw FormatException('Workspace must be a directory');
-    final root = _root(path);
+    final root = _root();
     final id = newId();
     final dir = Directory(p.join(root, id))..createSync();
     _writeHistory(dir, id, [
@@ -282,7 +282,7 @@ class SessionStore {
     return dir;
   }
 
-  String _root(String path) {
+  String _root() {
     var ancestor = directory.absolute;
     while (!ancestor.existsSync()) {
       if (ancestor.parent.path == ancestor.path)
@@ -295,8 +295,6 @@ class SessionStore {
         p.relative(directory.absolute.path, from: ancestor.path),
       ),
     );
-    if (p.equals(root, path) || p.isWithin(path, root))
-      throw FormatException('Choose a store outside the workspace');
     directory.createSync(recursive: true);
     return root;
   }
@@ -376,7 +374,7 @@ class SessionStore {
       },
     ]);
 
-    final root = _root(path);
+    final root = _root();
     final id = newId();
     final staging = Directory(root).createTempSync('.branch-');
     try {

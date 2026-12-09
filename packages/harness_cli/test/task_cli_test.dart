@@ -38,7 +38,7 @@ void main() {
         );
       }
       final workspace = Directory(p.join(root, 'main'))..createSync();
-      final store = Directory(p.join(root, 'store'));
+      final store = Directory(p.join(workspace.path, 'store'));
       String git(List<String> args) {
         final result = Process.runSync(
           '/usr/bin/git',
@@ -50,6 +50,9 @@ void main() {
       }
 
       git(['init', '-q']);
+      File(
+        p.join(workspace.path, '.git', 'info', 'exclude'),
+      ).writeAsStringSync('\n/store/\n', mode: FileMode.append);
       File(
         p.join(workspace.path, 'shared.txt'),
       ).writeAsStringSync('original\n');

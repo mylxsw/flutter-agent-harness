@@ -50,8 +50,8 @@ has a parent record and revision. Correction replaces the text, and correction
 or forgetting of a source invalidates its derivatives in the same transaction.
 
 Snapshots for the CLI live under `memory-v1` in the configured session store.
-The host checks that the memory root is outside the workspace and private to
-the OS account. Each transaction locks one partition directory and loads the
+The host checks that the memory root is private to the OS account.
+Each transaction locks one partition directory and loads the
 current snapshot. A mutation flushes its replacement, publishes it by rename
 and syncs the directory. Until rename the previous snapshot remains authoritative.
 On the next access the host discards any interrupted staging file. The local
@@ -64,7 +64,7 @@ model requests, continuation state, history search, and graph worker journals.
 Forgetting removes the live body and its derivatives from host-managed memory.
 Exports, graph artifacts, terminal captures, OS backups and copies created
 outside memory have separate lifetimes. The store trusts the local OS account
-and its host processes. Keep it outside roots exposed to agent file tools.
+and its host processes.
 
 ## Graph scope and maintenance
 
@@ -95,8 +95,7 @@ handle from current host state.
 ### Graph CLI
 
 On macOS or Linux, run the sample graph with its offline memory operations
-enabled. Keep the store outside the workspace and pass the same options on
-resume.
+enabled. Pass the same options on resume.
 
 ```sh
 harness graph run --memory --workspace . --store STORE --id memory-review \

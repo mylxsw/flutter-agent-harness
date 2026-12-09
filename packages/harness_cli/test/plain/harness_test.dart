@@ -286,22 +286,21 @@ void main() {
     );
     await drive(['config', 'show'], [], code: 1);
   });
-  test(
-    'an idle process creates no session and rejects stores inside the workspace',
-    () async {
-      await drive(['--model', 'scripted:test'], [('you> ', '/quit')]);
-      expect(store.directory.existsSync(), isFalse);
-      await drive(
-        ['--model', 'scripted:test', '--store', '${work.path}/sessions'],
-        [],
-        code: 1,
-      );
-      expect(work.listSync(), isEmpty);
-    },
-  );
+  test('a plain session can use a store inside the workspace', () async {
+    store = SessionStore(Directory('${work.path}/sessions'));
+    await drive(['--model', 'scripted:test'], [('you> ', '/quit')]);
+    expect(store.directory.existsSync(), isFalse);
+    final terminal = await drive(
+      ['--model', 'scripted:test'],
+      [('you> ', 'hello'), ('you> ', '/exit')],
+    );
+    expect(terminal.writes.join(), contains('You said: hello'));
+    expect(store.list(), hasLength(1));
+  });
   test(
     'an existing workspace rule can be revoked from another session',
     () async {
+      store = SessionStore(Directory('${work.path}/sessions'));
       await drive(
         ['--model', 'scripted:test'],
         [

@@ -14,24 +14,12 @@ import 'controller.dart';
 import 'host.dart';
 import 'interactions.dart';
 import 'redaction.dart';
-import 'workspace_info.dart';
 
-Directory commandWorkspace(Settings config) {
-  final workspace = Directory(
-    Directory(
-      config.paths.absolute(
-        config.flags['--workspace'] ?? config.host.cwd.path,
-      ),
-    ).resolveSymbolicLinksSync(),
-  );
-  final root = canonicalStorePath(config.store);
-  if (p.equals(workspace.path, root) || p.isWithin(workspace.path, root)) {
-    throw FormatException(
-      'The session store $root is inside the workspace ${workspace.path}. Pass --store DIR.',
-    );
-  }
-  return workspace;
-}
+Directory commandWorkspace(Settings config) => Directory(
+  Directory(
+    config.paths.absolute(config.flags['--workspace'] ?? config.host.cwd.path),
+  ).resolveSymbolicLinksSync(),
+);
 
 int execFailure(
   Terminal terminal,

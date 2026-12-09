@@ -165,7 +165,7 @@ Future<int> runDoctor(
       _check(
         'workspace',
         _Status.error,
-        'Check --workspace and ensure the session store is outside it.',
+        'Workspace is invalid or inaccessible. Check --workspace.',
       ),
     );
   }

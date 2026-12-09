@@ -14,6 +14,10 @@ harness
 
 Add the pub cache's bin directory to your PATH. During setup, select a connection and enter its API key at the hidden prompt. Harness saves the key for that connection in your private user configuration file. For an offline conversation, run `harness --model scripted`. Use `harness --plain` for line input. Piped input selects plain mode automatically.
 
+You can start Harness from your home directory. On macOS and Linux the store
+defaults to `~/.local/share/flutter-agent-harness/store` when `XDG_DATA_HOME`
+is unset, and it can be inside the workspace.
+
 To build a standalone executable from the repository root:
 
 ```sh
@@ -62,15 +66,14 @@ Harness stores the file under `<store>/project-memory/<project-key>/MEMORY.md`.
 The key hashes the canonical path of the nearest Git worktree root (including
 submodules), or the workspace path outside Git. Subdirectories in a worktree
 share the file. Separate worktrees and projects have their own files. Harness
-requires a private store outside the project root and rejects symlinks under
-its project-memory directory. UTF-8 Markdown up to 64 KiB is loaded at CLI
-startup, on `/new` and after a refresh, alongside the existing workspace
-`AGENTS.md` or `CLAUDE.md`. Only the operator edits this file. The low-level
-`harness memory` commands continue to manage session-scoped records.
+rejects symlinks under its project-memory directory. UTF-8 Markdown up to 64 KiB
+is loaded at CLI startup, on `/new` and after a refresh, alongside the existing
+workspace `AGENTS.md` or `CLAUDE.md`. Only the operator edits this file. The
+low-level `harness memory` commands continue to manage session-scoped records.
 
 ## Durable CLI sessions
 
-Run these commands from the repository root with Dart 3.14.2 and a POSIX shell. Fetch dependencies once with `dart pub get --enforce-lockfile`. The session commands below then run offline. Point `--workspace` at an existing project or use the small fixture below. Keep the store outside the workspace.
+Run these commands from the repository root with Dart 3.14.2 and a POSIX shell. Fetch dependencies once with `dart pub get --enforce-lockfile`. The session commands below then run offline. Point `--workspace` at an existing project or use the small fixture below.
 
 ```sh
 d=$(mktemp -d)
