@@ -740,6 +740,7 @@ class Run {
                   'detail': error['code'] == 'invalidJson'
                       ? 'Arguments are not valid JSON'
                       : 'Arguments must be a JSON object',
+                  if (error['raw'] case final String raw) 'rawArguments': raw,
                 });
               final errors = schemaErrors(tool.schema, arguments);
               if (errors.isNotEmpty)
@@ -1354,6 +1355,16 @@ class Run {
       final assembler = ResponseAssembler(
         onAccounting: (data) =>
             emit('modelUsageReported', {'attemptId': attemptId, ...data}),
+        redactArgumentError: (name, raw) {
+          // Malformed MCP payloads cannot be inspected for credential fields.
+          if (isMcpInvocation(name)) return null;
+          final safe = maskKnownCredentials(
+            protectedText(raw),
+            displaySecrets(),
+          );
+          if (safe != raw) protectedTurn = true;
+          return safe;
+        },
       );
       Json interruptedEvidence({bool estimateMissing = false}) => {
         ...assembler.accounting(partial: true),

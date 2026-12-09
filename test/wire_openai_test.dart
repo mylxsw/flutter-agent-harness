@@ -48,6 +48,103 @@ void main() {
       },
     ];
   });
+
+  group('streamed tool arguments', () {
+    final client = OpenAiChatClient(
+      'fixture',
+      '',
+      (p, h, b, s, c) => const Stream.empty(),
+      true,
+      null,
+    );
+    Json frame({int slot = 1, String? arg, bool start = false}) => {
+      'choices': [
+        {
+          'delta': {
+            if (arg != null)
+              'tool_calls': [
+                {
+                  'index': slot,
+                  if (start) 'id': 'call$slot',
+                  'function': {if (start) 'name': 'effect', 'arguments': arg},
+                },
+              ],
+          },
+          if (arg == null) 'finish_reason': 'tool_calls',
+        },
+      ],
+    };
+
+    for (final (label, args, expected, error) in [
+      (
+        'full object after placeholder',
+        ['{}', '{"command": "pwd"}'],
+        {'command': 'pwd'},
+        null,
+      ),
+      (
+        'split object after placeholder',
+        [' {} ', '', ' {"com', 'mand": "pwd"}'],
+        {'command': 'pwd'},
+        null,
+      ),
+      ('empty object after placeholder', ['{}', '{}'], {}, null),
+      ('empty object alone', ['{}'], {}, null),
+      ('full object after empty metadata', ['', '{"a": 1}'], {'a': 1}, null),
+      (
+        'malformed continuation',
+        ['{}', 'garbage'],
+        {},
+        {'code': 'invalidJson', 'raw': '{}garbage'},
+      ),
+    ]) {
+      test(label, () async {
+        final events = await client
+            .decode(
+              Stream.fromIterable([
+                for (final (index, arg) in args.indexed)
+                  frame(arg: arg, start: index == 0),
+                frame(),
+              ]),
+            )
+            .toList();
+        final first = events.first as CallFragment;
+        expect(
+          (first.name, first.id, first.arguments),
+          ('effect', 'call1', ''),
+        );
+        final assembler = ResponseAssembler();
+        events.forEach(assembler.add);
+        final call = assembler.finish().calls.single;
+        expect(call.arguments, expected);
+        expect(call.argumentsError, error);
+      });
+    }
+
+    test(
+      'pending empty objects are tracked per tool call until the stream ends',
+      () async {
+        final events = await client
+            .decode(
+              Stream.fromIterable([
+                frame(slot: 1, arg: '{}', start: true),
+                frame(slot: 2, arg: '{}', start: true),
+                frame(slot: 1, arg: ''),
+                frame(slot: 2, arg: '{"a": 1}'),
+              ]),
+            )
+            .toList();
+        expect(
+          events.whereType<CallFragment>().map(
+            (event) => (event.index, event.arguments),
+          ),
+          [(1, ''), (2, ''), (2, '{"a": 1}'), (1, '{}')],
+        );
+        expect(events.whereType<AttemptCompleted>(), isEmpty);
+      },
+    );
+  });
+
   for (final conflict in ['name', 'id']) {
     test(
       'a changed tool $conflict at the same index rejects the attempt',
