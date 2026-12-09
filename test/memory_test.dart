@@ -51,7 +51,7 @@ void main() {
     sessions = SessionStore(Directory(p.join(root.path, 'sessions')));
     sessionDir = sessions.create(work);
     session = p.basename(sessionDir.path);
-    store = MemoryStore(Directory(p.join(root.path, 'memory')));
+    store = MemoryStore(Directory(p.join(work.path, 'memory')));
   });
   tearDown(() => root.deleteSync(recursive: true));
 
@@ -275,16 +275,12 @@ void main() {
           }))['record']['text'],
           'committed fact',
         );
-        final badRoot = Directory(p.join(work.path, 'memory'));
         await expectLater(
-          call(
-            MemoryStore(badRoot).session(sessions, work, session),
-            'recall',
-            {'query': 'fact'},
-          ),
+          call(MemoryStore(work).session(sessions, work, session), 'recall', {
+            'query': 'fact',
+          }),
           failure('invalidMemoryLocation'),
         );
-        expect(badRoot.existsSync(), isFalse);
         final linked = Link(p.join(root.path, 'linked-memory'))
           ..createSync(store.directory.path);
         await expectLater(

@@ -1,19 +1,63 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_agent_harness/continuations.dart';
+import 'package:flutter_agent_harness/durable.dart';
 import 'package:flutter_agent_harness/inputs.dart';
 import 'package:flutter_agent_harness/policy_host.dart';
+import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/transcript.dart';
 import 'package:test/test.dart';
 
 void main() {
-  test('invalid nested store leaves the supplied workspace unchanged', () {
-    final workspace = Directory.systemTemp.createTempSync();
+  test('creates, reopens and branches a session in the workspace', () async {
+    final workspace = Directory(
+      Directory.systemTemp.createTempSync().resolveSymbolicLinksSync(),
+    );
     addTearDown(() => workspace.deleteSync(recursive: true));
-    final store = SessionStore(Directory('${workspace.path}/new/store'));
-    expect(() => store.create(workspace), throwsFormatException);
-    expect(workspace.listSync(), isEmpty);
+    final store = SessionStore(
+      Directory('${workspace.path}/.local/share/flutter-agent-harness/store'),
+    );
+    final source = store.create(workspace);
+    final id = Session.history(source).first['sessionId'] as String;
+    const prompt = 'Remember the original prompt';
+
+    Future<void> turn(
+      Directory directory,
+      String request,
+      String message,
+      Model model,
+    ) async {
+      final session = DurableSession(directory, store: store);
+      try {
+        final result = await session.submit(request, message, model, (_) async {
+          return false;
+        });
+        expect(result.status, 'completed');
+        expect(result.answer, 'OK');
+      } finally {
+        await session.close();
+      }
+    }
+
+    await turn(source, 'first', prompt, (_, _) async => Reply.answer('OK'));
+    await turn(store.resolveId(id), 'second', 'Continue', (history, _) async {
+      expect(history, contains(containsPair('text', prompt)));
+      return Reply.answer('OK');
+    });
+    final reply = Session.history(
+      source,
+    ).firstWhere((row) => row['type'] == 'modelResponded');
+    final branch = store.branch(workspace, id, reply['sequence'] as int);
+    await turn(branch, 'third', 'Continue the branch', (history, _) async {
+      expect(history, contains(containsPair('text', prompt)));
+      expect(history, isNot(contains(containsPair('text', 'Continue'))));
+      return Reply.answer('OK');
+    });
+    expect(
+      store.list().map((entry) => entry.path),
+      unorderedEquals([source.path, branch.path]),
+    );
   });
   test(
     'branches at user, steering, and assistant message boundaries',

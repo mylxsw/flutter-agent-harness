@@ -7,20 +7,20 @@ import 'policy.dart';
 import 'workspace.dart';
 import 'command.dart';
 
-/// One append-only journal per canonical workspace, outside agent-controlled files.
+/// One append-only journal per canonical workspace.
 class RuleStore {
   final File file;
   final String root;
   RuleStore(Directory home, this.root)
     : file = File(
         p.join(
-          _outside(home, root),
+          _policyPath(home),
           'workspaces',
           sha256.convert(utf8.encode(root)).toString(),
           'rules.jsonl',
         ),
       );
-  static String _outside(Directory home, String root) {
+  static String _policyPath(Directory home) {
     var ancestor = home.absolute;
     while (!ancestor.existsSync()) {
       if (FileSystemEntity.typeSync(ancestor.path, followLinks: false) !=
@@ -28,15 +28,12 @@ class RuleStore {
         throw FormatException('Invalid policy home');
       ancestor = ancestor.parent;
     }
-    final path = p.normalize(
+    return p.normalize(
       p.join(
         ancestor.resolveSymbolicLinksSync(),
         p.relative(home.absolute.path, from: ancestor.path),
       ),
     );
-    if (p.equals(root, path) || p.isWithin(root, path))
-      throw FormatException('Choose a policy home outside the workspace');
-    return path;
   }
 
   List<Json> history() {

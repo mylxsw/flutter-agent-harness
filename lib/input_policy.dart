@@ -125,7 +125,7 @@ class InputPolicy {
     try {
       final policy = source();
       final settings = policy.settings;
-      final target = _file(session, workspace);
+      final target = _file(session);
       final names = policy.environmentNames.toSet().toList()..sort();
       final snapshot = _snapshot(settings, names, policy.environment);
       final expected = policy.credentials
@@ -200,7 +200,7 @@ class InputPolicy {
               as String;
       return (
         workspace,
-        _readMetadata(_file(session, workspace), binding!['sequence'] as int),
+        _readMetadata(_file(session), binding!['sequence'] as int),
       );
     });
     final String config = data['config'];
@@ -257,13 +257,8 @@ class InputPolicy {
     return data;
   }
 
-  static File _file(Directory session, String workspace) {
-    final root = session.resolveSymbolicLinksSync();
-    if (p.equals(root, workspace) || p.isWithin(workspace, root)) {
-      throw _unavailable;
-    }
-    return File(p.join(root, _filename));
-  }
+  static File _file(Directory session) =>
+      File(p.join(session.resolveSymbolicLinksSync(), _filename));
 
   static ({Set<String> values, Map<String, String?> env}) _snapshot(
     InputSettingsSnapshot settings,

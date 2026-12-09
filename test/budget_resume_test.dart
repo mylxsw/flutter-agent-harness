@@ -10,9 +10,10 @@ void main() {
       addTearDown(() => root.deleteSync(recursive: true));
       final work = Directory('${root.path}/work')..createSync();
       final log = File('${work.path}/log.txt')..createSync();
+      final store = '${work.path}/store';
       Future<ProcessResult> cli(List<String> args) => Process.run(
         Platform.resolvedExecutable,
-        ['example/harness.dart', ...args, '--store', '${root.path}/store'],
+        ['example/harness.dart', ...args, '--store', store],
       );
       final id = (await cli([
         'new',
@@ -48,7 +49,7 @@ void main() {
       expect(resume.exitCode, 0, reason: '${resume.stdout} ${resume.stderr}');
       expect(log.readAsLinesSync(), [for (var i = 1; i <= 10; i++) 'line $i']);
       final rows = File(
-        '${root.path}/store/$id/events.jsonl',
+        '$store/$id/events.jsonl',
       ).readAsLinesSync().map(jsonDecode);
       final resumed = rows.singleWhere(
         (e) => e['type'] == 'runResumed',

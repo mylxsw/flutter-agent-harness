@@ -208,12 +208,7 @@ class DurableSession {
       throw FormatException('Workspace differs from recorded path');
     if (path == null)
       throw FormatException('Session has no recorded workspace');
-    final workspace = Workspace(Directory(path))
-      ..restoreObservations(state.events);
-    final journal = directory.resolveSymbolicLinksSync();
-    if (workspace.root == journal || p.isWithin(workspace.root, journal))
-      throw FormatException('Keep the session outside the workspace');
-    return workspace;
+    return Workspace(Directory(path))..restoreObservations(state.events);
   }
 
   TurnOutcome? duplicate(

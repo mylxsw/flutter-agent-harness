@@ -462,6 +462,7 @@ void main() {
   test(
     'authenticated schedule.add rejects execution flags before persistence',
     () async {
+      store = Directory(p.join(workspace.path, 'sessions'));
       final bootstrap = await Process.run(binary, [
         'exec',
         ...options(),
@@ -1057,28 +1058,79 @@ void main() {
   });
 
   test(
-    'standalone and exec local bypass daemon discovery; default exec streams',
+    'plain and exec use the default store when launched from home',
     () async {
-      final cli = await start(['--standalone']);
+      final env = {
+        'HOME': workspace.path,
+        'USERPROFILE': workspace.path,
+        'HARNESS_LANG': 'en',
+        if (Platform.environment['SystemRoot'] case final String systemRoot)
+          'SystemRoot': systemRoot,
+      };
+      store = Directory(
+        p.joinAll([
+          workspace.path,
+          if (Platform.isWindows) ...[
+            'AppData',
+            'Local',
+          ] else ...[
+            '.local',
+            'share',
+          ],
+          'flutter-agent-harness',
+          'store',
+        ]),
+      );
+      Future<ProcessResult> run(List<String> args) => Process.run(
+        binary,
+        args,
+        workingDirectory: workspace.path,
+        environment: env,
+        includeParentEnvironment: false,
+      );
+      Future<_Cli> plain(List<String> args) async {
+        final cli = _Cli(
+          await Process.start(
+            binary,
+            ['--plain', '--model', 'scripted:test', ...args],
+            workingDirectory: workspace.path,
+            environment: env,
+            includeParentEnvironment: false,
+          ),
+        );
+        addTearDown(cli.close);
+        return cli;
+      }
+
+      final cli = await plain(['--standalone']);
       await cli.waitFor('you> ');
       await cli.send('hello standalone');
       await cli.waitFor('You said: hello standalone');
       await cli.exit();
       final metadata = DaemonEndpoint(store.path).file('daemon.json');
       expect(metadata.existsSync(), isFalse);
-      final local = await Process.run(binary, [
+      final local = await run([
         'exec',
         '--local',
-        ...options(),
+        '--model',
+        'scripted:test',
         'hello local',
       ]);
       expect(local.exitCode, 0, reason: local.stderr.toString());
       expect(local.stdout, 'You said: hello local\n');
       expect(metadata.existsSync(), isFalse);
-      final remote = await Process.run(binary, [
+      final attached = await plain([]);
+      await attached.waitFor('you> ');
+      await attached.send('hello daemon');
+      await attached.waitFor('You said: hello daemon');
+      await attached.exit();
+      expect(metadata.existsSync(), isTrue);
+
+      final remote = await run([
         'exec',
         '--json',
-        ...options(),
+        '--model',
+        'scripted:test',
         'stream 3',
       ]);
       expect(remote.exitCode, 0, reason: remote.stderr.toString());
@@ -1094,7 +1146,17 @@ void main() {
         'chunk 1 chunk 2 chunk 3',
       );
       expect(events.last['type'], 'turn_finished');
-      expect(metadata.existsSync(), isTrue);
+      final sessions = SessionStore(store).list();
+      expect(sessions, hasLength(4));
+      final home = workspace.resolveSymbolicLinksSync();
+      for (final session in sessions) {
+        final rows = Session.history(session).toList();
+        expect(rows.first['workspace'], home);
+        expect(
+          rows.lastWhere((row) => row['type'] == 'runFinished')['status'],
+          'completed',
+        );
+      }
     },
   );
 }

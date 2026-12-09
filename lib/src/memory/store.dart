@@ -32,9 +32,7 @@ String _privateRoot(MemoryHost host) {
       ? host.workspace.toLowerCase()
       : host.workspace;
   final target = Platform.isMacOS ? path.toLowerCase() : path;
-  if (p.equals(workspace, target) ||
-      p.isWithin(workspace, target) ||
-      p.isWithin(target, workspace)) {
+  if (p.equals(workspace, target) || p.isWithin(target, workspace)) {
     throw ToolFailure('invalidMemoryLocation');
   }
   final parent = Directory(p.dirname(path));

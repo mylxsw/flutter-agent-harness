@@ -467,7 +467,7 @@ def branch_workflow(executable, directory):
     print("PTY smoke: branch history and keep workspace edits", flush=True)
     work = Path(directory, "branch-work")
     work.mkdir()
-    store = Path(directory, "branch-store")
+    store = work / ".local" / "share" / "flutter-agent-harness" / "store"
     args = [executable, "--workspace", str(work), "--store", str(store),
             "--config", str(Path(directory, "branch-config.json")),
             "--model", "scripted:test", "--permission-mode", "bypassPermissions"]
