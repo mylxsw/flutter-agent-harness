@@ -93,6 +93,8 @@ class OpenAiChatClient extends WireClient {
     String? reason;
     var refusal = false;
     final started = <int, (String?, String?)>{};
+    final receivedArguments = <int>{};
+    final pendingEmptyObjects = <int>{};
     await for (final frame in frames) {
       if (frame['model'] case final String model) {
         yield ResponseModelReported(model);
@@ -128,6 +130,7 @@ class OpenAiChatClient extends WireClient {
         for (final call in m['tool_calls'] ?? []) {
           final f = call['function'];
           final position = call['index'] as int? ?? index;
+          index++;
           final name = f['name'] as String?, id = call['id'] as String?;
           final previous = started[position];
           if (previous == null) {
@@ -137,16 +140,31 @@ class OpenAiChatClient extends WireClient {
               (id != null && id != previous.$2)) {
             throw const ModelError('protocol');
           }
+          var arg = f['arguments'] as String? ?? '';
+          if (streaming && arg.isNotEmpty) {
+            // Some proxies send an empty object before the real arguments.
+            if (receivedArguments.add(position) && arg.trim() == '{}') {
+              pendingEmptyObjects.add(position);
+              arg = '';
+            } else if (pendingEmptyObjects.remove(position) &&
+                !arg.trimLeft().startsWith('{')) {
+              yield CallFragment(position, '{}');
+            }
+          } else if (pendingEmptyObjects.contains(position)) {
+            continue;
+          }
           yield CallFragment(
             position,
-            f['arguments'] ?? '',
+            arg,
             name: previous == null ? name : null,
             id: previous == null ? id : null,
           );
-          index++;
         }
         reason = c['finish_reason'] ?? reason;
       }
+    }
+    for (final position in pendingEmptyObjects) {
+      yield CallFragment(position, '{}');
     }
     if (reason != null)
       yield AttemptCompleted(

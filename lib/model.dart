@@ -150,7 +150,10 @@ class _Call {
 
 class ResponseAssembler {
   final void Function(Json)? onAccounting;
-  ResponseAssembler({this.onAccounting});
+
+  /// Redacts malformed arguments before truncation. Null omits the snippet.
+  final String? Function(String toolName, String raw)? redactArgumentError;
+  ResponseAssembler({this.onAccounting, this.redactArgumentError});
 
   final text = StringBuffer();
   final _calls = <int, _Call>{};
@@ -221,16 +224,34 @@ class ResponseAssembler {
       } on FormatException {
         error = 'invalidJson';
       }
+      final safeRaw = error == null || redactArgumentError == null
+          ? raw
+          : redactArgumentError!(call.name, raw);
       requests.add(
         RequestedTool(
           call.name,
           decoded is Json ? decoded : {},
           providerId: call.id,
-          argumentsError: error == null ? null : {'code': error},
+          argumentsError: error == null
+              ? null
+              : {
+                  'code': error,
+                  if (safeRaw != null && safeRaw.isNotEmpty)
+                    'raw': _argumentSnippet(safeRaw),
+                },
         ),
       );
     }
     return Reply.calls(requests);
+  }
+
+  static String _argumentSnippet(String raw) {
+    const limit = 200;
+    if (raw.length <= limit) return raw;
+    var end = limit - 1;
+    final last = raw.codeUnitAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) end--;
+    return '${raw.substring(0, end)}…';
   }
 }
 
