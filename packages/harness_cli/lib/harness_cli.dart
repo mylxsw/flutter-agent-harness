@@ -1,3 +1,4 @@
+import 'src/acp/command.dart';
 import 'src/app/args.dart';
 import 'src/app/exec_command.dart';
 import 'src/app/doctor.dart';
@@ -35,14 +36,24 @@ class Harness {
     try {
       final images = <String>[];
       final (:flags, :positional) = parseArgs(args, imagePaths: images);
+      if (positional.firstOrNull == 'acp') {
+        validateAcpArgs(flags, positional, images);
+        if (flags.containsKey('--help') || flags.containsKey('-h')) {
+          host.terminal.write('$acpUsage\n');
+          return 0;
+        }
+        config = Settings(host, flags);
+        return await runAcp(config);
+      }
       if (flags.containsKey('--version')) {
         host.terminal.write('harness $harnessVersion\n');
         return 0;
       }
       if (flags.containsKey('--help') || flags.containsKey('-h')) {
         host.terminal.write(
-          'harness [--plain] [--standalone] [--workspace DIR] [--store DIR] [--config FILE] [--model CONNECTION/MODEL | --model ALIAS | --profile ALIAS] [--permission-mode MODE] [--sandbox | --no-sandbox] [--image FILE] [-c | --resume | --session ID]\n'
+          'harness [--plain] [--standalone] [--workspace DIR] [--store DIR] [--config FILE] [--model CONNECTION/MODEL | --model ALIAS | --profile ALIAS] [--permission-mode MODE] [--sandbox | --no-sandbox] [--image FILE] [-c | --resume [ID] | --session ID]\n'
           'harness exec | -p [--local] [--json] [--schema FILE] [--sandbox | --no-sandbox] [--max-turns N] [--budget-usd USD] [--permission-mode MODE] [--session ID | -c] [PROMPT]\n'
+          '$acpUsage\n'
           'harness daemon serve|status|stop [--store DIR]\n'
           'harness tasks [list]|status ID|cancel ID|approve ID REQUEST [OPTION]|merge ID REVIEWED_TREE --session ID [--store DIR]\n'
           'harness schedule list|add --every SECONDS --max-runs N PROMPT|pause ID|delete ID [--workspace DIR] [--store DIR]\n'

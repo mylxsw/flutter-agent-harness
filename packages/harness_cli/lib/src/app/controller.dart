@@ -788,6 +788,9 @@ class AgentController {
   Future<TurnOutcome> turn(
     String message, {
     String? requestId,
+    List<ImageContent> attachments = const [],
+    bool strictLimits = false,
+    bool pauseOnUnansweredQuestion = true,
     Cancellation? cancellation,
     void Function(String requestId, Cancellation token)? onTurnStarted,
     String Function(String)? validateAnswer,
@@ -831,7 +834,7 @@ class AgentController {
     ({String text, String evidence, String requestId})? queued;
     try {
       onTurnStarted?.call(id, token);
-      final images = <ImageContent>[];
+      final images = <ImageContent>[...attachments];
       if (!resume) {
         for (final path in pendingImagePaths) {
           try {
@@ -907,7 +910,8 @@ class AgentController {
           validateAnswer: validateAnswer,
           maxTurns: execution?.maxTurns,
           nonInteractive: execution != null,
-          strictLimits: execution != null,
+          strictLimits: strictLimits || execution != null,
+          pauseOnUnansweredQuestion: pauseOnUnansweredQuestion,
           addTokens: request == id ? addTokens : null,
           addCost: request == id ? addCost : null,
           promptQuestion: execution == null ? view.ask : null,

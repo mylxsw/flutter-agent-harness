@@ -59,6 +59,8 @@
     '--no-effect-evidence',
   };
   const memoryValues = {'--id', '--revision', '--request'};
+  final durableId = RegExp(r'^[0-9a-f]{32}$');
+  var resumeWithId = false;
   for (var i = 0; i < args.length; i++) {
     final original = args[i], key = original.split('=').first;
     if (original == '--' &&
@@ -71,6 +73,16 @@
     }
     if (original == '-c') {
       flags['--continue'] = 'true';
+    } else if (original == '--resume' &&
+        i + 1 < args.length &&
+        durableId.hasMatch(args[i + 1])) {
+      if (rejectInvalid && flags.containsKey('--session')) {
+        throw const FormatException(
+          'Choose either --resume ID or --session ID.',
+        );
+      }
+      resumeWithId = true;
+      flags['--session'] = args[++i];
     } else if (switches.contains(original) ||
         original == '--memory' && positional.firstOrNull == 'graph') {
       flags[original] = 'true';
@@ -85,6 +97,11 @@
     } else if (values.contains(key) ||
         positional.firstOrNull == 'graph' && graphValues.contains(key) ||
         positional.firstOrNull == 'memory' && memoryValues.contains(key)) {
+      if (key == '--session' && rejectInvalid && resumeWithId) {
+        throw const FormatException(
+          'Choose either --resume ID or --session ID.',
+        );
+      }
       if (original.contains('=')) {
         flags[key] = original.substring(key.length + 1);
       } else if (i + 1 < args.length && !args[i + 1].startsWith('--')) {

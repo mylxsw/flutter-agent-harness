@@ -173,6 +173,9 @@ class DurableSession {
 
   bool hasInputCredential(String text) => _inputCredentials.any(text.contains);
 
+  String redactInputCredentials(String text, Iterable<String> additional) =>
+      maskKnownCredentials(text, {..._inputCredentials, ...additional});
+
   bool hasInputCredentialScalar(Object? value) =>
       matchesCredentialScalar(value, _inputCredentials);
 
@@ -717,6 +720,7 @@ class DurableSession {
     String Function(String)? validateAnswer,
     int? maxTurns,
     bool nonInteractive = false,
+    bool pauseOnUnansweredQuestion = true,
     bool strictLimits = false,
     void Function(Json)? onDelta,
     int? costLimit,
@@ -1238,6 +1242,7 @@ class DurableSession {
         validateAnswer: validateAnswer,
         maxTurns: maxTurns,
         nonInteractive: nonInteractive,
+        pauseOnUnansweredQuestion: pauseOnUnansweredQuestion,
         strictLimits: strictLimits,
         redactInputEvidence: redactInputEvidence,
         redactCredentialEvidence: redactJournal,
