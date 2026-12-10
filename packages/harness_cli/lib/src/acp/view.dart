@@ -33,11 +33,20 @@ final class AcpAgentView implements AgentView {
 
   bool _known(String text) =>
       controller.redactApprovalValue(text) != text ||
-      _credentials.any(text.contains);
+      _credentials.any(text.contains) ||
+      redactCredentialText(text) != text;
 
-  String redact(String text) => isCredentialText(text) || _known(text)
-      ? redactedCredential
-      : controller.config.redact(text);
+  String redact(String text) {
+    final known = {
+      ...controller.config.secrets,
+      ...controller.capabilities.secrets,
+      ..._credentials,
+    };
+    return redactCredentialText(
+      controller.session?.redactInputCredentials(text, known) ??
+          maskKnownCredentials(text, known),
+    );
+  }
 
   Object? _payload(Object? value) => redactCredentialPayload(
     value,
@@ -45,7 +54,11 @@ final class AcpAgentView implements AgentView {
     knownScalar: (value) =>
         controller.isApprovalCredentialScalar(value) ||
         matchesCredentialScalar(value, _credentials),
-    found: _credentials.add,
+    found: (value) {
+      // A prose field containing a credential is not itself a credential.
+      // It stays fully masked in raw data but can still be summarized.
+      if (!_known(value) && !isCredentialText(value)) _credentials.add(value);
+    },
   );
 
   void update(String tag, Json fields) => rpc.notify('session/update', {
@@ -74,10 +87,6 @@ final class AcpAgentView implements AgentView {
   @override
   void event(Json event) {
     switch (event['type']) {
-      case 'runStarted':
-        if (Session.messageAt(event) case final text?) {
-          _message('user_message_chunk', text);
-        }
       case 'modelRequested' || 'modelAttemptFailed' || 'modelAttemptAborted':
         _streamed = false;
         _stream = null;
@@ -186,16 +195,46 @@ final class AcpAgentView implements AgentView {
           'content': [
             {
               'type': 'content',
-              'content': _text(switch (output) {
-                {'diff': final String diff} => diff,
-                {'reason': final String reason} => reason,
-                _ => status == 'completed' ? 'Tool completed.' : 'Tool failed.',
-              }),
+              'content': {
+                'type': 'text',
+                'text': _toolResultText(result, status),
+              },
             },
           ],
         },
       });
     }
+  }
+
+  String _toolResultText(Object? result, String status) {
+    if (result is Json) {
+      final streams = [
+        for (final key in ['stdout', 'stderr'])
+          if (result[key] case final String text when text.trim().isNotEmpty)
+            text.trimRight(),
+      ];
+      final candidates = [
+        result['diff'],
+        streams.join('\n'),
+        result['reason'],
+        result['error'],
+        result['message'],
+      ];
+      for (final candidate in candidates.whereType<String>()) {
+        if (candidate.trim().isEmpty) continue;
+        final safe = redact(candidate);
+        const maxBytes = 8 * 1024;
+        final bytes = utf8.encode(safe);
+        if (bytes.length <= maxBytes) return safe;
+        // Cut at a UTF-8 boundary and leave room for the truncation marker.
+        var end = maxBytes - 4;
+        while (bytes[end] & 0xc0 == 0x80) {
+          end--;
+        }
+        return '${utf8.decode(bytes.sublist(0, end))}\n…';
+      }
+    }
+    return status == 'completed' ? 'Tool completed.' : 'Tool failed.';
   }
 
   @override

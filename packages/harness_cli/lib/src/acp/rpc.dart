@@ -111,7 +111,7 @@ final class AcpRpc {
     }
     try {
       final params = message['params'];
-      if (message.containsKey('params') && params is! Json) {
+      if (params != null && params is! Json) {
         throw const RpcError(invalidParams, 'Expected an object for params.');
       }
       final result = await dispatch(method as String, params as Json? ?? {});

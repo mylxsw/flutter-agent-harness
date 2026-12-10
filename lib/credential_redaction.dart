@@ -12,6 +12,23 @@ final _credentialText = RegExp(
   caseSensitive: false,
 );
 
+// Preserve prose around credentials in display text. Structured data still
+// uses redactCredentialPayload, which can mask an entire sensitive value.
+final _inlineCredential = RegExp(
+  r'((?:^[ \t]*|\b(?:proxy-)?authorization[ \t]*:[ \t]*)(?:bearer|basic)[ \t]+)\S+'
+  r'|(^[ \t]*(?:authorization|proxy-authorization|x-api-key|x-auth-token|cookie|set-cookie)[ \t]*:[ \t]*)[^\r\n]+'
+  r'|(://)[^/\s@]+:[^/\s@]+(?=@)'
+  r'''|([?&](?:access_token|api_key|password|secret|signature)=)[^&#\s"'<>]+''',
+  caseSensitive: false,
+  multiLine: true,
+);
+
+String redactCredentialText(String text) => text.replaceAllMapped(
+  _inlineCredential,
+  (match) =>
+      '${match[1] ?? match[2] ?? match[3] ?? match[4]}$redactedCredential',
+);
+
 String normalizedCredentialName(String name) =>
     name.toLowerCase().replaceAll(RegExp('[^a-z0-9]'), '');
 

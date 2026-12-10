@@ -173,6 +173,9 @@ class DurableSession {
 
   bool hasInputCredential(String text) => _inputCredentials.any(text.contains);
 
+  String redactInputCredentials(String text, Iterable<String> additional) =>
+      maskKnownCredentials(text, {..._inputCredentials, ...additional});
+
   bool hasInputCredentialScalar(Object? value) =>
       matchesCredentialScalar(value, _inputCredentials);
 

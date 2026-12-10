@@ -88,7 +88,7 @@ final class AcpServer {
           );
         }
         for (final key in ['clientCapabilities', 'clientInfo']) {
-          if (params.containsKey(key) && params[key] is! Json) {
+          if (params[key] != null && params[key] is! Json) {
             throw RpcError(invalidParams, 'Expected an object for $key.');
           }
         }
@@ -108,7 +108,7 @@ final class AcpServer {
               'embeddedContext': true,
             },
             'mcpCapabilities': {'http': false, 'sse': false},
-            'sessionCapabilities': {'list': {}},
+            'sessionCapabilities': {'list': {}, 'close': {}},
           },
           'authMethods': [],
         };
@@ -180,15 +180,17 @@ final class AcpServer {
 
   Future<Json> _open(Json params, {required bool load}) async {
     final cwd = _workspace(_string(params, 'cwd'));
-    if (params.containsKey('mcpServers')) {
-      final servers = params['mcpServers'];
-      if (servers is! List) {
-        throw const RpcError(invalidParams, 'Expected a list for mcpServers.');
-      }
-      if (servers.isNotEmpty) {
+    final servers = params['mcpServers'];
+    if (servers != null) {
+      if (servers is! List || servers.any((server) => server is! Json)) {
         throw const RpcError(
           invalidParams,
-          'Configure trusted MCP servers in Harness before starting ACP.',
+          'Expected a list of objects for mcpServers.',
+        );
+      }
+      if (servers.isNotEmpty) {
+        diagnostic(
+          'Ignoring client-supplied MCP servers. ACP uses only trusted MCP servers configured in Harness.\n',
         );
       }
     }
@@ -252,11 +254,13 @@ final class AcpServer {
   }
 
   Json _list(Json params) {
-    if (params.containsKey('cursor'))
-      _string(params, 'cursor', allowEmpty: true);
-    final cwd = params.containsKey('cwd')
-        ? _workspace(_string(params, 'cwd')).path
-        : defaultWorkspace?.path;
+    final cursor = params['cursor'];
+    if (cursor != null && cursor != '') {
+      throw const RpcError(invalidParams, 'Invalid session list cursor.');
+    }
+    final cwd = params['cwd'] == null
+        ? defaultWorkspace?.path
+        : _workspace(_string(params, 'cwd')).path;
     final sessions = <Json>[];
     for (final directory in _store.list()) {
       final rows = Session.history(directory);
@@ -272,9 +276,7 @@ final class AcpServer {
       final title = firstMessage == null
           ? null
           : view?.redact(firstMessage) ??
-                (isCredentialText(firstMessage)
-                    ? redactedCredential
-                    : config.redact(firstMessage));
+                redactCredentialText(config.redact(firstMessage));
       final modified = File(
         p.join(directory.path, 'events.jsonl'),
       ).lastModifiedSync();
@@ -296,9 +298,9 @@ const _unknownSession = RpcError(
   'Session not found in this workspace.',
 );
 
-String _string(Json params, String key, {bool allowEmpty = false}) {
+String _string(Json params, String key) {
   final value = params[key];
-  if (value is! String || (!allowEmpty && value.trim().isEmpty)) {
+  if (value is! String || value.trim().isEmpty) {
     throw RpcError(invalidParams, 'Expected a string for $key.');
   }
   return value;

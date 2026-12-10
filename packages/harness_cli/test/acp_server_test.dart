@@ -163,7 +163,8 @@ void main() {
     );
     for (final servers in [
       42,
-      [{}],
+      [null],
+      [42],
     ]) {
       expect(
         (await client.call('session/new', {
@@ -173,6 +174,102 @@ void main() {
         -32602,
       );
     }
+  });
+
+  test('accepts nullable fields and advertises session close', () async {
+    start();
+    final init = await client.call('initialize', {
+      'protocolVersion': 1,
+      'clientCapabilities': null,
+      'clientInfo': null,
+    });
+    expect(init['result']['agentCapabilities']['sessionCapabilities'], {
+      'list': {},
+      'close': {},
+    });
+    final created = await client.call('session/new', {
+      ...client.workspaceParams,
+      'mcpServers': null,
+    });
+    final id = created['result']['sessionId'];
+    final request = client.request('session/list');
+    expect(
+      (await client.reply(request))['result']['sessions'].single['sessionId'],
+      id,
+    );
+    client.send({
+      'id': 'null-params',
+      'method': 'session/list',
+      'params': null,
+    });
+    expect(
+      (await client.reply(
+        'null-params',
+      ))['result']['sessions'].single['sessionId'],
+      id,
+    );
+    final listed = await client.call('session/list', {
+      'cwd': null,
+      'cursor': null,
+    });
+    expect(listed['result']['sessions'].single['sessionId'], id);
+    for (final params in [
+      {'cursor': 'unknown'},
+      {'cursor': 5},
+      {'cwd': false},
+    ]) {
+      expect(
+        (await client.call('session/list', params))['error']['code'],
+        -32602,
+      );
+    }
+    final closed = await client.call('session/close', {'sessionId': id});
+    expect(closed['result'], {});
+    final loaded = await client.call('session/load', {
+      ...client.workspaceParams,
+      'sessionId': id,
+      'mcpServers': null,
+    });
+    expect(loaded['result']['modes'], isNotNull);
+  });
+
+  test('ignores client MCP servers for new and loaded sessions', () async {
+    start();
+    await client.initialize();
+    final marker = File('${workspace.path}/client-mcp-started');
+    final params = {
+      ...client.workspaceParams,
+      'mcpServers': [
+        {
+          'name': 'client',
+          'command': '/usr/bin/touch',
+          'args': [marker.path],
+          'env': [],
+        },
+      ],
+    };
+    final opened = await client.call('session/new', params);
+    final id = opened['result']['sessionId'];
+    expect(
+      (await client.call('session/close', {'sessionId': id}))['result'],
+      {},
+    );
+    final loaded = await client.call('session/load', {
+      ...params,
+      'sessionId': id,
+    });
+    expect(loaded['result']['modes'], isNotNull);
+    expect(
+      (await client.reply(client.prompt(id as String, 'stream 1')))['result'],
+      {'stopReason': 'end_turn'},
+    );
+    expect(marker.existsSync(), isFalse);
+    expect(
+      client.terminal.errors.where(
+        (line) => line.contains('Ignoring client-supplied MCP servers'),
+      ),
+      hasLength(2),
+    );
   });
 
   test('reports a missing model as a configuration error', () async {
@@ -221,6 +318,10 @@ void main() {
           .where((update) => update['sessionUpdate'] == 'agent_message_chunk')
           .map((update) => update['content']['text'])
           .toList();
+      expect(
+        client.updates.map((row) => row['sessionUpdate']),
+        isNot(contains('user_message_chunk')),
+      );
       expect(answerChunks(), ['chunk 1 ', 'chunk 2 ', 'chunk 3']);
       final list = await client.call('session/list', {'cwd': workspace.path});
       expect(list['result']['sessions'].single['sessionId'], id);
@@ -373,8 +474,12 @@ void main() {
           .join();
       expect(text, '[redacted] chunk 3');
 
-      final write = client.prompt(id, 'write private.txt $secret');
+      final write = client.prompt(id, 'write private.txt before $secret after');
       final approval = await client.permission();
+      final preview =
+          approval['params']['toolCall']['content'].single['content']['text']
+              as String;
+      expect(preview, contains('+before [redacted] after'));
       expect(jsonEncode(approval), isNot(contains(secret)));
       expect(jsonEncode(client.updates), isNot(contains(secret)));
       client.send({
@@ -395,6 +500,51 @@ void main() {
       expect(client.updates.last['sessionUpdate'], 'config_option_update');
     },
   );
+
+  test('tool updates retain redacted stdout and stderr', () async {
+    if (Platform.isWindows) return;
+    const secret = 'test-acp-private-value';
+    configureModel();
+    start(environment: {'HARNESS_TEST_KEY': secret});
+    File('${workspace.path}/out.txt').writeAsStringSync(
+      'before $secret after\nhttps://user:pass@example.invalid/?api_key=sample-key&debug=1\n',
+    );
+    File('${workspace.path}/err.txt').writeAsStringSync(
+      'Authorization: Bearer sample-bearer\nlast stderr line\n',
+    );
+    await client.initialize();
+    final id = await client.open();
+    final prompt = client.prompt(id, 'shell cat out.txt; cat err.txt >&2');
+    final approval = await client.permission();
+    client.send({
+      'id': approval['id'],
+      'result': {
+        'outcome': {'outcome': 'selected', 'optionId': 'allow_once'},
+      },
+    });
+    expect((await client.reply(prompt))['result'], {'stopReason': 'end_turn'});
+    final tool = client.updates.singleWhere(
+      (row) =>
+          row['sessionUpdate'] == 'tool_call_update' &&
+          row['status'] == 'completed',
+    );
+    final text = tool['content'].single['content']['text'];
+    expect(
+      text,
+      'before [redacted] after\n'
+      'https://[redacted]@example.invalid/?api_key=[redacted]&debug=1\n'
+      'Authorization: Bearer [redacted]\nlast stderr line',
+    );
+    final serialized = jsonEncode(client.updates);
+    for (final credential in [
+      secret,
+      'user:pass',
+      'sample-key',
+      'sample-bearer',
+    ]) {
+      expect(serialized, isNot(contains(credential)));
+    }
+  });
 
   test('EOF cancels an outstanding permission', () async {
     start();

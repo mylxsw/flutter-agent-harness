@@ -35,5 +35,7 @@ workspace filter for listing. New and loaded sessions still require an explicit
 `cwd`. Use `--config`, `--profile` or `--model` to choose the configuration
 and model. Normal Harness sandbox and permission settings apply.
 
-Configure and trust MCP servers through Harness. ACP setup accepts an empty
-MCP server list. See the [local capability guide](local-capabilities.md).
+Configure and trust MCP servers through Harness. ACP accepts MCP server lists
+from clients during session setup and writes a diagnostic to standard error
+when it ignores supplied servers. Only trusted MCP servers configured in Harness
+are available. See the [local capability guide](local-capabilities.md).
