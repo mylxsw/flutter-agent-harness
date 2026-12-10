@@ -314,7 +314,7 @@ class Run {
   final ModelClient? client;
   final Json? modelIdentity;
   final Steering? steering;
-  final bool logDeltas, nonInteractive, strictLimits;
+  final bool logDeltas, nonInteractive, strictLimits, pauseOnUnansweredQuestion;
   final SessionHooks? hooks;
   final String Function(String)? validateAnswer;
   final void Function(Json)? onDelta;
@@ -377,6 +377,7 @@ class Run {
     this.hooks,
     this.validateAnswer,
     this.nonInteractive = false,
+    this.pauseOnUnansweredQuestion = true,
     this.strictLimits = false,
     Map<String, Tool> tools = const {},
     this.pendingInputs,
@@ -1065,7 +1066,7 @@ class Run {
                 emit('questionAsked', question);
                 answer = await respond?.call(question);
                 if (answer == null) {
-                  if (nonInteractive) {
+                  if (nonInteractive || !pauseOnUnansweredQuestion) {
                     emit('questionClosed', {
                       'questionId': id,
                       'reason': 'unavailable',
