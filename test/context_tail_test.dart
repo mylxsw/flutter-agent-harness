@@ -73,6 +73,64 @@ void main() {
   );
 
   test(
+    'a forced compaction cuts before the newest exchange instead of skipping',
+    () async {
+      final events = <Json>[
+        {
+          'type': 'runStarted',
+          'sequence': 1,
+          'message': 'Start',
+        },
+      ];
+      final history = <Json>[
+        {'role': 'user', 'text': 'Start'},
+      ];
+      for (var i = 0; i < 3; i++) {
+        final call = {
+          'toolCallId': 'id$i',
+          'name': 'read_file',
+          'arguments': {'path': 'file$i'},
+        };
+        final result = {'status': 'ok', 'text': 'a' * 300};
+        events.add({
+          'type': 'toolFinished',
+          'sequence': i + 2,
+          ...call,
+          'result': result,
+        });
+        history.addAll([
+          {
+            'role': 'assistant',
+            'calls': [call],
+          },
+          {'role': 'tool', ...call, 'result': result},
+        ]);
+      }
+      final planner = ContextPlanner(
+        5000,
+        512,
+        () => events,
+        (type, data) => events.add({'type': type, ...data}),
+        null,
+      );
+      final view = await planner.prepare(
+        history,
+        {},
+        Cancellation(),
+        force: true,
+      );
+      final commit = events.singleWhere(
+        (e) => e['type'] == 'compactionCommitted',
+      );
+      expect(commit['toSequence'], 2);
+      expect(
+        view.where((m) => m['role'] == 'tool').map((m) => m['toolCallId']),
+        ['id1', 'id2'],
+      );
+    },
+  );
+
+  test(
     'live MCP arguments do not enter the summary request or committed notes',
     () async {
       const opaque = 'opaque-synthetic-credential';

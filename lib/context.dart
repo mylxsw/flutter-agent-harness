@@ -331,7 +331,10 @@ class ContextPlanner {
       ];
       var boundaryIndex = starts.last;
       var tailTokens = estimate(messages.sublist(boundaryIndex), {});
-      for (var j = starts.length - 2; j >= 0; j--) {
+      // Merge older complete exchanges into the tail only while they fit its
+      // share, but always leave at least one exchange outside it: a forced
+      // compaction must cut before the newest exchange instead of skipping.
+      for (var j = starts.length - 2; j >= 1; j--) {
         final next = estimate(messages.sublist(starts[j], boundaryIndex), {});
         if ((tailTokens + next) * calibration > usable * 0.3) break;
         boundaryIndex = starts[j];
