@@ -360,6 +360,10 @@ make install          # 产出并安装 ~/.local/bin/harness
 
 **必须重开 harness 会话**——沙箱 backend 在会话启动时通过 `SandboxVerification.detect()` 探测并缓存，改二进制后旧会话仍在用旧 profile。
 
+> 注：daemon（PID 见 `harness daemon status`）由旧二进制启动时会继续以旧代码执行 `exec.run`。
+> 当前客户端会检测构建版本不符并自动替换**空闲**的 daemon；若 daemon 正在跑任务，
+> 会报错要求先 `harness daemon stop`。升级后执行任意 `harness` 命令即可生效。
+
 ### 8.4 修复后应观察到的行为
 
 ```bash
@@ -459,3 +463,71 @@ echo $TMPDIR                # → .../T/harness-command-XXXXXX
 cd /Users/mylxsw/Workspace/codes/vibe/flutter-agent-harness
 git apply /Users/mylxsw/Workspace/codes/vibe/personal-database/sandbox-fix.patch
 ```
+
+---
+
+## 12. 后续修复：本地 Unix socket 与网络隔离的边界
+
+第 1 节修复后 GUI 进程可以启动，但 Chrome 仍在 `ProcessSingleton` 处失败：
+
+```
+Failed to bind() /var/folders/.../T/com.google.Chrome.XXXXXX/SingletonSocket:
+  Operation not permitted (1)
+```
+
+原因是 `(deny network*)` 同时切断了本机 Unix socket，而 Chrome 的
+ProcessSingleton 依赖它做多实例互斥。用户看到的症状是「浏览器在沙箱里起不来」，
+这在 macOS 上是默认行为，不是偶发问题。
+
+### 12.1 SBPL 实测矩阵（macOS 27.0.1 arm64）
+
+| 规则 | 结果 |
+|---|---|
+| `(allow network-inbound (local unix-socket))` | bind 放行 |
+| `(allow network-outbound (remote unix-socket))` | connect 放行 |
+| `(allow network* (local))` | 解析器断言崩溃（rc=134），**禁用** |
+| 上述规则 + `(path-literal "/...")` / `(subpath "/...")` | **按路径限定生效**，但 profile 里的路径必须是 canonical（`/var` → `/private/var`），否则不匹配 |
+| 只放开 socket 后跑 TCP `nc -z 127.0.0.1 22` / `curl` | 仍然被拒（rc=1 / rc=7） |
+
+补充：`file-write*` 的 allow/deny 不会约束 socket 可达性，
+所以不能靠文件权限给 socket 做兜底；必须用 `subpath` 限定。
+
+### 12.2 修复后的规则
+
+`lib/sandbox.dart` 的 `SeatbeltSandbox.wrap` 在 `(deny network*)` 之后，对
+workspace、per-command scratch、以及 `getconf DARWIN_USER_TEMP_DIR` 三个
+可写根分别加：
+
+```
+(allow network-inbound (local unix-socket (subpath "<root>")))
+(allow network-outbound (remote unix-socket (subpath "<root>")))
+```
+
+共享的 per-user 临时目录只加 `(allow file-write-create (subpath "<root>"))`：
+Chrome 的 socket 目录在 `confstr` 临时目录下（**不读 `$TMPDIR`**），
+只需创建权限；已有文件仍不可改写、不可删除。
+
+### 12.3 验证
+
+| 检查 | 结果 |
+|---|---|
+| 生成的 profile 下跑完整 Chrome（`--headless=new --no-sandbox`，profile/screenshot 在 workspace） | rc=0，PNG 生成，无 `ProcessSingleton` 报错 |
+| `$TMPDIR` 内 bind + connect | rc=0 |
+| `/private/tmp/...` 外部 socket connect | rc=1（拒绝） |
+| TCP `127.0.0.1:22` | rc=1（仍关闭） |
+| `test/sandbox_test.dart`（Seatbelt 两项） | 通过 |
+
+安全边界：命令只能访问自己可写目录内的 socket；`ssh-agent`
+（`/private/tmp/com.apple.launchd.*`）、Docker（`/var/run`）等主机服务
+仍在 workspace 之外，保持不可达。需要完整网络的命令仍应显式 `network: true`。
+
+### 12.4 已知边界
+
+- 系统 GUI app（Calculator 等）受 macOS launch constraint 约束，
+  `sandbox-exec` 直接 exec 会被内核以 `Launch Constraint Violation` 杀掉，
+  与沙箱 profile 无关。
+- 直接把 `TMPDIR` 指到 `/tmp` 的工具（部分 tmux 配置）仍不可用；
+  这类工具应把 socket 放进 `$TMPDIR` 或 workspace。
+- Chrome 自带的 sandbox 在外层 Seatbelt 内初始化失败
+  （`sandbox initialization failed: Operation not permitted`，rc=133），
+  需要 `--no-sandbox` 让外层沙箱成为唯一边界。

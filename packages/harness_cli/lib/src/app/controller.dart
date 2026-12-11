@@ -33,13 +33,10 @@ import 'workspace_capabilities.dart';
 import 'mcp_command.dart';
 import 'hook_commands.dart';
 import 'remote_session.dart';
+import '../version.dart';
 
+export '../version.dart' show harnessVersion;
 part 'commands.dart';
-
-const harnessVersion = String.fromEnvironment(
-  'HARNESS_VERSION',
-  defaultValue: '0.5.0',
-);
 
 String noModelMessage(Lang l) => l(
   'No model configured. Run harness init to choose a connection, or run harness --model scripted for the demo.',

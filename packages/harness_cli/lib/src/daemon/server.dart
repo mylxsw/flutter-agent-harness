@@ -12,6 +12,7 @@ import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/transcript.dart';
 import 'package:flutter_agent_harness/watcher.dart';
 import 'package:path/path.dart' as p;
+import '../version.dart';
 
 import '../app/config.dart';
 import '../app/controller.dart';
@@ -148,6 +149,10 @@ final class _Daemon {
   late final Timer _sessionSweep;
   int _sessionCursor = 0;
   final executions = <String, _Execution>{};
+
+  /// No turn or exec is in flight, so replacing this daemon cannot cut work.
+  bool get _idle =>
+      executions.isEmpty && !sessions.values.any((session) => session.running);
   ScheduleManager? _schedules;
   Timer? _scheduleStartupRetry;
   final _scheduleEngine = HarnessEngine();
@@ -716,7 +721,12 @@ final class _Daemon {
     }
     switch (method) {
       case 'daemon.ping':
-        return {'version': protocolVersion, 'pid': pid};
+        return {
+          'version': protocolVersion,
+          'pid': pid,
+          'build': harnessVersion,
+          'idle': _idle,
+        };
       case 'daemon.stop':
         return {'stopping': true};
       case 'schedule.list':

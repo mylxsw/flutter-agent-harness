@@ -12,6 +12,7 @@ import 'package:flutter_agent_harness/sandbox.dart'
     show sandboxUnavailableNotice;
 import 'package:flutter_agent_harness/session.dart';
 import 'package:harness_cli/src/daemon/transport.dart';
+import 'package:harness_cli/src/version.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
@@ -1018,6 +1019,72 @@ void main() {
         store.path,
       ]);
       expect(status.exitCode, 0, reason: status.stderr.toString());
+    },
+  );
+
+  test(
+    'a client replaces an idle daemon left running by another build',
+    () async {
+      store.createSync(recursive: true);
+      final stale = await Process.start(
+        Platform.resolvedExecutable,
+        [
+          'run',
+          '-DHARNESS_VERSION=previous-build',
+          'test/fixtures/delayed_daemon.dart',
+          'daemon',
+          'serve',
+          '--store',
+          store.path,
+        ],
+        environment: {'HARNESS_FIXTURE_DAEMON_DELAY': '0'},
+      );
+      unawaited(stale.stdin.close());
+      final daemonLog = StringBuffer();
+      stale.stdout.transform(utf8.decoder).listen(daemonLog.write);
+      stale.stderr.transform(utf8.decoder).listen(daemonLog.write);
+      unawaited(stale.exitCode.then((code) => daemonLog.write('exit $code')));
+      addTearDown(() => stale.kill());
+      final endpoint = DaemonEndpoint(store.path);
+      await _until(
+        () => endpoint.file('daemon.json').existsSync(),
+        describe: () {
+          final launches = File(p.join(store.path, 'fixture-launches'));
+          return 'launches: ${launches.existsSync() ? launches.readAsStringSync() : '-'}; '
+              'output: $daemonLog';
+        },
+        timeout: const Duration(seconds: 60),
+      );
+      final old = await endpoint.ensureRunning(start: false);
+      final oldPid = ((await old.call('daemon.ping')) as Json)['pid'] as int;
+      old.close();
+
+      final result = await source(['exec', '--json', ...options(), 'hello']);
+      expect(result.exitCode, 0, reason: result.stderr.toString());
+      final events = LineSplitter.split(
+        result.stdout as String,
+      ).map((row) => jsonDecode(row) as Json).toList();
+      expect(events.last['answer'], 'You said: hello');
+
+      final launches = File(
+        p.join(store.path, 'fixture-launches'),
+      ).readAsLinesSync();
+      expect(launches, hasLength(2));
+      expect(int.parse(launches.first), oldPid);
+
+      final replaced = await endpoint.ensureRunning(start: false);
+      try {
+        expect(
+          ((await replaced.call('daemon.ping')) as Json)['build'],
+          harnessVersion,
+        );
+      } finally {
+        replaced.close();
+      }
+      expect(
+        int.parse(endpoint.file('daemon.pid').readAsStringSync()),
+        isNot(oldPid),
+      );
     },
   );
 

@@ -104,6 +104,25 @@ const _networkBrokers = [
 final class SeatbeltSandbox implements SandboxBackend {
   static const program = '/usr/bin/sandbox-exec';
 
+  /// The per-user temporary directory. macOS resolves it through `confstr`
+  /// rather than `$TMPDIR`, and Chrome's process singleton creates its Unix
+  /// socket there. Commands inherit a private `$TMPDIR`, so the profile has to
+  /// name this directory explicitly.
+  static final String? _temporaryRoot = _resolveTemporaryRoot();
+
+  static String? _resolveTemporaryRoot() {
+    if (!Platform.isMacOS) return null;
+    try {
+      final result = Process.runSync('/usr/bin/getconf', [
+        'DARWIN_USER_TEMP_DIR',
+      ]);
+      final path = (result.stdout as String).trim();
+      return path.isEmpty ? null : _canonical(path);
+    } on ProcessException {
+      return null;
+    }
+  }
+
   const SeatbeltSandbox();
 
   @override
@@ -115,6 +134,13 @@ final class SeatbeltSandbox implements SandboxBackend {
     String executable,
     List<String> arguments,
   ) {
+    // Socket paths are compared literally against the canonical roots, so a
+    // command reaches local IPC only inside directories it may write.
+    final localRoots = [
+      policy.workspace,
+      if (policy.scratch case final scratch?) scratch,
+      if (_temporaryRoot case final temporary?) temporary,
+    ];
     final profile = [
       '(version 1)',
       '(allow default)',
@@ -123,10 +149,23 @@ final class SeatbeltSandbox implements SandboxBackend {
       '(allow file-write* (subpath ${jsonEncode(policy.workspace)}))',
       if (policy.scratch case final scratch?)
         '(allow file-write* (subpath ${jsonEncode(scratch)}))',
+      // Creating the singleton socket directory needs no data writes, so the
+      // shared temporary directory stays create-only.
+      if (_temporaryRoot case final temporary?)
+        '(allow file-write-create (subpath ${jsonEncode(temporary)}))',
       for (final path in policy.maskedPaths)
         '(deny file-read* file-write* (subpath ${jsonEncode(path)}))',
       '(deny signal (target others))',
-      if (!policy.network) ...['(deny network*)', ..._networkBrokers],
+      if (!policy.network) ...[
+        '(deny network*)',
+        for (final root in localRoots) ...[
+          '(allow network-inbound (local unix-socket '
+              '(subpath ${jsonEncode(root)})))',
+          '(allow network-outbound (remote unix-socket '
+              '(subpath ${jsonEncode(root)})))',
+        ],
+        ..._networkBrokers,
+      ],
     ].join('\n');
     return (
       executable: program,

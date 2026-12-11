@@ -31,6 +31,11 @@ Run `make build` (or `make`) to write the native binary to `dist/harness`
 The single executable includes the built-in daemon and runs without a Dart SDK
 on the target machine.
 
+A daemon keeps the build it was launched from. When a command finds an idle
+daemon from a different build, it stops that daemon and starts the new one, so
+`make install` takes effect on the next command. Work in flight is never cut;
+such a client asks for `harness daemon stop` instead.
+
 Run `make dist` for a native archive and `dist/SHA256SUMS`, or set a target
 with `make dist TARGET=linux-x64`. Run `make dist-all` to package the native
 target and all Linux targets supported by Dart cross-compilation from your
@@ -193,12 +198,18 @@ Harness enables OS sandboxing by default. Set `sandbox.enabled` to `false`
 in the config or override it with `--sandbox` or `--no-sandbox`. With Seatbelt
 on macOS or Bubblewrap on Linux active, commands can read ordinary host files
 and write in the workspace and a per-command temporary directory. The sandbox
-restricts network access by default. A shell call can request network access
-with `network: true`. If the enabled sandbox fails its startup probe or is
-unavailable, Harness shows a notice and continues in the selected permission mode.
-On macOS the sandbox leaves LaunchServices and code-signing services reachable,
-so commands can start GUI processes such as browsers; only network egress stays
-closed unless the call passes `network: true`.
+closes TCP and UDP egress by default. Local Unix sockets stay reachable only
+inside the workspace and temporary directories; on macOS that includes the
+per-user temporary directory where browsers create their process-singleton
+socket (new entries are allowed there, existing ones stay read-only). A shell
+call can request full network access with `network: true`. If the enabled
+sandbox fails its startup probe or is unavailable, Harness shows a notice and
+continues in the selected permission mode. On macOS the sandbox leaves
+LaunchServices and code-signing services reachable, so commands can start
+browsers and other GUI processes. A browser's own sandbox fails to initialize
+under it, so it needs `--no-sandbox`; system apps that enforce launch
+constraints, such as Calculator, may still be rejected by the kernel when
+exec'd directly.
 
 Use `run_command` for an executable and argument list or `run_shell` for shell
 syntax. When offered, answer `y` to approve once, `s` for the session, or `a`

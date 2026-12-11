@@ -8,6 +8,7 @@ import 'package:flutter_agent_harness/private_file.dart';
 import 'package:flutter_agent_harness/runtime.dart'
     show Cancellation, Json, newId;
 import 'package:path/path.dart' as p;
+import '../version.dart';
 
 const protocolVersion = 1;
 const maxRequestBytes = 8 * 1024 * 1024;
@@ -32,9 +33,16 @@ bool _equal(String? actual, String expected) {
   return different == 0;
 }
 
+typedef _DaemonProbe = ({DaemonConnection connection, Json info});
+
 final class DaemonEndpoint {
-  DaemonEndpoint(this.store);
+  DaemonEndpoint(this.store, {this.build = harnessVersion});
   final String store;
+
+  /// The build this client expects the daemon to run. A daemon keeps the build
+  /// it was launched from, so a replaced binary only takes effect once the
+  /// process started from the old one is gone.
+  final String build;
   static final _localStarts = <String>{};
   File file(String name) => File(p.join(store, name));
 
@@ -66,7 +74,7 @@ final class DaemonEndpoint {
     }
   }
 
-  Future<DaemonConnection?> _probe(
+  Future<_DaemonProbe?> _probe(
     Duration timeout,
     Cancellation? cancellation,
   ) async {
@@ -74,8 +82,9 @@ final class DaemonEndpoint {
     final connection = connect();
     if (connection == null) return null;
     final removeCancel = cancellation?.onCancel(connection.close);
+    final Json info;
     try {
-      await connection.call('daemon.ping').timeout(timeout);
+      info = await connection.call('daemon.ping').timeout(timeout) as Json;
     } on Exception {
       connection.close();
       _checkStartupCancellation(cancellation);
@@ -84,7 +93,7 @@ final class DaemonEndpoint {
       removeCancel?.call();
     }
     _checkStartupCancellation(cancellation);
-    return connection;
+    return (connection: connection, info: info);
   }
 
   Future<DaemonConnection> ensureRunning({
@@ -92,14 +101,20 @@ final class DaemonEndpoint {
     Duration startupTimeout = const Duration(minutes: 2),
     Cancellation? cancellation,
   }) async {
-    final existing = await _probe(const Duration(seconds: 2), cancellation);
-    if (existing != null) return existing;
+    var existing = await _probe(const Duration(seconds: 2), cancellation);
+    if (existing != null) {
+      if (existing.info['build'] == build) return existing.connection;
+      // `harness daemon status` must still see a daemon left by another build.
+      if (!start) return existing.connection;
+      await _replace(existing, cancellation);
+      existing = null;
+    }
     _checkStartupCancellation(cancellation);
     if (!start) throw const DaemonError('No running harness daemon.');
 
     final watch = Stopwatch()..start();
     Duration remaining() => startupTimeout - watch.elapsed;
-    Future<DaemonConnection?> probe() async {
+    Future<_DaemonProbe?> probe() async {
       final budget = remaining();
       if (budget <= Duration.zero) return null;
       const limit = Duration(seconds: 2);
@@ -117,7 +132,7 @@ final class DaemonEndpoint {
             try {
               // A client can have published the endpoint since our first probe.
               final running = await probe();
-              if (running != null) return running;
+              if (running != null) return _accept(running);
               if (remaining() <= Duration.zero) break;
               return await _launchAndWait(
                 probe,
@@ -135,7 +150,7 @@ final class DaemonEndpoint {
           }
         }
         final running = await probe();
-        if (running != null) return running;
+        if (running != null) return _accept(running);
         final delay = remaining();
         if (delay > Duration.zero) {
           await Future<void>.delayed(
@@ -163,8 +178,52 @@ final class DaemonEndpoint {
     }
   }
 
+  /// A daemon that answers during launch must run this build too.
+  DaemonConnection _accept(_DaemonProbe found) {
+    if (found.info['build'] != build) {
+      found.connection.close();
+      throw DaemonStartupError(
+        'The harness daemon runs build ${found.info['build'] ?? 'unknown'}, '
+        'not $build. Run harness daemon stop and retry.',
+      );
+    }
+    return found.connection;
+  }
+
+  /// Remove a daemon left running by another build so the next launch starts
+  /// this one. A client must not replace a daemon that is executing work.
+  Future<void> _replace(_DaemonProbe stale, Cancellation? cancellation) async {
+    // Daemons from before the build field cannot prove they are idle. They
+    // must still be replaceable, or an upgrade would never take effect.
+    if (stale.info['idle'] == false) {
+      stale.connection.close();
+      throw DaemonError(
+        'The harness daemon is running build ${stale.info['build'] ?? 'unknown'}, '
+        'not $build. Finish running work, then run harness daemon stop.',
+      );
+    }
+    try {
+      await stale.connection
+          .call('daemon.stop')
+          .timeout(const Duration(seconds: 5));
+    } on Exception {
+      // A daemon can exit before it answers the stop request.
+    } finally {
+      stale.connection.close();
+    }
+    final watch = Stopwatch()..start();
+    while (watch.elapsed < const Duration(seconds: 15)) {
+      _checkStartupCancellation(cancellation);
+      if (!file('daemon.json').existsSync()) return;
+      await Future<void>.delayed(_startupPollInterval);
+    }
+    throw const DaemonStartupError(
+      'The previous harness daemon did not stop. Run harness daemon stop and retry.',
+    );
+  }
+
   Future<DaemonConnection> _launchAndWait(
-    Future<DaemonConnection?> Function() probe,
+    Future<_DaemonProbe?> Function() probe,
     Duration Function() remaining,
     Duration startupTimeout,
     Cancellation? cancellation,
@@ -209,10 +268,10 @@ final class DaemonEndpoint {
     try {
       while (remaining() > Duration.zero) {
         final connection = await probe();
-        if (connection != null) return connection;
+        if (connection != null) return _accept(connection);
         if (exited.isCompleted) {
           final replacement = await probe();
-          if (replacement != null) return replacement;
+          if (replacement != null) return _accept(replacement);
           throw const DaemonStartupError(
             'Harness daemon exited before it was ready. Run harness daemon serve --store DIR to see the startup error.',
           );

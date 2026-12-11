@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter_agent_harness/runtime.dart'
     show Cancellation, Json, newId;
 import 'package:path/path.dart' as p;
+import '../version.dart';
 
 import '../app/config.dart';
 import '../app/exec_command.dart';
@@ -50,8 +51,14 @@ Future<int> daemonCommand(
         host.terminal.write(
           stopping
               ? 'Harness daemon stopping.\n'
-              : 'Harness daemon running (PID ${result['pid']}).\n',
+              : 'Harness daemon running (PID ${result['pid']}, '
+                    'build ${result['build'] ?? 'unknown'}).\n',
         );
+        if (!stopping && result['build'] != harnessVersion) {
+          host.terminal.write(
+            'Run harness daemon stop to replace the older daemon.\n',
+          );
+        }
         return 0;
       } finally {
         connection.close();
@@ -221,7 +228,7 @@ Future<int> runDaemonExec(
           ? 'Interrupted.'
           : error is FormatException
           ? config?.redact(error.message) ?? error.message
-          : error is DaemonStartupError
+          : error is DaemonError
           ? config?.redact(error.message) ?? error.message
           : error is TypeError
           ? 'Invalid configuration field type.'

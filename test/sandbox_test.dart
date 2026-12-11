@@ -264,6 +264,63 @@ void main() {
   );
 
   test(
+    'Seatbelt scopes Unix sockets to writable roots and keeps TCP closed',
+    () async {
+      final commands = CommandTools(workspace, spool);
+      addTearDown(commands.shutdown);
+      final ctx = ToolContext(Cancellation(), (_, _) {});
+      Future<Json> run(String command) =>
+          commands.runShell({'command': command}, ctx);
+
+      // A process may bind and reach a socket in its private temp directory.
+      final local = await run(r'''
+sock="$TMPDIR/local.sock"
+/usr/bin/nc -lU "$sock" >/dev/null 2>&1 & server=$!
+i=0; while [ ! -S "$sock" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+printf hi | /usr/bin/nc -w1 -U "$sock"; rc=$?
+kill $server 2>/dev/null
+exit $rc
+''');
+      expect(local['exitCode'], 0, reason: '${local['stderr']}');
+
+      // The per-user temp directory, which macOS derives without $TMPDIR,
+      // accepts new entries so browsers can create their socket directory,
+      // but existing files there stay protected.
+      final probe = p.join(Directory.systemTemp.path, 'harness-probe-$pid');
+      addTearDown(() {
+        final dir = Directory(probe);
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      });
+      expect((await run('mkdir $probe'))['exitCode'], 0);
+      final existing = File('$probe/outside')..writeAsStringSync('original');
+      final write = await run('printf x > ${existing.path}');
+      expect(write['exitCode'], isNot(0));
+      expect(write['stderr'], contains('Operation not permitted'));
+      expect(existing.readAsStringSync(), 'original');
+
+      // A socket outside those roots stays unreachable even when it exists.
+      final outside = Directory('/private/tmp/harness-socket-$pid')
+        ..createSync(recursive: true);
+      addTearDown(() {
+        if (outside.existsSync()) outside.deleteSync(recursive: true);
+      });
+      final path = p.join(outside.path, 'outside.sock');
+      final listener = await Process.start('/usr/bin/nc', ['-lU', path]);
+      addTearDown(listener.kill);
+      for (var i = 0; i < 100; i++) {
+        if (FileSystemEntity.typeSync(path) != FileSystemEntityType.notFound) {
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      final denied = await run('printf hi | /usr/bin/nc -w1 -U $path');
+      expect(denied['exitCode'], isNot(0));
+    },
+    skip: Platform.isMacOS ? false : 'macOS kernel test',
+  );
+
+  test(
     'a session owns jobs across completed and paused turns and closes the process tree',
     () async {
       final store = SessionStore(Directory(p.join(root.path, 'store')));
