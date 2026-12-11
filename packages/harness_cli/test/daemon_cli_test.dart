@@ -17,6 +17,7 @@ import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
 void main() {
+  const idleEnvironment = {'HARNESS_DAEMON_IDLE_SECONDS': '1'};
   late Directory root, workspace, store;
   late String binary, config;
   Directory? build;
@@ -72,17 +73,119 @@ void main() {
     '--model',
     'scripted:test',
   ];
-  Future<_Cli> start([List<String> args = const []]) async {
+  Future<_Cli> start([
+    List<String> args = const [],
+    Map<String, String> environment = const {},
+  ]) async {
     final cli = _Cli(
       await Process.start(
         binary,
         ['--plain', ...options(), ...args],
-        environment: {'HARNESS_LANG': 'en'},
+        environment: {'HARNESS_LANG': 'en', ...environment},
       ),
     );
     addTearDown(cli.close);
     return cli;
   }
+
+  test(
+    'daemon keeps attached sessions and exits after they disconnect',
+    () async {
+      final cli = await start([], idleEnvironment);
+      await cli.send('before idle shutdown');
+      await cli.waitFor('You said: before idle shutdown');
+      final session = SessionStore(store).list().single;
+      final endpoint = DaemonEndpoint(store.path);
+      final pidFile = endpoint.file('daemon.pid');
+      final pid = pidFile.readAsStringSync();
+
+      await Future<void>.delayed(const Duration(seconds: 4));
+      expect(pidFile.readAsStringSync(), pid);
+      await cli.exit();
+      await _until(() => !endpoint.file('daemon.token').existsSync());
+      expect(endpoint.file('daemon.json').existsSync(), isFalse);
+      expect(pidFile.existsSync(), isFalse);
+
+      final restarted = await Process.run(binary, [
+        'exec',
+        ...options(),
+        '--session',
+        p.basename(session.path),
+        'after restart',
+      ], environment: idleEnvironment);
+      expect(restarted.exitCode, 0, reason: restarted.stderr.toString());
+      expect(restarted.stdout, contains('You said: after restart'));
+      expect(SessionStore(store).list().single.path, session.path);
+      expect(pidFile.readAsStringSync(), isNot(pid));
+      await _until(() => !endpoint.file('daemon.token').existsSync());
+    },
+  );
+
+  test('daemon exits only after a detached shell job finishes', () async {
+    final cli = await start([
+      '--no-sandbox',
+      '--permission-mode',
+      'bypassPermissions',
+    ], idleEnvironment);
+    await cli.send('shell-bg while [ ! -f finish ]; do sleep 0.1; done');
+    late Directory session;
+    await _until(() {
+      final current = SessionStore(store).list().singleOrNull;
+      if (current == null ||
+          !Session.history(
+            current,
+          ).any((row) => row['type'] == 'runFinished')) {
+        return false;
+      }
+      session = current;
+      return true;
+    });
+    expect(
+      Session.history(session).any((row) => row['type'] == 'jobSpawned'),
+      isTrue,
+    );
+    await cli.exit();
+
+    final endpoint = DaemonEndpoint(store.path);
+    await Future<void>.delayed(const Duration(seconds: 4));
+    expect(endpoint.file('daemon.json').existsSync(), isTrue);
+    expect(
+      Session.history(session).any((row) => row['type'] == 'jobFinished'),
+      isFalse,
+    );
+    File(p.join(workspace.path, 'finish')).createSync();
+    await _until(() => !endpoint.file('daemon.token').existsSync());
+    expect(
+      Session.history(session),
+      contains(
+        allOf(
+          containsPair('type', 'jobFinished'),
+          containsPair('status', 'exited'),
+        ),
+      ),
+    );
+  }, skip: Platform.isWindows);
+
+  test('daemon exits after the last scheduled occurrence', () async {
+    final added = await Process.run(binary, [
+      'schedule',
+      'add',
+      ...options(),
+      '--every',
+      '5',
+      '--max-runs',
+      '1',
+      'scheduled before shutdown',
+    ], environment: idleEnvironment);
+    expect(added.exitCode, 0, reason: added.stderr.toString());
+    final endpoint = DaemonEndpoint(store.path);
+    await _until(() => !endpoint.file('daemon.token').existsSync());
+    final session = SessionStore(store).list().single;
+    expect(
+      Session.history(session).lastWhere((row) => row['type'] == 'runFinished'),
+      containsPair('answer', 'You said: scheduled before shutdown'),
+    );
+  }, skip: Platform.isWindows);
 
   test(
     'RPC permission modes and sandbox override use the same policy',

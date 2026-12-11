@@ -12,7 +12,6 @@ import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/transcript.dart';
 import 'package:flutter_agent_harness/watcher.dart';
 import 'package:path/path.dart' as p;
-import '../version.dart';
 
 import '../app/config.dart';
 import '../app/controller.dart';
@@ -92,7 +91,10 @@ Future<void> serveDaemon(String store, HarnessHost host) async {
 }
 
 final class _Daemon {
-  _Daemon(this.listener, this.store, this.host) {
+  _Daemon(this.listener, this.store, this.host)
+    : _idleTimeout = host.environment[detachedDaemonEnvironment] == '1'
+          ? _detachedIdleTimeout(host)
+          : null {
     final watcher = _watcher;
     if (watcher != null) {
       try {
@@ -125,15 +127,26 @@ final class _Daemon {
       _trimSessions();
       engine.sweepTasks();
       if (_retryExternal) _drainExternal();
+      _stopIfIdle();
     });
   }
 
   static const _idleSessionLimit = 16;
 
+  static Duration _detachedIdleTimeout(HarnessHost host) {
+    final seconds = int.tryParse(
+      host.environment['HARNESS_DAEMON_IDLE_SECONDS'] ?? '',
+    );
+    return Duration(seconds: seconds != null && seconds > 0 ? seconds : 30);
+  }
+
   final DaemonListener listener;
   final String store;
   final HarnessHost host;
   final stopped = Completer<void>();
+  final Duration? _idleTimeout;
+  final _idleTime = Stopwatch();
+  int _activeRequests = 0;
   late final _watcher = daemonExternalWatches(store, host.environment);
   StreamSubscription<TaskWake>? _externalEvents;
   final _resuming = <String, Future<void>>{};
@@ -258,6 +271,30 @@ final class _Daemon {
   void stop() {
     if (!stopped.isCompleted) stopped.complete();
   }
+
+  void _stopIfIdle() {
+    final timeout = _idleTimeout;
+    if (timeout == null || stopped.isCompleted) return;
+    if (_activeRequests != 0 ||
+        !_idle ||
+        _retiring.isNotEmpty ||
+        engine.hasRunningTasks ||
+        _retryExternal ||
+        _resuming.isNotEmpty ||
+        _watcher?.hasPendingWork == true ||
+        _scheduleStartupRetry != null ||
+        _schedules?.hasPendingWork == true ||
+        sessions.values.any(_hasLiveJobs)) {
+      _resetIdleTime();
+      return;
+    }
+    _idleTime.start();
+    if (_idleTime.elapsed >= timeout && listener.claimIdleShutdown()) stop();
+  }
+
+  void _resetIdleTime() => _idleTime
+    ..stop()
+    ..reset();
 
   Future<void> close() async {
     _sessionSweep.cancel();
@@ -480,6 +517,7 @@ final class _Daemon {
   }
 
   Future<void> handle(HttpRequest request) async {
+    _activeRequests++;
     final response = request.response;
     try {
       final body = <int>[];
@@ -496,7 +534,11 @@ final class _Daemon {
         await response.close();
         return;
       }
+      _resetIdleTime();
       if (request.method == 'GET' && request.uri.path == '/events') {
+        if (stopped.isCompleted) {
+          throw const DaemonError('Harness daemon is stopping.');
+        }
         final query = request.uri.queryParameters;
         final after = query['after'] ?? request.headers.value('last-event-id');
         final cursor = int.tryParse(after ?? '');
@@ -532,6 +574,8 @@ final class _Daemon {
       await _closeResponse(response);
     } on Exception {
       await _closeResponse(response);
+    } finally {
+      _activeRequests--;
     }
   }
 
@@ -670,9 +714,7 @@ final class _Daemon {
           session.feed.prompt != null ||
           engine.hasLiveTasks(session.id))
         continue;
-      final durable = session.controller?.session;
-      durable?.flushIdleJobEvents();
-      if (durable?.hasLiveJobs != true) idle.add(session);
+      if (!_hasLiveJobs(session)) idle.add(session);
     }
     final excess = idle.length - _idleSessionLimit;
     if (excess <= 0) return;
@@ -680,6 +722,12 @@ final class _Daemon {
       sessions.remove(session.id);
       _retiring[session.id] = _closeIdleSession(session);
     }
+  }
+
+  bool _hasLiveJobs(_Session session) {
+    final durable = session.controller?.session;
+    durable?.flushIdleJobEvents();
+    return durable?.hasLiveJobs == true;
   }
 
   Future<void> _closeIdleSession(_Session session) async {
@@ -716,7 +764,7 @@ final class _Daemon {
   }
 
   Future<dynamic> _dispatch(String method, Json params) async {
-    if (stopped.isCompleted && method != 'daemon.ping') {
+    if (stopped.isCompleted) {
       throw const DaemonError('Harness daemon is stopping.');
     }
     switch (method) {
@@ -1099,11 +1147,15 @@ final class _Session implements AgentView {
     _closing = true;
     cancellation?.cancel();
     try {
-      await _work;
-    } on Exception {
-      // Turn failure already reached its caller.
+      try {
+        await _work;
+      } on Exception {
+        // Turn failure already reached its caller.
+      }
+      await controller?.close();
+    } finally {
+      await feed.close();
     }
-    await controller?.close();
   }
 
   @override
@@ -1250,8 +1302,12 @@ final class _Execution {
   Future<void> close() => _closing ??= _close();
 
   Future<void> _close() async {
-    await work;
-    await terminal.close();
+    try {
+      await work;
+      await terminal.close();
+    } finally {
+      await feed.close();
+    }
   }
 
   Future<Json> run(

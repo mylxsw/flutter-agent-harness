@@ -400,6 +400,8 @@ final class Orchestrator {
     sweep();
   }
 
+  bool get hasRunningTasks => _live.isNotEmpty;
+
   bool hasLiveTasks(String owner) =>
       _live.keys.any((id) => tasks.lookup(id)?.owner == owner) ||
       tasks.records.any(

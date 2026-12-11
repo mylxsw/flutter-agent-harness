@@ -433,6 +433,7 @@ final class DaemonListener {
   final Directory? _socketDir;
   final String _key;
   final _nonces = <String, int>{};
+  RandomAccessFile? _shutdownLock;
 
   static Future<DaemonListener?> bind(String store) async {
     final endpoint = DaemonEndpoint(store);
@@ -527,6 +528,15 @@ final class DaemonListener {
     return true;
   }
 
+  /// Keep a new CLI launch waiting until this process releases the store.
+  bool claimIdleShutdown() {
+    try {
+      return (_shutdownLock = _endpoint._tryStartLock()) != null;
+    } on FileSystemException {
+      return false;
+    }
+  }
+
   Future<void> close() async {
     try {
       await server.close(force: true);
@@ -538,7 +548,11 @@ final class DaemonListener {
       try {
         _socketDir?.deleteSync(recursive: true);
       } finally {
-        _lock.closeSync();
+        try {
+          _lock.closeSync();
+        } finally {
+          _shutdownLock?.closeSync();
+        }
       }
     }
   }

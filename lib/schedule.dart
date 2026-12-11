@@ -72,6 +72,8 @@ final class ScheduleManager {
   Completer<void>? _resultReady;
   Future<void>? _closing;
 
+  bool get hasPendingWork => _running.isNotEmpty || _timer?.isActive == true;
+
   List<Json> list() => _rows.values.map(_public).toList();
 
   Json add({

@@ -216,11 +216,17 @@ void _externalDaemonCase(
       final output = StringBuffer();
       final endpoint = DaemonEndpoint(store.path);
 
-      Future<(Process, DaemonConnection)> start() async {
+      Future<(Process, DaemonConnection)> start({bool autoIdle = false}) async {
         final daemon = await Process.start(
           _binary,
           ['daemon', 'serve', '--store', store.path],
-          environment: {'EXTERNAL_TEST_FIXTURE_KEY': 'fixture-only'},
+          environment: {
+            'EXTERNAL_TEST_FIXTURE_KEY': 'fixture-only',
+            if (autoIdle) ...{
+              detachedDaemonEnvironment: '1',
+              'HARNESS_DAEMON_IDLE_SECONDS': '1',
+            },
+          },
         );
         daemon.stdout.transform(utf8.decoder).listen(output.write);
         daemon.stderr.transform(utf8.decoder).listen(output.write);
@@ -254,7 +260,7 @@ void _externalDaemonCase(
         return (daemon, result!);
       }
 
-      final (first, client) = await start();
+      final (first, client) = await start(autoIdle: detached);
       unawaited(
         client
             .call('session.turn', {

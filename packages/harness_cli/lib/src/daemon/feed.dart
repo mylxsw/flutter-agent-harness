@@ -42,12 +42,18 @@ final class EventFeed {
     prompt = null;
   }
 
+  Future<void> close() => Future.wait(_clients.map((client) => client.close()));
+
   Future<void> attach(HttpResponse response, int? after) async {
     response.headers
       ..contentType = ContentType('text', 'event-stream', charset: 'utf-8')
+      ..chunkedTransferEncoding = false
       ..set(HttpHeaders.cacheControlHeader, 'no-store');
+    response.persistentConnection = false;
     response.bufferOutput = false;
-    final sink = _EventSink(response);
+    // An open HttpResponse can swallow write errors when its peer goes away.
+    // Own the socket so a terminal disconnect ends the subscription at EOF.
+    final sink = _EventSink(response.detachSocket());
     _clients.add(sink);
     try {
       for (final event in _history) {
@@ -93,14 +99,14 @@ final class _EventFrame {
 }
 
 final class _EventSink {
-  _EventSink(this.response) {
+  _EventSink(this._socket) {
     heartbeat = Timer.periodic(
       const Duration(seconds: 10),
       (_) => _enqueue(': heartbeat\n\n'),
     );
   }
 
-  final HttpResponse response;
+  final Future<Socket> _socket;
   final _queue = Queue<String>();
   late final Timer heartbeat;
   bool _writing = false;
@@ -109,12 +115,12 @@ final class _EventSink {
 
   Future<void> get done async {
     try {
-      await response.done;
+      final socket = await _socket;
+      await Future.any([socket.drain<void>(), socket.done]);
     } on IOException {
       // The terminal detached.
     } finally {
-      _closed = true;
-      heartbeat.cancel();
+      await close();
     }
   }
 
@@ -125,9 +131,7 @@ final class _EventSink {
     _queue.add(frame);
     _bytes += frame.length;
     if (_bytes > 16 * 1024 * 1024) {
-      _closed = true;
-      _queue.clear();
-      unawaited(_close());
+      unawaited(close());
     } else if (!_writing) {
       unawaited(_flush());
     }
@@ -136,23 +140,27 @@ final class _EventSink {
   Future<void> _flush() async {
     _writing = true;
     try {
+      final socket = await _socket;
       while (_queue.isNotEmpty && !_closed) {
         final frame = _queue.removeFirst();
         _bytes -= frame.length;
-        response.write(frame);
-        await response.flush().timeout(const Duration(seconds: 30));
+        socket.write(frame);
+        await socket.flush().timeout(const Duration(seconds: 30));
       }
     } on Exception {
-      _closed = true;
-      await _close();
+      await close();
     } finally {
       _writing = false;
     }
   }
 
-  Future<void> _close() async {
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    heartbeat.cancel();
+    _queue.clear();
     try {
-      await response.close();
+      (await _socket).destroy();
     } on IOException {
       // The terminal detached.
     }

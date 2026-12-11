@@ -138,6 +138,13 @@ final class TaskWatcher {
   static String taskId(String parent, String idempotencyKey) =>
       externalKey(parent, idempotencyKey);
   Set<String> get activeTaskIds => Set.unmodifiable(_active.keys);
+  bool get hasPendingWork =>
+      _active.isNotEmpty ||
+      _records.values.any(
+        (watch) =>
+            watch.row['cancelPending'] == true ||
+            (watch.row['wakes'] as List).isNotEmpty,
+      );
   int? pollCount(String id) => _records[id]?.row['pollCount'] as int?;
   Json? status(String id) {
     final watch = _records[id];

@@ -50,6 +50,8 @@ final class HarnessEngine {
   bool hasLiveTasks(String sessionId) =>
       _orchestrator?.hasLiveTasks(sessionId) ?? false;
 
+  bool get hasRunningTasks => _orchestrator?.hasRunningTasks ?? false;
+
   void sweepTasks() => _orchestrator?.sweep();
 
   Future<void> close() async {

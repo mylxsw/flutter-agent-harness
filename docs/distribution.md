@@ -49,8 +49,13 @@ and submitting a different decision returns `conflict`. Older IDs return
 
 `harness daemon status` reports the daemon for the selected store.
 `harness daemon stop` stops it, including any active turns.
+The daemon started by the CLI exits after 30 seconds without clients or work.
+Background jobs, external task watches, and schedules with a future run keep
+it alive. Set `HARNESS_DAEMON_IDLE_SECONDS` to a positive number of seconds
+before the CLI starts the daemon to change the delay.
 `harness daemon serve` runs it in the foreground. A global Dart installation
-also provides the `harnessd` command for foreground use. Pass the same
+also provides the `harnessd` command for foreground use. Foreground daemons
+stay up until explicitly stopped. Pass the same
 `--store DIR` to a client or daemon command to choose a specific store.
 Clients starting the same store share one launch. A cold launch has up to two
 minutes to become ready, including Dart compilation in source mode. If the
