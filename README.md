@@ -196,6 +196,9 @@ and write in the workspace and a per-command temporary directory. The sandbox
 restricts network access by default. A shell call can request network access
 with `network: true`. If the enabled sandbox fails its startup probe or is
 unavailable, Harness shows a notice and continues in the selected permission mode.
+On macOS the sandbox leaves LaunchServices and code-signing services reachable,
+so commands can start GUI processes such as browsers; only network egress stays
+closed unless the call passes `network: true`.
 
 Use `run_command` for an executable and argument list or `run_shell` for shell
 syntax. When offered, answer `y` to approve once, `s` for the session, or `a`

@@ -1,0 +1,64 @@
+# fix(seatbelt): keep DNS, code signing and LaunchServices reachable
+--- a/lib/sandbox.dart
++++ b/lib/sandbox.dart
+@@ -85,6 +85,21 @@
+     List<String> arguments,
+   ) => (executable: executable, arguments: arguments);
+ }
++
++/// Services that perform network I/O on a client's behalf. `(deny network*)`
++/// covers sockets, so these brokers are the only remaining egress channel and
++/// are kept closed by name while network access is withheld.
++///
++/// Denying `mach-lookup` wholesale instead is what this replaced, and it is not
++/// safe: it also cuts off mDNSResponder (DNS), the code-signing check that
++/// `securityd` performs at exec time, and LaunchServices registration. Under a
++/// blanket deny a GUI process is killed with "Code Signature Invalid" or aborts
++/// inside `_RegisterApplication` before it can draw anything.
++const _networkBrokers = [
++  '(deny mach-lookup (global-name "com.apple.dnssd.service"))',
++  '(deny mach-lookup (global-name "com.apple.nsurlsessiond"))',
++  '(deny mach-lookup (global-name "com.apple.networkd"))',
++];
+ 
+ final class SeatbeltSandbox implements SandboxBackend {
+   static const program = '/usr/bin/sandbox-exec';
+@@ -111,7 +126,7 @@
+       for (final path in policy.maskedPaths)
+         '(deny file-read* file-write* (subpath ${jsonEncode(path)}))',
+       '(deny signal (target others))',
+-      if (!policy.network) ...['(deny network*)', '(deny mach-lookup)'],
++      if (!policy.network) ...['(deny network*)', ..._networkBrokers],
+     ].join('\n');
+     return (
+       executable: program,
+--- a/test/sandbox_test.dart
++++ b/test/sandbox_test.dart
+@@ -193,6 +193,27 @@
+     expect(decide(second)['verdict'], 'deny');
+   });
+ 
++  test('Seatbelt profile leaves host machine services reachable', () {
++    final launch = const SeatbeltSandbox().wrap(
++      SandboxPolicy(Directory.systemTemp.path),
++      '/bin/sh',
++      const ['-c', 'true'],
++    );
++    final rules = launch.arguments[1]
++        .split('\n')
++        .map((line) => line.trim())
++        .toSet();
++    // A blanket mach-lookup deny also takes out DNS, the exec-time code
++    // signature check and LaunchServices registration, so nothing that needs a
++    // window can start. Sockets stay closed through the network rule instead.
++    expect(rules, isNot(contains('(deny mach-lookup)')));
++    expect(rules, contains('(deny network*)'));
++    expect(
++      rules.any((rule) => rule.contains('com.apple.dnssd.service')),
++      isTrue,
++    );
++  });
++
+   test(
+     'Seatbelt allows host reads and temp writes and limits outside writes and network',
+     () async {

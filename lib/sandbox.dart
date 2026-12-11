@@ -86,6 +86,21 @@ final class UnsandboxedFallback implements SandboxBackend {
   ) => (executable: executable, arguments: arguments);
 }
 
+/// Services that perform network I/O on a client's behalf. `(deny network*)`
+/// covers sockets, so these brokers are the only remaining egress channel and
+/// are kept closed by name while network access is withheld.
+///
+/// Denying `mach-lookup` wholesale instead is what this replaced, and it is not
+/// safe: it also cuts off mDNSResponder (DNS), the code-signing check that
+/// `securityd` performs at exec time, and LaunchServices registration. Under a
+/// blanket deny a GUI process is killed with "Code Signature Invalid" or aborts
+/// inside `_RegisterApplication` before it can draw anything.
+const _networkBrokers = [
+  '(deny mach-lookup (global-name "com.apple.dnssd.service"))',
+  '(deny mach-lookup (global-name "com.apple.nsurlsessiond"))',
+  '(deny mach-lookup (global-name "com.apple.networkd"))',
+];
+
 final class SeatbeltSandbox implements SandboxBackend {
   static const program = '/usr/bin/sandbox-exec';
 
@@ -111,7 +126,7 @@ final class SeatbeltSandbox implements SandboxBackend {
       for (final path in policy.maskedPaths)
         '(deny file-read* file-write* (subpath ${jsonEncode(path)}))',
       '(deny signal (target others))',
-      if (!policy.network) ...['(deny network*)', '(deny mach-lookup)'],
+      if (!policy.network) ...['(deny network*)', ..._networkBrokers],
     ].join('\n');
     return (
       executable: program,

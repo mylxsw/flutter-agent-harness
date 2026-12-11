@@ -248,6 +248,17 @@ void main() {
       final connection = '/usr/bin/nc -z -G 1 127.0.0.1 ${server.port}';
       expect((await run(connection))['exitCode'], isNot(0));
       expect((await run(connection, network: true))['exitCode'], 0);
+
+      // A blanket mach-lookup deny takes out LaunchServices along with the
+      // network brokers, and every GUI process then dies at startup. Compare
+      // against an unsandboxed run so a host without a window server does not
+      // turn this into a false failure.
+      final host = await Process.run('/usr/bin/lsappinfo', const ['list']);
+      if ((host.stdout as String).trim().isNotEmpty) {
+        final sandboxed = await run('/usr/bin/lsappinfo list');
+        expect(sandboxed['exitCode'], 0, reason: '${sandboxed['stderr']}');
+        expect((sandboxed['stdout'] as String).trim(), isNotEmpty);
+      }
     },
     skip: Platform.isMacOS ? false : 'macOS kernel test',
   );
