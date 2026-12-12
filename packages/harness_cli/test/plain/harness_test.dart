@@ -97,7 +97,7 @@ void main() {
         ('you> ', 'read big.txt'),
         ('you> ', 'read big.txt'),
         ('you> ', '/model small'),
-        ('you> ', '/compact now'),
+        ('you> ', '/compact'),
         ('you> ', '/usage'),
         ('you> ', '/exit'),
       ]);

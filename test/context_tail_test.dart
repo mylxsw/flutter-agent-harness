@@ -8,6 +8,270 @@ import 'package:test/test.dart';
 
 void main() {
   test(
+    'automatic compaction starts at the configured ratio and repeats',
+    () async {
+      final events = <Json>[
+        {'type': 'runStarted', 'sequence': 1, 'message': 'first fact ' * 800},
+        {
+          'type': 'modelResponded',
+          'sequence': 2,
+          'kind': 'answer',
+          'text': 'done',
+        },
+        {'type': 'runStarted', 'sequence': 3, 'message': 'second fact ' * 800},
+        {
+          'type': 'modelResponded',
+          'sequence': 4,
+          'kind': 'answer',
+          'text': 'done',
+        },
+        {'type': 'runStarted', 'sequence': 5, 'message': 'active instruction'},
+      ];
+      final history = <Json>[
+        {'role': 'user', 'text': 'first fact ' * 800},
+        {'role': 'assistant', 'text': 'done'},
+        {'role': 'user', 'text': 'second fact ' * 800},
+        {'role': 'assistant', 'text': 'done'},
+        {'role': 'user', 'text': 'active instruction'},
+      ];
+      final planner = ContextPlanner(
+        6000,
+        512,
+        () => events,
+        (type, data) => events.add({'type': type, ...data}),
+        null,
+      );
+      expect(planner.automaticThreshold, 4800);
+      final first = await planner.prepare(history, {}, Cancellation());
+      final firstCommit = events.lastWhere(
+        (event) => event['type'] == 'compactionCommitted',
+      );
+      expect(planner.calibratedSize(first, {}), lessThan(4800));
+
+      events.addAll([
+        {'type': 'runStarted', 'sequence': 6, 'message': 'third fact ' * 2000},
+        {
+          'type': 'modelResponded',
+          'sequence': 7,
+          'kind': 'answer',
+          'text': 'done',
+        },
+        {
+          'type': 'runStarted',
+          'sequence': 8,
+          'message': 'new active instruction',
+        },
+      ]);
+      final secondHistory = [
+        ...history,
+        {'role': 'user', 'text': 'third fact ' * 2000},
+        {'role': 'assistant', 'text': 'done'},
+        {'role': 'user', 'text': 'new active instruction'},
+      ];
+      final second = await planner.prepare(secondHistory, {}, Cancellation());
+      final commits = events.where(
+        (event) => event['type'] == 'compactionCommitted',
+      );
+      expect(commits, hasLength(2));
+      expect(
+        commits.last['toSequence'],
+        greaterThan(firstCommit['toSequence']),
+      );
+      expect(second.where((m) => m['role'] == 'user'), hasLength(3));
+      expect(second.last['text'], 'new active instruction');
+    },
+  );
+
+  test(
+    'malformed summaries retain pure conversation evidence in fallback',
+    () async {
+      final fact = '重要事实。' * 500;
+      final events = <Json>[
+        {'type': 'runStarted', 'sequence': 1, 'message': fact},
+        {
+          'type': 'modelResponded',
+          'sequence': 2,
+          'kind': 'answer',
+          'text': 'ack',
+        },
+        {'type': 'runStarted', 'sequence': 3, 'message': 'older detail ' * 500},
+        {
+          'type': 'modelResponded',
+          'sequence': 4,
+          'kind': 'answer',
+          'text': 'ack',
+        },
+        {
+          'type': 'runStarted',
+          'sequence': 5,
+          'message': 'keep this newer fact',
+        },
+      ];
+      final history = <Json>[
+        {'role': 'user', 'text': fact},
+        {'role': 'assistant', 'text': 'ack'},
+        {'role': 'user', 'text': 'older detail ' * 500},
+        {'role': 'assistant', 'text': 'ack'},
+        {'role': 'user', 'text': 'keep this newer fact'},
+      ];
+      final planner = ContextPlanner(
+        6000,
+        512,
+        () => events,
+        (type, data) => events.add({'type': type, ...data}),
+        const _MalformedSummary(),
+      );
+      final view = await planner.prepare(
+        history,
+        {},
+        Cancellation(),
+        force: true,
+      );
+      final commit = events.singleWhere(
+        (event) => event['type'] == 'compactionCommitted',
+      );
+      expect(commit['method'], 'mechanical');
+      expect(commit['summary']['notes'], contains('older detail'));
+      expect(view.last['text'], 'keep this newer fact');
+    },
+  );
+
+  test('a multi-call tool group is kept as complete pairs', () async {
+    final events = <Json>[
+      {'type': 'runStarted', 'sequence': 1, 'message': 'start'},
+    ];
+    final history = <Json>[
+      {'role': 'user', 'text': 'start'},
+    ];
+    for (final (base, size) in [(2, 200), (4, 300)]) {
+      final calls = [
+        for (var i = 0; i < 2; i++)
+          {
+            'toolCallId': 'call${base + i}',
+            'name': 'read_file',
+            'arguments': {'path': 'file${base + i}'},
+          },
+      ];
+      for (final (i, call) in calls.indexed) {
+        events.add({
+          'type': 'toolFinished',
+          'sequence': base + i,
+          ...call,
+          'result': {'status': 'ok', 'text': 'x' * size},
+        });
+      }
+      history.add({'role': 'assistant', 'calls': calls});
+      for (final call in calls) {
+        history.add({
+          'role': 'tool',
+          ...call,
+          'result': {'status': 'ok', 'text': 'x' * size},
+        });
+      }
+    }
+    final planner = ContextPlanner(
+      2500,
+      256,
+      () => events,
+      (type, data) => events.add({'type': type, ...data}),
+      null,
+    );
+    final view = await planner.prepare(
+      history,
+      {},
+      Cancellation(),
+      force: true,
+    );
+    final ids = view
+        .where((m) => m['role'] == 'tool')
+        .map((m) => m['toolCallId'])
+        .toList();
+    for (final id in ids) {
+      expect(
+        view.any(
+          (m) =>
+              m['role'] == 'assistant' &&
+              (m['calls'] as List).any((call) => call['toolCallId'] == id),
+        ),
+        isTrue,
+      );
+    }
+  });
+
+  test(
+    'skips keep the compaction recovery chain and handle no actionable prefix',
+    () async {
+      final events = <Json>[
+        {'type': 'runStarted', 'sequence': 1, 'message': 'start'},
+        {
+          'type': 'modelResponded',
+          'sequence': 2,
+          'kind': 'answer',
+          'text': 'done',
+        },
+        {'type': 'runStarted', 'sequence': 3, 'message': 'active'},
+      ];
+      final planner = ContextPlanner(
+        3000,
+        256,
+        () => events,
+        (type, data) => events.add({'type': type, ...data}),
+        const _NonShrinkingSummary(),
+      );
+      await planner.prepare(
+        [
+          {'role': 'user', 'text': 'start'},
+          {'role': 'assistant', 'text': 'done'},
+          {'role': 'user', 'text': 'active'},
+        ],
+        {},
+        Cancellation(),
+        force: true,
+      );
+      final started = events.singleWhere(
+        (e) => e['type'] == 'compactionStarted',
+      );
+      final skipped = events.singleWhere(
+        (e) => e['type'] == 'compactionSkipped',
+      );
+      expect(skipped['compactionId'], started['compactionId']);
+      await ContextPlanner(3000, 256, () => events, (_, _) {}, null).prepare(
+        [
+          {'role': 'user', 'text': 'start'},
+          {'role': 'assistant', 'text': 'done'},
+          {'role': 'user', 'text': 'active'},
+        ],
+        {},
+        Cancellation(),
+      );
+
+      final onlyTurnEvents = <Json>[
+        {'type': 'runStarted', 'sequence': 1, 'message': 'only turn'},
+      ];
+      await ContextPlanner(
+        3000,
+        256,
+        () => onlyTurnEvents,
+        (type, data) => onlyTurnEvents.add({'type': type, ...data}),
+        null,
+      ).prepare(
+        [
+          {'role': 'user', 'text': 'only turn'},
+        ],
+        {},
+        Cancellation(),
+        force: true,
+      );
+      expect(
+        onlyTurnEvents.singleWhere(
+          (e) => e['type'] == 'compactionSkipped',
+        )['reason'],
+        'noActionablePrefix',
+      );
+    },
+  );
+
+  test(
     'the protected tail keeps the newest complete exchange even when it exceeds its token share',
     () async {
       final events = <Json>[
@@ -91,7 +355,7 @@ void main() {
           'name': 'read_file',
           'arguments': {'path': 'file$i'},
         };
-        final result = {'status': 'ok', 'text': 'a' * 300};
+        final result = {'status': 'ok', 'text': 'a' * 3000};
         events.add({
           'type': 'toolFinished',
           'sequence': i + 2,
@@ -122,10 +386,10 @@ void main() {
       final commit = events.singleWhere(
         (e) => e['type'] == 'compactionCommitted',
       );
-      expect(commit['toSequence'], 2);
+      expect(commit['toSequence'], 3);
       expect(
         view.where((m) => m['role'] == 'tool').map((m) => m['toolCallId']),
-        ['id1', 'id2'],
+        ['id2'],
       );
     },
   );
@@ -209,6 +473,49 @@ void main() {
       expect(jsonEncode(history), contains(opaque));
     },
   );
+}
+
+class _MalformedSummary implements ModelClient {
+  const _MalformedSummary();
+
+  @override
+  String get adapter => 'fixture';
+
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    yield TextDelta('not json');
+    yield AttemptCompleted('endTurn', 'answer');
+  }
+}
+
+class _NonShrinkingSummary implements ModelClient {
+  const _NonShrinkingSummary();
+
+  @override
+  String get adapter => 'fixture';
+
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    yield TextDelta(
+      jsonEncode({
+        'goal': 'Continue',
+        'notes': 'x' * 15000,
+        'progress': [],
+        'decisions': [],
+        'files': [],
+        'openItems': [],
+      }),
+    );
+    yield AttemptCompleted('endTurn', 'answer');
+  }
 }
 
 class _UnsafeSummary implements ModelClient {

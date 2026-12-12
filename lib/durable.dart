@@ -371,6 +371,7 @@ class DurableSession {
     PolicyOptions options, {
     bool compact = false,
     bool dryRun = false,
+    num? compactionRatio,
     ModelClient? summarizer,
   }) async {
     final writer = compact && !dryRun
@@ -378,6 +379,7 @@ class DurableSession {
         : null;
     try {
       final state = transcript;
+      final planningEvents = [...state.events];
       final gate = createPolicy(
         options,
         files(state),
@@ -397,36 +399,94 @@ class DurableSession {
             e.key: e.value.modelSchema,
       };
       Json? latest;
+      Json? latestOutcome;
       final planner = ContextPlanner(
         window,
         reserve,
-        () => state.events,
+        () => planningEvents,
         (type, data) {
           if (type == 'compactionCommitted') latest = data;
-          writer?.record({
+          if (type == 'compactionSkipped' || type == 'contextReduced') {
+            latestOutcome = {'type': type, ...data};
+          }
+          final event = {
             'type': type,
             ...data,
             'standalone': true,
             if (state.starts.isNotEmpty) 'runId': state.starts.keys.last,
-          });
+          };
+          planningEvents.add(event);
+          writer?.record(event);
         },
         dryRun ? null : summarizer,
         modelIdentity: _attemptModel(options),
+        compactionRatio: compactionRatio?.toDouble() ?? 0.8,
       );
-      final history = await planner.prepare(
-        state.modelHistory(),
+      final original = state.modelHistory();
+      Future<List<Json>> inspectCurrent() => planner.prepare(
+        original,
         schemas,
         Cancellation(),
-        force: compact,
-        inspect: !compact,
+        inspect: true,
         protectEvidence: (document) => protectMcpCompaction(
           document,
           gate.tools['mcp_invoke']?.credentialValues?.call() ?? const [],
           redact: redactJournal,
         ),
       );
+      List<Json> inspected;
+      try {
+        inspected = await inspectCurrent();
+      } on ContextOverflow {
+        inspected = original;
+      }
+      final before = planner.calibratedSize(inspected, schemas);
+      late List<Json> history;
+      String? blocked;
+      try {
+        history = await planner.prepare(
+          original,
+          schemas,
+          Cancellation(),
+          force: compact,
+          inspect: !compact,
+          protectEvidence: (document) => protectMcpCompaction(
+            document,
+            gate.tools['mcp_invoke']?.credentialValues?.call() ?? const [],
+            redact: redactJournal,
+          ),
+        );
+      } on ContextOverflow {
+        try {
+          history = await inspectCurrent();
+        } on ContextOverflow {
+          history = original;
+        }
+        blocked = 'contextOverflow';
+      } on CompactionBudget catch (e) {
+        try {
+          history = await inspectCurrent();
+        } on ContextOverflow {
+          history = original;
+        }
+        blocked = e.reason;
+      }
       final total = planner.calibratedSize(history, schemas),
           usable = window - (window / 10).ceil() - reserve;
+      final compacted = latest != null;
+      final skipped = latestOutcome?['type'] == 'compactionSkipped';
+      final elided = latestOutcome?['type'] == 'contextReduced';
+      final action =
+          blocked ??
+          (compact && compacted
+              ? 'compacted'
+              : compact && skipped
+              ? 'skipped'
+              : compact && elided
+              ? 'elided'
+              : total > usable
+              ? 'reduce'
+              : 'send');
       return {
         'estimate': {
           'method': 'heuristic',
@@ -436,7 +496,16 @@ class DurableSession {
           'usable': usable,
         },
         'units': history.length,
-        'action': total > usable ? 'reduce' : 'send',
+        'before': before,
+        'after': total,
+        'threshold': planner.automaticThreshold,
+        'action': action,
+        if (blocked != null)
+          'reason': blocked
+        else if (skipped)
+          'reason': latestOutcome?['reason'] ?? 'compactionSkipped'
+        else if (elided)
+          'reason': 'toolResultsElided',
         'latestCompaction':
             latest?['compactionId'] ??
             state.events
@@ -733,6 +802,7 @@ class DurableSession {
     Duration? questionTimeout,
     Future<Json?> Function(Json)? promptQuestion,
     int? contextWindow,
+    num? compactionRatio,
     int? tokenBudget,
     outputReserve,
     addTokens,
@@ -1328,6 +1398,7 @@ class DurableSession {
                 client,
                 ledger: ledger,
                 modelIdentity: _attemptModel(policy),
+                compactionRatio: compactionRatio?.toDouble() ?? 0.8,
               ),
         pendingInputs: client == null
             ? null

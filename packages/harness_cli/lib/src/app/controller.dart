@@ -61,7 +61,7 @@ const commands = '''/help                         Show commands.
 /status                       Show session and usage.
 /usage                        Show token usage for this session.
 /config                       Show effective configuration.
-/compact [now]                Inspect or compact context.
+/compact [inspect|now]        Compact context, or inspect without changing it.
 /resolve CALL [--terminate]   Reconcile an interrupted effect.
 /exit, /quit                  Leave harness.
 
@@ -675,6 +675,7 @@ class AgentController {
     'apiKeyVariable': profile['apiKeyEnv'],
     'stream': profile['stream'],
     'contextWindow': profile['contextWindow'] ?? 128000,
+    'contextCompactionRatio': profile['contextCompactionRatio'] ?? 0.8,
     'maxOutputTokens': profile['maxOutputTokens'] ?? 8192,
     if (profile['baseUrl'] != null) ...{
       'endpointOrigin': Uri.parse(profile['baseUrl']).origin,
@@ -900,6 +901,7 @@ class AgentController {
                 ),
           outputReserve: profile['maxOutputTokens'],
           contextWindow: profile['contextWindow'],
+          compactionRatio: profile['contextCompactionRatio'] as num?,
           tokenBudget: profile['limits']?['turnTokens'],
           costLimit: cliBudget ?? micros(profile['limits']?['turnCost']),
           prices: prices == null ? null : {...prices, 'key': modelName},

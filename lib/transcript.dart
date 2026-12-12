@@ -263,6 +263,7 @@ class Transcript {
                   [
                     'compactionFailed',
                     'compactionCommitted',
+                    'compactionSkipped',
                   ].contains(e['type']),
             ))
               continue;
