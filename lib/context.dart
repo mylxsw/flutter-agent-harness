@@ -298,11 +298,15 @@ class ContextPlanner {
     Json preservePinned(Json m, Json? c) {
       final sequence = m['sourceSequence'];
       final text = m['text'];
+      final clipPinned = c?['clipPinned'];
+      final clipSequences = clipPinned is List
+          ? clipPinned.whereType<int>().toList()
+          : const <int>[];
       if (c != null &&
           m['role'] == 'user' &&
           text is String &&
           sequence is int &&
-          (c['pinned'] as List).contains(sequence)) {
+          clipSequences.contains(sequence)) {
         return {...m, 'text': clip(text, sequence)};
       }
       return m;
@@ -359,7 +363,9 @@ class ContextPlanner {
       if (needed > usable) throw ContextOverflow(usable, needed);
       return messages;
     }
-    if (!force && size() <= automaticThreshold) return messages;
+    if (!force &&
+        (compactionRatio <= 0 ? size() <= usable : size() < automaticThreshold))
+      return messages;
     // End the prefix at a complete exchange, keeping the newest exchange
     // intact. Tool groups start at their assistant call; ordinary turns start
     // at their user message. A union handles a chat turn followed by tools.
@@ -394,6 +400,16 @@ class ContextPlanner {
         final coveredUsers = full
             .where((m) => m['role'] == 'user' && m['sourceSequence'] <= cut)
             .toList();
+        final latestUserSequence =
+            full.lastWhere((m) => m['role'] == 'user')['sourceSequence'] as int;
+        final firstCoveredSequence = coveredUsers.isEmpty
+            ? null
+            : coveredUsers.first['sourceSequence'] as int;
+        final clipPinned =
+            firstCoveredSequence != null &&
+                firstCoveredSequence != latestUserSequence
+            ? [firstCoveredSequence]
+            : const <int>[];
         final pinned = <int>{
           if (coveredUsers.isNotEmpty)
             coveredUsers.first['sourceSequence'] as int,
@@ -512,7 +528,7 @@ class ContextPlanner {
         }
 
         Json mechanicalSummary() => {
-          'goal': prompt['message'],
+          'goal': taskState['prompt'],
           'progress': [
             for (final e
                 in covered
@@ -631,6 +647,7 @@ class ContextPlanner {
           ...safeDocuments,
           'method': method,
           'pinned': pinned,
+          'clipPinned': clipPinned,
         };
         messages = view();
         final compactedSize = size();

@@ -136,6 +136,132 @@ void main() {
     },
   );
 
+  test('automatic compaction triggers at the exact ratio boundary', () async {
+    final old = 'old fact ' * 900;
+    final events = <Json>[
+      {'type': 'runStarted', 'sequence': 1, 'message': old},
+      {
+        'type': 'modelResponded',
+        'sequence': 2,
+        'kind': 'answer',
+        'text': 'done',
+      },
+      {'type': 'runStarted', 'sequence': 3, 'message': 'active instruction'},
+    ];
+    final history = <Json>[
+      {'role': 'user', 'text': old},
+      {'role': 'assistant', 'text': 'done'},
+      {'role': 'user', 'text': 'active instruction'},
+    ];
+    final probe = ContextPlanner(10000, 0, () => events, (_, _) {}, null);
+    final exact = probe.calibratedSize(history, {});
+    var window = (exact * 5 / 4).ceil();
+    while (ContextPlanner(
+          window,
+          0,
+          () => events,
+          (_, _) {},
+          null,
+        ).automaticThreshold !=
+        exact) {
+      window++;
+    }
+    final planner = ContextPlanner(
+      window,
+      0,
+      () => events,
+      (type, data) => events.add({'type': type, ...data}),
+      const _ShortSummary(),
+    );
+    expect(planner.automaticThreshold, exact);
+    await planner.prepare(history, {}, Cancellation());
+    expect(
+      events.where((event) => event['type'] == 'compactionCommitted'),
+      isNotEmpty,
+    );
+  });
+
+  test(
+    'clips only the historical pin and keeps the latest image turn with its tool group',
+    () async {
+      final old = 'historical instruction ' * 1000;
+      final current = 'current steer ' * 300;
+      final call = {
+        'toolCallId': 'current-call',
+        'name': 'read_file',
+        'arguments': {'path': 'note.txt'},
+      };
+      final events = <Json>[
+        {'type': 'runStarted', 'sequence': 1, 'message': old},
+        {
+          'type': 'modelResponded',
+          'sequence': 2,
+          'kind': 'answer',
+          'text': 'done',
+        },
+        {'type': 'runStarted', 'sequence': 3, 'message': current},
+        {
+          'type': 'toolFinished',
+          'sequence': 4,
+          ...call,
+          'result': {'status': 'ok', 'text': 'x' * 9000},
+        },
+      ];
+      final history = <Json>[
+        {'role': 'user', 'text': old},
+        {'role': 'assistant', 'text': 'done'},
+        {
+          'role': 'user',
+          'text': current,
+          'images': [
+            {'mediaType': 'image/png', 'data': 'image-bytes'},
+          ],
+        },
+        {
+          'role': 'assistant',
+          'calls': [call],
+        },
+        {
+          'role': 'tool',
+          ...call,
+          'result': {'status': 'ok', 'text': 'x' * 9000},
+        },
+      ];
+      final planner = ContextPlanner(
+        6000,
+        512,
+        () => events,
+        (type, data) => events.add({'type': type, ...data}),
+        null,
+      );
+      final view = await planner.prepare(
+        history,
+        {},
+        Cancellation(),
+        force: true,
+      );
+      final users = view.where((m) => m['role'] == 'user').toList();
+      expect(
+        users.any((m) => m['text'].contains('use history_search')),
+        isTrue,
+      );
+      final latest = users.singleWhere((m) => m['text'] == current);
+      expect(latest['images'], isNotEmpty);
+      expect(
+        view.any(
+          (m) =>
+              m['role'] == 'assistant' &&
+              (m['calls'] as List).single['toolCallId'] == 'current-call',
+        ),
+        isTrue,
+      );
+      final commit = events.singleWhere(
+        (event) => event['type'] == 'compactionCommitted',
+      );
+      expect(commit['summary']['goal'].length, lessThanOrEqualTo(2400));
+    },
+  );
+
   test('a multi-call tool group is kept as complete pairs', () async {
     final events = <Json>[
       {'type': 'runStarted', 'sequence': 1, 'message': 'start'},
@@ -488,6 +614,32 @@ class _MalformedSummary implements ModelClient {
     Cancellation cancel,
   ) async* {
     yield TextDelta('not json');
+    yield AttemptCompleted('endTurn', 'answer');
+  }
+}
+
+class _ShortSummary implements ModelClient {
+  const _ShortSummary();
+
+  @override
+  String get adapter => 'fixture';
+
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    yield TextDelta(
+      jsonEncode({
+        'goal': 'g',
+        'notes': 'n',
+        'progress': [],
+        'decisions': [],
+        'files': [],
+        'openItems': [],
+      }),
+    );
     yield AttemptCompleted('endTurn', 'answer');
   }
 }
