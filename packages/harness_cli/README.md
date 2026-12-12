@@ -126,6 +126,10 @@ Commands include:
   case-sensitive: `default`, `acceptEdits`, `plan`, and `bypassPermissions`.
 - `/sandbox` toggles OS sandboxing for subsequent turns in the current session.
 - `/rules` (review or revoke saved permissions), `/new`, `/compact` and `/status`.
+- `/compact` compacts immediately and reports the measured before/after context;
+  `/compact inspect` only inspects it, while `/compact now` remains an alias for
+  the immediate form. Automatic compaction starts at 80% of the model window
+  by default and never exceeds the hard usable ceiling.
 - `/usage` shows session token totals and breaks them down by connection, configured model and provider-reported model when those differ. It also estimates the current context against the window Harness uses for the selected model.
 - `/resume` and `/sessions`.
 
@@ -262,7 +266,7 @@ Schema 2 keeps connections, per-model settings, aliases and favorites apart. Thi
     "corp": {"protocol": "openai", "baseUrl": "https://llm.corp.example/v1", "apiKeyEnv": "CORP_LLM_KEY", "discovery": "off", "models": ["qwen3-coder-plus"]},
     "local": {"protocol": "openai", "baseUrl": "http://localhost:11434/v1"}
   },
-  "models": {"corp/qwen3-coder-plus": {"contextWindow": 131072}},
+  "models": {"corp/qwen3-coder-plus": {"contextWindow": 131072, "contextCompactionRatio": 0.8}},
   "aliases": {"work": {"model": "corp/qwen3-coder-plus", "permissionMode": "acceptEdits"}},
   "policy": {"defaultPermissionMode": "default"},
   "sandbox": {"enabled": true}
@@ -271,6 +275,11 @@ Schema 2 keeps connections, per-model settings, aliases and favorites apart. Thi
 
 Set `policy.defaultPermissionMode` for all models, `permissionMode` on a model
 or alias to override it, or `--permission-mode` for a single invocation.
+`contextCompactionRatio` is a per-model or per-alias number from `0` to `1`;
+the default `0.8` starts automatic compaction at 80% of the context window.
+Use `1` to wait until the hard usable ceiling (which still reserves output and
+safety margin). Use `0` to disable early compaction while retaining that hard
+ceiling. The setting is shown by `/config` and `harness config show`.
 The config supports schema version 2.
 
 ## Language

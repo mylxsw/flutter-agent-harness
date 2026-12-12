@@ -328,9 +328,9 @@ extension AgentCommands on AgentController {
           throw const FormatException('Usage: /rules [list | revoke ID]');
         }
       case '/compact':
-        if (arg != null && arg != 'now')
-          throw const FormatException('Usage: /compact [now]');
-        if (session == null && arg == null) {
+        if (arg != null && !const {'inspect', 'now'}.contains(arg))
+          throw const FormatException('Usage: /compact [inspect | now]');
+        if (session == null) {
           line('No session yet.');
           return;
         }
@@ -342,12 +342,13 @@ extension AgentCommands on AgentController {
               profile['contextWindow'] ?? 128000,
               profile['maxOutputTokens'] ?? 8192,
               policy,
-              compact: arg == 'now',
+              compact: arg != 'inspect',
+              compactionRatio: profile['contextCompactionRatio'] as num?,
               summarizer: client,
             ),
           );
         } finally {
-          if (arg == 'now') {
+          if (arg != 'inspect') {
             showUsageFooter(
               s.transcript.events
                   .skip(firstEvent)

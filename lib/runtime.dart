@@ -1277,10 +1277,39 @@ class Run {
               found: rememberSecret,
             ),
           );
-      } on CompactionBudget catch (e) {
-        return strictLimits
-            ? finish('incomplete', {'reason': e.reason, 'limit': e.reason})
-            : pause(e.reason);
+      } on CompactionBudget {
+        // The compaction reservation is a soft optimization. Rebuild the
+        // current persisted view (including prior summaries and elisions) and
+        // let the normal-turn ledger enforce the actual request budget.
+        try {
+          view = await planner!.prepare(
+            history,
+            _schemas,
+            cancellation,
+            skipCompaction: true,
+            protectEvidence: (document) => protectMcpCompaction(
+              document,
+              evidenceSecrets,
+              redact: redactCredentialEvidence,
+              found: rememberSecret,
+            ),
+          );
+        } on ContextOverflow catch (overflow) {
+          if (strictLimits)
+            return finish('incomplete', {
+              'reason': 'contextOverflow',
+              'limit': 'contextOverflow',
+            });
+          return pause(
+            'contextOverflow',
+            details: {
+              'detail': {
+                'usable': overflow.usable,
+                'required': overflow.requiredTokens,
+              },
+            },
+          );
+        }
       } on ContextOverflow catch (e) {
         return pause(
           'contextOverflow',

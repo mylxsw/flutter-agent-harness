@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' show min;
 import 'package:crypto/crypto.dart';
 import 'runtime.dart';
 import 'model.dart';
@@ -173,6 +174,7 @@ class ContextOverflow implements Exception {
 
 class ContextPlanner {
   final int window, reserve;
+  final double compactionRatio;
   final List<Json> Function() rows;
   final Emit emit;
   final ModelClient? client;
@@ -186,6 +188,7 @@ class ContextPlanner {
     this.client, {
     this.ledger,
     this.modelIdentity = const {},
+    this.compactionRatio = 0.8,
   });
   late double calibration = () {
     for (final event in rows().reversed) {
@@ -196,8 +199,10 @@ class ContextPlanner {
               modelIdentity.entries.any((e) => model[e.key] != e.value)) {
         continue;
       }
+      final estimate = event['estimate'];
       final value =
-          event['nextCalibration'] ?? event['estimate']?['calibration'];
+          event['nextCalibration'] ??
+          (estimate is Map ? estimate['calibration'] : null);
       if (value is num) return value.toDouble();
     }
     return 1.0;
@@ -216,12 +221,16 @@ class ContextPlanner {
       (rawSize(view, tools) * calibration).ceil();
 
   int get usable => window - reserve - (window / 10).ceil();
+  int get automaticThreshold => compactionRatio <= 0
+      ? usable
+      : min(usable, (window * compactionRatio).floor());
   Future<List<Json>> prepare(
     List<Json> history,
     Map<String, Json> tools,
     Cancellation cancel, {
     bool force = false,
     bool inspect = false,
+    bool skipCompaction = false,
     Json Function(Json)? protectEvidence,
   }) async {
     final events = rows();
@@ -272,6 +281,37 @@ class ContextPlanner {
       };
     }
 
+    String clip(String text, int sequence) {
+      if (utf8.encode(text).length <= 2400) return text;
+      final runes = text.runes.toList();
+      var each = min(1100, runes.length ~/ 2);
+      String candidate() {
+        final head = String.fromCharCodes(runes.take(each));
+        final tail = String.fromCharCodes(runes.skip(runes.length - each));
+        return '$head\n[… sequence $sequence continues; use history_search …]\n$tail';
+      }
+
+      while (each > 1 && utf8.encode(candidate()).length > 2400) each--;
+      return candidate();
+    }
+
+    Json preservePinned(Json m, Json? c) {
+      final sequence = m['sourceSequence'];
+      final text = m['text'];
+      final clipPinned = c?['clipPinned'];
+      final clipSequences = clipPinned is List
+          ? clipPinned.whereType<int>().toList()
+          : const <int>[];
+      if (c != null &&
+          m['role'] == 'user' &&
+          text is String &&
+          sequence is int &&
+          clipSequences.contains(sequence)) {
+        return {...m, 'text': clip(text, sequence)};
+      }
+      return m;
+    }
+
     List<Json> view() {
       final c = commit;
       return [
@@ -290,14 +330,15 @@ class ContextPlanner {
                   (c['pinned'] as List).contains(m['sourceSequence']))
             reduced.contains(m['toolCallId']) && m['role'] == 'tool'
                 ? stub(m)
-                : m,
+                : preservePinned(m, c),
       ];
     }
 
     var messages = view();
     int size() => calibratedSize(messages, tools);
     final before = size();
-    if (inspect || !force && before <= usable) return messages;
+    if (inspect || !force && !skipCompaction && before < automaticThreshold)
+      return messages;
     final added = <String>[];
     for (final m in messages) {
       if (m['role'] == 'tool' &&
@@ -317,18 +358,24 @@ class ContextPlanner {
         'thresholdBytes': 8192,
       });
     }
-    if (!force && size() <= usable) return messages;
-    // End the prefix at a complete tool exchange, keeping the newest exchange intact.
-    final steps = messages
-        .where((m) => m['role'] == 'assistant' && m['calls'] != null)
-        .toList();
-    if (steps.length >= 2) {
-      final starts = [
-        for (var i = 0; i < messages.length; i++)
-          if (messages[i]['role'] == 'assistant' &&
-              messages[i]['calls'] != null)
-            i,
-      ];
+    if (skipCompaction) {
+      final needed = size();
+      if (needed > usable) throw ContextOverflow(usable, needed);
+      return messages;
+    }
+    if (!force &&
+        (compactionRatio <= 0 ? size() <= usable : size() < automaticThreshold))
+      return messages;
+    // End the prefix at a complete exchange, keeping the newest exchange
+    // intact. Tool groups start at their assistant call; ordinary turns start
+    // at their user message. A union handles a chat turn followed by tools.
+    final starts = [
+      for (var i = 0; i < messages.length; i++)
+        if (messages[i]['role'] == 'user' ||
+            messages[i]['role'] == 'assistant' && messages[i]['calls'] != null)
+          i,
+    ];
+    if (starts.length >= 2) {
       var boundaryIndex = starts.last;
       var tailTokens = estimate(messages.sublist(boundaryIndex), {});
       // Merge older complete exchanges into the tail only while they fit its
@@ -350,15 +397,35 @@ class ContextPlanner {
           cut != null &&
           cut > (commit?['toSequence'] ?? 0)) {
         final id = newId(), attempt = newId();
-        final pinned = full
+        final coveredUsers = full
             .where((m) => m['role'] == 'user' && m['sourceSequence'] <= cut)
-            .map((m) => m['sourceSequence'])
-            .toSet()
             .toList();
-        final covered = events.where((e) => e['sequence'] <= cut).toList();
+        final latestUserSequence =
+            full.lastWhere((m) => m['role'] == 'user')['sourceSequence'] as int;
+        final firstCoveredSequence = coveredUsers.isEmpty
+            ? null
+            : coveredUsers.first['sourceSequence'] as int;
+        final clipPinned =
+            firstCoveredSequence != null &&
+                firstCoveredSequence != latestUserSequence
+            ? [firstCoveredSequence]
+            : const <int>[];
+        final pinned = <int>{
+          if (coveredUsers.isNotEmpty)
+            coveredUsers.first['sourceSequence'] as int,
+          if (messages[boundaryIndex]['role'] == 'assistant' &&
+              coveredUsers.isNotEmpty)
+            coveredUsers.last['sourceSequence'] as int,
+        }.toList();
+        final covered = events
+            .where((e) => e['sequence'] is int && e['sequence'] <= cut)
+            .toList();
         final prompt = events.lastWhere((e) => e['type'] == 'runStarted');
         final taskState = {
-          'prompt': prompt['message'],
+          'prompt': clip(
+            prompt['message'] as String,
+            prompt['sequence'] as int,
+          ),
           'promptSequence': prompt['sequence'],
           'completedEdits': covered
               .where(
@@ -419,14 +486,49 @@ class ContextPlanner {
               purpose: 'compaction',
             ))
           throw CompactionBudget(ledger!.shortfall);
+        final compactionBefore = size();
         emit('compactionStarted', {
           'compactionId': id,
           'fromSequence': 1,
           'toSequence': cut,
-          'estimateBefore': size(),
+          'estimateBefore': compactionBefore,
         });
+        String priorSummaryEvidence() {
+          final summaries = range
+              .where((m) => m['origin'] == 'summary' && m['text'] is String)
+              .map((m) => m['text'] as String)
+              .toList();
+          if (summaries.isEmpty) return '';
+          return 'Prior compacted summary (bounded; original is in the transcript): '
+              '${clip(summaries.last, 0)}';
+        }
+
+        String mechanicalConversation() {
+          final lines = <String>[];
+          var bytes = 0;
+          for (final m in range.where(
+            (m) =>
+                (m['role'] == 'user' &&
+                    !pinned.contains(m['sourceSequence'])) ||
+                m['role'] == 'assistant' && m['calls'] == null,
+          )) {
+            final text = m['text'] ?? m['content'];
+            if (text is! String || text.trim().isEmpty) continue;
+            final sequence = m['sourceSequence'];
+            if (sequence is! int) continue;
+            final line = '[${sequence}] ${m['role']}: ${clip(text, sequence)}';
+            final next = bytes + utf8.encode(line).length + 1;
+            if (next > 12000 && lines.isNotEmpty) continue;
+            lines.add(line);
+            bytes = next;
+          }
+          return lines.isEmpty
+              ? 'No plain conversation turns were covered.'
+              : 'Covered conversation (full text remains available via history_search):\n${lines.join('\n')}';
+        }
+
         Json mechanicalSummary() => {
-          'goal': prompt['message'],
+          'goal': taskState['prompt'],
           'progress': [
             for (final e
                 in covered
@@ -439,7 +541,11 @@ class ContextPlanner {
           'decisions': [],
           'files': [],
           'openItems': [],
-          'notes': 'See history_search for the original results.',
+          'notes': [
+            'See history_search for the original results.',
+            priorSummaryEvidence(),
+            mechanicalConversation(),
+          ].where((part) => part.isNotEmpty).join(' '),
         };
         String method = 'mechanical';
         late Json summary;
@@ -528,6 +634,7 @@ class ContextPlanner {
         }
         final documents = {'summary': summary, 'taskState': taskState};
         final safeDocuments = protectEvidence?.call(documents) ?? documents;
+        final previousCommit = commit;
         commit = {
           'compactionId': id,
           'fromSequence': 1,
@@ -540,10 +647,38 @@ class ContextPlanner {
           ...safeDocuments,
           'method': method,
           'pinned': pinned,
+          'clipPinned': clipPinned,
         };
         messages = view();
-        emit('compactionCommitted', {...commit, 'estimateAfter': size()});
+        final compactedSize = size();
+        if (compactedSize >= compactionBefore) {
+          commit = previousCommit;
+          messages = view();
+          emit('compactionSkipped', {
+            'compactionId': id,
+            'reason': 'nonShrinkingSummary',
+            'estimateBefore': compactionBefore,
+            'estimateAfter': compactedSize,
+          });
+        } else {
+          emit('compactionCommitted', {
+            ...commit,
+            'estimateAfter': compactedSize,
+          });
+        }
+      } else if (force) {
+        emit('compactionSkipped', {
+          'reason': starts.length < 2 ? 'noActionablePrefix' : 'noProgress',
+          'estimate': before,
+          'threshold': usable,
+        });
       }
+    } else if (force) {
+      emit('compactionSkipped', {
+        'reason': 'noActionablePrefix',
+        'estimate': before,
+        'threshold': usable,
+      });
     }
     final needed = size();
     if (needed > usable) throw ContextOverflow(usable, needed);

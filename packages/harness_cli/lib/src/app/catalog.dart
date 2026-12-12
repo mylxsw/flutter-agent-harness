@@ -33,6 +33,7 @@ const overrideFields = [
   'stream',
   'limits',
   'contextWindow',
+  'contextCompactionRatio',
   'maxOutputTokens',
   'prices',
   'instructionsFile',

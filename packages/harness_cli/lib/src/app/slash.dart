@@ -11,7 +11,7 @@ const slashUsage = {
   '/new': '/new',
   '/resume': '/resume [ID]',
   '/branch': '/branch',
-  '/compact': '/compact [now]',
+  '/compact': '/compact [inspect | now]',
   '/rules': '/rules [list | revoke ID]',
   '/status': '/status',
   '/usage': '/usage',
@@ -86,7 +86,9 @@ List<String> parseSlash(String input) {
           words.length == 2 &&
               const {'show', 'refresh', 'reload'}.contains(words[1]),
     '/mcp' => true,
-    '/compact' => words.length == 1 || words.length == 2 && words[1] == 'now',
+    '/compact' =>
+      words.length == 1 ||
+          words.length == 2 && const {'inspect', 'now'}.contains(words[1]),
     '/resume' => words.length <= 2,
     '/resolve' =>
       words.length == 2 || words.length == 3 && words[2] == '--terminate',

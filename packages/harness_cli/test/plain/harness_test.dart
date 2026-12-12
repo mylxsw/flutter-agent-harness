@@ -88,6 +88,7 @@ void main() {
                 'model': 'fixture/fixture',
                 'contextWindow': window,
                 'maxOutputTokens': 256,
+                if (name == 'small') 'contextCompactionRatio': 0.5,
               },
           },
         }),
@@ -97,7 +98,8 @@ void main() {
         ('you> ', 'read big.txt'),
         ('you> ', 'read big.txt'),
         ('you> ', '/model small'),
-        ('you> ', '/compact now'),
+        ('you> ', '/config'),
+        ('you> ', '/compact'),
         ('you> ', '/usage'),
         ('you> ', '/exit'),
       ]);
@@ -117,6 +119,7 @@ void main() {
               )['usage']['inputTokens']
               as int;
       final output = terminal.writes.join();
+      expect(output, contains('contextCompactionRatio'));
       expect('usage:'.allMatches(output), hasLength(3));
       expect(output, contains('Reported totals  $incoming in / $outgoing out'));
       expect(output, contains('ctx $lastRequestInput/64000'));

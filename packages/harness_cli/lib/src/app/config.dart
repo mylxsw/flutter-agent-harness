@@ -301,6 +301,12 @@ class Settings {
       if (v != null && (v is! int || v <= 0))
         throw const FormatException('Token limits must be positive integers.');
     }
+    final ratio = item['contextCompactionRatio'];
+    if (ratio != null &&
+        (ratio is! num || ratio < 0 || ratio > 1 || !ratio.isFinite))
+      throw const FormatException(
+        'contextCompactionRatio must be a number from 0 to 1.',
+      );
     final prices = item['prices'];
     if (prices != null &&
         (prices is! Map ||
