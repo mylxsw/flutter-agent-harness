@@ -68,3 +68,28 @@ never launches an arbitrary in-flight effect on open. Interrupted work outside
 a recoverable wait is marked failed or cancelled. External tasks reconcile
 through their watch receipts. File tasks keep the existing interruption
 behavior and retain child continuations in memory for the active lifetime.
+
+## Workspace identity and concurrent effects
+
+Keep logical workspace IDs stable. A session with an explicit workspace uses
+it for sibling claims. With no ID, the canonical coding directory supplied by
+the host becomes the shared scope. Give all sessions using the same mutable
+resource the same scope. A file root is pinned by the first admitted
+`runStarted` or `runResumed` record. Existing absolute paths and older
+`workspaceBound` records remain authoritative. A direct `HarnessPolicy`
+must match both the scope and the actual directory.
+
+For intermediate builds that used file tools without recording the directory,
+verify the original path using independent deployment records. Reopen with
+`suppliedWorkspace`, call `confirmLegacyWorkspace(sessionId: id, requestId: key)`
+and then reconcile outstanding writes. The confirmation is an operator
+attestation. Leave the session blocked when the original path is uncertain.
+
+File sessions in the standard store layout infer sibling scope even when
+opened by directory. A custom shared journal can implement
+`WorkspaceEffectIndex` for preflight and `WorkspaceEffectLease.appendClaimed`
+for writes. Use `Transcript.effectWorkspace` to resolve existing sessions.
+Check unresolved siblings and commit the start row in one transaction.
+Keep a claim until resolution commits, even when the caller loses its lease.
+An index without atomic claims rejects writes. With neither interface, the
+host is responsible for serializing shared external resources.

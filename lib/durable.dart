@@ -359,27 +359,68 @@ class DurableSession {
   }
 
   Transcript get transcript => Transcript.fold(Session.history(directory));
-  String? _fileRoot(Transcript state) {
-    final workspace = state.workspace;
-    if (workspace != null && p.isAbsolute(workspace)) return workspace;
-    return state.events
-            .where((e) => e['type'] == 'workspaceBound')
-            .firstOrNull?['fileRoot']
-        as String?;
+  bool _hasFileHistory(Transcript state) => state.events.any(
+    (e) =>
+        e['type'] == 'toolStarted' && (isWrite(e) || e['name'] == 'read_file'),
+  );
+
+  /// An operator must verify the original coding directory out of band for
+  /// sessions created before file roots were recorded. Never runs a tool.
+  Future<bool> confirmLegacyWorkspace({
+    required String sessionId,
+    required String requestId,
+  }) async {
+    if (_directory != null || suppliedWorkspace == null || requestId.isEmpty)
+      throw ArgumentError(
+        'Supply the verified legacy workspace and request ID',
+      );
+    final root = suppliedWorkspace!.resolveSymbolicLinksSync();
+    final writer = await _open();
+    try {
+      final state = Transcript.fold(writer.rows);
+      if (writer.sessionId != sessionId || !_hasFileHistory(state))
+        throw StateError('Expected the original legacy session');
+      if (state.fileRoot != null) {
+        if (state.fileRoot != root)
+          throw const FormatException('Workspace mismatch');
+        return false;
+      }
+      writer.record({
+        'type': 'workspaceBound',
+        'fileRoot': root,
+        'requestId': requestId,
+        'legacy': true,
+      });
+      return true;
+    } finally {
+      await writer.close();
+    }
+  }
+
+  String _scope(Transcript state, Workspace? workspace) =>
+      state.effectWorkspace ??
+      workspace?.root ??
+      state.events.first['sessionId'] as String;
+
+  void _verifyPolicy(
+    Transcript state,
+    Workspace? workspace,
+    PolicyGate? policy,
+  ) {
+    if (policy is HarnessPolicy &&
+        (policy.workspaceId != _scope(state, workspace) ||
+            policy.fileRoot != workspace?.root)) {
+      throw ArgumentError('Policy workspace differs from session');
+    }
   }
 
   Workspace files(Transcript state) {
     final path = state.workspace,
         supplied = suppliedWorkspace?.resolveSymbolicLinksSync();
     if (_directory == null && supplied != null) {
-      final binding = _fileRoot(state);
+      final binding = state.fileRoot;
       if (binding != null && supplied != binding ||
-          binding == null &&
-              state.events.any(
-                (e) =>
-                    e['type'] == 'toolStarted' &&
-                    (isWrite(e) || e['name'] == 'read_file'),
-              )) {
+          binding == null && _hasFileHistory(state)) {
         throw const FormatException(
           'Workspace differs from recorded file root',
         );
@@ -430,19 +471,42 @@ class DurableSession {
     return completedToolExitCode(state.events.where((e) => e['runId'] == id));
   }
 
-  void guard(Transcript state, Workspace workspace) {
+  Directory? _effectRoot(Transcript state) {
+    if (repository case final FileSessionRepository file) {
+      final session = Directory(file.directory.resolveSymbolicLinksSync());
+      // Standard SessionStore layout is self-describing, including --session.
+      if (p.basename(session.path) == state.events.first['sessionId'])
+        return session.parent;
+    }
+    return store?.directory;
+  }
+
+  void guard(Transcript state, Workspace workspace) =>
+      _guard(state, workspace.root, {});
+
+  void _guard(Transcript state, String scope, Map<String, int> checked) {
     void check(Iterable<Json> unresolved) {
       final e = unresolved.firstOrNull;
       if (e != null) throw UnknownEffect(e['sessionId'], e['toolCallId']);
     }
 
     check(unresolvedEffects(state));
-    if (store == null) return;
-    final sessionPath = directory.resolveSymbolicLinksSync();
-    for (final dir in store?.list() ?? <Directory>[]) {
-      if (p.equals(dir.resolveSymbolicLinksSync(), sessionPath)) continue;
-      final sibling = Transcript.fold(Session.history(dir));
-      if (sibling.workspace == workspace.root) check(sibling.unresolved);
+    final root = _effectRoot(state);
+    if (root == null) return;
+    final sessionPath = (repository as FileSessionRepository).directory
+        .resolveSymbolicLinksSync();
+    for (final dir
+        in root.listSync(followLinks: false).whereType<Directory>()) {
+      if (p.equals(dir.path, sessionPath)) continue;
+      final journal = File(p.join(dir.path, 'events.jsonl'));
+      if (!journal.existsSync()) continue;
+      // Committed prefixes are append-only. Recheck the length under the
+      // root lock, and never cache an unfinished last line as committed.
+      if (checked[dir.path] == journal.lengthSync()) continue;
+      final sibling = Transcript.fold(
+        Session.history(dir, onCommittedLength: (n) => checked[dir.path] = n),
+      );
+      if (sibling.effectWorkspace == scope) check(sibling.unresolved);
     }
   }
 
@@ -450,10 +514,11 @@ class DurableSession {
   // flushed start record. Never hold it across a tool or host callback.
   void _claimFileEffect(
     Transcript state,
-    Workspace workspace,
+    String scope,
+    Map<String, int> checked,
     void Function() append,
   ) {
-    final root = store!.directory;
+    final root = _effectRoot(state)!;
     int? lock;
     RandomAccessFile? handle;
     try {
@@ -465,7 +530,7 @@ class DurableSession {
         ).openSync(mode: FileMode.append);
         handle.lockSync(FileLock.exclusive);
       }
-      guard(state, workspace);
+      _guard(state, scope, checked);
       append();
     } finally {
       if (lock != null) closeGraphLock(lock);
@@ -631,12 +696,14 @@ class DurableSession {
       final workspace = _directory != null || suppliedWorkspace != null
           ? files(state)
           : null;
+      _verifyPolicy(state, workspace, hostPolicy);
+      if (hostPolicy is HarnessPolicy) await hostPolicy.initialize();
       final gate = options == null
           ? null
           : _directory == null
           ? HarnessPolicy.hosted(
               options,
-              state.workspace ?? state.events.first['sessionId'],
+              _scope(state, workspace),
               files: workspace,
               history: state.events,
             )
@@ -954,7 +1021,8 @@ class DurableSession {
     PolicyOptions? options, {
     String? expectedSource,
   }) async {
-    final workspace = writer.rows.first['workspace'] ?? writer.sessionId;
+    final state = Transcript.fold(writer.rows);
+    final workspace = state.effectWorkspace ?? writer.sessionId;
     final stored = options?.storedRules;
     final home =
         options?.policyHome ??
@@ -1592,27 +1660,28 @@ class DurableSession {
       final workspace = _directory != null || suppliedWorkspace != null
           ? files(state)
           : null;
-      if (workspace != null) {
-        guard(state, workspace);
-        if (writer is SessionWriter && store != null) {
+      _verifyPolicy(state, workspace, hostPolicy);
+      final effectScope = state.effectWorkspace ?? workspace?.root;
+      if (effectScope != null) {
+        final checked = <String, int>{};
+        _guard(state, effectScope, checked);
+        if (writer is SessionWriter && _effectRoot(state) != null) {
           final fileWriter = writer;
           fileWriter.claimEffect = (append) =>
-              _claimFileEffect(state, workspace, append);
+              _claimFileEffect(state, effectScope, checked, append);
         }
       } else if (unresolvedEffects(state).firstOrNull case final row?) {
         throw UnknownEffect(row['sessionId'], row['toolCallId']);
       }
+
       if (repository case final WorkspaceEffectIndex index
-          when state.workspace != null) {
+          when effectScope != null) {
         final conflict = await index.unresolvedInWorkspace(
-          state.workspace!,
+          effectScope,
           excluding: writer.sessionId,
         );
         if (conflict != null)
           throw UnknownEffect(conflict.sessionId, conflict.toolCallId);
-      }
-      if (_directory == null && workspace != null && _fileRoot(state) == null) {
-        writer.record({'type': 'workspaceBound', 'fileRoot': workspace.root});
       }
       // Close what a crash left open first: a turn stuck at an approval
       // becomes a pause, which a new message must not run past.
@@ -1763,7 +1832,7 @@ class DurableSession {
       if (policy != null && _directory == null) {
         gate = HarnessPolicy.hosted(
           policy,
-          state.workspace ?? writer.sessionId,
+          _scope(state, workspace),
           files: workspace,
           history: state.events,
           record: (e) => writer.record({'runId': turn, ...e}),
@@ -1796,6 +1865,7 @@ class DurableSession {
           },
         );
       }
+      if (hostPolicy is HarnessPolicy) await hostPolicy.initialize();
       await gate?.initialize();
       gate?.rules?.history();
       if (_directory != null)
@@ -2061,6 +2131,9 @@ class DurableSession {
         steering: steering,
         questionTimeout: questionTimeout,
         inputReceipt: inputReceipt,
+        fileRoot: _directory == null && state.fileRoot == null
+            ? workspace?.root
+            : null,
         evidenceCredentials: _inputCredentials,
         finalizeInputs: client == null
             ? null
@@ -2258,7 +2331,7 @@ class DurableSession {
       final workspace = _directory != null || suppliedWorkspace != null
           ? files(state)
           : null;
-      if (workspace == null && isWrite(call) && _fileRoot(state) != null) {
+      if (workspace == null && isWrite(call)) {
         throw StateError(
           'Supply the recorded workspace to reconcile file writes',
         );

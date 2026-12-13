@@ -16,11 +16,11 @@ class ExampleStore implements JournalStore, WorkspaceEffectIndex {
     // One in-memory scan. A persistent host can maintain a transactionally
     // updated workspace index instead of loading each session.
     for (final entry in data.entries) {
-      if (entry.key.collection != 'sessions' ||
-          entry.key.id == excluding ||
-          entry.value.rows.firstOrNull?['workspace'] != workspace)
+      if (entry.key.collection != 'sessions' || entry.key.id == excluding)
         continue;
-      final row = Transcript.fold(entry.value.rows).unresolved.firstOrNull;
+      final sibling = Transcript.fold(entry.value.rows);
+      if (sibling.effectWorkspace != workspace) continue;
+      final row = sibling.unresolved.firstOrNull;
       if (row != null)
         return (
           sessionId: entry.key.id,

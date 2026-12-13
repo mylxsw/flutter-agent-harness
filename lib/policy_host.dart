@@ -62,6 +62,7 @@ class HarnessPolicy
   final PolicyOptions options;
   final Workspace? _workspace;
   final String workspaceId;
+  String? get fileRoot => _workspace?.root;
   Workspace get workspace =>
       _workspace ?? (throw ToolFailure('workspaceUnavailable'));
   final CommandTools? _commands;

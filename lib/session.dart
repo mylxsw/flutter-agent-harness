@@ -46,10 +46,15 @@ class Session implements EventLog {
     return text is String && text.trim().isNotEmpty ? text : null;
   }
 
-  static Iterable<Json> history(Directory dir) sync* {
+  static Iterable<Json> history(
+    Directory dir, {
+    void Function(int)? onCommittedLength,
+  }) sync* {
     final bytes = File('${dir.path}/events.jsonl').readAsBytesSync();
     // Newline commits the record. A crash can leave a partial UTF-8 tail.
-    yield* _rows(bytes, bytes.lastIndexOf(10) + 1);
+    final end = bytes.lastIndexOf(10) + 1;
+    yield* _rows(bytes, end);
+    onCommittedLength?.call(end);
   }
 
   /// Read the same complete-row snapshot without blocking the event loop.

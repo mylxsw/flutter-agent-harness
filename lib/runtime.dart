@@ -366,6 +366,7 @@ class Run {
   final void Function(Json)? onDelta;
   final List<Json> Function()? pendingInputs;
   final Json? inputReceipt;
+  final String? fileRoot;
 
   /// Finalize pending input records before writing the terminal event.
   final FutureOr<void> Function(String)? finalizeInputs;
@@ -430,6 +431,7 @@ class Run {
     Map<String, Tool> tools = const {},
     this.pendingInputs,
     this.inputReceipt,
+    this.fileRoot,
     this.finalizeInputs,
     this.onFinished,
     this.checkpointCalls = const [],
@@ -762,6 +764,7 @@ class Run {
     ];
     if (resumed) {
       emit('runResumed', {
+        if (fileRoot != null) 'fileRoot': fileRoot,
         'requestId': requestId,
         if (externalWakeIds != null) 'externalWakeIds': externalWakeIds,
       });
@@ -770,6 +773,7 @@ class Run {
       final messageEvidence = inputEvidence(message);
       if (inputReceipt?['inputTextSha256'] != null) protectedTurn = true;
       emit('runStarted', {
+        if (fileRoot != null) 'fileRoot': fileRoot,
         'message': inputReceipt?['inputTextSha256'] == null
             ? messageEvidence
             : inputReceipt!['text'],

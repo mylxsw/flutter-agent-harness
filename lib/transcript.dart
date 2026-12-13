@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:path/path.dart' as p;
 import 'runtime.dart';
 import 'workspace.dart' show observationPath;
 import 'inputs.dart' show renderInput;
@@ -75,8 +76,26 @@ class Transcript {
       calls = <String, Json>{};
   final requests = <String, Json>{};
   String? workspace;
+  String? _fileRoot;
+  String? get fileRoot => _fileRoot;
+  String? get effectWorkspace => workspace ?? fileRoot;
+
+  static String? binding(Json row) => switch (row['type']) {
+    'sessionCreated'
+        when row['workspace'] is String && p.isAbsolute(row['workspace']) =>
+      row['workspace'],
+    'workspaceBound' ||
+    'runStarted' ||
+    'runResumed' => row['fileRoot'] as String?,
+    _ => null,
+  };
   Transcript.fold(Iterable<Json> rows) : events = rows.toList() {
     for (final e in events) {
+      if (binding(e) case final root?) {
+        if (!p.isAbsolute(root) || _fileRoot != null && _fileRoot != root)
+          throw const FormatException('Invalid workspace binding');
+        _fileRoot = root;
+      }
       switch (e['type']) {
         case 'sessionCreated':
           workspace = e['workspace'];

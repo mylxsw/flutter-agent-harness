@@ -3,7 +3,7 @@ import 'continuations.dart';
 import 'runtime.dart';
 import 'session.dart';
 import 'storage.dart';
-import 'transcript.dart' show isEffect;
+import 'transcript.dart' show isEffect, Transcript;
 
 /// Per-session access. [open] owns the writer until its awaited close.
 abstract interface class SessionRepository {
@@ -37,13 +37,18 @@ class _WorkspaceLease implements JournalLease {
   final JournalLease delegate;
   @override
   final JournalData snapshot;
-  final String workspace;
+  String? workspace;
 
   @override
   Future<void> append(int expectedLength, JournalData batch) {
-    if (batch.rows.any((e) => e['type'] == 'toolStarted' && isEffect(e))) {
+    final scope = workspace ??= batch.rows
+        .map(Transcript.binding)
+        .nonNulls
+        .firstOrNull;
+    if (scope != null &&
+        batch.rows.any((e) => e['type'] == 'toolStarted' && isEffect(e))) {
       if (delegate case final WorkspaceEffectLease claims) {
-        return claims.appendClaimed(workspace, expectedLength, batch);
+        return claims.appendClaimed(scope, expectedLength, batch);
       }
       throw StateError(
         'Workspace index requires atomic effect claims for writes',
@@ -164,10 +169,12 @@ class _Repository implements SessionRepository, WorkspaceEffectIndex {
     final lease = await store.acquire(_key(id));
     try {
       final snapshot = lease.snapshot;
-      final workspace = verify(snapshot.rows).first['workspace'];
+      final rows = verify(snapshot.rows);
+      final workspace =
+          rows.first['workspace'] as String? ??
+          rows.map(Transcript.binding).nonNulls.firstOrNull;
       final guarded =
-          workspace is String &&
-          (store is WorkspaceEffectIndex || lease is WorkspaceEffectLease);
+          store is WorkspaceEffectIndex || lease is WorkspaceEffectLease;
       return StoredJournal(
         id,
         JournalBuffer(
