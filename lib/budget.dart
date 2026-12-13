@@ -126,7 +126,15 @@ class BudgetLedger {
     int claim, {
     int output = 0,
     String purpose = 'turn',
-  }) {
+  }) => _reserve(id, claim, output, purpose, scope);
+
+  bool _reserve(
+    String id,
+    int claim,
+    int output,
+    String purpose,
+    String origin,
+  ) {
     if (claim < 0 || _reserved.containsKey(id))
       throw ArgumentError('Invalid reservation');
     final projected = cost(claim - output, output);
@@ -146,7 +154,7 @@ class BudgetLedger {
     }
     if (session?.tokens case final amount? when claim > amount) return false;
     if (shared case final parent?) {
-      if (!parent.reserve(id, claim, output: output, purpose: purpose)) {
+      if (!parent._reserve(id, claim, output, purpose, origin)) {
         shortfall = parent.shortfall;
         return false;
       }
@@ -158,6 +166,7 @@ class BudgetLedger {
       if (prices != null) 'costMicros': projected,
       'purpose': purpose,
       'scopes': [scope, if (parentScope != null) parentScope],
+      if (origin != scope) 'originScope': origin,
       'bound': 'estimate',
     });
     _reserved[id] = claim;

@@ -7,7 +7,8 @@ import 'package:path/path.dart' as p;
 import 'runtime.dart';
 import 'engine.dart' show HarnessEngine;
 import 'orchestrator.dart';
-import 'tasks.dart' show DispatchIdentity, DispatchReceipt, TaskDispatch;
+import 'tasks.dart'
+    show DispatchIdentity, DispatchReceipt, TaskDispatch, WaitingTask;
 import 'hooks.dart';
 import 'model.dart';
 import 'mcp_evidence.dart';
@@ -839,14 +840,43 @@ class DurableSession {
     }
   }
 
-  // Read only an already admitted task. No task tools are installed for
-  // the model and a missing or nonterminal receipt leaves the pause intact.
-  Json _completedTask(
+  // Some old waits saved the pre-hook call. Only use evidence from this
+  // exact proposal, after authorization and before the wait was recorded.
+  static bool _executionEvidence(Json row) =>
+      row['type'] == 'policyEvaluated' &&
+      row['name'] == 'task_dispatch' &&
+      row['phase'] == 'execution' &&
+      row['verdict'] == 'allow';
+
+  static Json _waitingCall(List<Json> rows, String run, Json call, Json wait) {
+    if (call['name'] != 'task_dispatch' || wait['dispatch'] != null)
+      return call;
+    for (final row in rows.reversed) {
+      if (row['runId'] != run || row['toolCallId'] != call['toolCallId'])
+        continue;
+      if (row['type'] == 'toolProposed' || row['type'] == 'toolFinished') break;
+      if (_executionEvidence(row) ||
+          row['type'] == 'taskDispatchRequested' &&
+              row.containsKey('arguments')) {
+        return {
+          ...call,
+          'arguments': row['arguments'],
+          if (row['argumentsRedacted'] == true) 'argumentsRedacted': true,
+        };
+      }
+    }
+    return call;
+  }
+
+  // Check ownership before consuming the checkpoint, even when the host
+  // enabled task tools. Without those tools only terminal results can resume.
+  Json _validateWait(
     String owner,
     Json call,
     Json wait,
-    Orchestrator? runtime,
-  ) {
+    Orchestrator? runtime, {
+    required bool readOnly,
+  }) {
     Never unavailable() => throw StateError(
       'Reopen the task engine and enable task tools to resume',
     );
@@ -874,20 +904,25 @@ class DurableSession {
           receipt.id != id ||
           receipt.owner != owner ||
           receipt.parentTaskId != null ||
-          !receipt.state.terminal)
+          readOnly && !receipt.state.terminal)
         unavailable();
+      if (call['name'] == 'task_dispatch') {
+        final identity = _dispatchIdentity(call, owner, call['toolCallId']);
+        if (identity == null ||
+            call['arguments']['wait'] != true ||
+            !receipt.matchesWait(wait, identity))
+          unavailable();
+      }
       results.add(receipt.toJson());
     }
     if (call['name'] == 'task_wait') {
+      if (wait.containsKey('dispatch')) unavailable();
       if (jsonEncode(call['arguments']['taskIds']) != jsonEncode(ids))
         unavailable();
       return {'tasks': results};
     }
     if (call['name'] != 'task_dispatch' || ids.length != 1) unavailable();
-    final req = TaskRequest(call['arguments'], defaultKey: call['toolCallId']);
-    final result = results.single;
-    if (!req.identity(owner, null).matches(result)) unavailable();
-    return result;
+    return results.single;
   }
 
   static Set<String> _meteredTrees(List<Json> history, _TaskReceipts receipts) {
@@ -916,6 +951,11 @@ class DurableSession {
             metered[id] ??= enabled;
           }
           treeEnabled[id] = row['taskMetered'] == true;
+        case 'policyEvaluated' when _executionEvidence(row):
+          final call = row['toolCallId'];
+          if (call is String && current[id] == call) {
+            proposals[(id, call)] = _dispatchIdentity(row, owner(), call);
+          }
         case 'taskTerminalObserved':
           final call = row['toolCallId'] ?? current[id];
           final observation = receipts.observation(row, owner());
@@ -2109,6 +2149,7 @@ class DurableSession {
       }
       final pause = state.pause;
       List<Json> checkpointCalls = [];
+      Json? taskWait;
       final completedCalls = <String, Json>{};
       if (resume && pause == null) throw StateError('No paused turn');
       if (resume &&
@@ -2139,17 +2180,43 @@ class DurableSession {
         checkpointCalls =
             ((next['calls'] ?? next['remainingCalls']) as List? ?? [])
                 .cast<Json>();
-        if (taskEnvironment == null && pause['taskWait'] is Json) {
-          final wait = pause['taskWait'] as Json;
-          final call = checkpointCalls
-              .where((c) => c['toolCallId'] == wait['toolCallId'])
-              .single;
-          completedCalls[call['toolCallId']] = _completedTask(
+        taskWait = pause['taskWait'] as Json?;
+        // A later approval recovery or older deadline checkpoint can omit
+        // the wait. Never treat that same invocation as a fresh admission.
+        if (taskWait == null &&
+            checkpointCalls.firstOrNull?['name'] == 'task_dispatch') {
+          final call = checkpointCalls.first['toolCallId'];
+          taskWait = state.events.reversed
+              .where(
+                (row) =>
+                    row['runId'] == turn &&
+                    row['type'] == 'runPaused' &&
+                    row['taskWait']?['toolCallId'] == call,
+              )
+              .firstOrNull?['taskWait'];
+        }
+        if (taskWait == null &&
+            pause['reason'] == 'awaitingTasks' &&
+            checkpointCalls.firstOrNull?['name'] == 'task_dispatch') {
+          throw StateError('Missing task wait receipt');
+        }
+        if (taskWait case final Json wait) {
+          final saved = checkpointCalls.firstOrNull;
+          if (saved == null || saved['toolCallId'] != wait['toolCallId']) {
+            throw StateError('Mismatched task wait invocation');
+          }
+          final call = _waitingCall(state.events, turn, saved, wait);
+          final runtime = orchestrator ?? engine?.orchestrator;
+          final readOnly = taskEnvironment == null || runtime == null;
+          final result = _validateWait(
             writer.sessionId,
             call,
             wait,
-            orchestrator ?? engine?.orchestrator,
+            runtime,
+            readOnly: readOnly,
           );
+          checkpointCalls = [call, ...checkpointCalls.skip(1)];
+          if (readOnly) completedCalls[call['toolCallId']] = result;
         }
         if (next['kind'] == 'question') {
           final q = questions(
@@ -2421,10 +2488,16 @@ class DurableSession {
 
       // rows may be a snapshot. Keep a separate projection: claims count
       // immediately, while releases and settlements follow commit receipts.
+      bool budgetEvent(Json e) =>
+          e['type'] == 'runStarted' ||
+          e['reservationId'] != null ||
+          e['type'] == 'runFinished' && e['status'] == 'branched' ||
+          e['taskWait'] != null ||
+          e['type'] == 'toolFinished' && e['name'] == 'task_dispatch';
       final history = [
         if (sessionLimit != null || accounting != null)
           for (final e in writer.rows)
-            if (e['type'] == 'runStarted' || e['reservationId'] != null) e,
+            if (budgetEvent(e)) e,
         if (!resume) {'type': 'runStarted', 'runId': turn},
       ];
       var caps = sessionLimit;
@@ -2456,11 +2529,7 @@ class DurableSession {
               .lastOrNull;
           history
             ..clear()
-            ..addAll(
-              snapshot.where(
-                (e) => e['type'] == 'runStarted' || e['reservationId'] != null,
-              ),
-            );
+            ..addAll(snapshot.where(budgetEvent));
           return !stopped() && reserve();
         } finally {
           await current.close();
@@ -2614,7 +2683,6 @@ class DurableSession {
               budget: tree!,
             );
       final continuations = writer.continuations;
-      final taskWait = pause?['taskWait'] as Json?;
       Future<void> commitContext() async {
         if (dependencies != null) await dependencies();
         if (writer case final BufferedEventLog journal) await journal.flush();

@@ -166,6 +166,36 @@ final class TaskRecord {
   Json toJson() => jsonDecode(jsonEncode(_projection)) as Json;
 }
 
+// A wait is an attachment to one admission, not a new dispatch request.
+// Store only the routing evidence, never the prompt or the raw key.
+extension WaitingTask on TaskRecord {
+  Json get dispatchBinding => {
+    for (final field in const [
+      'taskId',
+      'sessionId',
+      'parentTaskId',
+      'rootRunId',
+      'runId',
+      'idempotencyKey',
+      'requestDigest',
+    ])
+      field: _data[field],
+  };
+
+  bool matchesWait(Json wait, DispatchIdentity request) {
+    final binding = wait['dispatch'];
+    if (wait['taskIds'] case [final String expected] when expected == id) {
+      return request.matches(_data) &&
+          (!wait.containsKey('dispatch') ||
+              binding is Json &&
+                  dispatchBinding.entries.every(
+                    (e) => binding[e.key] == e.value,
+                  ));
+    }
+    return false;
+  }
+}
+
 /// The ledger is authoritative. The index is a replaceable projection.
 /// One engine owns the store, including when several clients use its daemon.
 final class TaskStore {

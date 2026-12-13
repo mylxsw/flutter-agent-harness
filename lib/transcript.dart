@@ -527,7 +527,11 @@ class Transcript {
       final messages = <Json>[], results = <Json>[];
       for (final proposed in group) {
         final id = proposed['toolCallId'];
-        final call = pending[id] ?? proposed;
+        // The task checkpoint carries the effective post-hook request.
+        // The assistant message must retain the provider's original call.
+        final call = proposed['name'] == 'task_dispatch'
+            ? proposed
+            : pending[id] ?? proposed;
         final result = calls[id];
         if (!pending.containsKey(id) &&
             (result == null ||

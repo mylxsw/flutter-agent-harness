@@ -72,6 +72,31 @@ class _Client implements ModelClient, TokenCounter {
   }
 }
 
+class _CutClient extends _Client {
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    calls++;
+    yield UsageReported({'inputTokens': 10, 'outputTokens': 10});
+    if (calls < 3) {
+      yield TextDelta('before task $calls');
+      yield CallFragment(
+        0,
+        jsonEncode(job(calls)),
+        name: 'task_dispatch',
+        id: 'call-$calls',
+      );
+      yield AttemptCompleted('toolUse', 'tool_use');
+    } else {
+      yield TextDelta('finished');
+      yield AttemptCompleted('endTurn', 'stop');
+    }
+  }
+}
+
 class _Partial extends _Client {
   _Partial(this.stop) : super(count: 20);
   final Cancellation? stop;
@@ -873,6 +898,147 @@ void main() {
         },
       );
 
+      for (final mode in [
+        'removed',
+        'changed',
+        'reordered',
+        'disabled',
+        'legacy',
+        'legacy policy',
+        'closed',
+        'missing proof',
+        'missing wait',
+        'corrupt',
+        'legacy deadline',
+        'deadline',
+      ])
+        test(
+          'hooked wait keeps the admitted child after reopen: $mode',
+          () async {
+            var starts = 0;
+            TaskEnvironment environment() => env(() {
+              starts++;
+              return _Client();
+            });
+            final first = await session.submit(
+              'one',
+              'start',
+              (_, _) async => Reply.call('task_dispatch', waiting),
+              (_) async => true,
+              policy: mode == 'legacy policy' ? PolicyOptions() : null,
+              hooks: SessionHooks(
+                beforeToolCall: (e, _) => HookDecision.modify({
+                  ...e['arguments'] as Json,
+                  'idempotencyKey': 'reuse',
+                }),
+              ),
+              taskEnvironment: (_, _, _) => environment(),
+            );
+            expect(first.status, 'paused');
+            final tasks = engine.orchestrator!;
+            final original = tasks.tasks.records.single.id;
+            await tasks.wait(owner, {
+              'taskIds': [original],
+            }, Cancellation());
+            final rows = (await session.read()).events;
+            final wait = rows.last['taskWait'];
+            final call = rows.last['checkpoint']['next']['calls'].first;
+            expect(wait['dispatch']['taskId'], original);
+            expect(call['arguments']['idempotencyKey'], 'reuse');
+            final pending = rows.last['sequence'];
+            if (mode == 'legacy' ||
+                mode == 'legacy policy' ||
+                mode == 'missing proof') {
+              wait.remove('dispatch');
+              call['arguments'] = waiting;
+              if (mode != 'legacy')
+                rows
+                    .singleWhere((e) => e['type'] == 'taskDispatchRequested')
+                    .remove('arguments');
+              installHistory(rows);
+            }
+            if (mode == 'missing wait') {
+              rows.last.remove('taskWait');
+              installHistory(rows);
+            }
+            if (mode == 'corrupt') {
+              wait['dispatch']['requestDigest'] = '0' * 64;
+              installHistory(rows);
+            }
+            await reopen();
+            Future<TurnOutcome> resume({DateTime? deadline}) => session.submit(
+              newId(),
+              '',
+              (_, _) async => Reply.answer('done'),
+              (_) async => true,
+              deadline: deadline,
+              resume: true,
+              hooks: mode == 'reordered'
+                  ? SessionHooks(
+                      beforeToolCall: (e, _) => HookDecision.modify(
+                        Map.fromEntries(
+                          (e['arguments'] as Json).entries.toList().reversed,
+                        ),
+                      ),
+                    )
+                  : mode == 'changed'
+                  ? SessionHooks(
+                      beforeToolCall: (e, _) => HookDecision.modify({
+                        ...e['arguments'] as Json,
+                        'idempotencyKey': 'different',
+                      }),
+                    )
+                  : null,
+              taskEnvironment: mode == 'disabled'
+                  ? null
+                  : (_, _, _) => environment(),
+            );
+            if (mode == 'closed') await engine.close();
+            if (mode == 'missing proof' ||
+                mode == 'missing wait' ||
+                mode == 'corrupt' ||
+                (mode == 'closed' && stored)) {
+              await expectLater(resume(), throwsStateError);
+              expect((await session.read()).pause!['sequence'], pending);
+              expect(starts, 1);
+              return;
+            }
+            if (mode.endsWith('deadline')) {
+              final late = await resume(
+                deadline: DateTime.now().subtract(const Duration(seconds: 1)),
+              );
+              expect(late.status, 'paused');
+              final history = (await session.read()).events;
+              expect(history.last['taskWait']['taskIds'], [original]);
+              if (mode == 'legacy deadline') {
+                history.last.remove('taskWait');
+                installHistory(history);
+                await reopen();
+              }
+            }
+            final next = await resume(
+              deadline: mode.endsWith('deadline')
+                  ? DateTime.now().add(const Duration(minutes: 1))
+                  : null,
+            );
+            if (mode == 'closed') await reopen();
+            final reopened = engine.orchestrator!;
+            await reopened.wait(owner, {
+              'taskIds': [for (final t in reopened.tasks.records) t.id],
+            }, Cancellation());
+            expect(starts, 1);
+            expect(reopened.tasks.records.single.id, original);
+            expect(next.status, 'completed');
+            final result = (await session.read()).events.lastWhere(
+              (r) => r['type'] == 'toolFinished',
+            )['result'];
+            if (mode == 'changed') {
+              expect(result['reason'], 'taskResumeMismatch');
+            } else {
+              expect(result['taskId'], original);
+            }
+          },
+        );
       for (final scenario in [
         'completed',
         'running',
@@ -886,6 +1052,8 @@ void main() {
         'hook wait conflict',
         'legacy hook',
         'legacy hook wait conflict',
+        'legacy hook wait conflict interrupted',
+        'legacy hook wait conflict interrupted unrelated',
         'legacy conflict interrupted',
       ]) {
         test('reuse after cancelling a wait: $scenario', () async {
@@ -951,6 +1119,9 @@ void main() {
             '',
             null,
             (_) async => true,
+            policy: scenario.startsWith('legacy hook wait conflict interrupted')
+                ? PolicyOptions()
+                : null,
             hooks: hook
                 ? SessionHooks(
                     beforeToolCall: (event, _) {
@@ -1003,6 +1174,17 @@ void main() {
             binding['requestDigest'] == receipt['requestDigest'],
             !conflict,
           );
+          if (scenario.startsWith('legacy hook wait conflict interrupted')) {
+            final executed = rows.lastWhere(
+              (r) =>
+                  r['type'] == 'policyEvaluated' && r['phase'] == 'execution',
+            );
+            expect(executed['verdict'], 'allow');
+            expect(executed['toolCallId'], observed['toolCallId']);
+            expect(executed['arguments']['idempotencyKey'], 'reuse');
+            if (scenario.endsWith('unrelated'))
+              executed['toolCallId'] = 'other';
+          }
           if (scenario.startsWith('legacy')) {
             // fe33f54 recorded only the original terminal receipt.
             for (final row in rows.where(
@@ -1025,7 +1207,7 @@ void main() {
             await reopen();
             await session.recover();
             await session.setBudget('raise', 300, null, null);
-            final next = await session.submit(
+            final next = session.submit(
               'final',
               'new',
               null,
@@ -1034,7 +1216,13 @@ void main() {
               outputReserve: 10,
               taskEnvironment: (_, _, _) => environment(),
             );
-            expect(next.status, 'completed');
+            if (scenario.endsWith('unrelated')) {
+              await expectLater(next, throwsStateError);
+              expect(model.calls, 0);
+              expect(starts, 2);
+              return;
+            }
+            expect((await next).status, 'completed');
           } else {
             if (scenario == 'completed' || scenario == 'hook') {
               for (final field in [
@@ -1241,13 +1429,24 @@ void main() {
                     as int;
             // Either retain the original marker, or cut before it. Both
             // paths keep the original receipt while charges follow the cut.
-            for (final cut in [sequence, last]) {
+            final user =
+                (await branch.read()).events.lastWhere(
+                      (e) => e['type'] == 'runStarted',
+                    )['sequence']
+                    as int;
+            for (final cut in [sequence, last, user]) {
               final descendant = await fork(local, cut);
               final rows = (await descendant.read()).events;
               expect(rows.last['sourceSessionId'], local);
               if (cut == sequence)
                 expect(rows.last['inheritedSessionId'], owner);
-              final prior = cut == sequence ? 0 : 80;
+              final prior = cut == sequence
+                  ? 0
+                  : cut == user
+                  ? 20
+                  : 80;
+              if (cut == user)
+                await descendant.setBudget('short', 80, null, null);
               expect(await charges(descendant), prior);
               expect((await query(descendant, _Client())).status, 'completed');
               expect(await charges(descendant), prior + 20);
@@ -1255,6 +1454,103 @@ void main() {
             expect(tasks.tasks.records, hasLength(2));
           },
         );
+      test(
+        'all intra-turn branch points charge only retained admissions',
+        () async {
+          await session.setBudget('cap', 500, 500, prices);
+          final tasks = engine.orchestrator!;
+          var children = 0;
+          final outcome = await session.submit(
+            'multi',
+            'begin',
+            null,
+            (_) async => true,
+            client: _CutClient(),
+            outputReserve: 10,
+            prices: prices,
+            taskEnvironment: (_, _, _) => env(() => _Client()),
+            hooks: SessionHooks(
+              afterToolCall: (e, _) async {
+                await tasks.wait(owner, {
+                  'taskIds': [e['result']['taskId']],
+                }, Cancellation());
+                if (++children == 1) await session.steerAsync('between');
+              },
+            ),
+          );
+          expect(outcome.status, 'completed');
+          expect(children, 2);
+          final files = SessionStore(path.parent);
+          final sessions = Sessions(db);
+          final rows = (await session.read()).events;
+          final cuts = rows
+              .where(
+                (e) => const [
+                  'runStarted',
+                  'modelResponded',
+                  'inputApplied',
+                ].contains(e['type']),
+              )
+              .toList();
+          expect(cuts, hasLength(5));
+          final run = outcome.turnId;
+          final tree = stored
+              ? tasks.tasks.budgets[run]!
+              : File(
+                  '${tasks.tasks.directory.path}/budgets/$run.jsonl',
+                ).readAsLinesSync().map((line) => jsonDecode(line) as Json);
+          final legacy = [
+            for (final row in tree) {...row}..remove('originScope'),
+          ];
+          for (final (i, cut) in cuts.indexed) {
+            final sequence = cut['sequence'] as int;
+            final copy = stored
+                ? DurableSession.stored(
+                    sessions.session(await sessions.branch(owner, sequence)),
+                    engine: engine,
+                  )
+                : DurableSession(
+                    files.branch(work, owner, sequence),
+                    store: files,
+                    engine: engine,
+                  );
+            addTearDown(copy.close);
+            Future<({int tokens, int costMicros})> usage() async =>
+                Orchestrator.sessionUsage(
+                  stored ? null : tasks.tasks.directory,
+                  (await copy.read()).events,
+                  budgets: stored ? tasks.tasks.budgets : null,
+                );
+            final used = [0, 20, 40, 60, 100][i];
+            // No child is visible at the first two cuts. Once a legacy
+            // child is visible, retain any costs with no provable origin.
+            final old = Orchestrator.sessionUsage(
+              null,
+              (await copy.read()).events,
+              budgets: {run: legacy},
+            );
+            final conservative = i < 2 ? used : 100;
+            expect(old, (tokens: conservative, costMicros: conservative));
+            expect(await usage(), (
+              tokens: used,
+              costMicros: used,
+            ), reason: 'cut $sequence');
+            await copy.setBudget('bound', used + 50, used + 50, prices);
+            final q = await copy.submit(
+              'query',
+              'continue',
+              null,
+              (_) async => true,
+              client: _Client(),
+              outputReserve: 10,
+              prices: prices,
+            );
+            expect(q.status, 'completed', reason: 'cut $sequence');
+            expect(await usage(), (tokens: used + 20, costMicros: used + 20));
+          }
+          expect(tasks.tasks.records, hasLength(2));
+        },
+      );
       test('metered receipt reused across turns and a client change', () async {
         await session.setBudget('initial', 300, 300, prices);
         final parent = _Client(jobs: 1, dispatch: reused);

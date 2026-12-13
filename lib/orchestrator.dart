@@ -24,7 +24,8 @@ import 'src/workspace/search.dart' show verifyWorkspaceRoot;
 import 'watcher.dart';
 import 'worktree.dart';
 
-export 'tasks.dart' hide DispatchIdentity, DispatchReceipt, TaskDispatch;
+export 'tasks.dart'
+    hide DispatchIdentity, DispatchReceipt, TaskDispatch, WaitingTask;
 export 'worktree.dart';
 
 const taskToolNames = {
@@ -134,7 +135,8 @@ final class TaskScope {
   }) : _fileRoot = _capture(environment.workspace),
        rootRunId = runId,
        depth = 0,
-       parentTaskId = null;
+       parentTaskId = null,
+       _rootTaskId = null;
 
   TaskScope._child(
     this.sessionId,
@@ -144,6 +146,7 @@ final class TaskScope {
     this.budget,
     this.depth,
     this.parentTaskId,
+    this._rootTaskId,
   ) : _fileRoot = _capture(environment.workspace);
 
   // Capture before the parent starts waiting on its own journal. A remote
@@ -159,6 +162,7 @@ final class TaskScope {
   final TreeBudget budget;
   final int depth;
   final String? parentTaskId;
+  final String? _rootTaskId;
 }
 
 final class _LiveTask {
@@ -381,18 +385,57 @@ final class Orchestrator {
     }
 
     final rows = sessionRows.toList();
-    for (final row in rows.where((row) => row['type'] == 'runStarted')) {
-      if (row['runId'] case final String id when _rootId.hasMatch(id))
-        roots.add(id);
-    }
-    if (budgets != null) {
-      for (final id in roots) {
-        budgets[id]?.forEach(fold);
+    // A branch may end at any message, including the user message before
+    // the first reservation. A run ID alone is not evidence of its charges.
+    final cuts = <String, Set<String>>{};
+    for (final row in rows) {
+      final id = row['runId'];
+      if (id is! String || !_rootId.hasMatch(id)) continue;
+      if (row['type'] == 'runStarted') roots.add(id);
+      if (row['type'] == 'runFinished' && row['status'] == 'branched') {
+        cuts[id] = {};
       }
-    } else if (taskDirectory != null) {
-      for (final id in roots) {
+    }
+    if (cuts.isNotEmpty) {
+      for (final row in rows) {
+        final visible = cuts[row['runId']];
+        if (visible == null) continue;
+        if (row['type'] == 'budgetReserved') visible.add(row['reservationId']);
+        if (row['type'] == 'toolFinished' && row['name'] == 'task_dispatch') {
+          if (row['result']?['taskId'] case final String task)
+            visible.add('task:$task');
+        }
+        if (row['taskWait']?['taskIds'] case final List ids) {
+          for (final task in ids) visible.add('task:$task');
+        }
+      }
+    }
+    for (final id in roots) {
+      final visible = cuts[id];
+      if (visible != null && visible.isEmpty) continue;
+      Iterable<Json>? entries = budgets?[id];
+      if (budgets == null && taskDirectory != null) {
         final file = File(p.join(taskDirectory.path, 'budgets', '$id.jsonl'));
-        if (file.existsSync()) readTaskRows(file, repair: false).forEach(fold);
+        if (file.existsSync()) entries = readTaskRows(file, repair: false);
+      }
+      if (entries == null) continue;
+      if (visible == null) {
+        entries.forEach(fold);
+        continue;
+      }
+      // A settlement follows its reservation even if a descendant settles
+      // later. Only charge child trees actually admitted before the cut.
+      // Untagged historical trees cannot separate siblings. Once a child
+      // was admitted, retain unattributed charges rather than grant credit.
+      final legacyChildren = visible.any((key) => key.startsWith('task:'));
+      for (final entry in entries) {
+        final attempt = entry['reservationId'];
+        if (attempt is! String) continue;
+        if (entry['type'] == 'budgetReserved' &&
+            (visible.contains(entry['originScope']) ||
+                entry['originScope'] == null && legacyChildren))
+          visible.add(attempt);
+        if (visible.contains(attempt)) fold(entry);
       }
     }
     final receipts = Map.of(attempts);
@@ -1276,6 +1319,7 @@ final class Orchestrator {
       parent.budget,
       parent.depth + 1,
       id,
+      parent._rootTaskId ?? id,
     );
     final available = {
       if (workspace != null)
@@ -1298,7 +1342,8 @@ final class Orchestrator {
     final childLedger = parent.budget.ledger == null
         ? null
         : BudgetLedger(
-            'task:$id',
+            // Descendants belong to the same visible parent dispatch.
+            'task:${scope._rootTaskId}',
             null,
             (_, _) {},
             const [],
@@ -1947,10 +1992,30 @@ final class Orchestrator {
         return result;
       },
     );
-    Future<TaskRecord> start(Json args, ToolContext context) => dispatchAsync(
-      scope,
-      TaskRequest(args, defaultKey: context.invocation!.toolCallId),
-    );
+    Future<TaskRecord> start(Json args, ToolContext context) {
+      final request = TaskRequest(
+        args,
+        defaultKey: context.invocation!.toolCallId,
+      );
+      if (context.checkpoint case final wait?) {
+        final task = request.existing(
+          tasks,
+          scope.sessionId,
+          scope.parentTaskId,
+        );
+        if (task == null ||
+            args['wait'] != true ||
+            !task.matchesWait(
+              wait,
+              request.identity(scope.sessionId, scope.parentTaskId),
+            )) {
+          throw ToolFailure('taskResumeMismatch');
+        }
+      }
+      // No await between matching the existing admission and _dispatch.
+      return dispatchAsync(scope, request);
+    }
+
     List<TaskRecord> selected(Json spec) =>
         _selected(scope.sessionId, spec, scope.parentTaskId);
     void suspend(Json args, ToolContext context) {
@@ -2011,6 +2076,7 @@ final class Orchestrator {
             final task = await start(args, context);
             suspend({
               'taskIds': [task.id],
+              'dispatch': task.dispatchBinding,
             }, context);
           }
         },

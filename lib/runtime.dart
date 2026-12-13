@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 import 'dart:convert';
 import 'src/evidence_scope.dart';
+import 'src/digest.dart' show digest;
 import 'capability.dart';
 import 'approval_coordinator.dart';
 import 'credential_redaction.dart';
@@ -845,6 +846,9 @@ class Run {
       var revise = false, stalled = false;
       for (final (index, proposedCall) in calls.indexed) {
         var call = proposedCall;
+        final waiting = toolCheckpoint?['toolCallId'] == call['toolCallId']
+            ? toolCheckpoint
+            : null;
         if (revise || steering?.inputId != null) {
           final result = {
             'status': 'skipped',
@@ -866,6 +870,9 @@ class Run {
           if (remaining.isEmpty) return pause(reason);
           return pause(
             reason,
+            details: !completed && waiting != null
+                ? {'taskWait': waiting}
+                : const {},
             next: {
               'kind': 'toolCalls',
               'calls': remaining,
@@ -991,6 +998,14 @@ class Run {
               if (decision.action == HookAction.modify) {
                 final modified = _freeze(decision.arguments) as Json;
                 final original = arguments;
+                if (waiting != null &&
+                    name == 'task_dispatch' &&
+                    digest(modified) != digest(original)) {
+                  throw PolicyDenied({
+                    'reason': 'taskResumeMismatch',
+                    'executed': false,
+                  });
+                }
                 final baseline = proposal;
                 arguments = modified;
                 call = {...call, 'arguments': arguments};
@@ -1391,9 +1406,7 @@ class Run {
                     role: gate?.role,
                   ),
                   _inventory,
-                  toolCheckpoint?['toolCallId'] == call['toolCallId']
-                      ? toolCheckpoint
-                      : null,
+                  waiting,
                 );
                 // The previous authorization may predate a slow journal
                 // append. Resolve the same resource after the final wait.
@@ -1501,7 +1514,7 @@ class Run {
               details: e.details,
               next: {
                 'kind': 'toolCalls',
-                'calls': calls.sublist(index),
+                'calls': [call, ...calls.skip(index + 1)],
                 'toolCallIds': [
                   for (final c in calls.skip(index)) c['toolCallId'],
                 ],

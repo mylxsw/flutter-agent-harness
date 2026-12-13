@@ -146,6 +146,19 @@ Child audit events and tree reservations share the ledger. Treat its blobs as
 private data. Provide the same redactor on every open. Opaque provider data
 uses the same redaction, length and digest checks as session continuations.
 
+A paused dispatch is tied to the child accepted after the tool hook ran.
+Resuming checks its owner, task ID, key and request digest before consuming
+the checkpoint. Removing the hook keeps the accepted request. A hook that
+changes it on resume receives a denial. If an older journal lacks enough
+evidence to identify the task, reopen the original ledger and check the
+task before cancelling the wait. Retrying cannot start a replacement.
+
+A branch inherits parent reservations through the selected message and
+the costs of child trees already admitted at that point. Keep the original
+task ledger available. Older tree journals lack per-reservation ownership.
+Before the first child, only the copied parent reservations count. Once a
+child is included, ambiguous historical charges still count against the cap.
+
 To reattach a stored read-only child paused on its descendants, dispatch the
 original request with the original idempotency key, owner, run, workspace
 and compatible permissions after opening the engine. The host resupplies
