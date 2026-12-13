@@ -347,7 +347,7 @@ final class LocalCapabilities {
           );
     }
 
-    Future<Map<String, Json>> refreshCatalog(
+    Future<(Map<String, Json>, List<Json>)> refreshCatalog(
       McpTransport client,
       String source,
       String revision,
@@ -372,17 +372,18 @@ final class LocalCapabilities {
       }
       if (client.closed || version != client.catalogVersion)
         throw ToolFailure('mcpCatalogChanged');
+      // Cache only sanitized, permission-neutral metadata. Each consumer
+      // filters its own view, including after a deny is revoked.
+      final descriptors = [
+        for (final tool in catalog.values) _visibleDescriptor(tool, masked),
+      ];
       catalogs[source] = (
         revision: revision,
         client: client,
         version: version,
-        tools: [
-          for (final tool in catalog.values)
-            if (visibleTool(source, target, tool))
-              _visibleDescriptor(tool, masked),
-        ],
+        tools: descriptors,
       );
-      return catalog;
+      return (catalog, descriptors);
     }
 
     Future<Json> mcp(
@@ -442,7 +443,7 @@ final class LocalCapabilities {
         (client) async {
           await recheck();
           final version = client.catalogVersion;
-          final catalog = await refreshCatalog(
+          final (catalog, descriptors) = await refreshCatalog(
             client,
             source,
             launch.revision,
@@ -453,8 +454,9 @@ final class LocalCapabilities {
             return {
               'status': 'ok',
               'tools': [
-                for (final d in catalogs[source]!.tools)
-                  {...d, 'inputSchema': mcpModelSchema(d['inputSchema'])},
+                for (final d in descriptors)
+                  if (visibleTool(source, target, d))
+                    {...d, 'inputSchema': mcpModelSchema(d['inputSchema'])},
               ],
             };
           final tool = catalog[args['id']];
@@ -743,15 +745,11 @@ final class LocalCapabilities {
     Future<Json> Function() reload,
     Json Function() settings,
   ) async {
-    if (_reload == null) {
-      await gate.refreshRules();
-      return settings();
-    }
-    final before = await reload();
+    final before = _reload == null ? settings() : await reload();
     if (gate.options.storedRules == null) return before;
     final version = digest(before);
     await gate.refreshRules();
-    final after = await reload();
+    final after = _reload == null ? settings() : await reload();
     if (digest(after) != version) throw ToolFailure('capabilityChanged');
     return after;
   }

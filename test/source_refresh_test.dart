@@ -39,7 +39,7 @@ class _Conditional extends Skills implements ConditionalSkillSource {
 
 class _BlockedRules extends ExampleDocuments {
   final entered = Completer<void>(), release = Completer<void>();
-  bool block = false;
+  bool block = false, capture = false;
   @override
   Future<T> transact<T>(
     JournalKey key,
@@ -47,6 +47,12 @@ class _BlockedRules extends ExampleDocuments {
   ) async {
     if (block && key.collection == 'rules') {
       block = false;
+      if (capture) {
+        final result = await super.transact(key, change);
+        entered.complete();
+        await release.future;
+        return result;
+      }
       entered.complete();
       await release.future;
     }
@@ -247,6 +253,50 @@ void main() {
   );
 
   test(
+    'sync catalog cannot mix old permissions with a newly configured skill',
+    () async {
+      final dir = Directory.systemTemp.createTempSync();
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final files = Workspace(dir);
+      final caps = LocalCapabilities(
+        {},
+        environment: {},
+        currentConfiguration: () => settings,
+      );
+      addTearDown(caps.close);
+      final docs = _BlockedRules()
+        ..block = true
+        ..capture = true;
+      final store = Rules(docs, files.root, workspace: files);
+      final gate = HarnessPolicy.hosted(
+        PolicyOptions(storedRules: store),
+        files.root,
+        files: files,
+      );
+      final catalog = caps.catalog(gate);
+      await docs.entered.future;
+      await store.add({
+        'effect': 'deny',
+        'tool': 'skill_activate',
+        'scope': {'kind': 'any'},
+      }, 'new-deny');
+      settings['skills'] = {'new': 'new'};
+      docs.release.complete();
+      await expectLater(
+        catalog,
+        throwsA(
+          isA<ToolFailure>().having(
+            (e) => e.reason,
+            'reason',
+            'capabilityChanged',
+          ),
+        ),
+      );
+      expect(await caps.catalog(gate), isEmpty);
+    },
+  );
+
+  test(
     'public catalog rejects a changed configuration during the rule read',
     () async {
       final dir = Directory.systemTemp.createTempSync();
@@ -360,6 +410,7 @@ void main() {
 
   for (final mode in [
     'hosted',
+    'shared',
     'sync',
     'staticDeny',
     'asyncDeny',
@@ -503,6 +554,51 @@ void main() {
         );
         await events.flush();
         await seen.future.timeout(const Duration(seconds: 3));
+      }
+
+      if (mode == 'shared') {
+        settings['mcp'] = {
+          'local': {'url': 'http://127.0.0.1:${server.port}/mcp'},
+        };
+        const alias = 'mcp__local__echo';
+        final allowed = rules, limited = Rules(ExampleDocuments(), 'test');
+        final deny = await limited.add({
+          'effect': 'deny',
+          'tool': alias,
+          'scope': {'kind': 'any'},
+        }, 'block');
+        Future<void> verify(
+          Rules policy, {
+          required bool list,
+          required bool visible,
+        }) async {
+          rules = policy;
+          final observed = <Set<String>>[];
+          await run(caps, (h, schemas) async {
+            observed.add(schemas.keys.toSet());
+            if (list && h.last['role'] != 'tool')
+              return Reply.call('mcp_discover', {'id': 'mcp:local'});
+            return Reply.answer('done');
+          });
+          if (list) {
+            final tools =
+                (await session.read()).events.lastWhere(
+                      (e) => e['type'] == 'toolFinished',
+                    )['result']['tools']
+                    as List;
+            expect(tools, hasLength(visible ? 1 : 0));
+          }
+          expect(observed.last.contains(alias), visible);
+        }
+
+        await verify(allowed, list: true, visible: true);
+        await verify(limited, list: true, visible: false);
+        await verify(allowed, list: false, visible: true);
+        await limited.revoke(deny['ruleId'], 'release');
+        await verify(limited, list: false, visible: true);
+        expect(methods.where((m) => m == 'tools/list'), hasLength(2));
+        expect(methods.where((m) => m == 'initialize'), hasLength(1));
+        return;
       }
 
       if (publishing) {
