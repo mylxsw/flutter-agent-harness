@@ -774,20 +774,25 @@ void main() {
           },
         );
       }
-      for (final copies in [1, 2])
+      final waiting = {...job(0), 'wait': true};
+      final reused = {...job(0), 'idempotencyKey': 'reuse', 'wait': false};
+      final other = {...job(1), 'idempotencyKey': 'other', 'wait': true};
+      for (final group in [
+        [waiting],
+        [
+          {...waiting, 'idempotencyKey': 'reuse'},
+          {...waiting, 'idempotencyKey': 'reuse'},
+        ],
+        [reused, other, reused],
+      ])
         test(
-          'unmetered checkpoint replay before first metered reservation copies=$copies',
+          'unmetered checkpoint replay before first metered reservation calls=${group.length}',
           () async {
             final r = await session.submit(
               'one',
               'go',
               (h, _) async => Reply.calls([
-                for (var n = 0; n < copies; n++)
-                  RequestedTool('task_dispatch', {
-                    ...job(0),
-                    if (copies == 2) 'idempotencyKey': 'reused',
-                    'wait': true,
-                  }),
+                for (final args in group) RequestedTool('task_dispatch', args),
               ]),
               (_) async => true,
               taskEnvironment: (_, _, _) => env(() => _Client()),
@@ -795,7 +800,7 @@ void main() {
             expect(r.status, 'paused');
             final tasks = engine.orchestrator!;
             await tasks.wait(owner, {
-              'taskIds': [tasks.tasks.records.single.id],
+              'taskIds': [for (final task in tasks.tasks.records) task.id],
             }, Cancellation());
             await reopen();
             final model = _Client();
@@ -813,8 +818,46 @@ void main() {
             expect((await resume('again')).status, 'paused');
             expect(model.calls, 0);
             await session.setBudget('raise', 300, null, null);
+            if (stored && group.length == 3) {
+              // Only an authentic root receipt proves that the original
+              // non-waiting task was admitted without a metered ledger.
+              final key = (collection: 'sessions', id: owner);
+              final original = db.data[key]!;
+              for (final field in [
+                'sessionId',
+                'idempotencyKey',
+                'requestDigest',
+              ]) {
+                final changed = await db.read(key);
+                final first = changed.rows.firstWhere(
+                  (r) =>
+                      r['type'] == 'toolFinished' &&
+                      r['name'] == 'task_dispatch',
+                );
+                first['result'][field] = 'unrelated';
+                db.data[key] = changed;
+                try {
+                  await expectLater(
+                    resume('last'),
+                    throwsA(
+                      isA<StateError>().having(
+                        (e) => e.message,
+                        'message',
+                        'Missing task reservations',
+                      ),
+                    ),
+                  );
+                  expect(model.calls, 0);
+                } finally {
+                  db.data[key] = original;
+                }
+              }
+            }
             expect((await resume('last')).status, 'completed');
-            expect(engine.orchestrator!.tasks.records, hasLength(1));
+            expect(
+              engine.orchestrator!.tasks.records,
+              hasLength(group.length == 3 ? 2 : 1),
+            );
             expect(model.calls, 1);
           },
         );

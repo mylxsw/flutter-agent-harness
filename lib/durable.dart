@@ -28,6 +28,8 @@ import 'workspace.dart';
 import 'src/workspace/search.dart' show verifyWorkspaceRoot;
 export 'transcript.dart' show GrantRecoveryRequired;
 
+typedef _DispatchIdentity = ({String owner, String key, String fingerprint});
+
 Json _attemptModel(PolicyOptions? options) => {
   for (final field in ['connection', 'provider', 'model'])
     if (options?.model[field] case final String value) field: value,
@@ -752,8 +754,12 @@ class DurableSession {
     final metered = <String, bool>{};
     final mirrored = <String>{};
     final treeEnabled = <String, bool>{};
-    final unmeteredWaits = <(String, String)>{};
-    final dispatchKeys = <(String, String), String>{};
+    // Root tasks use a session-wide idempotency key across tool calls.
+    // Keep only fingerprints. A later call can legitimately reuse an earlier
+    // non-waiting dispatch, even after a checkpoint or a provider change.
+    final unmeteredCalls = <(String, String)>{};
+    final admitted = <_DispatchIdentity>{};
+    final proposals = <(String, String), _DispatchIdentity>{};
     for (final row in history) {
       final id = row['runId'];
       if (id is! String) continue;
@@ -787,25 +793,59 @@ class DurableSession {
             metered[id] ??= false;
           }
         case 'toolProposed' when row['name'] == 'task_dispatch':
-          if (row['arguments']?['idempotencyKey'] case final String key
-              when row['argumentsRedacted'] != true) {
-            dispatchKeys[(id, row['toolCallId'])] = key;
+          final call = row['toolCallId'];
+          final owner = row['sessionId'];
+          if (call is! String || owner is! String) continue;
+          proposals.remove((id, call));
+          if (row['argumentsRedacted'] == true || row['argumentsError'] != null)
+            continue;
+          try {
+            final request = TaskRequest(row['arguments'], defaultKey: call);
+            proposals[(id, call)] = (
+              owner: owner,
+              key: digest({'key': request.idempotencyKey}),
+              fingerprint: request.fingerprint,
+            );
+          } on ToolFailure {
+            // Invalid proposals cannot establish an idempotent receipt.
+          } on TypeError {
+            // Incomplete legacy arguments cannot establish one either.
+          }
+        case 'toolFinished'
+            when row['name'] == 'task_dispatch' &&
+                metered[id] == false &&
+                treeEnabled[id] != true:
+          final identity = proposals[(id, row['toolCallId'])];
+          final result = row['result'];
+          if (identity != null &&
+              result is Json &&
+              result['taskId'] is String &&
+              result['sessionId'] == identity.owner &&
+              result['parentTaskId'] == null &&
+              result['rootRunId'] == id &&
+              result['runId'] == id &&
+              result['idempotencyKey'] == identity.key &&
+              result['requestDigest'] == identity.fingerprint) {
+            admitted.add(identity);
           }
         case 'taskDispatchRequested' || 'toolStarted' || 'runPaused':
           if (row['taskWait'] == null &&
               row['type'] != 'taskDispatchRequested' &&
               row['name'] != 'task_dispatch')
             continue;
-          // Match the dispatcher's explicit key, falling back to call ID.
-          // Only an actual wait proves an older unmetered admission.
           final call = row['toolCallId'] ?? row['taskWait']?['toolCallId'];
-          final key = call is String ? dispatchKeys[(id, call)] ?? call : null;
-          if (metered[id] != false ||
-              treeEnabled[id] == true &&
-                  (key == null || !unmeteredWaits.contains((id, key)))) {
+          final identity = proposals[(id, call)];
+          final replay = identity != null
+              ? admitted.contains(identity)
+              : call is String && unmeteredCalls.contains((id, call));
+          if (metered[id] != false || treeEnabled[id] == true && !replay) {
             required.add(id);
-          } else if (row['taskWait'] != null && key != null) {
-            unmeteredWaits.add((id, key));
+          } else if (row['taskWait'] != null && call is String) {
+            if (identity != null) {
+              admitted.add(identity);
+            } else {
+              unmeteredCalls.add((id, call));
+            }
           }
       }
     }
