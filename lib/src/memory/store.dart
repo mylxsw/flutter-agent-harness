@@ -91,8 +91,6 @@ Future<T> _transaction<T>(
         return apply(current);
       });
     }
-    if (policy is HarnessPolicy && policy.options.storedRules != null)
-      throw ToolFailure('atomicMemoryAuthorizationRequired');
     final partition = Directory(p.join(_privateRoot(host), host._partition));
     if (_type(partition.path) == FileSystemEntityType.notFound) {
       partition.createSync();
@@ -110,6 +108,11 @@ Future<T> _transaction<T>(
       }
     }
     try {
+      // Establish the permission snapshot after waiting for the file lock.
+      // No asynchronous work separates this check from the atomic rename.
+      if (policy is HarnessPolicy && policy.options.storedRules != null) {
+        await policy.refreshRules();
+      }
       authorize();
       final snapshot = File(p.join(partition.path, 'snapshot.json'));
       final staging = File(p.join(partition.path, 'pending.json'));

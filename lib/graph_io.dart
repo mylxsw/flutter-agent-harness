@@ -42,6 +42,7 @@ class GraphWork {
 /// Optional host configuration, pinned to the graph journal on creation.
 class GraphMemory {
   final MemoryStore store;
+  final bool _byId;
   final String workspace, location;
   final Set<String> writableRoles;
   final HarnessPolicy Function(String role, Directory session)? _filePolicy;
@@ -55,7 +56,8 @@ class GraphMemory {
     Set<String> writableRoles, {
     required HarnessPolicy Function(String, Directory) policyFor,
     this.approve,
-  }) : _filePolicy = policyFor,
+  }) : _byId = false,
+       _filePolicy = policyFor,
        _hostPolicy = null,
        workspace = workspace.resolveSymbolicLinksSync(),
        location = store.location,
@@ -69,16 +71,35 @@ class GraphMemory {
     Set<String> writableRoles, {
     required HarnessPolicy Function(String, String) policyFor,
     this.approve,
-  }) : _hostPolicy = policyFor,
+  }) : _byId = false,
+       _hostPolicy = policyFor,
        _filePolicy = null,
        location = store.location,
        writableRoles = Set.unmodifiable(writableRoles) {
     if (store.documents == null) throw ArgumentError('Expected hosted memory');
   }
 
+  /// Use a worker ID for policy lookup with either graph backend. File
+  /// memory requires the canonical workspace directory even on stored graphs.
+  GraphMemory.bySessionId(
+    this.store,
+    this.workspace,
+    Set<String> writableRoles, {
+    required HarnessPolicy Function(String, String) policyFor,
+    this.approve,
+  }) : _byId = true,
+       _hostPolicy = policyFor,
+       _filePolicy = null,
+       location = store.location,
+       writableRoles = Set.unmodifiable(writableRoles) {
+    if (store.documents == null &&
+        Directory(workspace).resolveSymbolicLinksSync() != workspace)
+      throw ArgumentError('File memory requires a canonical workspace');
+  }
+
   Json get _binding {
     if (store.location != location ||
-        _filePolicy != null &&
+        store.documents == null &&
             Directory(workspace).resolveSymbolicLinksSync() != workspace) {
       throw const FormatException(
         'Graph memory location changed since configuration',
@@ -87,7 +108,8 @@ class GraphMemory {
     return {
       'workspace': workspace,
       'location': location,
-      if (_hostPolicy != null) 'backend': 'documents',
+      if (store.documents != null) 'backend': 'documents',
+      if (_byId) 'policyScope': 'workerId',
       'writableRoles': writableRoles.toList()..sort(),
     };
   }
@@ -134,7 +156,7 @@ class GraphStore {
   }) : _directory = directory,
        storage = null,
        _workers = Map.unmodifiable(workers) {
-    if (memory != null && memory!._filePolicy == null)
+    if (memory != null && !memory!._byId && memory!._filePolicy == null)
       throw ArgumentError('Expected file memory');
   }
 
@@ -1022,7 +1044,7 @@ class _Execution {
           context['inputs'] as Map<String, String>,
         );
         final memory = config?.store.graph(
-          config._hostPolicy != null
+          config.store.documents != null
               ? config.workspace
               : Directory(config.workspace),
           run: state.run,

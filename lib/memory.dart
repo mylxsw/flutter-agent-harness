@@ -45,9 +45,8 @@ class MemoryStore {
     String id, {
     String role = 'coding',
   }) async {
-    if (documents == null) throw StateError('Use session for file memory');
     final rows = await sessions.session(id).history();
-    return _session(rows.first['workspace'] ?? id, id, role, rows);
+    return _session(null, id, role, rows);
   }
 
   /// Resolves the durable session from its owning store. Forks have new IDs.
@@ -64,13 +63,13 @@ class MemoryStore {
   }
 
   MemoryHost _session(
-    String root,
+    String? expected,
     String sessionId,
     String role,
     List<Json> rows,
   ) {
-    final recorded = Transcript.fold(rows).workspace;
-    if ((recorded ?? sessionId) != root ||
+    final root = Transcript.fold(rows).effectWorkspace ?? sessionId;
+    if (expected != null && expected != root ||
         rows.first['sessionId'] != sessionId) {
       throw ToolFailure('unknownMemoryScope');
     }
