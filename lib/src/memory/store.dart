@@ -61,6 +61,23 @@ Future<T> _transaction<T>(
   void Function()? authorize,
 }) async {
   try {
+    if (host._documents case final store?) {
+      return await store.transact<T>(
+        (collection: 'memory', id: host._partition),
+        (current) {
+          authorize?.call();
+          final state = _Snapshot.decode(current, host._partition);
+          final result = use(state);
+          if (state.changed &&
+              !state.fits(utf8.encode(jsonEncode(state.data)).length))
+            throw ToolFailure('memoryCapacity');
+          return (
+            result: result,
+            replacement: state.changed ? state.data : null,
+          );
+        },
+      );
+    }
     final partition = Directory(p.join(_privateRoot(host), host._partition));
     if (_type(partition.path) == FileSystemEntityType.notFound) {
       partition.createSync();
@@ -126,7 +143,18 @@ class _Snapshot {
 
   factory _Snapshot.load(File file, String partition) {
     final type = _type(file.path);
-    if (type == FileSystemEntityType.notFound) {
+    if (type == FileSystemEntityType.notFound)
+      return _Snapshot.decode(null, partition);
+    if (type != FileSystemEntityType.file ||
+        file.lengthSync() > _snapshotLimit) {
+      throw const FormatException();
+    }
+    final data = jsonDecode(file.readAsStringSync()) as Json;
+    return _Snapshot.decode(data, partition);
+  }
+
+  factory _Snapshot.decode(Json? data, String partition) {
+    if (data == null) {
       return _Snapshot({
         'version': 1,
         'partition': partition,
@@ -135,11 +163,6 @@ class _Snapshot {
         'receipts': <String, dynamic>{},
       });
     }
-    if (type != FileSystemEntityType.file ||
-        file.lengthSync() > _snapshotLimit) {
-      throw const FormatException();
-    }
-    final data = jsonDecode(file.readAsStringSync()) as Json;
     if (data['version'] != 1 ||
         data['partition'] != partition ||
         !_memoryId.hasMatch(data['key'] as String) ||

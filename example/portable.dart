@@ -80,3 +80,18 @@ Future<void> main() async {
   print('${result.answer} (${(await reopened.read()).events.length} events)');
   await reopened.close();
 }
+
+class ExampleDocuments implements DocumentStore {
+  final values = <JournalKey, String>{};
+  @override
+  Future<T> transact<T>(
+    JournalKey key,
+    ({T result, Json? replacement}) Function(Json? current) change,
+  ) async {
+    // No suspension between the read and replacement in this isolate.
+    final update = change(jsonDecode(values[key] ?? 'null') as Json?);
+    if (update.replacement != null)
+      values[key] = jsonEncode(update.replacement);
+    return update.result;
+  }
+}

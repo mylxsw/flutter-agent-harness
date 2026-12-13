@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
@@ -26,6 +27,7 @@ class PolicyOptions {
   final Map<String, Tool> Function(HarnessPolicy)? capabilities;
   final String permissionMode, role, decisionSource;
   final Directory? policyHome;
+  final Rules? storedRules;
   final SandboxVerification? sandbox;
 
   final Iterable<String> privatePaths;
@@ -39,6 +41,7 @@ class PolicyOptions {
     String permissionMode = 'default',
     this.role = 'coding',
     this.policyHome,
+    this.storedRules,
     this.sandbox,
     this.privatePaths = const [],
     this.passEnv = const {},
@@ -50,7 +53,8 @@ class PolicyOptions {
   }) : permissionMode = parsePermissionMode(permissionMode);
 }
 
-class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
+class HarnessPolicy
+    implements PolicyGate, ConnectedToolRegistry, RefreshablePolicy {
   Future<Map<String, Tool>> Function()? refreshConnectedTools;
   @override
   Future<Map<String, Tool>> connectedTools() async {
@@ -62,8 +66,36 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
   }
 
   final PolicyOptions options;
-  final Workspace workspace;
-  final CommandTools commands;
+  final Workspace? _workspace;
+  final String workspaceId;
+  Workspace get workspace =>
+      _workspace ?? (throw ToolFailure('workspaceUnavailable'));
+  final CommandTools? _commands;
+  CommandTools get commands =>
+      _commands ?? (throw ToolFailure('commandsUnavailable'));
+  List<Json>? _loaded;
+  List<Json> get _storedRows =>
+      _loaded ??
+      (options.storedRules == null
+          ? const []
+          : throw StateError('Refresh stored rules before use'));
+  List<Json> get _history => rules?.history() ?? _storedRows;
+  final _refreshers = <Future<void> Function(String, Json)>[];
+  void onRefresh(Future<void> Function(String, Json) callback) =>
+      _refreshers.add(callback);
+
+  @override
+  Future<void> refresh(String name, Json arguments) async {
+    if (options.storedRules case final stored?) {
+      if (stored.workspaceId != workspaceId || rules != null)
+        throw StateError('Conflicting rule scope');
+      _loaded = await stored.history();
+    }
+    for (final load in _refreshers) {
+      await load(name, arguments);
+    }
+  }
+
   final RuleStore? rules;
   final Map<String, Tool> tools;
   final List<Json> grants;
@@ -81,14 +113,34 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
 
   HarnessPolicy(
     this.options,
-    this.workspace,
-    this.commands,
+    Workspace workspace,
+    CommandTools commands,
     this.rules,
     this.tools,
     this.grants,
     this.record, {
     this.check,
-  });
+  }) : _workspace = workspace,
+       workspaceId = workspace.root,
+       _commands = commands;
+
+  HarnessPolicy.hosted(
+    this.options,
+    this.workspaceId, {
+    Workspace? files,
+    List<Json> history = const [],
+    void Function(Json)? record,
+  }) : _workspace = files,
+       _commands = null,
+       rules = null,
+       grants = sessionGrants(history),
+       check = null,
+       record = record ?? ((_) => throw StateError('No session journal')),
+       tools = {if (files != null) ...files.tools(writable: true)} {
+    if (files != null && files.root != workspaceId)
+      throw ArgumentError('Workspace mismatch');
+    _registerCapabilities(this);
+  }
   @override
   String get role => options.role;
   bool get fold => Platform.isMacOS || Platform.isWindows;
@@ -160,7 +212,7 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
       }
     }
     final target = capability?.toJson() ?? resource(name, args);
-    final rows = rules?.history() ?? <Json>[];
+    final rows = _history;
     final active = [
       ...RuleStore.fold(rows),
       ...grants,
@@ -187,7 +239,7 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
       ],
       foldCase: fold,
       major: tool.metaFor(name).major,
-      blocklist: commands.blocklist,
+      blocklist: _commands?.blocklist ?? defaultBlocklist,
     );
     if (capability?.requiresApproval == true &&
         permissionMode != 'bypassPermissions' &&
@@ -211,7 +263,7 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
       if (capability?.launchPreview != null)
         'launchPreview': capability!.launchPreview,
       'principal': Principal.agent(role).toJson(),
-      'workspace': workspace.root,
+      'workspace': workspaceId,
       'ruleStore': rules?.file.path,
       'permissionModeRevision': tighteningRevision,
       'ruleRevision': rows.length,
@@ -228,7 +280,7 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
       if (decision['verdict'] == 'ask' && bounded(target))
         'offeredScope': ruleScope(target),
       'fingerprint': digest({
-        'workspace': workspace.root,
+        'workspace': workspaceId,
         'role': role,
         'tool': name,
         'toolVersion': tool.metaFor(name).version,
@@ -258,7 +310,7 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
   /// Metadata visibility respects the same role and explicit deny rules.
   bool canDiscover(String name, CapabilityResource resource) {
     if (!resource.roles.contains(role)) return false;
-    return ![...RuleStore.fold(rules?.history() ?? []), ...grants].any(
+    return ![...RuleStore.fold(_history), ...grants].any(
       (rule) =>
           rule['effect'] == 'deny' &&
           (matches(rule, resource.toJson(), role, name, fold) ||
@@ -271,11 +323,11 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
     'once',
     if (bounded(decision['resource'])) ...[
       'session',
-      if (rules != null) 'workspace',
+      if (rules != null || options.storedRules != null) 'workspace',
     ],
   ];
   @override
-  Json persist(String answer, String name, Json decision, Json call) {
+  FutureOr<Json> persist(String answer, String name, Json decision, Json call) {
     if (answer == 'once') return {};
     if (!offers(decision).contains(answer)) throw ToolFailure('invalidScope');
     final rule = {
@@ -288,6 +340,11 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
       'source': 'approval',
       'sessionId': call['sessionId'],
     };
+    if (answer == 'workspace' && options.storedRules != null) {
+      return options.storedRules!
+          .add(rule, newId())
+          .then((row) => <String, dynamic>{'ruleId': row['ruleId']});
+    }
     if (answer == 'workspace')
       return {'ruleId': rules!.add(rule, newId())['ruleId']};
     final grant = {'type': 'grantRecorded', 'grantId': newId(), ...rule};
@@ -299,13 +356,14 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
   @override
   Future<void> beforeExecution(Json call) async {
     await check?.call(call);
+    await refresh(call['name'] ?? '', call['arguments'] ?? const {});
   }
 
   @override
   Json snapshot() {
     final snapshot = <String, dynamic>{
       'snapshotVersion': 1,
-      'workspace': workspace.root,
+      'workspace': workspaceId,
       'principal': Principal.agent(role).toJson(),
       'host': {
         'platform': Platform.operatingSystem,
@@ -339,11 +397,18 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
             ),
         },
         'decisionSource': options.decisionSource,
-        'blocklist': commands.blocklist.toList()..sort(),
+        'blocklist': (_commands?.blocklist ?? defaultBlocklist).toList()
+          ..sort(),
         'blocklistNote': 'Applies to direct executables only.',
         'denyCaseFolding': fold,
         'ruleStore': {
-          'available': rules != null,
+          'available': rules != null || options.storedRules != null,
+          if (options.storedRules != null) ...{
+            'revision': _storedRows.length,
+            'activeRuleIds': RuleStore.fold(
+              _storedRows,
+            ).map((r) => r['ruleId']).toList(),
+          },
           if (rules != null) ...{
             'path': rules!.file.parent.path,
             'revision': rules!.history().length,
@@ -353,25 +418,26 @@ class HarnessPolicy implements PolicyGate, ConnectedToolRegistry {
         'sessionGrantIds': grants.map((g) => g['grantId']).toList(),
       },
       'tools': [for (final e in tools.entries) e.value.metaFor(e.key).toJson()],
-      'command': {
-        'osIsolation': commands.sandbox.toJson(),
-        'guards': [
-          'workspacePathResolution',
-          'symlinkRejection',
-          'cwdContainment',
-          'environmentAllowlist',
-          'executableResolution',
-          'blocklist',
-        ],
-        'cleanupMethod': Platform.isWindows ? 'taskkillTree' : 'processGroup',
-        'environmentNames': commands.environment.keys.toList()..sort(),
-        'limits': {
-          'defaultTimeoutMs': 600000,
-          'maxTimeoutMs': 3600000,
-          'resultTailBytes': 16384,
-          'spoolCapBytes': 8388608,
+      if (_commands != null)
+        'command': {
+          'osIsolation': commands.sandbox.toJson(),
+          'guards': [
+            'workspacePathResolution',
+            'symlinkRejection',
+            'cwdContainment',
+            'environmentAllowlist',
+            'executableResolution',
+            'blocklist',
+          ],
+          'cleanupMethod': Platform.isWindows ? 'taskkillTree' : 'processGroup',
+          'environmentNames': commands.environment.keys.toList()..sort(),
+          'limits': {
+            'defaultTimeoutMs': 600000,
+            'maxTimeoutMs': 3600000,
+            'resultTailBytes': 16384,
+            'spoolCapBytes': 8388608,
+          },
         },
-      },
     };
     return {
       ...snapshot,
@@ -433,8 +499,13 @@ HarnessPolicy createPolicy(
     record,
     check: check,
   );
+  _registerCapabilities(gate);
+  return gate;
+}
+
+void _registerCapabilities(HarnessPolicy gate) {
   for (final entry
-      in (options.capabilities?.call(gate) ?? <String, Tool>{}).entries) {
+      in (gate.options.capabilities?.call(gate) ?? <String, Tool>{}).entries) {
     if (gate.tools.containsKey(entry.key) ||
         const {'ask_user', 'history_search'}.contains(entry.key)) {
       throw StateError('Capability collides with a built-in tool');
@@ -444,5 +515,4 @@ HarnessPolicy createPolicy(
     }
     gate.tools[entry.key] = entry.value;
   }
-  return gate;
 }

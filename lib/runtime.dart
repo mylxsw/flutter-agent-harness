@@ -194,10 +194,14 @@ abstract interface class ConnectedToolRegistry {
   Future<Map<String, Tool>> connectedTools();
 }
 
+abstract interface class RefreshablePolicy {
+  Future<void> refresh(String name, Json arguments);
+}
+
 abstract interface class PolicyGate {
   Json decision(String name, Tool tool, Json args);
   List<String> offers(Json decision);
-  Json persist(String answer, String name, Json decision, Json call);
+  FutureOr<Json> persist(String answer, String name, Json decision, Json call);
   Json snapshot();
   Future<void> beforeExecution(Json call);
   String get role;
@@ -845,6 +849,8 @@ class Run {
             }
 
             Json? resource;
+            if (gate is RefreshablePolicy)
+              await (gate as RefreshablePolicy).refresh(name, arguments);
             var proposal = decidePhase('proposal');
             if (proposal?['verdict'] != 'deny' &&
                 hooks?.beforeToolCall != null) {
@@ -873,6 +879,8 @@ class Run {
                   if (schemaErrors(tool.schema, arguments).isNotEmpty) {
                     throw PolicyDenied({'reason': 'invalidHookArguments'});
                   }
+                  if (gate is RefreshablePolicy)
+                    await (gate as RefreshablePolicy).refresh(name, arguments);
                   proposal = decidePhase('hookModification');
                   if (_elevatesHookCall(
                     original,
@@ -1045,7 +1053,7 @@ class Run {
                       : {'feedback': reason};
                 }
                 if (allowed && gate != null)
-                  saved = gate.persist(answer.grant, name, proposal!, {
+                  saved = await gate.persist(answer.grant, name, proposal!, {
                     ...call,
                     'sessionId': log.sessionId,
                   });

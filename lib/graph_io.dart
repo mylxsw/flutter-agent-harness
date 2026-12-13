@@ -44,22 +44,40 @@ class GraphMemory {
   final MemoryStore store;
   final String workspace, location;
   final Set<String> writableRoles;
-  final HarnessPolicy Function(String role, Directory session) policyFor;
+  final HarnessPolicy Function(String role, Directory session)? _filePolicy;
+  HarnessPolicy Function(String, Directory) get policyFor => _filePolicy!;
+  final HarnessPolicy Function(String role, String session)? _hostPolicy;
   final Future<bool> Function(String task, MemoryApproval approval)? approve;
 
   GraphMemory(
     this.store,
     Directory workspace,
     Set<String> writableRoles, {
-    required this.policyFor,
+    required HarnessPolicy Function(String, Directory) policyFor,
     this.approve,
-  }) : workspace = workspace.resolveSymbolicLinksSync(),
+  }) : _filePolicy = policyFor,
+       _hostPolicy = null,
+       workspace = workspace.resolveSymbolicLinksSync(),
        location = store.location,
        writableRoles = Set.unmodifiable(writableRoles);
 
+  GraphMemory.stored(
+    this.store,
+    this.workspace,
+    Set<String> writableRoles, {
+    required HarnessPolicy Function(String, String) policyFor,
+    this.approve,
+  }) : _hostPolicy = policyFor,
+       _filePolicy = null,
+       location = store.location,
+       writableRoles = Set.unmodifiable(writableRoles) {
+    if (store.documents == null) throw ArgumentError('Expected hosted memory');
+  }
+
   Json get _binding {
     if (store.location != location ||
-        Directory(workspace).resolveSymbolicLinksSync() != workspace) {
+        _filePolicy != null &&
+            Directory(workspace).resolveSymbolicLinksSync() != workspace) {
       throw const FormatException(
         'Graph memory location changed since configuration',
       );
@@ -121,10 +139,13 @@ class GraphStore {
     this.effects,
     this.checkpoint,
     this.workerBinding,
+    this.memory,
   }) : storage = store,
        _directory = null,
-       memory = null,
-       _workers = Map.unmodifiable(workers);
+       _workers = Map.unmodifiable(workers) {
+    if (memory != null && memory!._hostPolicy == null)
+      throw ArgumentError('Expected hosted memory');
+  }
 
   Future<Json> runPlan(
     String id,
@@ -832,7 +853,9 @@ class _Execution {
           context['inputs'] as Map<String, String>,
         );
         final memory = config?.store.graph(
-          Directory(config.workspace),
+          config._hostPolicy != null
+              ? config.workspace
+              : Directory(config.workspace),
           run: state.run,
           task: task.id,
           session: admission.session,
@@ -862,7 +885,8 @@ class _Execution {
               ? null
               : WorkerMemory(
                   memory,
-                  config!.policyFor(task.roleName, dir!),
+                  config!._hostPolicy?.call(task.roleName, admission.session) ??
+                      config.policyFor(task.roleName, dir!),
                   approve: config.approve == null
                       ? null
                       : (approval) => config.approve!(task.id, approval),

@@ -3,16 +3,24 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
+import 'storage.dart';
 import 'policy.dart';
 import 'workspace.dart';
 import 'command.dart';
 
 /// One append-only journal per canonical workspace.
 class RuleStore {
-  final File file;
+  final File? _file;
+  File get file => _file ?? (throw StateError('Hosted rules'));
+  final List<Json>? _rows;
+  final Workspace? _workspace;
+  RuleStore._snapshot(this.root, this._rows, this._workspace) : _file = null;
+
   final String root;
   RuleStore(Directory home, this.root)
-    : file = File(
+    : _rows = null,
+      _workspace = null,
+      _file = File(
         p.join(
           _policyPath(home),
           'workspaces',
@@ -37,6 +45,7 @@ class RuleStore {
   }
 
   List<Json> history() {
+    if (_rows != null) return List.unmodifiable(_rows);
     final identity = File(p.join(file.parent.path, 'workspace.json'));
     if (identity.existsSync() &&
         jsonDecode(identity.readAsStringSync())['workspace'] != root)
@@ -113,6 +122,13 @@ class RuleStore {
   }
 
   Json _update(Json Function() build) {
+    if (_rows case final rows?) {
+      final record = build();
+      if (record['duplicate'] == true) return record;
+      final row = {'sequence': rows.length + 1, ...record};
+      rows.add(_record(jsonEncode(row), rows.length + 1));
+      return row;
+    }
     file.parent.createSync(recursive: true);
     final lock = File('${file.path}.lock').openSync(mode: FileMode.append);
     try {
@@ -152,12 +168,14 @@ class RuleStore {
   Json add(Json rule, String request) {
     final effect = rule['effect'],
         scope = rule['scope'],
-        workspace = Workspace(Directory(root));
+        workspace = _rows == null ? Workspace(Directory(root)) : _workspace;
     if (!['allow', 'deny'].contains(effect) || scope is! Json)
       throw FormatException('Invalid rule');
     final name = rule['tool'];
     if (scope['kind'] == 'path') {
       try {
+        if (workspace == null)
+          throw FormatException('Requires a coding workspace');
         workspace.resolve(scope['path']);
       } catch (_) {
         throw FormatException('Invalid path scope');
@@ -166,16 +184,27 @@ class RuleStore {
           scope['match'] == 'prefix' && !scope['path'].endsWith('/'))
         throw FormatException('Invalid path scope');
     } else if (scope['kind'] == 'command') {
-      final resolved = CommandTools(workspace, file.parent).resolve({
-        'executable': scope['executable'],
-        'args': scope['argsPrefix'],
-        'cwd': scope['cwd'],
-      });
+      if (workspace == null)
+        throw FormatException('Requires a coding workspace');
+      final resolved =
+          CommandTools(
+            workspace,
+            _file?.parent ?? Directory(workspace.root),
+          ).resolve({
+            'executable': scope['executable'],
+            'args': scope['argsPrefix'],
+            'cwd': scope['cwd'],
+          });
       if (scope['resolved'] != resolved['resolved'] ||
           effect == 'allow' && !bounded(resolved))
         throw FormatException('Unbounded command scope');
     } else if (scope['kind'] == 'shell') {
-      final resolved = CommandTools(workspace, file.parent).resolveShell(scope);
+      if (workspace == null)
+        throw FormatException('Requires a coding workspace');
+      final resolved = CommandTools(
+        workspace,
+        _file?.parent ?? Directory(workspace.root),
+      ).resolveShell(scope);
       if (resolved['cwd'] != scope['cwd'] || scope['network'] is! bool) {
         throw FormatException('Invalid shell scope');
       }
@@ -237,4 +266,43 @@ class RuleStore {
     if (r['type'] == 'ruleRevoked') return {...r, 'duplicate': true};
     return {'type': 'ruleRevoked', 'ruleId': id, 'requestId': request};
   });
+}
+
+/// Atomic per-workspace rule updates using the same validation, deduplication
+/// and revocation semantics as the CLI journal.
+class Rules {
+  Rules(this.store, this.workspaceId, {this.workspace}) {
+    if (workspace != null && workspace!.root != workspaceId)
+      throw ArgumentError('Workspace mismatch');
+  }
+  final DocumentStore store;
+  final String workspaceId;
+  final Workspace? workspace;
+  Future<T> _use<T>(T Function(RuleStore) action) =>
+      store.transact<T>((collection: 'rules', id: workspaceId), (value) {
+        final rows = <Json>[];
+        final rules = RuleStore._snapshot(workspaceId, rows, workspace);
+        if (value != null) {
+          if (value['workspace'] != workspaceId)
+            throw FormatException('Workspace mismatch');
+          for (final item in value['rows'] as List) {
+            rows.add(rules._record(jsonEncode(item), rows.length + 1));
+          }
+        }
+        final before = rows.length;
+        final result = action(rules);
+        return (
+          result: result,
+          replacement: rows.length == before
+              ? null
+              : {'workspace': workspaceId, 'rows': rows},
+        );
+      });
+  Future<List<Json>> history() => _use((rules) => rules.history());
+  Future<List<Json>> list({bool all = false}) =>
+      _use((rules) => rules.list(all: all));
+  Future<Json> add(Json rule, String request) =>
+      _use((rules) => rules.add(rule, request));
+  Future<Json> revoke(String id, String request) =>
+      _use((rules) => rules.revoke(id, request));
 }

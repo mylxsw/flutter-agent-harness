@@ -392,7 +392,11 @@ class DurableSession {
           : Transcript.fold(writer.rows);
       final planningEvents = [...state.events];
       final gate = _directory == null
-          ? null
+          ? HarnessPolicy.hosted(
+              options,
+              state.workspace ?? state.events.first['sessionId'],
+              history: state.events,
+            )
           : createPolicy(
               options,
               files(state),
@@ -401,14 +405,15 @@ class DurableSession {
               state.events,
               (_) {},
             );
+      await gate.refresh('', const {});
       final schemas = {
         for (final e in {
-          ...?gate?.tools,
+          ...gate.tools,
           'ask_user': askUser,
           'history_search': historySearch(() => state.events),
         }.entries)
           if (e.value.metaFor(e.key).visibility == ToolVisibility.model &&
-              e.value.discoverableBy(gate?.role))
+              e.value.discoverableBy(gate.role))
             e.key: e.value.modelSchema,
       };
       Json? latest;
@@ -446,7 +451,7 @@ class DurableSession {
         inspect: true,
         protectEvidence: (document) => protectMcpCompaction(
           document,
-          gate?.tools['mcp_invoke']?.credentialValues?.call() ?? const [],
+          gate.tools['mcp_invoke']?.credentialValues?.call() ?? const [],
           redact: redactJournal,
         ),
       );
@@ -468,7 +473,7 @@ class DurableSession {
           inspect: !compact,
           protectEvidence: (document) => protectMcpCompaction(
             document,
-            gate?.tools['mcp_invoke']?.credentialValues?.call() ?? const [],
+            gate.tools['mcp_invoke']?.credentialValues?.call() ?? const [],
             redact: redactJournal,
           ),
         );
@@ -868,8 +873,8 @@ class DurableSession {
       );
     }
 
-    if (policy != null && _directory == null)
-      throw ArgumentError('Use hostPolicy for stored sessions');
+    if (policy != null && hostPolicy != null)
+      throw ArgumentError('Supply one policy');
     if (_idleJobFlush case final flush?) await flush;
     late SessionJournal writer;
     try {
@@ -1148,7 +1153,16 @@ class DurableSession {
           const Duration(milliseconds: 100),
           (_) => poll(),
         );
-      if (policy != null) {
+      if (policy != null && _directory == null) {
+        gate = HarnessPolicy.hosted(
+          policy,
+          state.workspace ?? writer.sessionId,
+          files: workspace,
+          history: state.events,
+          record: (e) => writer.record({'runId': turn, ...e}),
+        );
+        await gate.refresh('', const {});
+      } else if (policy != null) {
         gate = createPolicy(
           policy,
           workspace!,

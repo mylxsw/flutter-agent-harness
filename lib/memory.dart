@@ -13,6 +13,8 @@ import 'graph.dart';
 import 'policy_host.dart';
 import 'runtime.dart';
 import 'session.dart';
+import 'session_repository.dart';
+import 'storage.dart';
 import 'src/graph_files.dart';
 import 'transcript.dart';
 import 'workspace.dart';
@@ -23,10 +25,30 @@ final _memoryId = RegExp(r'^[0-9a-f]{32}$');
 const _textLimit = 16384;
 
 class MemoryStore {
-  final Directory directory;
-  const MemoryStore(this.directory);
+  final Directory? _directory;
+  Directory get directory => _directory ?? (throw StateError('Hosted memory'));
+  final DocumentStore? documents;
+  final String? _namespace;
+  const MemoryStore(Directory directory)
+    : _directory = directory,
+      documents = null,
+      _namespace = null;
+  const MemoryStore.stored(DocumentStore store, {required String namespace})
+    : documents = store,
+      _namespace = namespace,
+      _directory = null;
 
-  String get location => _canonicalLocation(directory);
+  String get location => _namespace ?? _canonicalLocation(directory);
+
+  Future<MemoryHost> bind(
+    Sessions sessions,
+    String id, {
+    String role = 'coding',
+  }) async {
+    if (documents == null) throw StateError('Use session for file memory');
+    final rows = await sessions.session(id).history();
+    return _session(rows.first['workspace'] ?? id, id, role, rows);
+  }
 
   /// Resolves the durable session from its owning store. Forks have new IDs.
   MemoryHost session(
@@ -38,8 +60,18 @@ class MemoryStore {
     final root = Workspace(workspace).root;
     final session = sessions.resolveId(sessionId);
     final rows = Session.history(session).toList();
+    return _session(root, sessionId, role, rows);
+  }
+
+  MemoryHost _session(
+    String root,
+    String sessionId,
+    String role,
+    List<Json> rows,
+  ) {
     final recorded = Transcript.fold(rows).workspace;
-    if (recorded != root || rows.first['sessionId'] != sessionId) {
+    if ((recorded ?? sessionId) != root ||
+        rows.first['sessionId'] != sessionId) {
       throw ToolFailure('unknownMemoryScope');
     }
     return MemoryHost._(
@@ -57,7 +89,7 @@ class MemoryStore {
   /// For graph coordinators. The caller supplies only admitted, verified input
   /// artifacts and controls the lifetime of this worker admission.
   MemoryHost graph(
-    Directory workspace, {
+    Object workspace, {
     required String run,
     required String task,
     required String session,
@@ -85,7 +117,9 @@ class MemoryStore {
     }
     return MemoryHost._(
       this,
-      Workspace(workspace).root,
+      documents == null
+          ? Workspace(workspace as Directory).root
+          : workspace as String,
       {'graph': run, 'task': task},
       {'session': session, 'attempt': attempt},
       role,
@@ -126,7 +160,7 @@ final class WorkerMemory {
   }) : _host = host,
        _policy = policy,
        _approve = approve {
-    if (policy.workspace.root != host.workspace || policy.role != host.role) {
+    if (policy.workspaceId != host.workspace || policy.role != host.role) {
       throw ToolFailure('memoryDenied');
     }
   }
@@ -143,6 +177,7 @@ final class WorkerMemory {
 
 class MemoryHost {
   final String _location;
+  final DocumentStore? _documents;
   final String workspace, role, roleRevision;
   final Json _identity, _source;
   final bool _writable;
@@ -159,9 +194,14 @@ class MemoryHost {
     this._admitted,
     this._active, {
     this.roleRevision = '1',
-  }) : _location = store.location;
+  }) : _location = store.location,
+       _documents = store.documents;
 
-  late final String _partition = digest({'workspace': workspace, ..._identity});
+  late final String _partition = digest({
+    if (_documents != null) 'namespace': _location,
+    'workspace': workspace,
+    ..._identity,
+  });
   late final _target = CapabilityResource(
     'memory:$_partition',
     roleRevision,
@@ -235,6 +275,8 @@ class MemoryHost {
     }
     final args = Map<String, dynamic>.unmodifiable(arguments);
     _validate(name, args);
+    if (policy is HarnessPolicy && policy.options.storedRules != null)
+      await policy.refresh(name, const {});
     _checkAuthority(policy, name);
     final proposal = _decision(policy, name, tool, args);
     final artifact = name == 'memory_import' ? _admitted[args['alias']] : null;
@@ -283,7 +325,7 @@ class MemoryHost {
   }) {
     if (checkLease && !_active() ||
         policy.role != role ||
-        policy is HarnessPolicy && policy.workspace.root != workspace ||
+        policy is HarnessPolicy && policy.workspaceId != workspace ||
         _write(name) && !_writable) {
       throw ToolFailure('memoryDenied');
     }

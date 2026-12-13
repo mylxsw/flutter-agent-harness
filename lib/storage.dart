@@ -85,3 +85,13 @@ class JournalBuffer {
     }
   }
 }
+
+/// Replace a document atomically under a per-key lock or version check.
+/// The synchronous callback receives an isolated copy and runs only after
+/// acquiring ownership. Null replacement means no write. Exceptions abort.
+abstract interface class DocumentStore {
+  Future<T> transact<T>(
+    JournalKey key,
+    ({T result, Json? replacement}) Function(Json? current) change,
+  );
+}

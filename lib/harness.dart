@@ -19,3 +19,8 @@ export 'session.dart' show SessionStore, SessionJournal;
 export 'transcript.dart' show Transcript;
 export 'graph.dart';
 export 'graph_io.dart';
+export 'memory.dart';
+export 'policy_host.dart' show HarnessPolicy, PolicyOptions;
+export 'rules.dart' show Rules, RuleStore;
+export 'runtime.dart' show newId;
+export 'capability.dart';
