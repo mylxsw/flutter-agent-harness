@@ -491,6 +491,7 @@ class ContextPlanner {
               purpose: 'compaction',
             ))
           throw CompactionBudget(ledger!.shortfall);
+        if (ledger?.shared != null && this.commit != null) await this.commit!();
         final compactionBefore = size();
         emit('compactionStarted', {
           'compactionId': id,

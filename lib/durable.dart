@@ -694,12 +694,66 @@ class DurableSession {
     }
   }
 
+  // Read only an already admitted task. No task tools are installed for
+  // the model and a missing or nonterminal receipt leaves the pause intact.
+  Json _completedTask(
+    String owner,
+    Json call,
+    Json wait,
+    Orchestrator? runtime,
+  ) {
+    Never unavailable() => throw StateError(
+      'Reopen the task engine and enable task tools to resume',
+    );
+    final ids = (wait['taskIds'] as List).cast<String>();
+    if (ids.isEmpty ||
+        call['argumentsRedacted'] == true ||
+        call['argumentsError'] != null)
+      unavailable();
+    final results = <Json>[];
+    for (final id in ids) {
+      if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(id)) unavailable();
+      TaskRecord? receipt;
+      if (runtime != null) {
+        receipt = runtime.tasks.committed(id);
+      } else if (store != null) {
+        final file = File(
+          p.join(store!.directory.path, 'tasks', id, 'events.jsonl'),
+        );
+        if (file.existsSync()) {
+          final row = readTaskRows(file, repair: false).lastOrNull;
+          if (row != null) receipt = TaskRecord.read(row);
+        }
+      }
+      if (receipt == null ||
+          receipt.id != id ||
+          receipt.owner != owner ||
+          receipt.parentTaskId != null ||
+          !receipt.state.terminal)
+        unavailable();
+      results.add(receipt.toJson());
+    }
+    if (call['name'] == 'task_wait') {
+      if (jsonEncode(call['arguments']['taskIds']) != jsonEncode(ids))
+        unavailable();
+      return {'tasks': results};
+    }
+    if (call['name'] != 'task_dispatch' || ids.length != 1) unavailable();
+    final req = TaskRequest(call['arguments'], defaultKey: call['toolCallId']);
+    final result = results.single;
+    if (result['requestDigest'] != req.fingerprint ||
+        result['idempotencyKey'] != digest({'key': req.idempotencyKey}))
+      unavailable();
+    return result;
+  }
+
   static Set<String> _meteredTrees(Iterable<Json> history) {
     final required = <String>{};
     final metered = <String, bool>{};
     final mirrored = <String>{};
     final treeEnabled = <String, bool>{};
     final unmeteredWaits = <(String, String)>{};
+    final dispatchKeys = <(String, String), String>{};
     for (final row in history) {
       final id = row['runId'];
       if (id is! String) continue;
@@ -732,20 +786,26 @@ class DurableSession {
           } else {
             metered[id] ??= false;
           }
+        case 'toolProposed' when row['name'] == 'task_dispatch':
+          if (row['arguments']?['idempotencyKey'] case final String key
+              when row['argumentsRedacted'] != true) {
+            dispatchKeys[(id, row['toolCallId'])] = key;
+          }
         case 'taskDispatchRequested' || 'toolStarted' || 'runPaused':
           if (row['taskWait'] == null &&
               row['type'] != 'taskDispatchRequested' &&
               row['name'] != 'task_dispatch')
             continue;
-          // Older sessions have no taskTreeBound marker. Only the call
-          // actually waiting in an unmetered segment is a proven replay.
+          // Match the dispatcher's explicit key, falling back to call ID.
+          // Only an actual wait proves an older unmetered admission.
           final call = row['toolCallId'] ?? row['taskWait']?['toolCallId'];
+          final key = call is String ? dispatchKeys[(id, call)] ?? call : null;
           if (metered[id] != false ||
               treeEnabled[id] == true &&
-                  (call is! String || !unmeteredWaits.contains((id, call)))) {
+                  (key == null || !unmeteredWaits.contains((id, key)))) {
             required.add(id);
-          } else if (row['taskWait'] != null && call is String) {
-            unmeteredWaits.add((id, call));
+          } else if (row['taskWait'] != null && key != null) {
+            unmeteredWaits.add((id, key));
           }
       }
     }
@@ -1825,6 +1885,7 @@ class DurableSession {
       }
       final pause = state.pause;
       List<Json> checkpointCalls = [];
+      final completedCalls = <String, Json>{};
       if (resume && pause == null) throw StateError('No paused turn');
       if (resume &&
           expectedPauseSequence != null &&
@@ -1854,6 +1915,18 @@ class DurableSession {
         checkpointCalls =
             ((next['calls'] ?? next['remainingCalls']) as List? ?? [])
                 .cast<Json>();
+        if (taskEnvironment == null && pause['taskWait'] is Json) {
+          final wait = pause['taskWait'] as Json;
+          final call = checkpointCalls
+              .where((c) => c['toolCallId'] == wait['toolCallId'])
+              .single;
+          completedCalls[call['toolCallId']] = _completedTask(
+            writer.sessionId,
+            call,
+            wait,
+            orchestrator ?? engine?.orchestrator,
+          );
+        }
         if (next['kind'] == 'question') {
           final q = questions(
             state.events,
@@ -2192,7 +2265,7 @@ class DurableSession {
                 e['type'] == 'taskTreeBound' ||
                 e['type'] == 'budgetReserved' && e['taskTree'] == true,
           );
-      void record(String type, Json data) {
+      void publish(String type, Json data) {
         if (type == 'budgetReserved' && budgetRuntime != null) treeBound = true;
         final e = writer.record({
           'type': type,
@@ -2216,6 +2289,16 @@ class DurableSession {
           if (charge != null && type != 'budgetReserved') history.add(charge);
           onEvent?.call(e);
         });
+      }
+
+      void record(String type, Json data) {
+        // A synchronous file session must not promise a tree reservation
+        // that exists only in the asynchronous task writer's pending batch.
+        if (type == 'budgetReserved' && budgetRuntime?.tasks.buffer != null) {
+          budgetRuntime!.tasks.afterCommit(() => publish(type, data));
+        } else {
+          publish(type, data);
+        }
       }
 
       final ledger =
@@ -2358,6 +2441,7 @@ class DurableSession {
                 );
               },
         checkpointCalls: checkpointCalls,
+        completedCalls: completedCalls,
         toolCheckpoint: taskWait,
         externalWakeIds:
             resume &&

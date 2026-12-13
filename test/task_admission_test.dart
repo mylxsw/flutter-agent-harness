@@ -27,6 +27,7 @@ class _Client implements ModelClient, TokenCounter {
   final Future<void> Function()? block;
   final void Function()? onStart;
   int calls = 0;
+  final requests = <List<Json>>[];
   @override
   String get adapter => 'test';
   @override
@@ -45,6 +46,7 @@ class _Client implements ModelClient, TokenCounter {
     Map<String, Json> schemas,
     Cancellation cancel,
   ) async* {
+    requests.add(history.toList());
     calls++;
     onStart?.call();
     yield UsageReported({'inputTokens': actual - 10, 'outputTokens': 10});
@@ -201,6 +203,61 @@ void main() {
           },
         );
 
+      if (!stored)
+        test(
+          'failed first reservation never publishes a task dependency',
+          () async {
+            await engine.close();
+            engine = await HarnessEngine.stored(
+              ledgerStore,
+              namespace: 'tasks',
+            );
+            await session.setBudget('cap', 100, null, null);
+            final client = _Client();
+            ledgerStore.beforeCommit = (batch) async {
+              if (batch.rows.any((r) => r['type'] == 'budgetReserved'))
+                throw StateError('injected');
+            };
+            await expectLater(
+              session.submit(
+                'one',
+                'go',
+                null,
+                (_) async => true,
+                client: client,
+                outputReserve: 10,
+                orchestrator: engine.orchestrator,
+                taskEnvironment: (_, _, _) => env(() => _Client()),
+              ),
+              throwsA(isA<HostFailure>()),
+            );
+            expect(client.calls, 0);
+            await expectLater(engine.close(), throwsA(isA<HostFailure>()));
+            ledgerStore.beforeCommit = null;
+            engine = await HarnessEngine.stored(
+              ledgerStore,
+              namespace: 'tasks',
+            );
+            await session.recover();
+            final next = await session.submit(
+              'two',
+              'again',
+              null,
+              (_) async => true,
+              client: client,
+              outputReserve: 10,
+              orchestrator: engine.orchestrator,
+            );
+            expect(next.status, 'completed');
+            expect(
+              (await session.read()).events.where(
+                (e) => e['type'] == 'budgetReserved',
+              ),
+              hasLength(1),
+            );
+            expect(client.calls, 1);
+          },
+        );
       test('mixed backends commit the task ledger first', () async {
         await engine.close();
         Future<HarnessEngine> mixed() async => stored
@@ -504,7 +561,7 @@ void main() {
               'taskIds': [ids.last],
             }, Cancellation());
             await session.setBudget('cap', 1000, null, null);
-            final model = _Client(jobs: 1);
+            final model = _Client(jobs: disable ? 0 : 1);
             Future<TurnOutcome> resume() => session.submit(
               'second',
               '',
@@ -528,7 +585,13 @@ void main() {
             await tasks.wait(owner, {
               'taskIds': [ids.first],
             }, Cancellation());
-            expect((await resume()).status, 'completed');
+            final finished = await resume();
+            expect(finished.status, 'completed');
+            expect(finished.code, 0);
+            if (disable) {
+              expect(model.requests.single.last['result']['output'], 'done');
+              expect(model.requests.single.last['result']['taskId'], ids.last);
+            }
             expect(tasks.tasks.records, hasLength(disable ? 2 : 3));
           },
         );
@@ -711,43 +774,50 @@ void main() {
           },
         );
       }
-      test(
-        'unmetered checkpoint replay before first metered reservation',
-        () async {
-          final r = await session.submit(
-            'one',
-            'go',
-            (h, _) async =>
-                Reply.call('task_dispatch', {...job(0), 'wait': true}),
-            (_) async => true,
-            taskEnvironment: (_, _, _) => env(() => _Client()),
-          );
-          expect(r.status, 'paused');
-          final tasks = engine.orchestrator!;
-          await tasks.wait(owner, {
-            'taskIds': [tasks.tasks.records.single.id],
-          }, Cancellation());
-          await reopen();
-          final model = _Client();
-          Future<TurnOutcome> resume(String key) => session.submit(
-            key,
-            '',
-            null,
-            (_) async => true,
-            client: model,
-            outputReserve: 10,
-            resume: true,
-            taskEnvironment: (_, _, _) => env(() => _Client()),
-          );
-          await session.setBudget('cap', 1, null, null);
-          expect((await resume('again')).status, 'paused');
-          expect(model.calls, 0);
-          await session.setBudget('raise', 300, null, null);
-          expect((await resume('last')).status, 'completed');
-          expect(engine.orchestrator!.tasks.records, hasLength(1));
-          expect(model.calls, 1);
-        },
-      );
+      for (final copies in [1, 2])
+        test(
+          'unmetered checkpoint replay before first metered reservation copies=$copies',
+          () async {
+            final r = await session.submit(
+              'one',
+              'go',
+              (h, _) async => Reply.calls([
+                for (var n = 0; n < copies; n++)
+                  RequestedTool('task_dispatch', {
+                    ...job(0),
+                    if (copies == 2) 'idempotencyKey': 'reused',
+                    'wait': true,
+                  }),
+              ]),
+              (_) async => true,
+              taskEnvironment: (_, _, _) => env(() => _Client()),
+            );
+            expect(r.status, 'paused');
+            final tasks = engine.orchestrator!;
+            await tasks.wait(owner, {
+              'taskIds': [tasks.tasks.records.single.id],
+            }, Cancellation());
+            await reopen();
+            final model = _Client();
+            Future<TurnOutcome> resume(String key) => session.submit(
+              key,
+              '',
+              null,
+              (_) async => true,
+              client: model,
+              outputReserve: 10,
+              resume: true,
+              taskEnvironment: (_, _, _) => env(() => _Client()),
+            );
+            await session.setBudget('cap', 1, null, null);
+            expect((await resume('again')).status, 'paused');
+            expect(model.calls, 0);
+            await session.setBudget('raise', 300, null, null);
+            expect((await resume('last')).status, 'completed');
+            expect(engine.orchestrator!.tasks.records, hasLength(1));
+            expect(model.calls, 1);
+          },
+        );
       test('committed actual frees the tool and next request', () async {
         await session.setBudget('cap', 100, null, null);
         final model = _Client(count: 90, echo: true);

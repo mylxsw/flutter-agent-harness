@@ -393,6 +393,7 @@ class Run {
   /// Called only after the terminal event was committed successfully.
   final FutureOr<void> Function(String)? onFinished;
   final List<Json> checkpointCalls;
+  final Map<String, Json> completedCalls;
   final Json? toolCheckpoint;
   final List<String>? externalWakeIds;
   final bool resumed, batchCheckpointAudit;
@@ -456,6 +457,7 @@ class Run {
     this.finalizeInputs,
     this.onFinished,
     this.checkpointCalls = const [],
+    this.completedCalls = const {},
     this.toolCheckpoint,
     this.externalWakeIds,
     this.resumed = false,
@@ -843,6 +845,13 @@ class Run {
             'reason': revise ? 'approvalDenied' : 'steered',
           };
           emit('toolFinished', {...call, 'result': result});
+          history.add({'role': 'tool', ...call, 'result': result});
+          continue;
+        }
+        if (identical(calls, checkpointCalls) &&
+            completedCalls.containsKey(call['toolCallId'])) {
+          final result = completedCalls[call['toolCallId']]!;
+          emit('toolFinished', {...call, 'result': result, 'recovered': true});
           history.add({'role': 'tool', ...call, 'result': result});
           continue;
         }
@@ -1738,6 +1747,7 @@ class Run {
           details: {'remaining': ledger!.remaining},
         );
       }
+      if (ledger?.shared != null && commitDependencies != null) await commit();
       emit('modelRequested', {
         ...metadata,
         if (native != null)
