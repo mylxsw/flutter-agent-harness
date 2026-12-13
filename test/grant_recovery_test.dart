@@ -157,6 +157,48 @@ void main(List<String> args) {
     });
   }
 
+  test(
+    'only replace rules for file submission, inspection and grant recovery',
+    () async {
+      final store = SessionStore(Directory('${root.path}/sessions'));
+      final dir = store.create(Directory(files.root));
+      final target = DurableSession(dir, store: store);
+      expect(
+        (await target.inspectContext(128000, 8192, options))['action'],
+        'send',
+      );
+      expect((await submit(target, options)).status, 'completed');
+      await target.close();
+      final file = File('${dir.path}/events.jsonl');
+      final prefix = file
+          .readAsLinesSync()
+          .takeWhile((line) => jsonDecode(line)['type'] != 'approvalDecided')
+          .toList();
+      expect(jsonDecode(prefix.last)['type'], 'workspaceGrantRequested');
+      expect(jsonDecode(prefix.last)['ruleSource'], await rules.identity());
+      file.writeAsStringSync('${prefix.join("\n")}\n', flush: true);
+      final reopened = DurableSession(dir, store: store);
+      addTearDown(reopened.close);
+      await expectLater(
+        reopened.recover(),
+        throwsA(isA<GrantRecoveryRequired>()),
+      );
+      expect(await reopened.recover(policy: options), isTrue);
+      expect(await reopened.recover(policy: options), isFalse);
+      final grant = (await rules.history()).single;
+      final decision = reopened.transcript.events.singleWhere(
+        (row) => row['type'] == 'approvalDecided',
+      );
+      expect(decision['ruleId'], grant['ruleId']);
+      expect(decision['approved'], isTrue);
+      expect(
+        (await reopened.inspectContext(128000, 8192, options))['action'],
+        'send',
+      );
+      expect(Directory('${store.directory.path}/policy').existsSync(), isFalse);
+    },
+  );
+
   test('file recovery converges after truncating each repair row', () async {
     final store = SessionStore(Directory('${root.path}/sessions'));
     final dir = store.create(Directory(files.root));

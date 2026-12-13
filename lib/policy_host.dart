@@ -523,7 +523,9 @@ HarnessPolicy createPolicy(
     options,
     workspace,
     commands,
-    home == null ? null : RuleStore(home, workspace.root),
+    home == null || options.storedRules != null
+        ? null
+        : RuleStore(home, workspace.root),
     {...workspace.tools(writable: true), ...commands.tools()},
     sessionGrants(history),
     record,

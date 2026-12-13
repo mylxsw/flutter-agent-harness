@@ -207,26 +207,12 @@ final class LocalCapabilities {
       return snapshot;
     }
 
-    // Bracket the rules read with two configuration snapshots. The
-    // authorization point is the rules snapshot, provided configuration was
-    // stable across it. Include a monotonic revision to detect change-back.
-    Future<Json> authority() async {
-      if (_reload == null) {
-        await gate.refreshRules();
-        return settings();
-      }
-      final before = await reload();
-      if (gate.options.storedRules == null) return before;
-      final version = digest(before);
-      await gate.refreshRules();
-      final after = await reload();
-      if (digest(after) != version) throw ToolFailure('capabilityChanged');
-      return after;
-    }
+    Future<Json> authority() => _authority(gate, reload, settings);
 
     final selected = <String, (SkillDocument, Json)>{};
     Future<(SkillDocument, Json)> loadSkill(String id) async {
-      if (!_validSkillId(id)) throw ToolFailure('unknownCapability');
+      if (skills != null && !_validSkillId(id))
+        throw ToolFailure('unknownCapability');
       if (!gate.canDiscover(_activate, CapabilityResource(id, '1')))
         throw ToolFailure('skillDenied');
       if (skills == null) {
@@ -344,15 +330,47 @@ final class LocalCapabilities {
       );
     }
 
+    bool visibleTool(
+      String source,
+      CapabilityResource target,
+      Json descriptor,
+    ) {
+      final resource = CapabilityResource(
+        descriptor['id'],
+        descriptor['revision'],
+        command: target.command,
+      );
+      return gate.canDiscover(_invoke, resource) &&
+          gate.canDiscover(
+            _directName(source.substring(4), descriptor['name']),
+            resource,
+          );
+    }
+
     Future<Map<String, Json>> refreshCatalog(
       McpTransport client,
       String source,
       String revision,
-      List<String> masked,
-    ) async {
+      List<String> masked, {
+      Future<void> Function()? recheck,
+    }) async {
       final version = client.catalogVersion;
+      final permission = gate.tighteningRevision;
       final catalog = await mcpCatalog(client, source, revision, reserved);
-      if (version != client.catalogVersion)
+      // Both first discovery and a notification refresh publish metadata.
+      // Verify the source and the current permissions after the network wait.
+      if (recheck != null) {
+        await recheck();
+      } else {
+        await authority();
+      }
+      final target = resolveMcp({'id': source}, invocation: false);
+      if (target.revision != revision ||
+          permission != gate.tighteningRevision ||
+          !gate.canDiscover(_inspect, target)) {
+        throw ToolFailure('capabilityChanged');
+      }
+      if (client.closed || version != client.catalogVersion)
         throw ToolFailure('mcpCatalogChanged');
       catalogs[source] = (
         revision: revision,
@@ -360,10 +378,7 @@ final class LocalCapabilities {
         version: version,
         tools: [
           for (final tool in catalog.values)
-            if (gate.canDiscover(
-              _invoke,
-              CapabilityResource(tool['id'], tool['revision']),
-            ))
+            if (visibleTool(source, target, tool))
               _visibleDescriptor(tool, masked),
         ],
       );
@@ -432,6 +447,7 @@ final class LocalCapabilities {
             source,
             launch.revision,
             secrets,
+            recheck: recheck,
           );
           if (!invoke)
             return {
@@ -445,9 +461,6 @@ final class LocalCapabilities {
           if (tool == null || tool['revision'] != target.revision) {
             throw ToolFailure('mcpRediscoveryRequired');
           }
-          // Recheck while the process is open and immediately before dispatch.
-          // A denied result can never be overridden by the earlier approval.
-          await recheck();
           final decision = gate.decision(_invoke, gate.tools[_invoke]!, args);
           if (!gate.canDiscover(
                 _directName(source.substring(4), tool['name']),
@@ -514,15 +527,8 @@ final class LocalCapabilities {
             !gate.canDiscover(_inspect, target))
           continue;
         for (final descriptor in saved.tools) {
-          final resource = CapabilityResource(
-            descriptor['id'],
-            descriptor['revision'],
-            command: target.command,
-          );
+          if (!visibleTool(source, target, descriptor)) continue;
           final name = _directName(source.substring(4), descriptor['name']);
-          if (!gate.canDiscover(_invoke, resource) ||
-              !gate.canDiscover(name, resource))
-            continue;
           Json wrap(Json args) => {
             'id': descriptor['id'],
             'revision': descriptor['revision'],
@@ -607,9 +613,7 @@ final class LocalCapabilities {
     };
 
     gate.refreshConnectedTools = () async {
-      if (_reload != null) await reload();
-      await gate.refreshRules();
-      final sources = servers();
+      final sources = _sources('mcp', await authority());
       catalogs.removeWhere((key, entry) {
         if (!sources.containsKey(key)) return true;
         try {
@@ -731,18 +735,36 @@ final class LocalCapabilities {
       id.length <= 71 &&
       _standardSkillName.hasMatch(id.substring(7));
 
+  // Bracket the rules read with two configuration snapshots. The
+  // authorization point is the rules snapshot, provided configuration was
+  // stable across it. Include a monotonic revision to detect change-back.
+  Future<Json> _authority(
+    HarnessPolicy gate,
+    Future<Json> Function() reload,
+    Json Function() settings,
+  ) async {
+    if (_reload == null) {
+      await gate.refreshRules();
+      return settings();
+    }
+    final before = await reload();
+    if (gate.options.storedRules == null) return before;
+    final version = digest(before);
+    await gate.refreshRules();
+    final after = await reload();
+    if (digest(after) != version) throw ToolFailure('capabilityChanged');
+    return after;
+  }
+
   Future<List<Json>> catalog(HarnessPolicy gate) async {
     final hosted = skillSource == null ? null : await _hostCatalog();
-    final snapshot = _reload == null
-        ? null
-        : await readHostSource('capabilities', _reload);
-    await gate.refreshRules();
+    final snapshot = await _authority(
+      gate,
+      () => readHostSource('capabilities', _reload!),
+      () => currentConfiguration?.call() ?? configuration,
+    );
     return hosted == null
-        ? _FileSkills(
-            this,
-            gate,
-            snapshot ?? currentConfiguration?.call() ?? configuration,
-          ).catalog()
+        ? _FileSkills(this, gate, snapshot).catalog()
         : _visibleSkills(gate, hosted);
   }
 

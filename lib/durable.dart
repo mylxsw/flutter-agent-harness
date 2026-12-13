@@ -770,7 +770,7 @@ class DurableSession {
         (store == null
             ? null
             : Directory(p.join(store!.directory.path, 'policy')));
-    final file = _directory == null || home == null
+    final file = stored != null || _directory == null || home == null
         ? null
         : RuleStore(home, workspace);
     if (stored != null && stored.workspaceId != workspace)
@@ -1526,7 +1526,6 @@ class DurableSession {
           history: state.events,
           record: (e) => writer.record({'runId': turn, ...e}),
         );
-        await gate.refresh('', const {});
       } else if (policy != null) {
         gate = createPolicy(
           policy,
@@ -1555,6 +1554,7 @@ class DurableSession {
           },
         );
       }
+      await gate?.initialize();
       gate?.rules?.history();
       if (_directory != null)
         InputPolicy.bind(
