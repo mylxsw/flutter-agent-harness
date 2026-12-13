@@ -616,8 +616,24 @@ class _Execution {
         }
         for (final entry in workers.listSync(followLinks: false)) {
           final name = p.basename(entry.path);
-          // _initialize publishes only after renaming its staging directory.
-          if (entry is Directory && name.startsWith('.graph-')) continue;
+          if (entry is File &&
+              const {'.DS_Store', 'Thumbs.db', 'desktop.ini'}.contains(name))
+            continue;
+          // Staging can contain a partial header, never a second record.
+          if (entry is Directory && name.startsWith('.graph-')) {
+            final journal = File(p.join(entry.path, 'events.jsonl'));
+            final kind = FileSystemEntity.typeSync(
+              journal.path,
+              followLinks: false,
+            );
+            if (kind == FileSystemEntityType.notFound) continue;
+            if (kind == FileSystemEntityType.file) {
+              final bytes = _readBytes(journal, graphArtifactLimit);
+              final end = bytes.indexOf(10);
+              if (end == -1 || end == bytes.length - 1) continue;
+            }
+            throw const FormatException('Unexpected staged worker history');
+          }
           if (entry is! Directory || !admitted.contains(name)) {
             throw const FormatException('Worker directory without admission');
           }

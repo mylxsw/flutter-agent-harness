@@ -72,7 +72,7 @@ void main() {
 
   // Exact file bytes produced by 86f1dce3, excluding ephemeral locks.
   // Each shorter prefix simulates a process exit at a durable boundary.
-  for (final length in [0, 3, 4, 7, 8]) {
+  for (final length in [0, 1, 2, 3, 4, 5, 6, 7, 8]) {
     test('stable graph with $length worker records', () async {
       final fixture =
           jsonDecode(
@@ -95,15 +95,35 @@ void main() {
       Directory(
         '${root.path}/completed/workers/.graph-unpublished',
       ).createSync(recursive: true);
+      final metadata = File('${root.path}/completed/workers/.DS_Store')
+        ..writeAsStringSync('fixture');
+      if (length == 8) {
+        expect((await graph().status('completed'))['state'], 'completed');
+        final staging = File(
+          '${root.path}/completed/workers/.graph-unpublished/events.jsonl',
+        );
+        staging.writeAsStringSync('{}\n{}\n');
+        await expectLater(graph().resume('completed'), throwsFormatException);
+        staging.writeAsStringSync('{"type":');
+        if (!Platform.isWindows) {
+          metadata.deleteSync();
+          final link = Link(metadata.path)..createSync(staging.path);
+          await expectLater(graph().status('completed'), throwsFormatException);
+          link.deleteSync();
+          metadata.createSync();
+        }
+      }
       final result = await graph().resume('completed');
       expect(result['tasks']['a']['dispatches'], 1);
-      expect(effects.calls, length == 0 ? 1 : 0);
-      expect(calls, length == 0 || length == 4 ? 1 : 0);
+      expect(effects.calls, length < 3 ? 1 : 0);
+      expect(calls, length < 7 && length != 3 ? 1 : 0);
       if (length == 3) {
         expect(result['tasks']['a']['status'], 'effectUnresolved');
       } else {
         expect(result['state'], 'completed');
-        expect(result['budget']['charged'], 1);
+        final attempts = length == 5 || length == 6 ? 2 : 1;
+        expect(result['budget']['charged'], attempts);
+        expect(result['tasks']['a']['attempt'], attempts);
         expect(
           result['digest'],
           'ae51dad660cef1113352a64291ef493865cc44e5878cf5df6d681058eaa55707',
