@@ -99,7 +99,12 @@ class _Fragment extends _Client {
   ) async* {
     calls++;
     yield UsageReported({'inputTokens': 20});
-    yield CallFragment(0, jsonEncode({'text': 'x' * 150}), name: 'echo');
+    if (outcome == 'duplicate') yield CallFragment(0, '', name: 'echo');
+    yield CallFragment(
+      0,
+      jsonEncode({'text': 'x' * 150}),
+      name: outcome == 'missing' ? null : 'echo',
+    );
     if (outcome == 'abort') {
       stop.cancel();
       await cancel.signal;
@@ -163,7 +168,117 @@ void main() {
             : DurableSession(path, store: files, engine: engine);
       }
 
-      for (final outcome in ['success', 'abort', 'retry']) {
+      if (stored)
+        test(
+          'b316ce8 mixed checkpoint requires the original task charges',
+          () async {
+            final rows =
+                (jsonDecode(
+                          File(
+                            'test/fixtures/tasks-b316ce8.json',
+                          ).readAsStringSync(),
+                        )
+                        as List)
+                    .cast<Json>();
+            final id = rows.first['sessionId'] as String;
+            db.data[(collection: 'sessions', id: id)] = JournalData(rows);
+            final solo = DurableSession.stored(Sessions(db).session(id));
+            addTearDown(solo.close);
+            final client = _Client();
+            await expectLater(
+              solo.submit(
+                'last',
+                '',
+                null,
+                (_) async => true,
+                resume: true,
+                client: client,
+                outputReserve: 10,
+              ),
+              throwsStateError,
+            );
+            expect(client.calls, 0);
+          },
+        );
+
+      test('mixed backends commit the task ledger first', () async {
+        await engine.close();
+        Future<HarnessEngine> mixed() async => stored
+            ? HarnessEngine(taskDirectory: path.parent)
+            : await HarnessEngine.stored(ledgerStore, namespace: 'tasks');
+        engine = await mixed();
+        final runtime = engine.orchestrator!;
+        await session.submit(
+          'first',
+          'go',
+          (_, _) async => Reply.calls([
+            for (final i in [0, 1])
+              RequestedTool('task_dispatch', {...job(i), 'wait': true}),
+          ]),
+          (_) async => true,
+          orchestrator: runtime,
+          taskEnvironment: (_, _, _) => env(() => _Client()),
+        );
+        await runtime.wait(owner, {
+          'taskIds': [runtime.tasks.records.single.id],
+        }, Cancellation());
+        await session.setBudget('cap', 100, null, null);
+        final client = _Client();
+        final fault = stored ? db : ledgerStore;
+        fault.beforeCommit = (batch) async {
+          if (batch.rows.any(
+            (e) => e['type'] == (stored ? 'taskTreeBound' : 'taskTreeOpened'),
+          ))
+            throw StateError('failed binding');
+        };
+        await expectLater(
+          session.submit(
+            'second',
+            '',
+            null,
+            (_) async => true,
+            resume: true,
+            client: client,
+            orchestrator: runtime,
+            outputReserve: 10,
+            taskEnvironment: (_, _, _) => env(() => _Client()),
+          ),
+          throwsA(stored ? isA<StateError>() : isA<HostFailure>()),
+        );
+        fault.beforeCommit = null;
+        if (!stored) {
+          await expectLater(engine.close(), throwsA(isA<HostFailure>()));
+        } else {
+          await engine.close();
+        }
+        expect(client.calls, 0);
+        expect(
+          (await session.read()).events.where(
+            (e) => e['type'] == 'taskTreeBound',
+          ),
+          isEmpty,
+        );
+        engine = await mixed();
+        await session.recover();
+        final next = await session.submit(
+          'again',
+          'hi',
+          null,
+          (_) async => true,
+          client: client,
+          orchestrator: engine.orchestrator,
+          outputReserve: 10,
+        );
+        expect(next.status, 'completed');
+        expect(engine.orchestrator!.tasks.records, hasLength(1));
+      });
+      for (final outcome in [
+        'success',
+        'abort',
+        'retry',
+        'missing',
+        'duplicate',
+      ]) {
         test('meter tool output without provider count $outcome', () async {
           const rates = {'inputPerMillion': 1, 'outputPerMillion': 3};
           await session.setBudget('cap', null, 100, rates);
@@ -358,60 +473,65 @@ void main() {
         },
       );
 
-      test(
-        'active unmetered task cannot silently inherit a metered parent',
-        () async {
-          final count = Completer<void>(), go = Completer<void>();
-          final child = _Client(
-            block: () async {
-              count.complete();
-              await go.future;
-            },
-          );
-          var n = 0;
-          final r = await session.submit(
-            'one',
-            'go',
-            (_, _) async => Reply.calls([
-              RequestedTool('task_dispatch', job(0)),
-              RequestedTool('task_dispatch', {...job(1), 'wait': true}),
-            ]),
-            (_) async => true,
-            taskEnvironment: (_, _, _) =>
-                env(() => n++ == 0 ? child : _Client()),
-          );
-          expect(r.status, 'paused');
-          final tasks = engine.orchestrator!;
-          await count.future;
-          final ids = tasks.tasks.records.map((e) => e.id).toList();
-          await tasks.wait(owner, {
-            'taskIds': [ids.last],
-          }, Cancellation());
-          await session.setBudget('cap', 1000, null, null);
-          final model = _Client(jobs: 1);
-          Future<TurnOutcome> resume() => session.submit(
-            'second',
-            '',
-            null,
-            (_) async => true,
-            resume: true,
-            client: model,
-            outputReserve: 10,
-            taskEnvironment: (_, _, _) => env(() => _Client()),
-          );
-          try {
-            await expectLater(resume(), throwsStateError);
-            expect(model.calls, 0);
-          } finally {
-            go.complete();
-          }
-          await tasks.wait(owner, {
-            'taskIds': [ids.first],
-          }, Cancellation());
-          expect((await resume()).status, 'completed');
-          expect(tasks.tasks.records, hasLength(3));
-        },
-      );
+      for (final disable in [false, true])
+        test(
+          'active unmetered task cannot silently inherit a metered parent disable=$disable',
+          () async {
+            final count = Completer<void>(), go = Completer<void>();
+            final child = _Client(
+              block: () async {
+                count.complete();
+                await go.future;
+              },
+            );
+            var n = 0;
+            final r = await session.submit(
+              'one',
+              'go',
+              (_, _) async => Reply.calls([
+                RequestedTool('task_dispatch', job(0)),
+                RequestedTool('task_dispatch', {...job(1), 'wait': true}),
+              ]),
+              (_) async => true,
+              taskEnvironment: (_, _, _) =>
+                  env(() => n++ == 0 ? child : _Client()),
+            );
+            expect(r.status, 'paused');
+            final tasks = engine.orchestrator!;
+            await count.future;
+            final ids = tasks.tasks.records.map((e) => e.id).toList();
+            await tasks.wait(owner, {
+              'taskIds': [ids.last],
+            }, Cancellation());
+            await session.setBudget('cap', 1000, null, null);
+            final model = _Client(jobs: 1);
+            Future<TurnOutcome> resume() => session.submit(
+              'second',
+              '',
+              null,
+              (_) async => true,
+              resume: true,
+              client: model,
+              outputReserve: 10,
+              taskEnvironment: disable
+                  ? null
+                  : (_, _, _) => env(() => _Client()),
+            );
+            try {
+              final prefix = (await session.read()).events.length;
+              await expectLater(resume(), throwsStateError);
+              expect((await session.read()).events, hasLength(prefix));
+              expect(model.calls, 0);
+            } finally {
+              go.complete();
+            }
+            await tasks.wait(owner, {
+              'taskIds': [ids.first],
+            }, Cancellation());
+            expect((await resume()).status, 'completed');
+            expect(tasks.tasks.records, hasLength(disable ? 2 : 3));
+          },
+        );
 
       for (final stop in [true, false]) {
         test(

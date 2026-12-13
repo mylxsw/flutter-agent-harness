@@ -169,7 +169,7 @@ class BudgetLedger {
   void settleAttempt(String id, ResponseAssembler attempt, int inputEstimate) {
     final input = attempt.usage['inputTokens'] as int? ?? inputEstimate;
     final output =
-        attempt.usage['outputTokens'] as int? ?? tokens(attempt.receivedOutput);
+        attempt.usage['outputTokens'] as int? ?? attempt.estimatedOutputTokens;
     settle(id, input + output, output: output);
   }
 

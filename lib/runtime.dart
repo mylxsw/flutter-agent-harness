@@ -381,7 +381,7 @@ class Run {
   final Json? inputReceipt;
   final String? fileRoot;
   final bool? taskMetered;
-  final void Function(String key)? beforeTaskDispatch;
+  final FutureOr<void> Function(String key)? beforeTaskDispatch;
 
   /// Finalize pending input records before writing the terminal event.
   final FutureOr<void> Function(String)? finalizeInputs;
@@ -1393,9 +1393,10 @@ class Run {
 
                 if (tool.prepare case final prepare?) {
                   if (name == 'task_dispatch') {
-                    beforeTaskDispatch?.call(
+                    final binding = beforeTaskDispatch?.call(
                       arguments['idempotencyKey'] ?? call['toolCallId'],
                     );
+                    if (binding is Future<void>) await binding;
                   }
                   if (name == 'task_dispatch' && arguments['wait'] == true) {
                     emit('taskDispatchRequested', {
@@ -1783,7 +1784,7 @@ class Run {
         if (estimateMissing && assembler.usage.isEmpty)
           'usage': {
             'inputTokens': inputEstimate,
-            'outputTokens': tokens(assembler.receivedOutput),
+            'outputTokens': assembler.estimatedOutputTokens,
             'source': 'estimated',
             'partial': true,
           },

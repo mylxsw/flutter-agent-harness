@@ -417,6 +417,15 @@ final class Orchestrator {
     }
   }
 
+  void checkMeteredResume(String runId) {
+    final existing = _trees[runId];
+    if (existing != null && existing.ledger == null && existing._active > 0) {
+      throw StateError(
+        'Wait for unmetered children to finish before switching to a metered client',
+      );
+    }
+  }
+
   TreeBudget budget(
     String runId,
     BudgetLedger? root, {
@@ -426,15 +435,7 @@ final class Orchestrator {
     if (!_rootId.hasMatch(runId)) {
       throw ArgumentError('Invalid root run ID');
     }
-    final existing = _trees[runId];
-    if (existing != null &&
-        existing.ledger == null &&
-        root != null &&
-        existing._active > 0) {
-      throw StateError(
-        'Wait for unmetered children to finish before switching to a metered client',
-      );
-    }
+    if (root != null) checkMeteredResume(runId);
     _rootUses.add(runId);
     final tree = _trees.putIfAbsent(runId, () {
       if (root == null) {

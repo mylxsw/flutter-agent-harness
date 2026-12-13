@@ -698,6 +698,7 @@ class DurableSession {
     final metered = <String, bool>{};
     final mirrored = <String>{};
     final treeEnabled = <String, bool>{};
+    final unmeteredWaits = <(String, String)>{};
     for (final row in history) {
       final id = row['runId'];
       if (id is! String) continue;
@@ -731,11 +732,20 @@ class DurableSession {
             metered[id] ??= false;
           }
         case 'taskDispatchRequested' || 'toolStarted' || 'runPaused':
-          if (metered[id] != false &&
-              (row['taskWait'] != null ||
-                  row['type'] == 'taskDispatchRequested' ||
-                  row['name'] == 'task_dispatch'))
+          if (row['taskWait'] == null &&
+              row['type'] != 'taskDispatchRequested' &&
+              row['name'] != 'task_dispatch')
+            continue;
+          // Older sessions have no taskTreeBound marker. Only the call
+          // actually waiting in an unmetered segment is a proven replay.
+          final call = row['toolCallId'] ?? row['taskWait']?['toolCallId'];
+          if (metered[id] != false ||
+              treeEnabled[id] == true &&
+                  (call is! String || !unmeteredWaits.contains((id, call)))) {
             required.add(id);
+          } else if (row['taskWait'] != null && call is String) {
+            unmeteredWaits.add((id, call));
+          }
       }
     }
     return required;
@@ -1831,6 +1841,16 @@ class DurableSession {
         );
       if (resume) {
         turn = pause!['runId'];
+        // Check before consuming the checkpoint or extending any limits,
+        // even when this turn does not expose task tools.
+        if (client != null) {
+          final active =
+              orchestrator ??
+              (engine?.hasLiveTasks(writer.sessionId) == true
+                  ? engine!.orchestrator
+                  : null);
+          active?.checkMeteredResume(turn);
+        }
         final next = pause['checkpoint']['next'];
         checkpointCalls =
             ((next['calls'] ?? next['remainingCalls']) as List? ?? [])
@@ -2303,7 +2323,7 @@ class DurableSession {
         // at the normal prepare barrier. A completed replay needs neither.
         beforeTaskDispatch: scope == null || tree?.ledger == null
             ? null
-            : (key) {
+            : (key) async {
                 if (treeBound ||
                     taskRuntime!.tasks
                             .findKey(writer.sessionId, null, key)
@@ -2313,6 +2333,7 @@ class DurableSession {
                   return;
                 try {
                   tree!.ledger!.emit('taskTreeOpened', {});
+                  if (dependencies != null) await dependencies();
                   record('taskTreeBound', {});
                   treeBound = true;
                 } catch (e) {
