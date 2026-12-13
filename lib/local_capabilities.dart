@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'configuration.dart';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
@@ -52,9 +54,68 @@ typedef SkillDirectory = ({String root, String directory, String source});
 
 typedef _DiscoveredSkill = ({SkillDirectory location, String path});
 
+/// List metadata without fetching each document. IDs include the skills: prefix.
+abstract interface class SkillSource {
+  FutureOr<List<Json>> catalog();
+  FutureOr<SkillDocument> load(String id);
+}
+
+/// [version] is an opaque source revision. Trust additionally requires the
+/// exact SHA-256 of the bytes in the operator's trustedSkills map.
+class SkillDocument {
+  SkillDocument(this.version, List<int> content)
+    : bytes = List.unmodifiable(content),
+      path = null,
+      legacy = false,
+      entry = null;
+  SkillDocument._file(this.version, this.bytes, this.path, this.entry)
+    : legacy = entry is String;
+  final String version;
+  final List<int> bytes;
+  final String? path;
+  final Object? entry;
+  final bool legacy;
+}
+
+class _FileSkills implements SkillSource {
+  _FileSkills(this.host, this.gate);
+  final LocalCapabilities host;
+  final HarnessPolicy gate;
+  @override
+  List<Json> catalog() => host._skillCatalog(gate, host._skills(gate));
+  @override
+  SkillDocument load(String id) {
+    final sources = host._skills(gate, only: id);
+    _id({'id': id}, sources);
+    final entry = sources[id];
+    final path = _allowedSkillPath(gate, id, entry);
+    if (entry is String) _skillHeader(id, path, legacy: true);
+    return SkillDocument._file(path, _skillBytes(path), path, entry);
+  }
+}
+
 /// Sources admitted by the host's private configuration for this workspace.
 final class LocalCapabilities {
   final Json configuration;
+  final SkillSource? skillSource;
+  final ConfigurationSource? _reload;
+  static Future<LocalCapabilities> load(
+    ConfigurationSource source, {
+    SkillSource? skills,
+    Map<String, String> environment = const {},
+    String Function(String)? redact,
+  }) async {
+    Json current = await source();
+    return LocalCapabilities(
+      current,
+      environment: environment,
+      redact: redact,
+      skillSource: skills,
+      currentConfiguration: () => current,
+      reload: () async => current = await source(),
+    );
+  }
+
   final Json Function()? currentConfiguration;
   final Map<String, String> environment;
   final String Function(String)? redact;
@@ -74,7 +135,9 @@ final class LocalCapabilities {
     this.currentConfiguration,
     this.redact,
     this.skillDirectories = const [],
-  });
+    this.skillSource,
+    ConfigurationSource? reload,
+  }) : _reload = reload;
 
   Iterable<String> get credentialEnvironment sync* {
     final snapshots = [configuration];
@@ -110,14 +173,31 @@ final class LocalCapabilities {
 
   Map<String, Tool> tools(HarnessPolicy gate) {
     if (!_roles.contains(gate.role)) return {};
-    final catalogs = _workspaceCatalogs.putIfAbsent(
-      gate.workspace.root,
-      () => {},
-    );
-    String poolKey(String source) => '${gate.workspace.root}\x00$source';
-    Json skills() => _skills(gate);
+    final catalogs = _workspaceCatalogs.putIfAbsent(gate.workspaceId, () => {});
+    String poolKey(String source) => '${gate.workspaceId}\x00$source';
+    final skills = skillSource ?? _FileSkills(this, gate);
+    SkillDocument? selected;
+    String? selectedId;
+    if (skillSource != null || _reload != null) {
+      gate.onRefresh((name, args) async {
+        if (name.isEmpty) return;
+        if (name == _discover || name == _activate || name.startsWith('mcp'))
+          await _reload?.call();
+        if (name == _activate && skillSource != null) {
+          final id = args['id'];
+          if (id is! String || !_validSkillId(id))
+            throw ToolFailure('unknownCapability');
+          if (!gate.canDiscover(_activate, CapabilityResource(id, '1')) ||
+              !(await catalog(gate)).any((item) => item['id'] == id))
+            throw ToolFailure('skillDenied');
+          selected = await skills.load(id);
+          selectedId = id;
+        }
+      });
+    }
     Json servers() => _sources('mcp');
     final configuredSkills =
+        skillSource != null ||
         _sources('skills').isNotEmpty ||
         skillDirectories.any((location) => _skillDirectory(location) != null);
     final configuredServers = servers().isNotEmpty;
@@ -135,13 +215,16 @@ final class LocalCapabilities {
       _invoke,
     };
 
+    SkillDocument document(String id) {
+      if (skills is _FileSkills) return skills.load(id);
+      if (selected == null || selectedId != id)
+        throw ToolFailure('skillUnavailable');
+      return selected!;
+    }
+
     CapabilityResource resolveSkill(Json args) {
-      final sources = skills();
-      final id = _id(args, sources);
-      final entry = sources[id];
-      final path = _allowedSkillPath(gate, id, entry);
-      if (entry is String) _skillHeader(id, path, legacy: true);
-      return _skillActivationResource(gate, id, entry, path, _skillBytes(path));
+      final id = args['id'] as String;
+      return _activation(gate, id, document(id));
     }
 
     CapabilityResource mcpTarget(
@@ -223,7 +306,8 @@ final class LocalCapabilities {
         throw ToolFailure('capabilityChanged');
       }
       final secrets = launch.secrets;
-      void recheck() {
+      Future<void> recheck() async {
+        if (_reload != null) await gate.refresh(_invoke, args);
         if (permissionModeRevision != gate.tighteningRevision ||
             _launch(gate, servers()[source]).revision != launch.revision ||
             !gate.canDiscover(
@@ -243,7 +327,7 @@ final class LocalCapabilities {
         launch.revision,
         context,
         () async {
-          recheck();
+          await recheck();
           if (launch.command['kind'] == 'http') {
             final config = sources[source] as Json;
             return StreamableHttpMcpTransport(
@@ -260,7 +344,7 @@ final class LocalCapabilities {
           );
         },
         (client) async {
-          recheck();
+          await recheck();
           final catalog = await refreshCatalog(
             client,
             source,
@@ -281,7 +365,7 @@ final class LocalCapabilities {
           }
           // Recheck while the process is open and immediately before dispatch.
           // A denied result can never be overridden by the earlier approval.
-          recheck();
+          await recheck();
           final decision = gate.decision(_invoke, gate.tools[_invoke]!, args);
           if (!gate.canDiscover(
                 _directName(source.substring(4), tool['name']),
@@ -450,7 +534,7 @@ final class LocalCapabilities {
                     ))
                   entry,
             ],
-            'skills': _skillCatalog(gate, skills()),
+            'skills': await catalog(gate),
             'mcp': [
               for (final entry in servers().entries)
                 if (gate.canDiscover(
@@ -476,22 +560,16 @@ final class LocalCapabilities {
           SideEffect.exec,
           resolveSkill,
           (args, context) async {
-            final sources = skills();
-            final id = _id(args, sources);
-            final path = _allowedSkillPath(gate, id, sources[id]);
-            final bytes = _skillBytes(path);
-            final target = _skillActivationResource(
-              gate,
-              id,
-              sources[id],
-              path,
-              bytes,
-            );
+            final id = args['id'] as String;
+            if (skillSource != null || _reload != null)
+              await gate.refresh(_activate, args);
+            final item = document(id);
+            final target = _activation(gate, id, item);
             _bound(target, context, gate);
             final skill = _parseSkill(
               id,
-              _skillText(bytes),
-              legacy: sources[id] is String,
+              _skillText(item.bytes),
+              legacy: item.legacy,
             );
             return {
               'status': 'ok',
@@ -523,16 +601,57 @@ final class LocalCapabilities {
     };
   }
 
-  CapabilityResource _skillActivationResource(
+  bool _validSkillId(String id) =>
+      id.startsWith('skills:') &&
+      id.length <= 71 &&
+      _standardSkillName.hasMatch(id.substring(7));
+
+  Future<List<Json>> catalog(HarnessPolicy gate) async {
+    if (skillSource == null) return skillCatalog(gate);
+    final result = <Json>[];
+    final seen = <String>{};
+    final masked = secrets.toList();
+    for (final item in await skillSource!.catalog()) {
+      final id = item['id'], description = item['description'];
+      if (id is! String ||
+          !_validSkillId(id) ||
+          description is! String ||
+          description.length > 1024 ||
+          !seen.add(id))
+        throw ToolFailure('malformedSkill');
+      if (gate.canDiscover(_activate, CapabilityResource(id, '1'))) {
+        result.add({
+          'id': id,
+          'name': id.substring(7),
+          'description': _cleanText(description, masked),
+          'source': 'host',
+        });
+      }
+    }
+    return result;
+  }
+
+  CapabilityResource _activation(
     HarnessPolicy gate,
     String id,
-    Object? entry,
-    String path,
-    List<int> bytes,
+    SkillDocument item,
   ) {
-    final hash = sha256.convert(bytes).toString();
+    if (item.bytes.length > _skillLimit) throw ToolFailure('skillTooLarge');
+    final hash = sha256.convert(item.bytes).toString();
     final pins =
         (currentConfiguration?.call() ?? configuration)['trustedSkills'];
+    final path = item.path;
+    if (path == null) {
+      if (item.version.isEmpty) throw ToolFailure('malformedSkill');
+      final trusted = pins is Json && pins[id.substring(7)] == hash;
+      return CapabilityResource(
+        id,
+        digest({'version': item.version, 'sha256': hash}),
+        requiresApproval: !trusted,
+        trustedSkill: trusted,
+      );
+    }
+    final entry = item.entry;
     final directory = p.dirname(path);
     final parent = p.dirname(directory);
     final standard =
@@ -590,7 +709,7 @@ final class LocalCapabilities {
     );
   }
 
-  Json _skills(HarnessPolicy gate) {
+  Json _skills(HarnessPolicy gate, {String? only}) {
     final sources = _sources('skills');
     for (final location in skillDirectories) {
       try {
@@ -602,6 +721,7 @@ final class LocalCapabilities {
         for (final entry in entries) {
           final name = p.basename(entry.path);
           final id = 'skills:$name';
+          if (only != null && only != id) continue;
           if (name.length > 64 ||
               !_standardSkillName.hasMatch(name) ||
               sources.containsKey(id))
@@ -631,7 +751,7 @@ final class LocalCapabilities {
 
   /// Metadata for the terminal and for the model's existing discovery tool.
   List<Json> skillCatalog(HarnessPolicy gate) =>
-      _skillCatalog(gate, _skills(gate));
+      _FileSkills(this, gate).catalog();
 
   List<Json> _skillCatalog(HarnessPolicy gate, Json sources) => [
     for (final entry in sources.entries)
@@ -870,7 +990,7 @@ void _bound(
 ) {
   if (!sameCapability(target, context.resource) ||
       target.trustedSkill != (context.resource?['trustedSkill'] == true) ||
-      context.invocation?.workspace != gate.workspace.root ||
+      context.invocation?.workspace != gate.workspaceId ||
       context.invocation?.role != gate.role ||
       !target.roles.contains(gate.role)) {
     throw ToolFailure('capabilityChanged');
@@ -1065,7 +1185,7 @@ CapabilityResource _skillResource(
 }) => CapabilityResource(
   id,
   revision,
-  readPath: p.isWithin(gate.workspace.root, path)
+  readPath: p.isWithin(gate.workspaceId, path)
       ? gate.workspace.relative(path)
       : null,
   requiresApproval: entry is _DiscoveredSkill && !trusted,
