@@ -19,6 +19,9 @@ class JournalData {
 /// commits independently (never wrap the whole tool loop in a transaction).
 abstract interface class JournalLease {
   JournalData get snapshot;
+
+  /// expectedLength counts all rows across all streams, not a worker's
+  /// sequence. A blob-only append with zero rows is valid and atomic.
   Future<void> append(int expectedLength, JournalData batch);
   Future<void> release();
 }
@@ -39,10 +42,24 @@ class SessionBusy implements Exception {
 /// One writer, including synchronous callbacks from streaming models and jobs.
 /// Concurrent flushes join the same drain. A failed commit poisons this writer.
 class JournalBuffer {
-  JournalBuffer(this.lease)
-    : rows = [...lease.snapshot.rows],
-      blobs = {...lease.snapshot.blobs},
-      _committed = lease.snapshot.rows.length;
+  static Future<JournalBuffer> acquire(
+    JournalStore store,
+    JournalKey key,
+  ) async {
+    final lease = await store.acquire(key);
+    try {
+      return JournalBuffer(lease);
+    } catch (_) {
+      await lease.release();
+      rethrow;
+    }
+  }
+
+  JournalBuffer(JournalLease lease) : this._(lease, lease.snapshot);
+  JournalBuffer._(this.lease, JournalData snapshot)
+    : rows = [...snapshot.rows],
+      blobs = {...snapshot.blobs},
+      _committed = snapshot.rows.length;
   final JournalLease lease;
   final List<Json> rows;
   final Map<String, List<int>> blobs;

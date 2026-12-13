@@ -321,7 +321,7 @@ class GraphStore {
     try {
       if (storage case final backend?) {
         streams = _GraphStreams(
-          JournalBuffer(await backend.acquire((collection: 'graphs', id: id))),
+          await JournalBuffer.acquire(backend, (collection: 'graphs', id: id)),
         );
         if (initialize != null) {
           initialize(streams.buffer);
@@ -380,7 +380,7 @@ class GraphStore {
         execution.state.apply(row);
       }
       execution.verifyPublished();
-      if (streams != null) execution.verifyWorkers();
+      execution.verifyWorkers();
       return await action(execution);
     } finally {
       if (streams != null) {
@@ -618,8 +618,32 @@ class _Execution {
       }
       if (rows.skip(1).any((row) => row['type'] == 'sessionCreated'))
         throw const FormatException('Duplicate worker header');
-      if (task.role.effect != null)
-        _effectProgress(task, rows, graphJson(_context(task)));
+      final committed = state.commits[task.id];
+      final conflict = state.conflicts[task.id];
+      if (committed == null && conflict == null) {
+        _effectProgress(
+          task,
+          rows,
+          task.role.effect == null ? '' : graphJson(_context(task)),
+        );
+        continue;
+      }
+      final answer = _answer(task, entry.value, rows);
+      final finish = _turn(rows, 'runFinished', entry.value.attempt);
+      if (answer == null || finish == null || finish != rows.last)
+        throw const FormatException('Missing terminal worker result');
+      final outputs = _decodeOutputs(task, answer);
+      for (final output in outputs.entries) {
+        final artifact =
+            committed?[output.key] ??
+            GraphArtifact.read(conflict!['outputs'][output.key] as Json);
+        final bytes = utf8.encode(output.value);
+        if (bytes.length != artifact.length ||
+            graphDigest(bytes) != artifact.digest)
+          throw const FormatException(
+            'Worker answer differs from graph output',
+          );
+      }
     }
   }
 
@@ -1028,7 +1052,13 @@ class _Execution {
     String payload,
   ) {
     final kind = task.role.effect;
-    if (kind == null) return null;
+    if (kind == null) {
+      if (rows.any((row) => _isEffect(row['type'])))
+        throw const FormatException(
+          'Unexpected effect on a computation worker',
+        );
+      return null;
+    }
     final effect = _EffectProgress(rows, '${state.run}/${task.id}', kind);
     final intent = effect.intent;
     if (intent != null &&
@@ -1055,6 +1085,7 @@ class _Execution {
     if (intent == null) {
       child.record({
         'type': 'graphEffectIntent',
+        'effectKind': kind.name,
         'key': key,
         'payload': digest,
       });
@@ -1073,6 +1104,7 @@ class _Execution {
     if (receipt == null && (!effect.pending || kind == GraphEffectKind.keyed)) {
       child.record({
         'type': 'graphEffectDispatch',
+        'effectKind': kind.name,
         'key': key,
         'dispatch': ++dispatch,
       });
@@ -1088,7 +1120,7 @@ class _Execution {
       issues[task.id] = {'status': 'effectUnresolved', 'key': key};
       return null;
     }
-    _recordOutcome(child, key, dispatch, receipt);
+    _recordOutcome(child, key, kind, dispatch, receipt);
     await point('afterReceipt', task.id);
     return receipt;
   }
@@ -1096,6 +1128,7 @@ class _Execution {
   void _recordOutcome(
     SessionJournal child,
     String key,
+    GraphEffectKind kind,
     int dispatch,
     String outcome, {
     bool noEffect = false,
@@ -1107,6 +1140,7 @@ class _Execution {
     }
     child.record({
       'type': noEffect ? 'graphEffectCleared' : 'graphEffectReceipt',
+      'effectKind': kind.name,
       'key': key,
       'dispatch': dispatch,
       'outcome': outcome,
@@ -1152,6 +1186,7 @@ class _Execution {
         _recordOutcome(
           writer,
           key,
+          task.role.effect!,
           dispatch,
           outcome,
           noEffect: noEffect,
@@ -1258,6 +1293,9 @@ Json? _unique(Iterable<Json> events) {
   return result;
 }
 
+bool _isEffect(Object? type) =>
+    type is String && type.startsWith('graphEffect');
+
 class _EffectProgress {
   Json? intent, receipt;
   int dispatches = 0;
@@ -1273,8 +1311,18 @@ class _EffectProgress {
     };
     for (final row in rows) {
       final type = row['type'];
-      if (!types.contains(type)) continue;
-      if (row['key'] != key || receipt != null) {
+      if (!_isEffect(type)) {
+        if (row['type'] == 'runStarted' && receipt == null)
+          throw const FormatException(
+            'Worker started before its effect receipt',
+          );
+        continue;
+      }
+      // Older journals bind the kind through the pinned role authority.
+      if (!types.contains(type) ||
+          row['key'] != key ||
+          receipt != null ||
+          row.containsKey('effectKind') && row['effectKind'] != kind.name) {
         throw const FormatException('Invalid effect journal binding');
       }
       switch (type) {
@@ -1295,6 +1343,11 @@ class _EffectProgress {
           if (!pending ||
               row['dispatch'] != dispatches ||
               row['outcome'] is! String ||
+              (row['outcome'] as String).trim().isEmpty ||
+              utf8.encode(row['outcome']).length > graphArtifactLimit ||
+              !['operator', 'adapter'].contains(row['source']) ||
+              row['source'] == 'operator' &&
+                  kind != GraphEffectKind.unqueryable ||
               type == 'graphEffectCleared' && row['source'] != 'operator') {
             throw const FormatException('Invalid effect resolution');
           }
