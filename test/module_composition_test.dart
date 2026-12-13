@@ -84,8 +84,13 @@ void main() {
           memory,
           scope,
           {'read'},
-          policyFor: (role, id) =>
-              HarnessPolicy.hosted(PolicyOptions(role: role), scope),
+          policyFor: (role, id) => HarnessPolicy.hosted(
+            PolicyOptions(
+              role: role,
+              storedRules: Rules(ExampleDocuments(), scope),
+            ),
+            scope,
+          ),
           approve: (_, _) async => true,
         );
         var calls = 0;

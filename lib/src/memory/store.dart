@@ -75,16 +75,23 @@ Future<T> _transaction<T>(
 
       if (policy is HarnessPolicy && policy.options.storedRules != null) {
         final rules = policy.options.storedRules!;
-        if (store is! GuardedDocumentStore || !identical(store, rules.store)) {
-          throw ToolFailure('atomicMemoryAuthorizationRequired');
-        }
-        return await store.transactGuarded<T>(key, rules.key, (
-          current,
-          locked,
-        ) {
+        ({T result, Json? replacement}) checked(Json? current, Json? locked) {
           policy.checkLockedRules(locked, authorize);
           return apply(current);
-        });
+        }
+
+        if (store is GuardedDocumentStore && identical(store, rules.store)) {
+          return await store.transactGuarded<T>(key, rules.key, checked);
+        }
+        if (store is CoordinatedDocumentStore) {
+          return await store.transactWithAuthority<T>(
+            key,
+            rules.store,
+            rules.key,
+            checked,
+          );
+        }
+        throw ToolFailure('atomicMemoryAuthorizationRequired');
       }
       return await store.transact<T>(key, (current) {
         authorize();

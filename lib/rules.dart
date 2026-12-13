@@ -19,9 +19,9 @@ class RuleStore {
   RuleStore._snapshot(this.root, this._rows, this._workspace) : _file = null;
 
   final String root;
-  RuleStore(Directory home, this.root)
+  RuleStore(Directory home, this.root, {Workspace? workspace})
     : _rows = null,
-      _workspace = null,
+      _workspace = workspace,
       _file = File(
         p.join(
           _policyPath(home),
@@ -196,7 +196,11 @@ class RuleStore {
   Json add(Json rule, String request) {
     final effect = rule['effect'],
         scope = rule['scope'],
-        workspace = _rows == null ? Workspace(Directory(root)) : _workspace;
+        workspace =
+            _workspace ??
+            (_rows == null && p.isAbsolute(root)
+                ? Workspace(Directory(root))
+                : null);
     if (!['allow', 'deny'].contains(effect) || scope is! Json)
       throw FormatException('Invalid rule');
     final name = rule['tool'];

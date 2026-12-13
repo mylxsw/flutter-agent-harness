@@ -127,7 +127,29 @@ Future<void> main() async {
   await reopened.close();
 }
 
-class ExampleDocuments implements GuardedDocumentStore {
+class ExampleDocuments
+    implements GuardedDocumentStore, CoordinatedDocumentStore {
+  @override
+  Future<T> transactWithAuthority<T>(
+    JournalKey key,
+    DocumentStore authority,
+    JournalKey guard,
+    ({T result, Json? replacement}) Function(Json?, Json?) change,
+  ) {
+    if (authority is! ExampleDocuments) {
+      throw ToolFailure('atomicMemoryAuthorizationRequired');
+    }
+    // Both maps belong to this isolate. The read, check and replacement
+    // execute synchronously inside the memory transaction.
+    return transact<T>(
+      key,
+      (current) => change(
+        current,
+        jsonDecode(authority.values[guard] ?? 'null') as Json?,
+      ),
+    );
+  }
+
   @override
   Future<T> transactGuarded<T>(
     JournalKey key,

@@ -129,10 +129,24 @@ abstract interface class DocumentStore {
 
 /// Read the guard and update the target in a single serializable transaction.
 /// Both keys must remain stable until commit, including absent documents.
-/// Required when hosted memory is protected by hosted workspace rules.
+/// Used when memory and its rules share this adapter.
 abstract interface class GuardedDocumentStore implements DocumentStore {
   Future<T> transactGuarded<T>(
     JournalKey key,
+    JournalKey guard,
+    ({T result, Json? replacement}) Function(Json? current, Json? guard) change,
+  );
+}
+
+/// Optional on the memory adapter when rules use a separate adapter.
+/// Acquire the memory key first. Read [guard] from [authority] under a
+/// shared transaction or read lease that prevents changes until commit.
+/// Reject unsupported authorities before running the callback. A cached
+/// snapshot or an independent read before acquiring the key is insufficient.
+abstract interface class CoordinatedDocumentStore implements DocumentStore {
+  Future<T> transactWithAuthority<T>(
+    JournalKey key,
+    DocumentStore authority,
     JournalKey guard,
     ({T result, Json? replacement}) Function(Json? current, Json? guard) change,
   );

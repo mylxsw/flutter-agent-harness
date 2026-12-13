@@ -1122,7 +1122,7 @@ class DurableSession {
         (store == null
             ? null
             : Directory(p.join(store!.directory.path, 'policy')));
-    final file = stored != null || _directory == null || home == null
+    final file = stored != null || home == null
         ? null
         : RuleStore(home, workspace);
     if (stored != null && stored.workspaceId != workspace)

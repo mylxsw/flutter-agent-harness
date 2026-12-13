@@ -40,13 +40,16 @@ class MemoryStore {
 
   String get location => _namespace ?? _canonicalLocation(directory);
 
+  /// Memory uses the original logical workspace or the session ID. Set
+  /// [useLegacyFileRoot] only for a known intermediate path-keyed partition.
   Future<MemoryHost> bind(
     Sessions sessions,
     String id, {
     String role = 'coding',
+    bool useLegacyFileRoot = false,
   }) async {
     final rows = await sessions.session(id).history();
-    return _session(null, id, role, rows);
+    return _session(null, id, role, rows, useLegacyFileRoot: useLegacyFileRoot);
   }
 
   /// Resolves the durable session from its owning store. Forks have new IDs.
@@ -66,9 +69,17 @@ class MemoryStore {
     String? expected,
     String sessionId,
     String role,
-    List<Json> rows,
-  ) {
-    final root = Transcript.fold(rows).effectWorkspace ?? sessionId;
+    List<Json> rows, {
+    bool useLegacyFileRoot = false,
+  }) {
+    final state = Transcript.fold(rows);
+    if (useLegacyFileRoot &&
+        (state.workspace != null || state.fileRoot == null)) {
+      throw ToolFailure('unknownMemoryScope');
+    }
+    final root = useLegacyFileRoot
+        ? state.fileRoot!
+        : state.workspace ?? sessionId;
     if (expected != null && expected != root ||
         rows.first['sessionId'] != sessionId) {
       throw ToolFailure('unknownMemoryScope');

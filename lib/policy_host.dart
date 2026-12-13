@@ -150,7 +150,9 @@ class HarnessPolicy
     void Function(Json)? record,
   }) : _workspace = files,
        _commands = null,
-       rules = null,
+       rules = options.policyHome == null || options.storedRules != null
+           ? null
+           : RuleStore(options.policyHome!, workspaceId, workspace: files),
        grants = sessionGrants(history),
        check = null,
        record = record ?? ((_) => throw StateError('No session journal')),
