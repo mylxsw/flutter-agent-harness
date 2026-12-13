@@ -488,10 +488,45 @@ class DurableSession {
           throw FormatException('Request id reused with different limits');
         return previous;
       }
-      return writer.record(data);
+      final event = writer.record(data);
+      writer.afterCommit(() {
+        final runtime = engine?.orchestrator;
+        if (runtime == null) return;
+        final history = writer.rows;
+        runtime.updateSessionBudget(
+          writer.sessionId,
+          () => _remaining(
+            runtime.tasks.buffer == null ? runtime.tasks.directory : null,
+            runtime,
+            history,
+            event,
+          ),
+        );
+      });
+      return event;
     } finally {
       await writer.close();
     }
+  }
+
+  static BudgetCeiling _remaining(
+    Directory? directory,
+    Orchestrator? runtime,
+    List<Json> history,
+    Json? caps,
+  ) {
+    if (caps == null) return (tokens: null, costMicros: null);
+    final used = Orchestrator.sessionUsage(
+      directory,
+      history,
+      budgets: runtime?.tasks.buffer == null ? null : runtime!.tasks.budgets,
+    );
+    final tokenCap = caps['tokenBudget'] as int?;
+    final costCap = caps['costMicros'] as int?;
+    return (
+      tokens: tokenCap == null ? null : tokenCap - used.tokens,
+      costMicros: costCap == null ? null : costCap - used.costMicros,
+    );
   }
 
   Future<Json> inspectContext(
@@ -1736,8 +1771,18 @@ class DurableSession {
                 (store == null
                     ? null
                     : Directory(p.join(store!.directory.path, 'tasks')));
+      final standaloneTree =
+          restoreTree &&
+          accounting == null &&
+          client != null &&
+          rows.any(
+            (e) =>
+                e['taskWait'] != null ||
+                e['type'] == 'taskDispatchRequested' ||
+                e['name'] == 'task_dispatch' && e['type'] == 'toolStarted',
+          );
       if (client != null &&
-          sessionLimit != null &&
+          (sessionLimit != null || standaloneTree) &&
           accounting == null &&
           taskDirectory != null &&
           (Platform.isMacOS || Platform.isLinux)) {
@@ -1746,32 +1791,10 @@ class DurableSession {
         taskDirectory.createSync(recursive: true);
         standaloneBudgetLock = lockGraphDirectory(taskDirectory.path);
       }
-      BudgetCeiling sessionRemaining() {
-        // A session cap can only be installed by taking the session writer.
-        if (sessionLimit == null) return (tokens: null, costMicros: null);
-        final history = writer.rows;
-        final caps = history
-            .where(
-              (row) =>
-                  row['type'] == 'constraintsDeclared' &&
-                  row['scope'] == 'session',
-            )
-            .lastOrNull;
-        if (caps == null) return (tokens: null, costMicros: null);
-        final used = Orchestrator.sessionUsage(
-          taskDirectory,
-          history,
-          budgets: accounting?.tasks.buffer == null
-              ? null
-              : accounting!.tasks.budgets,
-        );
-        final tokenCap = caps['tokenBudget'] as int?;
-        final costCap = caps['costMicros'] as int?;
-        return (
-          tokens: tokenCap == null ? null : tokenCap - used.tokens,
-          costMicros: costCap == null ? null : costCap - used.costMicros,
-        );
-      }
+      final history = writer.rows;
+      BudgetCeiling sessionRemaining() =>
+          _remaining(taskDirectory, accounting, history, sessionLimit);
+      accounting?.updateSessionBudget(writer.sessionId, sessionRemaining);
 
       final tokenLimit = tokenBudget == null ? null : tokenBudget + extensions;
       final extendedCost = costLimit == null
@@ -1813,7 +1836,30 @@ class DurableSession {
         disabled,
         client == null ? null : () => writer.rows,
       );
-      final tree = budgetRuntime?.budget(turn, ledger);
+      if (standaloneTree) {
+        // Only read this turn's file while holding the same lock as the
+        // engine. Missing evidence must never grant a fresh allowance.
+        if (standaloneBudgetLock == null ||
+            taskDirectory == null ||
+            !RegExp(r'^[a-f0-9]{32}$').hasMatch(turn)) {
+          throw StateError('Reopen the original task ledger to resume');
+        }
+        final file = File(p.join(taskDirectory.path, 'budgets', '$turn.jsonl'));
+        if (!file.existsSync()) throw StateError('Missing task budget');
+        final entries = readTaskRows(file, repair: false).toList();
+        if (!entries.any((row) => row['type'] == 'budgetReserved')) {
+          throw StateError('Missing task reservations');
+        }
+        final parent = Orchestrator.sessionUsage(null, rows);
+        final combined = Orchestrator.sessionUsage(
+          null,
+          rows,
+          budgets: {turn: entries},
+        );
+        ledger!.settled += combined.tokens - parent.tokens;
+        ledger.spent += combined.costMicros - parent.costMicros;
+      }
+      final tree = budgetRuntime?.budget(turn, ledger, owner: writer.sessionId);
       final scope = taskRuntime == null || taskEnvironment == null
           ? null
           : TaskScope(

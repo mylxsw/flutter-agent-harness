@@ -83,6 +83,7 @@ final class TreeBudget {
   final int maxConcurrency, maxDepth;
   final BudgetLedger? ledger;
   int _active = 0;
+  String? _owner;
 
   void admit(int depth) => _admit(depth, 0);
 
@@ -347,7 +348,15 @@ final class Orchestrator {
 
   static final _rootId = RegExp(r'^[a-f0-9]{32}$');
 
-  TreeBudget budget(String runId, BudgetLedger? root) {
+  // Detached children keep their original turn limits, but the session cap
+  // must see newer turns, including turns with task tools switched off.
+  void updateSessionBudget(String owner, BudgetCeiling Function() remaining) {
+    for (final tree in _trees.values) {
+      if (tree._owner == owner) tree.ledger?.sessionRemaining = remaining;
+    }
+  }
+
+  TreeBudget budget(String runId, BudgetLedger? root, {String? owner}) {
     if (!_rootId.hasMatch(runId)) {
       throw ArgumentError('Invalid root run ID');
     }
@@ -419,6 +428,7 @@ final class Orchestrator {
         ledger: ledger,
       );
     });
+    tree._owner ??= owner;
     if (root != null && tree.ledger != null) {
       tree.ledger!
         ..tokenLimit = root.tokenLimit
@@ -1990,14 +2000,22 @@ final class _StoredTaskLog extends _TaskLog
 
   TaskRequest childRequest(TaskRecord child, List<Json> checkpoint) {
     final data = child.toJson();
-    for (final call in [...checkpoint, ..._events.reversed]) {
+    for (final call in [..._events, ...checkpoint]) {
       if (call['name'] != 'task_dispatch' || call['arguments'] is! Json)
         continue;
       final key = call['arguments']['idempotencyKey'] ?? call['toolCallId'];
       if (key is! String || digest({'key': key}) != data['idempotencyKey'])
         continue;
-      final request = TaskRequest(call['arguments'], defaultKey: key);
-      if (request.fingerprint == data['requestDigest']) return request;
+      // Later proposals may reuse a key but never have been dispatched.
+      // Only the complete request bound by the ledger can reattach a child.
+      try {
+        final request = TaskRequest(call['arguments'], defaultKey: key);
+        if (request.fingerprint == data['requestDigest']) return request;
+      } on TypeError {
+        continue;
+      } on ToolFailure {
+        continue;
+      }
     }
     throw ToolFailure('taskResumeMismatch');
   }

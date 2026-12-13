@@ -340,9 +340,15 @@ void main() {
     },
   );
 
-  for (final mode in ['complete', 'cancel', 'immediate', 'malformed']) {
+  for (final mode in [
+    'complete',
+    'cancel',
+    'immediate',
+    'malformed',
+    'sameKey',
+  ]) {
     final cancel = mode == 'cancel' || mode == 'immediate';
-    final malformed = mode == 'malformed';
+    final malformed = mode == 'malformed' || mode == 'sameKey';
     test('three-level committed wait reattaches its children $mode', () async {
       final sent = <String>[];
       final resuming = Completer<void>();
@@ -406,6 +412,8 @@ void main() {
                                   'args': {
                                     ...args,
                                     'prompt': next,
+                                    if (mode == 'sameKey')
+                                      'idempotencyKey': 'stable',
                                     if (malformed && prompt == request.prompt)
                                       'wait': false,
                                   },
@@ -429,7 +437,10 @@ void main() {
                               {
                                 'functionCall': {
                                   'name': 'task_dispatch',
-                                  'args': <String, dynamic>{},
+                                  'args': <String, dynamic>{
+                                    if (mode == 'sameKey')
+                                      'idempotencyKey': 'stable',
+                                  },
                                 },
                               },
                             ]

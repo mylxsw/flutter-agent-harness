@@ -339,17 +339,27 @@ void main() {
     },
   );
 
-  for (final kind in ['tokenBudget', 'costBudget', 'pendingSettlement']) {
+  for (final kind in [
+    'tokenBudget',
+    'costBudget',
+    'pendingSettlement',
+    'fileToken',
+    'fileCost',
+    'missingFile',
+  ]) {
     test(
       'disabled task tools retain tree usage and await settlement for $kind',
       () async {
-        await engine.close();
+        final file = kind.startsWith('file') || kind == 'missingFile';
         final db = ExampleStore();
-        engine = await HarnessEngine.stored(db, namespace: 'tree');
-        runtime = engine.orchestrator!;
+        if (!file) {
+          await engine.close();
+          engine = await HarnessEngine.stored(db, namespace: 'tree');
+          runtime = engine.orchestrator!;
+        }
         final sessions = SessionStore(store);
         final dir = sessions.create(workspace);
-        final durable = DurableSession(dir, store: sessions, engine: engine);
+        var durable = DurableSession(dir, store: sessions, engine: engine);
         addTearDown(durable.close);
         final pending = kind == 'pendingSettlement';
         const prices = {'inputPerMillion': 1, 'outputPerMillion': 1};
@@ -372,8 +382,10 @@ void main() {
           null,
           (_) async => true,
           outputReserve: 10,
-          tokenBudget: kind == 'tokenBudget' ? 300 : null,
-          costLimit: kind == 'costBudget' ? 300 : null,
+          tokenBudget: kind == 'tokenBudget' || file && kind != 'fileCost'
+              ? 300
+              : null,
+          costLimit: kind == 'costBudget' || kind == 'fileCost' ? 300 : null,
           prices: prices,
           taskEnvironment: (_, _, _) => TaskEnvironment(
             workspace: workspace.resolveSymbolicLinksSync(),
@@ -426,6 +438,16 @@ void main() {
             Cancellation(),
           );
         }
+        if (file) {
+          await durable.close();
+          await engine.close();
+          if (kind == 'missingFile')
+            File(
+              p.join(store.path, 'tasks', 'budgets', '${initial.turnId}.jsonl'),
+            ).deleteSync();
+          durable = DurableSession(dir, store: sessions);
+          addTearDown(durable.close);
+        }
         var attempts = 0;
         final next = durable.submit(
           newId(),
@@ -450,15 +472,133 @@ void main() {
           await checked;
           await expectLater(engine.close(), throwsA(isA<HostFailure>()));
           engine = HarnessEngine();
+        } else if (kind == 'missingFile') {
+          await expectLater(next, throwsStateError);
         } else {
           final outcome = await next;
           expect(outcome.status, 'incomplete');
-          expect(durable.transcript.finishes[outcome.turnId]?['limit'], kind);
+          expect(
+            durable.transcript.finishes[outcome.turnId]?['limit'],
+            file
+                ? kind == 'fileCost'
+                      ? 'costBudget'
+                      : 'tokenBudget'
+                : kind,
+          );
         }
         expect(attempts, 0);
       },
     );
   }
+
+  for (final hosted in [false, true])
+    for (final cost in [false, true]) {
+      test(
+        'older child sees newer turn charges hosted=$hosted cost=$cost',
+        () async {
+          if (hosted) {
+            await engine.close();
+            engine = await HarnessEngine.stored(
+              ExampleStore(),
+              namespace: 'jobs',
+            );
+            runtime = engine.orchestrator!;
+          }
+          final sessions = SessionStore(store);
+          final dir = sessions.create(workspace);
+          DurableSession open() =>
+              DurableSession(dir, store: sessions, engine: engine);
+          final first = open();
+          const prices = {'inputPerMillion': 1, 'outputPerMillion': 1};
+          await first.setBudget(
+            newId(),
+            cost ? null : 300,
+            cost ? 300 : null,
+            prices,
+          );
+          final entered = Completer<void>(), release = Completer<void>();
+          var calls = 0;
+          final child = _Counted(
+            90,
+            (history, _, _) async* {
+              calls++;
+              yield UsageReported({'inputTokens': 10, 'outputTokens': 10});
+              if (calls == 1) {
+                yield call('list_dir', {'path': '.'});
+              } else {
+                yield TextDelta('unexpected');
+                yield AttemptCompleted('endTurn', 'stop');
+              }
+            },
+            onCount: (messages) async {
+              if (messages.last['role'] == 'tool') {
+                entered.complete();
+                await release.future;
+              }
+            },
+          );
+          final answer = await first.submit(
+            newId(),
+            'first',
+            null,
+            (_) async => true,
+            outputReserve: 10,
+            prices: prices,
+            strictLimits: true,
+            taskEnvironment: (_, _, _) => TaskEnvironment(
+              workspace: workspace.path,
+              model: () => child,
+              permissionMode: 'default',
+              tools: {'list_dir'},
+              outputReserve: 10,
+            ),
+            client: _Counted(20, (history, _, _) async* {
+              yield UsageReported({'inputTokens': 10, 'outputTokens': 10});
+              if (history.last['role'] == 'tool') {
+                yield TextDelta('done');
+                yield AttemptCompleted('endTurn', 'stop');
+              } else {
+                yield call('task_dispatch', {
+                  'target': 'subagent:reviewer',
+                  'title': 'child',
+                  'prompt': 'list',
+                  'workspaceMode': 'inherit_readonly',
+                });
+              }
+            }),
+          );
+          expect(answer.status, 'completed');
+          await entered.future.timeout(const Duration(seconds: 4));
+          await first.close();
+          final next = open();
+          final result = await next.submit(
+            newId(),
+            'second',
+            null,
+            (_) async => true,
+            outputReserve: 10,
+            prices: prices,
+            strictLimits: true,
+            client: _Counted(140, (_, _, _) async* {
+              yield UsageReported({'inputTokens': 140, 'outputTokens': 10});
+              yield TextDelta('done');
+              yield AttemptCompleted('endTurn', 'stop');
+            }),
+          );
+          await next.close();
+          release.complete();
+          expect(result.status, 'completed');
+          final task = runtime.tasks.records.single;
+          await runtime
+              .wait(task.owner, {
+                'taskIds': [task.id],
+              }, Cancellation())
+              .timeout(const Duration(seconds: 4));
+          expect(calls, 1);
+          expect(runtime.statusFor(task.owner, task.id)['state'], 'failed');
+        },
+      );
+    }
 
   for (final hosted in [false, true])
     for (final kind in ['tokenBudget', 'costBudget']) {
@@ -874,7 +1014,8 @@ CallFragment call(String name, Json args) =>
     CallFragment(0, jsonEncode(args), name: name, id: newId());
 
 class _Counted extends _Model implements TokenCounter {
-  _Counted(this.count, super.script);
+  _Counted(this.count, super.script, {this.onCount});
+  final Future<void> Function(List<Json>)? onCount;
   final int count;
 
   @override
@@ -882,5 +1023,8 @@ class _Counted extends _Model implements TokenCounter {
     List<Json> messages,
     Map<String, Json> schemas,
     Cancellation cancel,
-  ) async => count;
+  ) async {
+    await onCount?.call(messages);
+    return count;
+  }
 }
