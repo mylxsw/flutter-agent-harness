@@ -95,6 +95,9 @@ abstract class SessionJournal
       known: (value) => redact != null && redact!(value) != value,
     );
     final row = redact == null ? evidence : sanitized(evidence) as Json;
+    if (event['fileRoot'] != row['fileRoot']) {
+      throw const FormatException('Workspace identity cannot be redacted');
+    }
     if (event['requestInputSha256'] case final String identity
         when event['type'] == 'runStarted' &&
             RegExp(r'^[0-9a-f]{64}$').hasMatch(identity)) {

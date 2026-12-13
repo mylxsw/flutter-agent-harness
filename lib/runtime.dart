@@ -224,7 +224,19 @@ abstract interface class PolicyGate {
   String get role;
 }
 
+const fileToolNames = {
+  'list_dir',
+  'glob_files',
+  'search_text',
+  'read_file',
+  'write_file',
+  'edit_file',
+  'delete_file',
+};
+
 class Tool {
+  /// Canonical root of a built-in file tool. Virtual host tools leave it null.
+  final String? workspaceRoot;
   final Json Function(Json) execute;
   final Json schema;
 
@@ -256,6 +268,7 @@ class Tool {
       resolveCapability == null || (discoveryRoles?.contains(role) ?? false);
   Tool(
     this.execute, {
+    this.workspaceRoot,
     this.schema = const {},
     Json? modelSchema,
     this.meta,
@@ -1361,6 +1374,8 @@ class Run {
                   if (effectiveTimeout != null)
                     'effectiveTimeoutMs': effectiveTimeout,
                   ...call,
+                  if (fileToolNames.contains(name))
+                    'localFile': tool.workspaceRoot != null,
                   'sideEffect': tool.metaFor(name).sideEffect.name,
                   if (policy != null &&
                       tool.metaFor(name).sideEffect == SideEffect.write)
@@ -2020,6 +2035,8 @@ class Run {
           {
             'toolCallId': newId(),
             'name': request.name,
+            if (fileToolNames.contains(request.name))
+              'localFile': _tools[request.name]?.workspaceRoot != null,
             'arguments': _freeze(request.arguments),
             'providerId': request.providerId,
             if (guidance != null) 'parentToolCallId': guidance,

@@ -69,16 +69,23 @@ Map<String, Tool> _sessionTools(
   Map<String, Tool> tools,
   Set<String> disabled,
   List<Json> Function()? history,
-) => {
-  ...?gate?.tools,
-  if (gate == null && workspace != null) ...workspace.tools(writable: true),
-  ...tools,
-  if (history != null) ...{
-    if (!disabled.contains('ask_user')) 'ask_user': askUser,
-    if (!disabled.contains('history_search'))
-      'history_search': historySearch(history),
-  },
-};
+) {
+  for (final tool in tools.values) {
+    if (tool.workspaceRoot != null && tool.workspaceRoot != workspace?.root) {
+      throw ArgumentError('Tool workspace differs from session');
+    }
+  }
+  return {
+    ...?gate?.tools,
+    if (gate == null && workspace != null) ...workspace.tools(writable: true),
+    ...tools,
+    if (history != null) ...{
+      if (!disabled.contains('ask_user')) 'ask_user': askUser,
+      if (!disabled.contains('history_search'))
+        'history_search': historySearch(history),
+    },
+  };
+}
 
 class DurableSession {
   final Directory? _directory;
@@ -369,10 +376,30 @@ class DurableSession {
   }
 
   Transcript get transcript => Transcript.fold(Session.history(directory));
-  bool _hasFileHistory(Transcript state) => state.events.any(
-    (e) =>
-        e['type'] == 'toolStarted' && (isWrite(e) || e['name'] == 'read_file'),
-  );
+  bool _hasFileHistory(Transcript state) {
+    if (state.events.any(
+      (e) =>
+          const {
+            'toolProposed',
+            'approvalRequested',
+            'toolStarted',
+            'toolFinished',
+          }.contains(e['type']) &&
+          requiresLocalFiles(e),
+    ))
+      return true;
+    final next = state.pause?['checkpoint']?['next'];
+    return next is Json &&
+        [next['calls'], next['remainingCalls']].whereType<List>().any(
+          (group) => group.whereType<Json>().any(requiresLocalFiles),
+        );
+  }
+
+  void _checkBinding(String root) {
+    if (redactJournal != null && redactJournal!(root) != root) {
+      throw const FormatException('Workspace identity cannot be redacted');
+    }
+  }
 
   /// An operator must verify the original coding directory out of band for
   /// sessions created before file roots were recorded. Never runs a tool.
@@ -395,6 +422,7 @@ class DurableSession {
           throw const FormatException('Workspace mismatch');
         return false;
       }
+      _checkBinding(root);
       writer.record({
         'type': 'workspaceBound',
         'fileRoot': root,
@@ -407,10 +435,26 @@ class DurableSession {
     }
   }
 
-  String _scope(Transcript state, Workspace? workspace) =>
-      state.effectWorkspace ??
-      workspace?.root ??
-      state.events.first['sessionId'] as String;
+  // Effect claims use the physical root when no logical ID was supplied.
+  // Existing grants must keep their original rule partition independently.
+  String _scope(Transcript state, Workspace? workspace) {
+    if (state.workspace case final id?) return id;
+    final sessionId = state.events.first['sessionId'] as String;
+    final root = state.fileRoot ?? workspace?.root;
+    for (final row in state.events) {
+      if (row['type'] != 'policyEvaluated') continue;
+      final scope = row['workspace'];
+      if (scope == sessionId || scope is String && scope == root) return scope;
+    }
+    // Intermediate builds recorded workspaceBound separately before the
+    // first run, but used the session ID to select the rule store.
+    if (state.events.any(
+      (e) => e['type'] == 'workspaceBound' && e['legacy'] != true,
+    )) {
+      return sessionId;
+    }
+    return root ?? sessionId;
+  }
 
   void _verifyPolicy(
     Transcript state,
@@ -435,13 +479,22 @@ class DurableSession {
           'Workspace differs from recorded file root',
         );
       }
-      return Workspace(Directory(supplied))..restoreObservations(state.events);
+      if (binding == null) _checkBinding(supplied);
+      return _openRoot(supplied, state);
     }
     if (path != null && supplied != null && path != supplied)
       throw FormatException('Workspace differs from recorded path');
     if (path == null)
       throw FormatException('Session has no recorded workspace');
-    return Workspace(Directory(path))..restoreObservations(state.events);
+    return _openRoot(path, state);
+  }
+
+  Workspace _openRoot(String expected, Transcript state) {
+    final actual = Workspace(Directory(expected));
+    if (actual.root != expected) {
+      throw const FormatException('Recorded workspace path changed');
+    }
+    return actual..restoreObservations(state.events);
   }
 
   TurnOutcome? duplicate(
@@ -1062,7 +1115,7 @@ class DurableSession {
     String? expectedSource,
   }) async {
     final state = Transcript.fold(writer.rows);
-    final workspace = state.effectWorkspace ?? writer.sessionId;
+    final workspace = _scope(state, null);
     final stored = options?.storedRules;
     final home =
         options?.policyHome ??
@@ -2124,6 +2177,13 @@ class DurableSession {
         disabled,
         client == null ? null : () => writer.rows,
       );
+      for (final call in checkpointCalls) {
+        final tool = baseTools[call['name']];
+        if (!fileToolNames.contains(call['name'])) continue;
+        if (requiresLocalFiles(call) != (tool?.workspaceRoot != null)) {
+          throw const FormatException('Checkpoint tool workspace changed');
+        }
+      }
       if (standaloneEntries case final entries?) {
         final parent = Orchestrator.sessionUsage(null, rows);
         final combined = Orchestrator.sessionUsage(
@@ -2387,7 +2447,8 @@ class DurableSession {
       final workspace = _directory != null || suppliedWorkspace != null
           ? files(state)
           : null;
-      if (workspace == null && isWrite(call)) {
+      final localWrite = isWrite(call) && requiresLocalFiles(call);
+      if (workspace == null && localWrite) {
         throw StateError(
           'Supply the recorded workspace to reconcile file writes',
         );
@@ -2397,7 +2458,7 @@ class DurableSession {
       final external = call['capability'] != null;
       final evidence = command
           ? commandObservation(spawn)
-          : external || workspace == null || !isWrite(call)
+          : external || workspace == null || !localWrite
           ? {'outcome': 'unknown'}
           : observation(call, workspace);
       if (external && terminate) {

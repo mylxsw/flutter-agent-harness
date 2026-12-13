@@ -33,7 +33,9 @@ class Workspace {
 
   void restoreObservations(Iterable<Json> events) {
     for (final event in events) {
-      if (event['type'] != 'toolFinished' || event['name'] != 'read_file')
+      if (event['type'] != 'toolFinished' ||
+          event['name'] != 'read_file' ||
+          event['localFile'] == false)
         continue;
       final result = event['result'];
       if (result is! Json ||
@@ -254,6 +256,7 @@ class Workspace {
         File(resolve(args['path'])).deleteSync();
         return {'status': 'ok', 'version': 'absent'};
       },
+      workspaceRoot: root,
       meta: const ToolMeta(
         'delete_file',
         '1.0.0',
@@ -363,6 +366,7 @@ class Workspace {
           if (count != null) 'replacements': count,
         };
       },
+      workspaceRoot: root,
       meta: ToolMeta(
         create ? 'write_file' : 'edit_file',
         '1.1.0',
@@ -442,6 +446,7 @@ class Workspace {
             .toList(),
         500,
       ),
+      workspaceRoot: root,
       meta: const ToolMeta(
         'list_dir',
         '1.1.0',
@@ -460,6 +465,7 @@ class Workspace {
         );
         return _searchPage({...args, 'path': scope}, result);
       },
+      workspaceRoot: root,
       meta: const ToolMeta(
         'search_text',
         '1.1.0',
@@ -496,6 +502,7 @@ class Workspace {
         final rows = await Isolate.run(() => globFiles(root, scope, include));
         return _globPage({...args, 'path': scope}, rows);
       },
+      workspaceRoot: root,
       meta: const ToolMeta(
         'glob_files',
         '1.0.0',
@@ -511,6 +518,7 @@ class Workspace {
     ),
     'read_file': Tool(
       read,
+      workspaceRoot: root,
       meta: const ToolMeta(
         'read_file',
         '1.1.0',

@@ -4,6 +4,11 @@ import 'runtime.dart';
 import 'workspace.dart' show observationPath;
 import 'inputs.dart' show renderInput;
 
+// Historical journals predate the provenance marker. Require confirmation
+// for ambiguous names instead of treating an old local write as virtual.
+bool requiresLocalFiles(Json event) =>
+    event['localFile'] != false && fileToolNames.contains(event['name']);
+
 bool isWrite(Json event) =>
     ['write_file', 'edit_file', 'delete_file'].contains(event['name']);
 
@@ -244,6 +249,7 @@ class Transcript {
             'parentToolCallId',
             'argumentsError',
             'argumentsRedacted',
+            'localFile',
           ])
             if (e.containsKey(k)) k: e[k],
         },
