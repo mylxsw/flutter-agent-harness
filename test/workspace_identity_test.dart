@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:async';
+import 'package:path/path.dart' as p;
 import 'package:flutter_agent_harness/harness.dart';
 import 'package:test/test.dart';
 import '../example/portable.dart' show ExampleStore, ExampleDocuments;
@@ -110,51 +111,55 @@ void main() {
     );
   });
 
-  test('parent dispatch intent keeps the admitted file root', () async {
-    final engine = await HarnessEngine.stored(db, namespace: 'children');
-    addTearDown(engine.close);
-    final id = await sessions.create();
-    final session = DurableSession.stored(
-      sessions.session(id),
-      suppliedWorkspace: work,
+  for (final relative in [false, true])
+    test(
+      'parent dispatch intent keeps the admitted file root relative=$relative',
+      () async {
+        final engine = await HarnessEngine.stored(db, namespace: 'children');
+        addTearDown(engine.close);
+        final id = await sessions.create();
+        final session = DurableSession.stored(
+          sessions.session(id),
+          suppliedWorkspace: work,
+        );
+        addTearDown(session.close);
+        final original = work.resolveSymbolicLinksSync();
+        var calls = 0;
+        db.beforeCommit = (batch) async {
+          if (batch.rows.any((e) => e['type'] == 'taskDispatchRequested')) {
+            work.renameSync('${root.path}/previous');
+            Link(work.path).createSync(other.path);
+          }
+        };
+        await session.submit(
+          'one',
+          'go',
+          (history, _) async => history.last['role'] == 'tool'
+              ? Reply.answer('done')
+              : Reply.call('task_dispatch', {
+                  'title': 'read',
+                  'target': 'subagent:reviewer',
+                  'prompt': 'check',
+                  'workspaceMode': 'inherit_readonly',
+                  'wait': true,
+                }),
+          (_) async => true,
+          orchestrator: engine.orchestrator,
+          taskEnvironment: (_, _, _) => TaskEnvironment(
+            workspace: relative ? p.relative(original) : original,
+            model: () {
+              calls++;
+              return _Search(read: true);
+            },
+            tools: {'read_file'},
+            permissionMode: 'default',
+          ),
+        );
+        expect(Link(work.path).existsSync(), true);
+        expect(engine.orchestrator!.tasks.records, isEmpty);
+        expect(calls, 0);
+      },
     );
-    addTearDown(session.close);
-    final original = work.resolveSymbolicLinksSync();
-    var calls = 0;
-    db.beforeCommit = (batch) async {
-      if (batch.rows.any((e) => e['type'] == 'taskDispatchRequested')) {
-        work.renameSync('${root.path}/previous');
-        Link(work.path).createSync(other.path);
-      }
-    };
-    await session.submit(
-      'one',
-      'go',
-      (history, _) async => history.last['role'] == 'tool'
-          ? Reply.answer('done')
-          : Reply.call('task_dispatch', {
-              'title': 'read',
-              'target': 'subagent:reviewer',
-              'prompt': 'check',
-              'workspaceMode': 'inherit_readonly',
-              'wait': true,
-            }),
-      (_) async => true,
-      orchestrator: engine.orchestrator,
-      taskEnvironment: (_, _, _) => TaskEnvironment(
-        workspace: original,
-        model: () {
-          calls++;
-          return _Search(read: true);
-        },
-        tools: {'read_file'},
-        permissionMode: 'default',
-      ),
-    );
-    expect(Link(work.path).existsSync(), true);
-    expect(engine.orchestrator!.tasks.records, isEmpty);
-    expect(calls, 0);
-  });
   for (final stored in [true, false]) {
     test(
       'invalid arguments survive pause and a switch to a callback stored=$stored',

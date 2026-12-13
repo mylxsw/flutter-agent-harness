@@ -150,7 +150,7 @@ final class TaskScope {
   // namespace does not require a directory.
   final String? _fileRoot;
   static String? _capture(String path) =>
-      p.isAbsolute(path) && Directory(path).existsSync()
+      path.isNotEmpty && Directory(path).existsSync()
       ? Directory(path).resolveSymbolicLinksSync()
       : null;
 
@@ -651,9 +651,16 @@ final class Orchestrator {
     }
   }
 
+  String _worktreeLocation() =>
+      digest({'directory': worktrees.verifiedDirectory});
+
   String _worktreeRoot(Json data) {
     final root = (data['fileRoot'] ?? data['workspace']) as String;
     verifyWorkspaceRoot(root);
+    if (data['worktreeLocation'] case final String location) {
+      if (location != _worktreeLocation())
+        throw ToolFailure('workspaceChanged');
+    }
     if (Directory(data['workspace']).resolveSymbolicLinksSync() != root)
       throw ToolFailure('workspaceChanged');
     return root;
@@ -786,9 +793,7 @@ final class Orchestrator {
             env.workspace.isNotEmpty
         ? Directory(env.workspace).resolveSymbolicLinksSync()
         : null;
-    if (fileRoot != null &&
-        scope._fileRoot != null &&
-        fileRoot != scope._fileRoot)
+    if (fileRoot != null && fileRoot != scope._fileRoot)
       throw ToolFailure('workspaceChanged');
     scope.budget._admit(scope.depth + 1, restored);
     try {
@@ -1090,18 +1095,21 @@ final class Orchestrator {
       final provider = env.model();
       final childRun = resume ? task.toJson()['childRunId'] as String : newId();
       if (request.workspaceMode == TaskWorkspaceMode.worktree) {
+        final pending = {
+          'worktreePending': true,
+          'worktreeLocation': _worktreeLocation(),
+        };
         if (tasks.buffer != null) {
-          tasks.update(id, {'worktreePending': true});
+          tasks.update(id, pending);
           await tasks.flush();
           if (stopped()) return;
         }
         verifyRoot();
         lease = worktrees.acquire(
-          _worktreeRoot(recorded),
+          _worktreeRoot({...recorded, ...pending}),
           id,
           beforeCreate: () {
-            if (tasks.buffer == null)
-              tasks.update(id, {'worktreePending': true});
+            if (tasks.buffer == null) tasks.update(id, pending);
           },
         );
         executionRoot = Directory(lease.directory).resolveSymbolicLinksSync();
@@ -1138,7 +1146,7 @@ final class Orchestrator {
       if (outcome == TaskState.succeeded &&
           lease != null &&
           live.stopping == null) {
-        _worktreeRoot(recorded);
+        _worktreeRoot(tasks.lookup(id)!.toJson());
         verifyWorkspaceRoot(executionRoot);
         final artifacts = worktrees.prepareReview(lease);
         result = {
@@ -1805,6 +1813,8 @@ final class Orchestrator {
         return commit;
       }
     } on ToolFailure {
+      return null;
+    } on FileSystemException {
       return null;
     } on ProcessException {
       // The original workspace may be offline during recovery.

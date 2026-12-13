@@ -1018,6 +1018,88 @@ void main() {
   }
 
   test(
+    'worktree alias switch cannot stage or remove another checkout',
+    () async {
+      String git(Directory cwd, List<String> args) {
+        final result = Process.runSync(
+          '/usr/bin/git',
+          args,
+          workingDirectory: cwd.path,
+        );
+        expect(result.exitCode, 0, reason: result.stderr.toString());
+        return (result.stdout as String).trim();
+      }
+
+      git(workspace, ['init', '-q']);
+      git(workspace, [
+        '-c',
+        'user.name=Fixture',
+        '-c',
+        'user.email=test@localhost',
+        'commit',
+        '--allow-empty',
+        '-qm',
+        'base',
+      ]);
+      await engine.close();
+      final db = ExampleStore();
+      final other = Directory(p.join(root.path, 'other'))..createSync();
+      final alias = Link(p.join(root.path, 'active'))..createSync(store.path);
+      Future<HarnessEngine> open() => HarnessEngine.stored(
+        db,
+        namespace: 'aliases',
+        worktrees: WorktreeManager(Directory(alias.path)),
+      );
+      engine = await open();
+      runtime = engine.orchestrator!;
+      final entered = Completer<void>(), release = Completer<void>();
+      final owner = scope(
+        () => _Model((_, _, _) async* {
+          entered.complete();
+          await release.future;
+          yield TextDelta('done');
+          yield AttemptCompleted('endTurn', 'stop');
+        }),
+      );
+      final task = await runtime.dispatchAsync(
+        owner,
+        request('alias', extra: {'workspaceMode': 'worktree'}),
+      );
+      await entered.future.timeout(const Duration(seconds: 5));
+      final original = Directory(p.join(store.path, 'worktrees', task.id));
+      final second = Directory(p.join(other.path, 'worktrees', task.id))
+        ..createSync(recursive: true);
+      git(second, ['init', '-q']);
+      final note = File(p.join(second.path, 'note'))
+        ..writeAsStringSync('staged');
+      git(second, ['add', 'note']);
+      note.writeAsStringSync('unstaged');
+      alias.updateSync(other.path);
+      release.complete();
+      final result = await settled(task);
+      void verifySecond() {
+        expect(note.existsSync(), true);
+        expect(git(second, ['show', ':note']), 'staged');
+        expect(note.readAsStringSync(), 'unstaged');
+      }
+
+      verifySecond();
+      expect(result['reason'], 'workspaceChanged');
+      expect(result['cleanupPending'], true);
+      await engine.close();
+      engine = await open();
+      engine.orchestrator!.sweep();
+      verifySecond();
+      expect(original.existsSync(), true);
+      await engine.close();
+      alias.updateSync(store.path);
+      engine = await open();
+      expect(original.existsSync(), false);
+      verifySecond();
+    },
+  );
+
+  test(
     'child approval is rejected when parent preflight tightens a still-asking permissionMode',
     () async {
       void git(List<String> args) {

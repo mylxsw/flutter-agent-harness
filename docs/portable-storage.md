@@ -134,7 +134,10 @@ Use `await HarnessEngine.stored(store, namespace: tenant)` for an independent
 task ledger. The session repository can still use files or another adapter.
 Pass the engine to the session and supply `taskEnvironment` for turns that
 admit tasks. Omit the workspace for model-only children. A worktree requires
-an explicit worktree manager and a real coding workspace.
+an explicit worktree manager and a real coding workspace. Local directories,
+including relative paths, are identified by their canonical paths. If a workspace
+or worktree store alias changes during a task, restore the original mapping
+before retrying review or cleanup. Remote workspace names are kept as supplied.
 
 Use `dispatchAsync`, `applyExternalWakeAsync` and `mergeAsync` with stored
 tasks. Await `wait`, then read `statusFor`. Close the engine to release its
