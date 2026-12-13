@@ -95,8 +95,38 @@ abstract class SessionJournal
       known: (value) => redact != null && redact!(value) != value,
     );
     final row = redact == null ? evidence : sanitized(evidence) as Json;
-    if (event['fileRoot'] != row['fileRoot']) {
-      throw const FormatException('Workspace identity cannot be redacted');
+    // Redaction can change payloads, but never the routing, receipt or
+    // ownership fields used by replay and atomic effect claims.
+    if (redact != null) {
+      for (final field in const {
+        'type',
+        'sequence',
+        'schemaVersion',
+        'sessionId',
+        'runId',
+        'turnId',
+        'requestId',
+        'cancelReceipt',
+        'toolCallId',
+        'parentToolCallId',
+        'inputId',
+        'attemptId',
+        'reservationId',
+        'operationId',
+        'fileRoot',
+        'workspace',
+        'localFile',
+        'name',
+        'sideEffect',
+        'ruleSource',
+        'grantWorkspace',
+        'grantFingerprint',
+      }) {
+        if (event.containsKey(field) != row.containsKey(field) ||
+            event[field] != row[field]) {
+          throw const FormatException('Journal identity cannot be redacted');
+        }
+      }
     }
     if (event['requestInputSha256'] case final String identity
         when event['type'] == 'runStarted' &&

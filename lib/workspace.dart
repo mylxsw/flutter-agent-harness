@@ -51,6 +51,7 @@ class Workspace {
   }
 
   String resolve(String path) {
+    verifyWorkspaceRoot(root);
     if (path.isEmpty ||
         p.windows.rootPrefix(path).isNotEmpty ||
         path.contains('\\') ||

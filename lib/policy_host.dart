@@ -362,6 +362,7 @@ class HarnessPolicy
 
   @override
   Future<Json> grantBinding(String name, Json decision, Json call) async => {
+    'grantWorkspace': workspaceId,
     'grantFingerprint': RuleStore.grantFingerprint(
       _grant(name, decision, call),
     ),

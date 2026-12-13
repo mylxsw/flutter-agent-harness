@@ -36,6 +36,132 @@ void main() {
     };
   }
 
+  for (final stored in [false, true]) {
+    test(
+      'root cannot redirect while approval or start commit waits stored=$stored',
+      () async {
+        final store = SessionStore(Directory('${root.path}/sessions'));
+        final s = stored
+            ? DurableSession.stored(
+                sessions.session(await sessions.create()),
+                suppliedWorkspace: work,
+              )
+            : DurableSession(store.create(work));
+        addTearDown(s.close);
+        bool moved = false;
+        void move() {
+          work.renameSync('${root.path}/old');
+          Link(work.path).createSync(other.path);
+          moved = true;
+        }
+
+        if (stored)
+          db.beforeCommit = (batch) async {
+            if (batch.rows.any((e) => e['type'] == 'toolStarted')) move();
+          };
+        await s.submit(
+          'one',
+          'write',
+          (h, _) async => h.last['role'] == 'tool'
+              ? Reply.answer('done')
+              : Reply.call('write_file', {'path': 'note', 'content': 'sample'}),
+          (_) async {
+            if (!stored) move();
+            return true;
+          },
+        );
+        expect(moved, true);
+        expect(File('${other.path}/note').existsSync(), false);
+        expect(
+          (await s.read()).events.singleWhere(
+            (e) => e['type'] == 'toolFinished',
+          )['result']['status'],
+          isNot('ok'),
+        );
+      },
+    );
+    for (final marker in [
+      'runStarted',
+      'toolStarted',
+      'localFile',
+      'toolCallId',
+    ]) {
+      test(
+        'structural identity refuses redaction $marker stored=$stored',
+        () async {
+          final store = SessionStore(Directory('${root.path}/sessions'));
+          String redact(String s) => s == marker ? 'masked' : s;
+          final s = stored
+              ? DurableSession.stored(
+                  sessions.session(await sessions.create()),
+                  suppliedWorkspace: work,
+                  redactJournal: redact,
+                )
+              : DurableSession(store.create(work), redactJournal: redact);
+          addTearDown(s.close);
+          await expectLater(write(s), throwsFormatException);
+          expect(File('${work.path}/note').existsSync(), false);
+          final rows = (await s.read()).events;
+          expect(
+            rows.any((e) => e['type'] == 'masked' || e.containsKey('masked')),
+            false,
+          );
+        },
+      );
+    }
+  }
+  test(
+    'mixed policy history resolves the grant by its own invocation',
+    () async {
+      final id = await sessions.create();
+      final key = (collection: 'sessions', id: id);
+      final repo = sessions.session(id);
+      final s = DurableSession.stored(repo, suppliedWorkspace: work);
+      addTearDown(s.close);
+      final files = Workspace(work);
+      final docs = ExampleDocuments();
+      final rules = Rules(docs, files.root, workspace: files);
+      final policy = PolicyOptions(
+        storedRules: rules,
+        decide: (_) async => 'workspace',
+      );
+      failAt('approvalDecided');
+      await expectLater(write(s, policy: policy), throwsStateError);
+      db.beforeCommit = null;
+      final rows = db.data[key]!.rows.toList();
+      for (final e in rows) {
+        if (e['type'] == 'workspaceGrantRequested') e.remove('grantWorkspace');
+      }
+      final unrelated = {
+        'type': 'policyEvaluated',
+        'sessionId': id,
+        'workspace': id,
+        'runId': 'old',
+        'toolCallId': 'other',
+        'schemaVersion': 1,
+      };
+      rows.insert(1, unrelated);
+      rows.add({...unrelated, 'runId': rows.last['runId']});
+      for (final (i, e) in rows.indexed) {
+        e['sequence'] = i + 1;
+      }
+      db.data[key] = JournalData(rows);
+      final old = PolicyOptions(storedRules: Rules(docs, id, workspace: files));
+      await expectLater(
+        s.recover(policy: old),
+        throwsA(isA<GrantRecoveryRequired>()),
+      );
+      await s.recover(policy: policy);
+      await s.recover(policy: policy);
+      expect(
+        (await s.read()).events.singleWhere(
+          (e) => e['type'] == 'approvalDecided',
+        )['ruleId'],
+        (await rules.history()).single['ruleId'],
+      );
+      expect(File('${work.path}/note').existsSync(), isFalse);
+    },
+  );
   test(
     'moved file workspace cannot follow another root for inspection or writes',
     () async {

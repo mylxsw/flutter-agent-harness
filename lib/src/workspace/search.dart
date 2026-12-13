@@ -162,7 +162,19 @@ bool _ignored(List<_Ignore> rules, String path, bool directory) {
   return false;
 }
 
+// The root is canonical at admission. Recheck at the access boundary,
+// including searches that start later in a worker isolate.
+void verifyWorkspaceRoot(String root) {
+  try {
+    if (Directory(root).resolveSymbolicLinksSync() == root) return;
+  } on FileSystemException {
+    // A missing or inaccessible root is no longer the admitted workspace.
+  }
+  throw ToolFailure('workspaceChanged');
+}
+
 Iterable<(String, File)> _files(String root, String scope) sync* {
+  verifyWorkspaceRoot(root);
   Iterable<(String, File)> visit(
     Directory dir,
     String base,

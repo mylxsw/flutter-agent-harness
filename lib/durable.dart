@@ -443,15 +443,34 @@ class DurableSession {
 
   // Effect claims use the physical root when no logical ID was supplied.
   // Existing grants must keep their original rule partition independently.
-  String _scope(Transcript state, Workspace? workspace) {
+  String _scope(Transcript state, Workspace? workspace, {Json? grant}) {
     if (state.workspace case final id?) return id;
     final sessionId = state.events.first['sessionId'] as String;
     final root = state.fileRoot ?? workspace?.root;
-    for (final row in state.events) {
-      if (row['type'] != 'policyEvaluated') continue;
-      final scope = row['workspace'];
-      if (scope == sessionId || scope is String && scope == root) return scope;
+    // A claim in a mixed-version history belongs to the policy that
+    // evaluated that invocation, not an unrelated earlier or later call.
+    String? scopeOf(Object? value) {
+      if (value == null) return null;
+      if (value is String && (value == sessionId || value == root))
+        return value;
+      throw const GrantRecoveryRequired();
     }
+
+    final recorded = scopeOf(grant?['grantWorkspace']);
+    for (final row in state.events.reversed) {
+      if (row['type'] != 'policyEvaluated') continue;
+      if (grant != null &&
+          (row['toolCallId'] != grant['toolCallId'] ||
+              row['runId'] != grant['runId'] ||
+              row['sequence'] >= grant['sequence']))
+        continue;
+      if (scopeOf(row['workspace']) case final scope?) {
+        if (recorded != null && recorded != scope)
+          throw const GrantRecoveryRequired();
+        return scope;
+      }
+    }
+    if (recorded != null) return recorded;
     // Intermediate builds recorded workspaceBound separately before the
     // first run, but used the session ID to select the rule store.
     if (state.events.any(
@@ -1133,10 +1152,15 @@ class DurableSession {
   Future<List<Json>> _grantHistory(
     SessionJournal writer,
     PolicyOptions? options, {
+    required Iterable<Json> intents,
     String? expectedSource,
   }) async {
     final state = Transcript.fold(writer.rows);
-    final workspace = _scope(state, null);
+    final scopes = {
+      for (final intent in intents) _scope(state, null, grant: intent),
+    };
+    if (scopes.length != 1) throw const GrantRecoveryRequired();
+    final workspace = scopes.single;
     final stored = options?.storedRules;
     final home =
         options?.policyHome ??
@@ -1177,7 +1201,7 @@ class DurableSession {
           intent.containsKey('grantFingerprint')) {
         throw StateError('Use recover for a bound approval');
       }
-      final rows = await _grantHistory(writer, policy);
+      final rows = await _grantHistory(writer, policy, intents: [intent]);
       final receipts = rows.where((row) => row['requestId'] == operationId);
       if (receipts.length > 1 ||
           receipts.firstOrNull?['ruleId'] != reviewedRuleId) {
@@ -1325,7 +1349,12 @@ class DurableSession {
       }
       if (intent['ruleSource'] != source) throw const GrantRecoveryRequired();
     }
-    final rows = await _grantHistory(writer, options, expectedSource: source);
+    final rows = await _grantHistory(
+      writer,
+      options,
+      intents: pending.values,
+      expectedSource: source,
+    );
     // Validate all bindings before modifying any recovery state.
     final receipts = {
       for (final entry in pending.entries)
