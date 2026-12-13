@@ -616,19 +616,13 @@ class _Execution {
         }
         continue;
       }
-      if (rows.skip(1).any((row) => row['type'] == 'sessionCreated'))
-        throw const FormatException('Duplicate worker header');
+      final input = _validateWorkerEvents(task, entry.value, rows);
+      // A durable answer may precede both runFinished and coordinator commit.
+      // Verify it now, before an earlier task can dispatch another effect.
+      final answer = _answer(task, entry.value, rows, validatedInput: input);
       final committed = state.commits[task.id];
       final conflict = state.conflicts[task.id];
-      if (committed == null && conflict == null) {
-        _effectProgress(
-          task,
-          rows,
-          task.role.effect == null ? '' : graphJson(_context(task)),
-        );
-        continue;
-      }
-      final answer = _answer(task, entry.value, rows);
+      if (committed == null && conflict == null) continue;
       final finish = _turn(rows, 'runFinished', entry.value.attempt);
       if (answer == null || finish == null || finish != rows.last)
         throw const FormatException('Missing terminal worker result');
@@ -645,6 +639,70 @@ class _Execution {
           );
       }
     }
+  }
+
+  // Graph workers use the tool-free, one-request Run path. Only prefixes
+  // of that protocol are recoverable. Each retry owns a fresh attempt.
+  String _validateWorkerEvents(
+    GraphTask task,
+    GraphAdmission admission,
+    List<Json> rows,
+  ) {
+    final context = _context(task);
+    final effect = _effectProgress(task, rows, graphJson(context));
+    final input = graphJson({
+      ...context,
+      if (effect?.receipt != null) 'receipt': effect!.receipt!['outcome'],
+    });
+    var attempt = 0;
+    String? previous;
+    bool answered = false;
+    Never invalid() =>
+        throw const FormatException('Invalid graph worker event sequence');
+    for (final row in rows.skip(1)) {
+      final type = row['type'];
+      if (_isEffect(type)) {
+        if (attempt != 0 || row['runId'] != null) invalid();
+        continue;
+      }
+      if (const {
+        'effectKind',
+        'key',
+        'payload',
+        'dispatch',
+        'source',
+        'outcome',
+      }.any(row.containsKey))
+        invalid();
+      switch (type) {
+        case 'runStarted':
+          if (answered ||
+              row['requestId'] != _requestId(task, ++attempt) ||
+              row['message'] != input)
+            invalid();
+        case 'modelRequested':
+          if (previous != 'runStarted') invalid();
+        case 'modelResponded':
+          if (previous != 'modelRequested' ||
+              !const {'answer', 'incomplete'}.contains(row['kind']))
+            invalid();
+          answered = row['kind'] == 'answer';
+        case 'runFinished':
+          if (previous != 'modelResponded' && previous != 'modelRequested' ||
+              (answered
+                  ? row['status'] != 'completed'
+                  : !const {'failed', 'incomplete'}.contains(row['status'])))
+            invalid();
+        default:
+          invalid();
+      }
+      if (row['runId'] != 'attempt-$attempt') invalid();
+      previous = type;
+    }
+    if (attempt < admission.attempt - 1 ||
+        answered && attempt != admission.attempt)
+      invalid();
+    return input;
   }
 
   void verifyPublished() {
@@ -753,8 +811,9 @@ class _Execution {
   String? _answer(
     GraphTask task,
     GraphAdmission admission,
-    List<Json> history,
-  ) {
+    List<Json> history, {
+    String? validatedInput,
+  }) {
     final attempt = admission.attempt;
     final finish = _turn(history, 'runFinished', attempt);
     final response = _turn(history, 'modelResponded', attempt);
@@ -787,20 +846,24 @@ class _Execution {
       );
     }
 
-    final context = _context(task);
-    final effect = _effectProgress(task, history, graphJson(context));
-    final receipt = effect?.receipt;
-    if (effect != null &&
-        (receipt == null ||
-            (receipt['sequence'] as int) >= (start['sequence'] as int))) {
-      throw const FormatException(
-        'Terminal answer has no preceding effect receipt',
-      );
+    String boundInput() {
+      final context = _context(task);
+      final effect = _effectProgress(task, history, graphJson(context));
+      final receipt = effect?.receipt;
+      if (effect != null &&
+          (receipt == null ||
+              (receipt['sequence'] as int) >= (start['sequence'] as int))) {
+        throw const FormatException(
+          'Terminal answer has no preceding effect receipt',
+        );
+      }
+      return graphJson({
+        ...context,
+        if (receipt != null) 'receipt': receipt['outcome'],
+      });
     }
-    final message = graphJson({
-      ...context,
-      if (receipt != null) 'receipt': receipt['outcome'],
-    });
+
+    final message = validatedInput ?? boundInput();
     if (start['message'] != message) {
       throw const FormatException(
         'Terminal answer does not match approved graph input',

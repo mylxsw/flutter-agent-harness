@@ -31,7 +31,7 @@ void main() {
     committed = Completer<void>();
     workers = 0;
   });
-  GraphStore graph() => GraphStore.stored(
+  GraphStore graph({GraphCheckpoint? intercept}) => GraphStore.stored(
     db,
     GraphPolicy(
       {
@@ -57,10 +57,12 @@ void main() {
         },
     },
     effects: effects,
-    checkpoint: (point, task) async {
-      if (task == 'a' && point == 'beforeDispatch') await committed.future;
-      if (task == 'b' && point == 'afterCommit') committed.complete();
-    },
+    checkpoint:
+        intercept ??
+        (point, task) async {
+          if (task == 'a' && point == 'beforeDispatch') await committed.future;
+          if (task == 'b' && point == 'afterCommit') committed.complete();
+        },
   );
   final manifest = <String, dynamic>{
     'version': 1,
@@ -77,6 +79,51 @@ void main() {
     ],
     'aggregate': ['a.out', 'b.out'],
   };
+  for (final type in ['unrelated', 'modelRequested', 'runStarted', null]) {
+    test(
+      'damaged dispatch type $type cannot retry an uncertain effect',
+      () async {
+        db.beforeCommit = (batch) async {
+          if (batch.rows.any((r) => r['type'] == 'graphEffectReceipt'))
+            throw StateError('lost receipt');
+        };
+        await expectLater(graph().runPlan('run', manifest), throwsStateError);
+        db.beforeCommit = null;
+        final row = db.data.values.single.rows.singleWhere(
+          (r) => r['type'] == 'graphEffectDispatch',
+        );
+        row['type'] = type;
+        await expectLater(graph().resume('run'), throwsFormatException);
+        expect(effects.calls, 1);
+        expect(workers, 1);
+      },
+    );
+  }
+  for (final point in ['afterChild', 'beforeWorkerFinish']) {
+    test('invalid deferred answer at $point blocks earlier dispatch', () async {
+      final run = graph(
+        intercept: (stage, id) async {
+          if ((id == 'a' && stage == 'beforeDispatch') ||
+              (id == 'b' && stage == point))
+            throw const GraphPause();
+        },
+      );
+      await run.runPlan('run', {...manifest, 'parallel': 1});
+      expect(effects.calls, 0);
+      final rows = db.data.values.single.rows;
+      final start = rows.singleWhere((r) => r['type'] == 'runStarted');
+      final request = start['requestId'];
+      start['requestId'] = 'wrong';
+      final resume = graph(intercept: (_, _) async {});
+      await expectLater(resume.resume('run'), throwsFormatException);
+      expect(effects.calls, 0);
+      expect(workers, 1);
+      start['requestId'] = request;
+      expect((await resume.resume('run'))['state'], 'completed');
+      expect(effects.calls, 1);
+      expect(workers, 2);
+    });
+  }
   test('snapshot getter failure releases lease exactly once', () async {
     final store = _Broken();
     await expectLater(
