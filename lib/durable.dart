@@ -653,6 +653,36 @@ class DurableSession {
     }
   }
 
+  static Set<String> _meteredTrees(Iterable<Json> history) {
+    final required = <String>{};
+    final metered = <String, bool>{};
+    for (final row in history) {
+      final id = row['runId'];
+      if (id is! String) continue;
+      switch (row['type']) {
+        case 'runStarted' || 'runResumed':
+          if (row['taskMetered'] case final bool enabled) metered[id] = enabled;
+        case 'budgetReserved':
+          metered[id] = true;
+        case 'modelRequested':
+          // Legacy Model callbacks used a request without a provider or
+          // attempt ID. ModelClient supplied both. Unknown histories fail closed.
+          if (row['provider'] != null || row['attemptId'] != null) {
+            metered[id] = true;
+          } else {
+            metered[id] ??= false;
+          }
+        case 'taskDispatchRequested' || 'toolStarted' || 'runPaused':
+          if (metered[id] != false &&
+              (row['taskWait'] != null ||
+                  row['type'] == 'taskDispatchRequested' ||
+                  row['name'] == 'task_dispatch'))
+            required.add(id);
+      }
+    }
+    return required;
+  }
+
   static BudgetCeiling _remaining(
     Directory? directory,
     Orchestrator? runtime,
@@ -1933,15 +1963,10 @@ class DurableSession {
                 (store == null
                     ? null
                     : Directory(p.join(store!.directory.path, 'tasks')));
-      final requiredTrees = <String>{
-        if (client != null && (sessionLimit != null || restoreTree))
-          for (final e in state.events)
-            if ((sessionLimit != null || e['runId'] == turn) &&
-                (e['taskWait'] != null ||
-                    e['type'] == 'taskDispatchRequested' ||
-                    e['name'] == 'task_dispatch' && e['type'] == 'toolStarted'))
-              e['runId'] as String,
-      };
+      final requiredTrees =
+          client != null && (sessionLimit != null || restoreTree)
+          ? _meteredTrees(sessionLimit != null ? state.events : rows)
+          : const <String>{};
       final standaloneTree =
           restoreTree && accounting == null && requiredTrees.contains(turn);
       if (client != null &&
@@ -2013,8 +2038,16 @@ class DurableSession {
         }
       }
 
-      FutureOr<bool> guardReservation(bool Function() reserve) =>
-          ownsBudgetView ? reserve() : detached(reserve);
+      // Every live tree for this owner shares this guard. Serialize only
+      // short detached leases. An error must not poison the next admission.
+      var tail = Future<void>.value();
+      FutureOr<bool> guardReservation(bool Function() reserve) {
+        if (ownsBudgetView) return reserve();
+        final next = tail.then((_) => detached(reserve));
+        tail = next.then<void>((_) {}, onError: (Object _) {});
+        return next;
+      }
+
       accounting?.updateSessionBudget(
         writer.sessionId,
         sessionRemaining,
@@ -2131,6 +2164,7 @@ class DurableSession {
         steering: steering,
         questionTimeout: questionTimeout,
         inputReceipt: inputReceipt,
+        taskMetered: scope == null ? null : tree?.ledger != null,
         fileRoot: _directory == null && state.fileRoot == null
             ? workspace?.root
             : null,

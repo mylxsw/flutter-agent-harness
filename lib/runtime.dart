@@ -367,6 +367,7 @@ class Run {
   final List<Json> Function()? pendingInputs;
   final Json? inputReceipt;
   final String? fileRoot;
+  final bool? taskMetered;
 
   /// Finalize pending input records before writing the terminal event.
   final FutureOr<void> Function(String)? finalizeInputs;
@@ -432,6 +433,7 @@ class Run {
     this.pendingInputs,
     this.inputReceipt,
     this.fileRoot,
+    this.taskMetered,
     this.finalizeInputs,
     this.onFinished,
     this.checkpointCalls = const [],
@@ -765,6 +767,7 @@ class Run {
     if (resumed) {
       emit('runResumed', {
         if (fileRoot != null) 'fileRoot': fileRoot,
+        if (taskMetered != null) 'taskMetered': taskMetered,
         'requestId': requestId,
         if (externalWakeIds != null) 'externalWakeIds': externalWakeIds,
       });
@@ -774,6 +777,7 @@ class Run {
       if (inputReceipt?['inputTextSha256'] != null) protectedTurn = true;
       emit('runStarted', {
         if (fileRoot != null) 'fileRoot': fileRoot,
+        if (taskMetered != null) 'taskMetered': taskMetered,
         'message': inputReceipt?['inputTextSha256'] == null
             ? messageEvidence
             : inputReceipt!['text'],
@@ -1679,6 +1683,8 @@ class Run {
             if (steering?.inputId != null) 'inputId': steering!.inputId,
           });
         ledger?.release(attemptId, reason);
+        if (ledger != null && (pending != null || commitDependencies != null))
+          await commit();
         if (reason == 'superseded') {
           if (pendingInputs == null) return pause('superseded');
           turn--;
@@ -1810,6 +1816,8 @@ class Run {
               ...interruptedEvidence(),
             });
           ledger?.settle(attemptId, inputEstimate);
+          if (ledger != null && (pending != null || commitDependencies != null))
+            await commit();
           if (!cancellation.cancelled && steering?.inputId != null) {
             turn--;
             attempt = 1;
@@ -1829,6 +1837,8 @@ class Run {
           attemptId,
           inputEstimate + tokens(assembler.text.toString()),
         );
+        if (ledger != null && (pending != null || commitDependencies != null))
+          await commit();
         if (native == null) return finish('failed', {'reason': e.toString()});
         final error = e is ModelError ? e : const ModelError('protocol');
         if (error is ContinuationRecovery && recovery == null) {
@@ -1967,6 +1977,11 @@ class Run {
           'calls': responseCalls,
         },
       });
+      // The session projection publishes actual usage on commit. Do not
+      // dispatch calls or publish a final answer against the old claim.
+      if (ledger != null && (pending != null || commitDependencies != null)) {
+        await commit();
+      }
       if (cancellation.cancelled) return finish('cancelled');
       if (strictLimits && ledger?.costOverrun == true) {
         return finish('incomplete', {

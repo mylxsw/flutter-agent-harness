@@ -645,6 +645,7 @@ class ContextPlanner {
                   output,
               output: output,
             );
+            if (ledger != null && this.commit != null) await this.commit!();
           }
         }
         final documents = {'summary': summary, 'taskState': taskState};
