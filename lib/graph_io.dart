@@ -413,6 +413,24 @@ void _initialize(Directory dir, String id, Json Function(Directory) header) {
   }
 }
 
+// A staged worker has at most one JSONL header, which can contain many
+// input bindings. Only the record boundary matters, even for a torn header.
+bool _onlyStagedHeader(File file) {
+  final reader = file.openSync();
+  try {
+    final buffer = Uint8List(64 * 1024);
+    while (true) {
+      final size = reader.readIntoSync(buffer);
+      if (size == 0) return true;
+      final newline = Uint8List.sublistView(buffer, 0, size).indexOf(10);
+      if (newline >= 0)
+        return newline == size - 1 && reader.readByteSync() == -1;
+    }
+  } finally {
+    reader.closeSync();
+  }
+}
+
 Uint8List _readBytes(File file, int limit) {
   if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
       FileSystemEntityType.file) {
@@ -627,11 +645,8 @@ class _Execution {
               followLinks: false,
             );
             if (kind == FileSystemEntityType.notFound) continue;
-            if (kind == FileSystemEntityType.file) {
-              final bytes = _readBytes(journal, graphArtifactLimit);
-              final end = bytes.indexOf(10);
-              if (end == -1 || end == bytes.length - 1) continue;
-            }
+            if (kind == FileSystemEntityType.file && _onlyStagedHeader(journal))
+              continue;
             throw const FormatException('Unexpected staged worker history');
           }
           if (entry is! Directory || !admitted.contains(name)) {

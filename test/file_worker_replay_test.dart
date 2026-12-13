@@ -102,6 +102,37 @@ void main() {
         final staging = File(
           '${root.path}/completed/workers/.graph-unpublished/events.jsonl',
         );
+        final header = jsonEncode({
+          'type': 'sessionCreated',
+          'inputs': {
+            for (var i = 0; i < 6000; i++)
+              'binding-$i': {
+                'task': 'producer',
+                'port': 'out',
+                'digest': 'a' * 64,
+                'session': 'b' * 32,
+                'revision': 'c' * 64,
+              },
+          },
+        });
+        expect(header.length, greaterThan(1024 * 1024));
+        for (final data in [
+          '$header\n',
+          header.substring(0, header.length - 1),
+        ]) {
+          staging.writeAsStringSync(data);
+          expect((await graph().status('completed'))['state'], 'completed');
+          expect((await graph().resume('completed'))['state'], 'completed');
+        }
+        // The first newline can be exactly at a chunk boundary.
+        final padded = header.padRight(
+          ((header.length ~/ 65536) + 1) * 65536 - 1,
+        );
+        for (final data in ['$header\n{}\n', '$padded\n{']) {
+          staging.writeAsStringSync(data);
+          await expectLater(graph().status('completed'), throwsFormatException);
+          await expectLater(graph().resume('completed'), throwsFormatException);
+        }
         staging.writeAsStringSync('{}\n{}\n');
         await expectLater(graph().resume('completed'), throwsFormatException);
         staging.writeAsStringSync('{"type":');
