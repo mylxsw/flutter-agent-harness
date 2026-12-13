@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'policy_host.dart' show digest;
 import 'private_file.dart';
 import 'runtime.dart';
+import 'storage.dart';
 import 'src/graph_files.dart';
 
 enum TaskState {
@@ -31,7 +32,11 @@ enum TaskState {
 
   bool permits(TaskState next) => switch (this) {
     queued => next == dispatching || next == cancelled,
-    dispatching => next == running || next == failed,
+    dispatching =>
+      next == running ||
+          next == failed ||
+          next == timedOut ||
+          next == cancelled,
     running => next.intervention || next.terminal,
     waitingApproval || waitingInput => next == running || next == cancelled,
     _ => false,
@@ -130,7 +135,8 @@ final class TaskRecord {
 /// One engine owns the store, including when several clients use its daemon.
 final class TaskStore {
   TaskStore(Directory store)
-    : directory = Directory(p.join(store.path, 'tasks')) {
+    : _directory = Directory(p.join(store.path, 'tasks')),
+      buffer = null {
     directory.createSync(recursive: true);
     _lock = lockGraphDirectory(directory.path);
     if (_lock == null)
@@ -142,21 +148,9 @@ final class TaskStore {
         if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(id)) continue;
         final file = _journal(id);
         if (!file.existsSync()) continue;
-        TaskRecord? previous;
         for (final row in readTaskRows(file)) {
-          final task = TaskRecord.read(row);
-          if (row['schemaVersion'] != 1 ||
-              task.id != id ||
-              task.sequence != (previous?.sequence ?? 0) + 1 ||
-              (previous == null
-                  ? task.state != TaskState.queued
-                  : previous.state != task.state &&
-                        !previous.state.permits(task.state))) {
-            throw const FormatException('Invalid task history');
-          }
-          previous = task;
+          _restore(id, row);
         }
-        if (previous != null) _records[id] = previous;
       }
       _snapshot();
     } catch (_) {
@@ -165,9 +159,88 @@ final class TaskStore {
     }
   }
 
-  final Directory directory;
+  final Directory? _directory;
+  Directory get directory => _directory ?? (throw StateError('Hosted tasks'));
+  final JournalBuffer? buffer;
+  final childHeads = <String, Json>{};
+  final budgets = <String, List<Json>>{};
+
+  TaskStore.stored(JournalBuffer journal)
+    : _directory = null,
+      buffer = journal {
+    for (final row in journal.rows) {
+      if (row['childTask'] case final String id) {
+        final task = _records[id];
+        if (task == null ||
+            task.state.terminal ||
+            row['sequence'] != (childHeads[id]?['sequence'] ?? 0) + 1 ||
+            row['runId'] != task.toJson()['childRunId']) {
+          throw const FormatException('Invalid child journal binding');
+        }
+        childHeads[id] = row;
+        continue;
+      }
+      if (row['budgetRun'] case final String run) {
+        budgets.putIfAbsent(run, () => []).add(row);
+      } else {
+        _restore(row['task']['taskId'], row);
+      }
+    }
+  }
+  void _restore(String id, Json row) {
+    final previous = _records[id];
+    final task = TaskRecord.read(row);
+    if (row['schemaVersion'] != 1 ||
+        task.id != id ||
+        task.sequence != (previous?.sequence ?? 0) + 1 ||
+        (previous == null
+            ? task.state != TaskState.queued
+            : previous.state != task.state &&
+                  !previous.state.permits(task.state))) {
+      throw const FormatException('Invalid task history');
+    }
+    _published[id] = _records[id] = task;
+  }
+
+  Future<void> flush() async {
+    try {
+      await buffer?.flush();
+    } catch (e) {
+      throw HostFailure('tasks', e);
+    }
+  }
+
+  Future<void> finish() async {
+    if (buffer == null) {
+      close();
+    } else {
+      try {
+        await buffer!.close();
+      } catch (e) {
+        throw HostFailure('tasks', e);
+      }
+    }
+  }
+
+  void recordBudget(String run, Json row) {
+    final entry = {'budgetRun': run, ...row};
+    buffer!.add(entry);
+    budgets.putIfAbsent(run, () => []).add(entry);
+  }
+
   int? _lock;
   final _records = <String, TaskRecord>{};
+  final _published = <String, TaskRecord>{};
+  Iterable<TaskRecord> get published => List.unmodifiable(_published.values);
+  TaskRecord? committed(String id) => _published[id];
+  void afterCommit(void Function() callback) {
+    if (buffer == null) {
+      callback();
+    } else {
+      buffer!.afterCommit(callback);
+    }
+  }
+
   bool indexDirty = false;
 
   Iterable<TaskRecord> get records => List.unmodifiable(_records.values);
@@ -249,25 +322,35 @@ final class TaskStore {
   File _journal(String id) => File(p.join(directory.path, id, 'events.jsonl'));
 
   TaskRecord _append(String id, TaskState state, int sequence, Json data) {
-    if (_lock == null) throw StateError('Task store is closed');
-    final file = _journal(id);
-    if (sequence == 1) {
+    if (buffer == null && _lock == null)
+      throw StateError('Task store is closed');
+    final file = buffer == null ? _journal(id) : null;
+    if (file != null && sequence == 1) {
       file.parent.createSync();
       file.createSync(exclusive: true);
       restrictPrivateFile(file);
     }
     final record = TaskRecord._(data, state, sequence);
-    final event = jsonEncode({
+    final event = <String, dynamic>{
       'schemaVersion': 1,
       'sequence': sequence,
       'time': DateTime.now().toUtc().toIso8601String(),
       'state': state.wire,
       'task': data,
-    });
-    file.writeAsStringSync('$event\n', mode: FileMode.append, flush: true);
+    };
+    if (file == null) {
+      buffer!.add(event);
+    } else {
+      file.writeAsStringSync(
+        '${jsonEncode(event)}\n',
+        mode: FileMode.append,
+        flush: true,
+      );
+    }
     _records[id] = record;
+    afterCommit(() => _published[id] = record);
     // A failed projection write must never cause a committed effect to retry.
-    _snapshot();
+    if (file != null) _snapshot();
     return record;
   }
 

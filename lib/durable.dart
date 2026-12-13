@@ -1546,11 +1546,12 @@ class DurableSession {
       final taskRuntime = budgetRuntime = taskEnvironment == null
           ? null
           : orchestrator ?? engine?.orchestrator;
-      final taskDirectory =
-          taskRuntime?.tasks.directory ??
-          (store == null
-              ? null
-              : Directory(p.join(store!.directory.path, 'tasks')));
+      final taskDirectory = taskRuntime?.tasks.buffer != null
+          ? null
+          : taskRuntime?.tasks.directory ??
+                (store == null
+                    ? null
+                    : Directory(p.join(store!.directory.path, 'tasks')));
       if (client != null &&
           sessionLimit != null &&
           taskRuntime == null &&
@@ -1573,7 +1574,13 @@ class DurableSession {
             )
             .lastOrNull;
         if (caps == null) return (tokens: null, costMicros: null);
-        final used = Orchestrator.sessionUsage(taskDirectory, history);
+        final used = Orchestrator.sessionUsage(
+          taskDirectory,
+          history,
+          budgets: taskRuntime?.tasks.buffer == null
+              ? null
+              : taskRuntime!.tasks.budgets,
+        );
         final tokenCap = caps['tokenBudget'] as int?;
         final costCap = caps['costMicros'] as int?;
         return (
@@ -1643,7 +1650,16 @@ class DurableSession {
             );
       final continuations = writer.continuations;
       final taskWait = pause?['taskWait'] as Json?;
+      final dependencies = taskRuntime?.tasks.buffer == null
+          ? null
+          : taskRuntime!.tasks.flush;
+      Future<void> commitContext() async {
+        if (dependencies != null) await dependencies();
+        if (writer case final BufferedEventLog journal) await journal.flush();
+      }
+
       final run = Run(
+        commitDependencies: dependencies,
         hooks: hooks,
         validateAnswer: validateAnswer,
         maxTurns: maxTurns,
@@ -1734,8 +1750,8 @@ class DurableSession {
                 client,
                 ledger: ledger,
                 deadline: deadline,
-                commit: writer is BufferedEventLog
-                    ? (writer as BufferedEventLog).flush
+                commit: writer is BufferedEventLog || dependencies != null
+                    ? commitContext
                     : null,
                 modelIdentity: _attemptModel(policy),
                 compactionRatio: compactionRatio?.toDouble() ?? 0.8,

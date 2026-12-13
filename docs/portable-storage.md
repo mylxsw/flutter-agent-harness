@@ -44,3 +44,27 @@ resource binds the path or source version, content digest and trust state.
 Use the asynchronous `catalog` method for dynamically loaded settings.
 MCP calls require the same live transport and catalog version through dispatch.
 A list change requires fresh discovery.
+
+## Dynamic tasks
+
+Use `await HarnessEngine.stored(store, namespace: tenant)` for an independent
+task ledger. The session repository can still use files or another adapter.
+Pass the engine to the session and supply `taskEnvironment` for turns that
+admit tasks. Omit the workspace for model-only children. A worktree requires
+an explicit worktree manager and a real coding workspace.
+
+Use `dispatchAsync`, `applyExternalWakeAsync` and `mergeAsync` with stored
+tasks. Await `wait`, then read `statusFor`. Close the engine to release its
+exclusive namespace lease. A second owner must receive `SessionBusy`.
+Child audit events and tree reservations share the ledger. Treat its blobs as
+private data. Provide the same redactor on every open. Opaque provider data
+uses the same redaction, length and digest checks as session continuations.
+
+To reattach a stored read-only child paused on its descendants, dispatch the
+original request with the original idempotency key, owner, run, workspace
+and compatible permissions after opening the engine. The host resupplies
+the prompt. Committed descendants return their recorded results. The engine
+never launches an arbitrary in-flight effect on open. Interrupted work outside
+a recoverable wait is marked failed or cancelled. External tasks reconcile
+through their watch receipts. File tasks keep the existing interruption
+behavior and retain child continuations in memory for the active lifetime.

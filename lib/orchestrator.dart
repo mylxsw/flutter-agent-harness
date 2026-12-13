@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 
 import 'approval_coordinator.dart';
 import 'budget.dart';
+import 'continuations.dart';
 import 'graph.dart';
 import 'graph_io.dart';
 import 'model.dart';
@@ -16,6 +17,7 @@ import 'private_file.dart';
 import 'questions.dart';
 import 'runtime.dart';
 import 'tasks.dart';
+import 'storage.dart';
 import 'transcript.dart';
 import 'workspace.dart';
 import 'watcher.dart';
@@ -35,7 +37,7 @@ const taskToolNames = {
 
 final class TaskEnvironment {
   TaskEnvironment({
-    required this.workspace,
+    this.workspace = '',
     required this.model,
     required this.permissionMode,
     required Set<String> tools,
@@ -146,7 +148,7 @@ final class Orchestrator {
     this.maxConcurrency = 4,
     this.maxDepth = 2,
     this.retention = const Duration(hours: 24),
-  }) : worktrees = WorktreeManager(directory),
+  }) : _worktrees = WorktreeManager(directory),
        tasks = TaskStore(directory) {
     try {
       _recover();
@@ -160,7 +162,53 @@ final class Orchestrator {
   final TaskWatcher? externalWatches;
   final _externalBudgets = <String, TreeBudget>{};
   final TaskStore tasks;
-  final WorktreeManager worktrees;
+  final WorktreeManager? _worktrees;
+  WorktreeManager get worktrees =>
+      _worktrees ?? (throw ToolFailure('worktreeUnavailable'));
+
+  Orchestrator._stored(
+    this.tasks,
+    this.approvals,
+    this.externalWatches,
+    this.maxConcurrency,
+    this.maxDepth,
+    this.retention,
+    this._worktrees,
+  );
+
+  static Future<Orchestrator> open(
+    JournalStore store, {
+    required String namespace,
+    required ApprovalCoordinator approvals,
+    TaskWatcher? externalWatches,
+    int maxConcurrency = 4,
+    int maxDepth = 2,
+    Duration retention = const Duration(hours: 24),
+    WorktreeManager? worktrees,
+  }) async {
+    final journal = await JournalBuffer.acquire(store, (
+      collection: 'tasks',
+      id: namespace,
+    ));
+    try {
+      final runtime = Orchestrator._stored(
+        TaskStore.stored(journal),
+        approvals,
+        externalWatches,
+        maxConcurrency,
+        maxDepth,
+        retention,
+        worktrees,
+      );
+      runtime._recover();
+      await journal.flush();
+      return runtime;
+    } catch (_) {
+      await journal.close();
+      rethrow;
+    }
+  }
+
   final int maxConcurrency, maxDepth;
   final Duration retention;
   final _live = <String, _LiveTask>{};
@@ -229,8 +277,9 @@ final class Orchestrator {
   /// once, at actual usage when settled, or at its claim while outstanding.
   static BudgetUsage sessionUsage(
     Directory? taskDirectory,
-    Iterable<Json> sessionRows,
-  ) {
+    Iterable<Json> sessionRows, {
+    Map<String, List<Json>>? budgets,
+  }) {
     final roots = <String>{};
     final attempts = <String, Json>{};
     void fold(Json event) {
@@ -250,7 +299,11 @@ final class Orchestrator {
       if (row['runId'] case final String id when _rootId.hasMatch(id))
         roots.add(id);
     }
-    if (taskDirectory != null) {
+    if (budgets != null) {
+      for (final id in roots) {
+        budgets[id]?.forEach(fold);
+      }
+    } else if (taskDirectory != null) {
       for (final id in roots) {
         final file = File(p.join(taskDirectory.path, 'budgets', '$id.jsonl'));
         if (file.existsSync()) readTaskRows(file, repair: false).forEach(fold);
@@ -288,15 +341,27 @@ final class Orchestrator {
       if (root == null) {
         return TreeBudget(maxConcurrency: maxConcurrency, maxDepth: maxDepth);
       }
-      final file = File(
-        p.join(tasks.directory.path, 'budgets', '$runId.jsonl'),
-      );
-      file.parent.createSync(recursive: true);
-      if (!file.existsSync()) {
-        file.createSync(exclusive: true);
-        restrictPrivateFile(file);
+      final List<Json> rows;
+      final void Function(Json) write;
+      if (tasks.buffer != null) {
+        rows = tasks.budgets.putIfAbsent(runId, () => []);
+        write = (row) => tasks.recordBudget(runId, row);
+      } else {
+        final file = File(
+          p.join(tasks.directory.path, 'budgets', '$runId.jsonl'),
+        );
+        file.parent.createSync(recursive: true);
+        if (!file.existsSync()) {
+          file.createSync(exclusive: true);
+          restrictPrivateFile(file);
+        }
+        rows = readTaskRows(file).toList();
+        write = (row) => file.writeAsStringSync(
+          '${jsonEncode(row)}\n',
+          mode: FileMode.append,
+          flush: true,
+        );
       }
-      final rows = readTaskRows(file).toList();
       if (rows.isEmpty && (root.settled > 0 || root.spent > 0)) {
         final carry = {
           'schemaVersion': 1,
@@ -304,17 +369,13 @@ final class Orchestrator {
           'carryForward': true,
           'actual': {'tokens': root.settled, 'costMicros': root.spent},
         };
-        file.writeAsStringSync('${jsonEncode(carry)}\n', flush: true);
-        rows.add(carry);
+        write(carry);
+        if (tasks.buffer == null) rows.add(carry);
       }
       final ledger = BudgetLedger(
         'tree:$runId',
         root.tokenLimit,
-        (type, data) => file.writeAsStringSync(
-          '${jsonEncode({'schemaVersion': 1, 'type': type, ...data})}\n',
-          mode: FileMode.append,
-          flush: true,
-        ),
+        (type, data) => write({'schemaVersion': 1, 'type': type, ...data}),
         rows,
         prices: root.prices,
         costLimit: root.costLimit,
@@ -365,6 +426,18 @@ final class Orchestrator {
     }
   }
 
+  // Only a committed read-only wait can be reattached. Arbitrary in-flight
+  // work, approvals and worktrees keep the normal interruption semantics.
+  bool _canReattach(TaskRecord task) {
+    final last = tasks.childHeads[task.id];
+    return task.state == TaskState.running &&
+        task.toJson()['workspaceMode'] ==
+            TaskWorkspaceMode.inheritReadonly.wire &&
+        last?['type'] == 'runPaused' &&
+        last?['reason'] == 'awaitingTasks' &&
+        last?['checkpoint']?['format'] == 1;
+  }
+
   void _recover() {
     for (final task in tasks.records) {
       if (task.toJson()['externalWatchId'] case final String watchId) {
@@ -378,6 +451,7 @@ final class Orchestrator {
         }
         continue;
       }
+      if (_canReattach(task)) continue;
       if (task.state == TaskState.queued || task.state.intervention) {
         tasks.transition(task.id, TaskState.cancelled, {
           'reason': 'engineInterrupted',
@@ -448,7 +522,25 @@ final class Orchestrator {
     }
   }
 
+  Future<TaskRecord> dispatchAsync(TaskScope scope, TaskRequest request) async {
+    _checkFailure();
+    final task = _dispatch(scope, request);
+    await tasks.flush();
+    await _admissions[task.id];
+    _checkFailure();
+    return task;
+  }
+
   TaskRecord dispatch(TaskScope scope, TaskRequest request) {
+    if (tasks.buffer != null)
+      throw StateError('Use dispatchAsync for stored tasks');
+    return _dispatch(scope, request);
+  }
+
+  TaskRecord _dispatch(TaskScope scope, TaskRequest request) {
+    if (request.workspaceMode == TaskWorkspaceMode.worktree &&
+        (_worktrees == null || scope.environment.workspace.isEmpty))
+      throw ToolFailure('worktreeUnavailable');
     if (_closing != null) throw ToolFailure('taskEngineClosing');
     sweep();
     parsePermissionMode(scope.environment.permissionMode);
@@ -460,6 +552,18 @@ final class Orchestrator {
     if (previous != null) {
       if (previous.toJson()['requestDigest'] != request.fingerprint) {
         throw ToolFailure('taskIdempotencyConflict');
+      }
+      if (!_live.containsKey(previous.id) && _canReattach(previous)) {
+        final data = previous.toJson();
+        if (data['runId'] != scope.runId ||
+            previous.rootRunId != scope.rootRunId ||
+            data['workspace'] != scope.environment.workspace ||
+            permissionModeRank(scope.environment.permissionMode) <
+                permissionModeRank(data['permissionMode'])) {
+          throw ToolFailure('taskResumeMismatch');
+        }
+        scope.budget.admit(scope.depth + 1);
+        _launch(previous, request, scope, data['permissionMode'], resume: true);
       }
       return previous;
     }
@@ -517,15 +621,34 @@ final class Orchestrator {
         deadlineAt: deadline,
       );
       if (external) return _dispatchExternal(task, scope, request, deadline);
-      final active = _live[task.id] = _LiveTask(request, scope, permissionMode);
-      _live[scope.parentTaskId]?.descendants.add(task.id);
-      unawaited(Future.microtask(() => _execute(task, active)));
+      _launch(task, request, scope, permissionMode);
       return task;
     } catch (_) {
       scope.budget._active--;
       rethrow;
     }
   }
+
+  void _launch(
+    TaskRecord task,
+    TaskRequest request,
+    TaskScope scope,
+    String permissionMode, {
+    bool resume = false,
+  }) {
+    final active = _live[task.id] = _LiveTask(request, scope, permissionMode);
+    _live[scope.parentTaskId]?.descendants.add(task.id);
+    unawaited(
+      Future.microtask(() => _execute(task, active, resume: resume)).catchError(
+        (Object e, StackTrace st) {
+          _failure = (e, st);
+          _notify();
+        },
+      ),
+    );
+  }
+
+  final _admissions = <String, Future<void>>{};
 
   TaskRecord _dispatchExternal(
     TaskRecord task,
@@ -543,31 +666,53 @@ final class Orchestrator {
       'watch': {...task.toJson()['watch'] as Json, 'active': true},
     });
     final ms = request.pollIntervalMs ?? 2000;
-    try {
-      externalWatches!.dispatch(
-        target: request.target,
-        parent: id,
-        idempotencyKey: id,
-        prompt: request.prompt,
-        workspace: scope.environment.workspace,
-        options: WatchOptions(
-          interval: Duration(milliseconds: ms),
-          maxInterval: Duration(milliseconds: ms > 30000 ? ms : 30000),
-          deadline: deadline,
-          stallAfter: request.stallAfterMs == null
-              ? null
-              : Duration(milliseconds: request.stallAfterMs!),
-        ),
-      );
-    } catch (_) {
-      // If the watch exists, recovery owns the committed intent.
-      if (externalWatches!.status(watchId) == null) {
-        _transition(id, TaskState.failed, {
-          'reason': 'externalWatchAdmissionFailed',
-          'watch': {...task.toJson()['watch'] as Json, 'active': false},
-        });
-        rethrow;
+    void admit() {
+      try {
+        externalWatches!.dispatch(
+          target: request.target,
+          parent: id,
+          idempotencyKey: id,
+          prompt: request.prompt,
+          workspace: scope.environment.workspace,
+          options: WatchOptions(
+            interval: Duration(milliseconds: ms),
+            maxInterval: Duration(milliseconds: ms > 30000 ? ms : 30000),
+            deadline: deadline,
+            stallAfter: request.stallAfterMs == null
+                ? null
+                : Duration(milliseconds: request.stallAfterMs!),
+          ),
+        );
+      } catch (_) {
+        // If the watch exists, recovery owns the committed intent.
+        if (externalWatches!.status(watchId) == null) {
+          _transition(id, TaskState.failed, {
+            'reason': 'externalWatchAdmissionFailed',
+            'watch': {...task.toJson()['watch'] as Json, 'active': false},
+          });
+          rethrow;
+        }
       }
+    }
+
+    if (tasks.buffer == null) {
+      admit();
+    } else {
+      final admission = _admissions[id] = tasks.flush().then((_) async {
+        admit();
+        await tasks.flush();
+      });
+      unawaited(
+        admission
+            .then<void>(
+              (_) {},
+              onError: (Object e, StackTrace st) {
+                _failure = (e, st);
+                _notify();
+              },
+            )
+            .whenComplete(() => _admissions.remove(id)),
+      );
     }
     _externalBudgets[id] = scope.budget;
     return tasks.lookup(id)!;
@@ -575,7 +720,19 @@ final class Orchestrator {
 
   /// Fold an at-least-once watch delivery into the task ledger before
   /// acknowledging it. Returns the owning session on both delivery and replay.
+  Future<String> applyExternalWakeAsync(TaskWake wake) async {
+    final owner = _applyExternalWake(wake);
+    await tasks.flush();
+    return owner;
+  }
+
   String applyExternalWake(TaskWake wake) {
+    if (tasks.buffer != null)
+      throw StateError('Use applyExternalWakeAsync for stored tasks');
+    return _applyExternalWake(wake);
+  }
+
+  String _applyExternalWake(TaskWake wake) {
     final task = tasks.lookup(wake.parent);
     if (task == null || task.externalWatchId != wake.taskId) {
       throw StateError('Unbound external wake');
@@ -606,7 +763,7 @@ final class Orchestrator {
     };
     if (tasks.lookup(task.id)!.state == state) {
       tasks.update(task.id, data);
-      _notify();
+      tasks.afterCommit(_notify);
     } else {
       _transition(task.id, state, data);
     }
@@ -653,6 +810,7 @@ final class Orchestrator {
     await externalWatches!.answerApproval(watchId, requestId, option);
     if (tasks.lookup(id)!.state == TaskState.waitingApproval) {
       _transition(id, TaskState.running);
+      await tasks.flush();
     }
   }
 
@@ -662,8 +820,14 @@ final class Orchestrator {
       if (state.intervention)
         'interventionSequence': tasks.lookup(id)!.sequence + 1,
     });
-    _notify();
+    tasks.afterCommit(_notify);
     return task;
+  }
+
+  (Object, StackTrace)? _failure;
+  void _checkFailure() {
+    if (_failure case final failure?)
+      Error.throwWithStackTrace(failure.$1, failure.$2);
   }
 
   void _notify() {
@@ -672,17 +836,31 @@ final class Orchestrator {
     }
   }
 
-  Future<void> _execute(TaskRecord task, _LiveTask live) async {
+  Future<void> _execute(
+    TaskRecord task,
+    _LiveTask live, {
+    required bool resume,
+  }) async {
     final id = task.id, request = live.request, env = live.parent.environment;
+    Json? terminalEvent;
     WorktreeLease? lease;
     TaskState outcome = TaskState.failed;
     Json result = const {'reason': 'taskExecutionFailed', 'retryable': false};
     try {
       if (live.stopping != null) return;
-      _transition(id, TaskState.dispatching, {
-        'executor': request.target,
-        'permissionMode': live.permissionMode,
-      });
+      if (!resume)
+        _transition(id, TaskState.dispatching, {
+          'executor': request.target,
+          'permissionMode': live.permissionMode,
+        });
+      bool stopped() {
+        if (task.deadlineAt?.isAfter(DateTime.now()) == false)
+          _stop(id, TaskState.timedOut);
+        return live.stopping != null;
+      }
+
+      if (tasks.buffer != null) await tasks.flush();
+      if (stopped()) return;
       if (!request.target.startsWith('subagent:') ||
           request.workspaceMode == TaskWorkspaceMode.remote) {
         result = const {
@@ -692,15 +870,25 @@ final class Orchestrator {
         return;
       }
       final provider = env.model();
-      final childRun = newId();
+      final childRun = resume ? task.toJson()['childRunId'] as String : newId();
       if (request.workspaceMode == TaskWorkspaceMode.worktree) {
+        if (tasks.buffer != null) {
+          tasks.update(id, {'worktreePending': true});
+          await tasks.flush();
+          if (stopped()) return;
+        }
         lease = worktrees.acquire(
           task.toJson()['workspace'] as String,
           id,
-          beforeCreate: () => tasks.update(id, {'worktreePending': true}),
+          beforeCreate: () {
+            if (tasks.buffer == null)
+              tasks.update(id, {'worktreePending': true});
+          },
         );
       }
-      _transition(id, TaskState.running, {'childRunId': childRun});
+      if (!resume) _transition(id, TaskState.running, {'childRunId': childRun});
+      if (tasks.buffer != null) await tasks.flush();
+      if (stopped()) return;
       if (task.deadlineAt case final deadline?) {
         final remaining = deadline.difference(DateTime.now());
         if (remaining <= Duration.zero) {
@@ -760,7 +948,7 @@ final class Orchestrator {
         if (terminal != TaskState.succeeded) _removeWorktree(current);
         if (current.state.intervention) {
           final data = current.toJson();
-          env.event?.call({
+          terminalEvent = {
             'type': current.state == TaskState.waitingApproval
                 ? 'approvalDecided'
                 : 'questionClosed',
@@ -770,7 +958,7 @@ final class Orchestrator {
               'approvalId': approval,
             if (data['input']?['questionId'] case final String question)
               'questionId': question,
-          });
+          };
         }
         if (current.state.intervention && terminal != TaskState.cancelled) {
           _transition(id, TaskState.running, {'approval': null, 'input': null});
@@ -781,11 +969,16 @@ final class Orchestrator {
           'input': null,
         });
       } finally {
-        _live.remove(id);
-        _live[live.parent.parentTaskId]?.descendants.remove(id);
-        live.parent.budget._active--;
-        _discardIdleBudget(live.parent.rootRunId);
-        live.finished.complete();
+        try {
+          await tasks.flush();
+          if (terminalEvent != null) env.event?.call(terminalEvent);
+        } finally {
+          _live.remove(id);
+          _live[live.parent.parentTaskId]?.descendants.remove(id);
+          live.parent.budget._active--;
+          _discardIdleBudget(live.parent.rootRunId);
+          live.finished.complete();
+        }
       }
     }
   }
@@ -798,21 +991,28 @@ final class Orchestrator {
     String childRun,
   ) async {
     final id = task.id, parent = live.parent, env = parent.environment;
+    void announce(Json row) => tasks.afterCommit(() => env.event?.call(row));
     final writable =
         lease != null &&
         live.request.target == 'subagent:coder' &&
         live.permissionMode != 'plan';
-    final workspace = Workspace(
-      Directory(lease?.directory ?? env.workspace),
-      confine: (path) => confinedTaskPath(path, [
-        if (lease == null &&
-            !p.isWithin(tasks.directory.parent.absolute.path, env.workspace))
-          tasks.directory.parent.absolute.path,
-        ...env.privatePaths,
-      ]),
-    );
+    final workspace = lease == null && env.workspace.isEmpty
+        ? null
+        : Workspace(
+            Directory(lease?.directory ?? env.workspace),
+            confine: (path) => confinedTaskPath(path, [
+              if (tasks.buffer == null &&
+                  lease == null &&
+                  !p.isWithin(
+                    tasks.directory.parent.absolute.path,
+                    env.workspace,
+                  ))
+                tasks.directory.parent.absolute.path,
+              ...env.privatePaths,
+            ]),
+          );
     final childEnv = TaskEnvironment(
-      workspace: workspace.root,
+      workspace: workspace?.root ?? env.workspace,
       model: env.model,
       permissionMode: live.permissionMode,
       tools: {
@@ -842,13 +1042,22 @@ final class Orchestrator {
       id,
     );
     final available = {
-      ...workspace.tools(writable: writable)
-        ..remove('search_text')
-        ..remove('glob_files'),
+      if (workspace != null)
+        ...workspace.tools(writable: writable)
+          ..remove('search_text')
+          ..remove('glob_files'),
       'ask_user': askUser,
       ...tools(scope),
     }..removeWhere((name, _) => !env.tools.contains(name));
-    final log = _TaskLog(parent.sessionId);
+    final log = tasks.buffer == null
+        ? _TaskLog(parent.sessionId, _TaskContinuations(id, env.redact))
+        : _StoredTaskLog(
+            parent.sessionId,
+            tasks,
+            id,
+            env.redact,
+            provider.adapter,
+          );
     var steps = 0;
     final childLedger = parent.budget.ledger == null
         ? null
@@ -862,6 +1071,18 @@ final class Orchestrator {
     List<Json> checkpoint = const [];
     Json? toolCheckpoint;
     var resumed = false;
+    if (log is _StoredTaskLog && _canReattach(task)) {
+      final state = log.restore(
+        tasks.childHeads[id]!,
+        live.request.prompt,
+        childRun,
+      );
+      toolCheckpoint = state['taskWait'] as Json;
+      _selected(parent.sessionId, toolCheckpoint, id);
+      await wait(parent.sessionId, toolCheckpoint, live.token);
+      checkpoint = (state['checkpoint']['next']['calls'] as List).cast<Json>();
+      resumed = true;
+    }
     while (!live.token.cancelled) {
       Json? pause;
       final status =
@@ -887,7 +1108,8 @@ final class Orchestrator {
             steering: live.steering,
             redactCredentialEvidence: env.redact,
             resumed: resumed,
-            history: log.modelHistory(checkpoint),
+            saveContinuation: log.continuations.save,
+            history: log.modelHistory(checkpoint, provider.adapter),
             checkpointCalls: checkpoint,
             toolCheckpoint: toolCheckpoint,
             pendingInputs: () {
@@ -895,6 +1117,7 @@ final class Orchestrator {
               for (final input in inputs) {
                 log.append({
                   'type': 'inputApplied',
+                  'runId': childRun,
                   'text': env.redact(input['text'] as String),
                 });
               }
@@ -925,13 +1148,13 @@ final class Orchestrator {
                 live.answer = null;
                 timer?.cancel();
                 if (live.stopping == null) {
-                  env.event?.call({
+                  _transition(id, TaskState.running, {'input': null});
+                  announce({
                     'type': 'questionClosed',
                     'taskId': id,
                     'taskTitle': task.title,
                     'questionId': question['questionId'],
                   });
-                  _transition(id, TaskState.running, {'input': null});
                 }
               }
             },
@@ -953,17 +1176,14 @@ final class Orchestrator {
                   _transition(id, TaskState.waitingApproval, {
                     'approval': safe,
                   });
-                  env.event?.call(safe);
+                  announce(safe);
                 case 'approvalDecided':
                   _transition(id, TaskState.running, {'approval': null});
-                  env.event?.call({
-                    ...row,
-                    'arguments': const <String, dynamic>{},
-                  });
+                  announce({...row, 'arguments': const <String, dynamic>{}});
                 case 'questionAsked':
                   final question = redactTaskData(row, env.redact);
                   _transition(id, TaskState.waitingInput, {'input': question});
-                  env.event?.call({
+                  announce({
                     ...question,
                     'taskId': id,
                     'taskTitle': task.title,
@@ -1054,10 +1274,21 @@ final class Orchestrator {
     return _refreshExternalIntervention(task);
   }
 
-  Json statusFor(String owner, String id) => _liveStatus(_owned(owner, id));
+  TaskRecord _published(String owner, String id, [String? parent]) {
+    if (tasks.buffer == null) return _owned(owner, id, parent);
+    final task = tasks.committed(id);
+    if (task == null ||
+        task.owner != owner ||
+        parent != null && task.parentTaskId != parent) {
+      throw ToolFailure('unknownTask');
+    }
+    return task;
+  }
+
+  Json statusFor(String owner, String id) => _liveStatus(_published(owner, id));
   List<Json> listSession(String owner) => [
-    for (final task in tasks.records)
-      if (task.owner == owner) _liveStatus(_refreshExternalIntervention(task)),
+    for (final task in tasks.published)
+      if (task.owner == owner) _liveStatus(_published(owner, task.id)),
   ];
 
   Json _liveStatus(TaskRecord task) {
@@ -1099,14 +1330,14 @@ final class Orchestrator {
   }
 
   Json status(TaskScope scope, String id) =>
-      _owned(scope.sessionId, id, scope.parentTaskId).toJson();
+      _published(scope.sessionId, id, scope.parentTaskId).toJson();
 
   List<Json> list(TaskScope scope) => [
-    for (final task in tasks.records)
+    for (final task in tasks.published)
       if (task.owner == scope.sessionId &&
           (scope.parentTaskId == null ||
               scope.parentTaskId == task.parentTaskId))
-        _refreshExternalIntervention(task).toJson(),
+        _published(scope.sessionId, task.id, scope.parentTaskId).toJson(),
   ];
 
   void _stop(String id, TaskState terminal) {
@@ -1123,16 +1354,20 @@ final class Orchestrator {
   Future<Json> cancel(String owner, String id, {String? parent}) async {
     final task = _owned(owner, id, parent);
     if (task.toJson()['externalWatchId'] case final String watchId) {
+      await _admissions[id];
       await externalWatches?.cancel(watchId);
       final wake = externalWatches?.pendingWakeups
           .where((wake) => wake.taskId == watchId)
           .lastOrNull;
-      if (wake != null) applyExternalWake(wake);
+      if (wake != null) await applyExternalWakeAsync(wake);
       return tasks.lookup(id)!.toJson();
     }
     final live = _live[id];
+    if (live == null && _canReattach(task))
+      _transition(id, TaskState.cancelled);
     _stop(id, TaskState.cancelled);
     await live?.finished.future;
+    await tasks.flush();
     return _owned(owner, id, parent).toJson();
   }
 
@@ -1229,11 +1464,15 @@ final class Orchestrator {
   }
 
   Future<void> wait(String owner, Json spec, Cancellation cancel) async {
-    if (_ready(_selected(owner, spec), spec) || cancel.cancelled) return;
+    _checkFailure();
+    if (_ready(_selected(owner, spec), spec) || cancel.cancelled)
+      return tasks.flush();
     final pending = Completer<void>();
     void wake() {
       if (!pending.isCompleted &&
-          (cancel.cancelled || _ready(_selected(owner, spec), spec))) {
+          (_failure != null ||
+              cancel.cancelled ||
+              _ready(_selected(owner, spec), spec))) {
         pending.complete();
       }
     }
@@ -1242,6 +1481,8 @@ final class Orchestrator {
     final remove = cancel.onCancel(wake);
     try {
       await pending.future;
+      _checkFailure();
+      await tasks.flush();
     } finally {
       remove();
       _listeners.remove(wake);
@@ -1265,6 +1506,22 @@ final class Orchestrator {
   }
 
   String merge(String owner, String id, String reviewedTree) {
+    if (tasks.buffer != null)
+      throw StateError('Use mergeAsync for stored tasks');
+    return _merge(owner, id, reviewedTree) as String;
+  }
+
+  Future<String> mergeAsync(
+    String owner,
+    String id,
+    String reviewedTree,
+  ) async {
+    final commit = await _merge(owner, id, reviewedTree);
+    await tasks.flush();
+    return commit;
+  }
+
+  FutureOr<String> _merge(String owner, String id, String reviewedTree) {
     final record = _owned(owner, id);
     final data = record.toJson();
     final artifacts = data['artifacts'];
@@ -1284,10 +1541,15 @@ final class Orchestrator {
     final commit = worktrees.verifyReview(root, id, artifacts, reviewedTree);
     if (data['mergeIntent'] != commit)
       tasks.update(id, {'mergeIntent': commit});
-    worktrees.integrate(root, commit);
-    tasks.update(id, {'mergedCommit': commit});
-    _removeWorktree(tasks.lookup(id)!);
-    return commit;
+    String integrate() {
+      worktrees.integrate(root, commit);
+      tasks.update(id, {'mergedCommit': commit});
+      _removeWorktree(tasks.lookup(id)!);
+      return commit;
+    }
+
+    if (tasks.buffer != null) return tasks.flush().then((_) => integrate());
+    return integrate();
   }
 
   Future<void> close() => _closing ??= Future(() async {
@@ -1296,7 +1558,12 @@ final class Orchestrator {
       _stop(entry.key, TaskState.cancelled);
     }
     await Future.wait(entries.map((entry) => entry.value.finished.future));
-    tasks.close();
+    try {
+      await Future.wait(_admissions.values.toList());
+    } finally {
+      await tasks.finish();
+    }
+    _checkFailure();
   });
 
   Map<String, Tool> tools(TaskScope scope) {
@@ -1310,7 +1577,7 @@ final class Orchestrator {
       Json properties,
       List<String> required,
       FutureOr<Json> Function(Json, ToolContext) run, {
-      void Function(Json, ToolContext)? prepare,
+      FutureOr<void> Function(Json, ToolContext)? prepare,
     }) => Tool(
       (_) => throw StateError('Task tools require a run context'),
       meta: ToolMeta(
@@ -1327,9 +1594,13 @@ final class Orchestrator {
         'additionalProperties': false,
       },
       prepare: prepare,
-      start: (args, context) async => run(args, context),
+      start: (args, context) async {
+        final result = await run(args, context);
+        await tasks.flush();
+        return result;
+      },
     );
-    TaskRecord start(Json args, ToolContext context) => dispatch(
+    Future<TaskRecord> start(Json args, ToolContext context) => dispatchAsync(
       scope,
       TaskRequest(args, defaultKey: context.invocation!.toolCallId),
     );
@@ -1387,12 +1658,14 @@ final class Orchestrator {
           'wait': {'type': 'boolean', 'default': false},
         },
         ['target', 'title', 'prompt', 'workspaceMode'],
-        (args, context) => start(args, context).toJson(),
-        prepare: (args, context) {
-          if (args['wait'] == true)
+        (args, context) async => (await start(args, context)).toJson(),
+        prepare: (args, context) async {
+          if (args['wait'] == true) {
+            final task = await start(args, context);
             suspend({
-              'taskIds': [start(args, context).id],
+              'taskIds': [task.id],
             }, context);
+          }
         },
       ),
       'task_status': tool(
@@ -1457,15 +1730,19 @@ final class Orchestrator {
 }
 
 final class _TaskLog implements EventLog {
-  _TaskLog(this.sessionId);
+  _TaskLog(this.sessionId, this.continuations);
+  final _TaskContinuations continuations;
   @override
   final String sessionId;
   @override
   int length = 0;
   Json? end;
   final _events = <Json>[];
-  List<Json> modelHistory(List<Json> checkpoint) =>
-      Transcript.fold(_events).modelHistory(checkpointCalls: checkpoint);
+  List<Json> modelHistory(List<Json> checkpoint, String adapter) =>
+      Transcript.fold(_events).modelHistory(
+        checkpointCalls: checkpoint,
+        restoreContinuation: (event) => continuations.read(event, adapter),
+      );
 
   @override
   void append(Json event) {
@@ -1484,18 +1761,117 @@ final class _TaskLog implements EventLog {
   }
 }
 
+final class _TaskContinuations extends Continuations {
+  _TaskContinuations(this.taskId, super.redact, [this.buffer]);
+  final String taskId;
+  final JournalBuffer? buffer;
+  final _memory = <String, List<int>>{};
+  @override
+  void store(String attempt, List<int> bytes) {
+    if (buffer == null) {
+      _memory[attempt] = bytes;
+    } else {
+      buffer!.put('$taskId/$attempt', bytes);
+    }
+  }
+
+  @override
+  List<int>? load(String attempt, int size) =>
+      buffer?.blobs['$taskId/$attempt'] ?? _memory[attempt];
+}
+
+final class _StoredTaskLog extends _TaskLog
+    implements BufferedEventLog, CommitNotifications {
+  _StoredTaskLog(
+    String owner,
+    this.store,
+    this.taskId,
+    this.redact,
+    this.adapter,
+  ) : super(owner, _TaskContinuations(taskId, redact, store.buffer));
+  final TaskStore store;
+  final String taskId, adapter;
+  final String Function(String) redact;
+
+  @override
+  void afterCommit(void Function() notify) => store.buffer!.afterCommit(notify);
+
+  @override
+  void append(Json event) {
+    super.append(event);
+    // Opaque data stays out of projections. Never store the caller's prompt,
+    // or a checkpoint that would resume with substituted, redacted arguments.
+    Json? checkpoint;
+    if (event['type'] == 'runPaused' && event['reason'] == 'awaitingTasks') {
+      final payload = <String, dynamic>{
+        'adapter': adapter,
+        'taskId': taskId,
+        'pause': event,
+        'history': [
+          for (final e in _events)
+            if (e['type'] == 'runStarted') ({...e}..remove('message')) else e,
+        ],
+      };
+      if (jsonEncode(redactTaskData(payload, redact)) == jsonEncode(payload)) {
+        checkpoint = continuations.save('wait-$length', 'taskWait', payload);
+      }
+    }
+    final row = <String, dynamic>{
+      'childTask': taskId,
+      'sequence': length,
+      'type': event['type'],
+      'runId': event['runId'],
+      if (checkpoint != null) 'checkpoint': checkpoint,
+      for (final key in [
+        'toolCallId',
+        'name',
+        'sideEffect',
+        'status',
+        'reason',
+      ])
+        if (event[key] case final String value) key: redact(value),
+    };
+    store.buffer!.add(row);
+    store.childHeads[taskId] = row;
+  }
+
+  Json restore(Json head, String prompt, String run) {
+    length = head['sequence'] as int;
+    final saved = continuations.read({
+      'attemptId': 'wait-$length',
+      'continuation': head['checkpoint'],
+    }, 'taskWait')?['data'];
+    if (saved is! Json ||
+        saved['adapter'] != adapter ||
+        saved['taskId'] != taskId ||
+        saved['pause']?['sessionId'] != sessionId ||
+        saved['pause']?['runId'] != run ||
+        saved['pause']?['sequence'] != length ||
+        saved['pause']?['reason'] != 'awaitingTasks') {
+      throw ToolFailure('taskResumeMismatch');
+    }
+    for (final row in (saved['history'] as List).cast<Json>()) {
+      _events.add({...row, if (row['type'] == 'runStarted') 'message': prompt});
+    }
+    return saved['pause'] as Json;
+  }
+
+  @override
+  Future<void> flush() => store.flush();
+}
+
 final class _ChildPolicy implements PolicyGate {
   _ChildPolicy(this.parent, this.permissionMode, this.role, this.workspace);
   final PolicyGate? parent;
   final String permissionMode;
-  final Workspace workspace;
+  final Workspace? workspace;
   @override
   final String role;
 
   @override
   Json decision(String name, Tool tool, Json args) {
     final isWorkspace = tool.metaFor(name).resourceKind == 'path';
-    if (isWorkspace) workspace.resolve(observationPath(args));
+    if (isWorkspace) workspace!.resolve(observationPath(args));
     final parentDecision = parent?.decision(name, tool, args);
     final inherited = parentDecision?['verdict'];
     final parentReason = parentDecision?['deciding'];
@@ -1511,7 +1887,7 @@ final class _ChildPolicy implements PolicyGate {
         : baseline;
     return {
       'permissionMode': permissionMode,
-      'workspace': workspace.root,
+      'workspace': workspace?.root,
       'verdict': verdict,
       'deciding':
           (verdict == inherited ? parentReason : null) ??
@@ -1525,7 +1901,7 @@ final class _ChildPolicy implements PolicyGate {
           ? {'kind': 'path', 'path': observationPath(args)}
           : {'kind': 'task'},
       'fingerprint': digest({
-        'workspace': workspace.root,
+        'workspace': workspace?.root,
         'role': role,
         'verdict': verdict,
         'parentFingerprint': parentDecision?['fingerprint'],
@@ -1542,7 +1918,7 @@ final class _ChildPolicy implements PolicyGate {
   Json snapshot() => {
     'permissionMode': permissionMode,
     'role': role,
-    'workspace': workspace.root,
+    'workspace': workspace?.root,
   };
   @override
   Future<void> beforeExecution(Json call) async =>

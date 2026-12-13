@@ -232,7 +232,7 @@ class Tool {
   final Json modelSchema;
   final ToolMeta? meta;
   final Future<Json> Function(Json, ToolContext)? start;
-  final void Function(Json, ToolContext)? prepare;
+  final FutureOr<void> Function(Json, ToolContext)? prepare;
   ToolMeta metaFor(String name) =>
       meta ??
       ToolMeta(
@@ -382,6 +382,7 @@ class Run {
   final Duration? questionTimeout;
   final int? stallRepeat;
   final ContextPlanner? planner;
+  final Future<void> Function()? commitDependencies;
   final BudgetLedger? ledger;
   final int outputReserve;
   final DateTime Function() now;
@@ -442,6 +443,7 @@ class Run {
     this.questionTimeout,
     this.stallRepeat,
     this.planner,
+    this.commitDependencies,
     this.ledger,
     this.outputReserve = 8192,
     DateTime Function()? clock,
@@ -476,7 +478,8 @@ class Run {
     final notifications = <Json>[];
     Future<void> commit() async {
       try {
-        await pending!.flush();
+        if (commitDependencies != null) await commitDependencies!();
+        await pending?.flush();
       } catch (e, stack) {
         throw _JournalFailure(e, stack);
       }
@@ -499,7 +502,7 @@ class Run {
         notifications,
         commit,
       );
-      if (pending != null) await commit();
+      if (pending != null || commitDependencies != null) await commit();
       if (outcome != 'paused') await onFinished?.call(outcome);
       return outcome;
     } on _JournalFailure catch (error) {
@@ -701,7 +704,7 @@ class Run {
       if (finalizeInputs != null) await finalizeInputs!(status);
       emit('runFinished', outcome);
       if (hooks != null) {
-        if (pending != null) await commit();
+        if (pending != null || commitDependencies != null) await commit();
         await endHooks(outcome);
       }
       return status;
@@ -720,7 +723,7 @@ class Run {
         const outcome = {'status': 'cancelled'};
         emit('runFinished', outcome);
         if (hooks != null) {
-          if (pending != null) await commit();
+          if (pending != null || commitDependencies != null) await commit();
           await endHooks(outcome);
         }
         return 'cancelled';
@@ -731,7 +734,7 @@ class Run {
         'checkpoint': {'next': next},
       });
       if (hooks != null) {
-        if (pending != null) await commit();
+        if (pending != null || commitDependencies != null) await commit();
         await endHooks({'status': 'paused', 'reason': reason});
       }
       return 'paused';
@@ -773,7 +776,7 @@ class Run {
       });
     }
     if (!resumed && policy != null) emit('configSnapshot', policy!.snapshot());
-    if (pending != null) await commit();
+    if (pending != null || commitDependencies != null) await commit();
     if (hooks?.beforeTurn case final callback?) {
       final decision = await guard(callback, 'beforeTurn', {
         'resumed': resumed,
@@ -917,7 +920,7 @@ class Run {
             var proposal = decidePhase('proposal');
             if (proposal?['verdict'] != 'deny' &&
                 hooks?.beforeToolCall != null) {
-              if (pending != null) await commit();
+              if (pending != null || commitDependencies != null) await commit();
               final decision = await guard(
                 hooks!.beforeToolCall!,
                 'beforeToolCall',
@@ -1040,7 +1043,8 @@ class Run {
               final ApprovalDecision answer;
               if (approvals == null) {
                 emit('approvalRequested', request);
-                if (pending != null) await commit();
+                if (pending != null || commitDependencies != null)
+                  await commit();
                 answer = await Future.any([
                   answerLocally(request),
                   cancellation.signal.then(
@@ -1069,7 +1073,8 @@ class Run {
                 final visible = {...request, ...approval.envelope};
                 try {
                   emit('approvalRequested', visible);
-                  if (pending != null) await commit();
+                  if (pending != null || commitDependencies != null)
+                    await commit();
                   final response = !externalApprovals
                       ? Future.sync(() => answerLocally(visible)).then((
                           decision,
@@ -1140,7 +1145,8 @@ class Run {
                   } catch (e, stack) {
                     throw _JournalFailure(e, stack);
                   }
-                  if (pending != null) await commit();
+                  if (pending != null || commitDependencies != null)
+                    await commit();
                   if (cancellation.cancelled) throw ToolFailure('cancelled');
                   if (expired()) return await pauseCalls('deadline');
                 }
@@ -1230,7 +1236,8 @@ class Run {
                         .toIso8601String(),
                 };
                 emit('questionAsked', question);
-                if (pending != null) await commit();
+                if (pending != null || commitDependencies != null)
+                  await commit();
                 answer = await respond?.call(question);
                 if (answer == null) {
                   if (nonInteractive || !pauseOnUnansweredQuestion) {
@@ -1323,14 +1330,16 @@ class Run {
                   } catch (e, stack) {
                     throw _JournalFailure(e, stack);
                   }
-                  if (pending != null) await commit();
+                  if (pending != null || commitDependencies != null)
+                    await commit();
                   if (gate != null && !cancellation.cancelled && !expired()) {
                     await refreshAuthority();
                     verifyAuthority();
                   }
                   if (cancellation.cancelled) throw ToolFailure('cancelled');
                   if (expired()) return await pauseCalls('deadline');
-                  prepare(arguments, context());
+                  final preparing = prepare(arguments, context());
+                  if (preparing is Future<void>) await preparing;
                 }
                 started = true;
                 emit('toolStarted', {
@@ -1348,7 +1357,8 @@ class Run {
                     'isolation': resource?['isolation'] ?? 'none',
                   if (resource?['kind'] == 'capability') 'capability': resource,
                 });
-                if (pending != null) await commit();
+                if (pending != null || commitDependencies != null)
+                  await commit();
                 if (gate != null && !cancellation.cancelled && !expired()) {
                   await refreshAuthority();
                   verifyAuthority();
@@ -1413,7 +1423,7 @@ class Run {
           };
         }
         emit('toolFinished', {...call, 'result': result});
-        if (pending != null) await commit();
+        if (pending != null || commitDependencies != null) await commit();
         if (started && hooks?.afterToolCall != null) {
           await notify(hooks!.afterToolCall, 'afterToolCall', {
             ...call,
@@ -1563,7 +1573,7 @@ class Run {
       if (recovery != null) view = recovery.rebuild(view);
       int? counted;
       if (native is TokenCounter) {
-        if (pending != null) await commit();
+        if (pending != null || commitDependencies != null) await commit();
         if (cancellation.cancelled) return finish('cancelled');
         if (expired()) return pause('deadline');
         if (steering?.inputId != null) {
@@ -1630,7 +1640,7 @@ class Run {
             },
           },
       });
-      if (pending != null) await commit();
+      if (pending != null || commitDependencies != null) await commit();
       if (cancellation.cancelled || expired() || steering?.inputId != null) {
         final reason = cancellation.cancelled
             ? 'cancelled'

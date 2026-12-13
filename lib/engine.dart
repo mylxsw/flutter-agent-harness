@@ -5,6 +5,7 @@ import 'model.dart';
 import 'orchestrator.dart';
 import 'runtime.dart';
 import 'watcher.dart';
+import 'storage.dart';
 
 export 'approval_coordinator.dart';
 export 'orchestrator.dart';
@@ -33,13 +34,31 @@ final class HarnessEngine {
     this.approvalTtl = const Duration(minutes: 15),
   }) : approvals = approvals ?? ApprovalCoordinator();
 
+  static Future<HarnessEngine> stored(
+    JournalStore store, {
+    required String namespace,
+    TaskWatcher? externalWatches,
+    WorktreeManager? worktrees,
+  }) async {
+    final engine = HarnessEngine(externalWatches: externalWatches);
+    engine._orchestrator = await Orchestrator.open(
+      store,
+      namespace: namespace,
+      approvals: engine.approvals,
+      externalWatches: externalWatches,
+      worktrees: worktrees,
+    );
+    return engine;
+  }
+
   final ApprovalCoordinator approvals;
   final Directory? taskDirectory;
   final TaskWatcher? externalWatches;
   Orchestrator? _orchestrator;
   bool _closed = false;
 
-  Orchestrator? get orchestrator => _closed || taskDirectory == null
+  Orchestrator? get orchestrator =>
+      _closed || taskDirectory == null && _orchestrator == null
       ? null
       : _orchestrator ??= Orchestrator(
           taskDirectory!,
