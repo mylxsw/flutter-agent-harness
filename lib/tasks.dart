@@ -135,10 +135,17 @@ final class TaskRecord {
 /// The ledger is authoritative. The index is a replaceable projection.
 /// One engine owns the store, including when several clients use its daemon.
 final class TaskStore {
+  // Keep all journals, budget files and the index under the same canonical
+  // directory as the lock, even if the caller's store alias is redirected.
+  static Directory _openDirectory(Directory store) {
+    final tasks = Directory(p.join(store.path, 'tasks'))
+      ..createSync(recursive: true);
+    return Directory(tasks.resolveSymbolicLinksSync());
+  }
+
   TaskStore(Directory store)
-    : _directory = Directory(p.join(store.path, 'tasks')),
+    : _directory = _openDirectory(store),
       buffer = null {
-    directory.createSync(recursive: true);
     _lock = lockGraphDirectory(directory.path);
     if (_lock == null)
       throw UnsupportedError('Task store locking is unavailable');
