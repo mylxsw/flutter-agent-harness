@@ -893,7 +893,12 @@ class AgentController {
                   approvalTtl:
                       engine?.approvalTtl ?? const Duration(minutes: 15),
                   outputReserve: profile['maxOutputTokens'] as int? ?? 8192,
-                  redact: redactApprovalValue,
+                  // Journal evidence includes prose such as denial feedback.
+                  // Preserve context while removing each known value.
+                  redact: (value) => s.redactInputCredentials(value, [
+                    ...config.secrets,
+                    ...capabilities.secrets,
+                  ]),
                   redactScalar: isApprovalCredentialScalar,
                   deadline: deadline,
                   privatePaths: [config.file.absolute.path],

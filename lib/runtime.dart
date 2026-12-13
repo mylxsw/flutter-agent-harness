@@ -596,7 +596,7 @@ class Run {
       return values;
     }
 
-    Json evidence(Json event) {
+    Json evidence(Json event) => withEvidenceSnapshot(() {
       evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
       final sanitized = redactMcpEvidence(
         event,
@@ -643,7 +643,7 @@ class Run {
         );
       }
       return sanitized;
-    }
+    });
 
     void emit(
       String type, [
@@ -667,7 +667,7 @@ class Run {
           'at': DateTime.now().toUtc().toIso8601String(),
         ...data,
       };
-      final safe = withEvidenceSnapshot(() => evidence(event));
+      final safe = evidence(event);
       try {
         if (auditLog == null) {
           log.append(safe);

@@ -315,14 +315,17 @@ void main() {
           },
         );
         addTearDown(caps.close);
-        Future<int> count(int n) async {
+        Future<int> count(int n, {bool withArgs = false}) async {
           reads = 0;
           await a.submit(
-            'list-$n',
+            'list-$n-$withArgs',
             'list',
             null,
             (_) async => true,
-            client: _Client(name: 'entries'),
+            client: _Client(
+              name: 'entries',
+              args: {if (withArgs) 'items': List.generate(n, (i) => 'item$i')},
+            ),
             tools: {
               'entries': Tool(
                 (_) => {
@@ -345,9 +348,10 @@ void main() {
           return reads;
         }
 
-        final one = await count(1), many = await count(300);
-        expect(one, 1);
-        expect(many, one);
+        expect(await count(300), 1);
+        final one = await count(1, withArgs: true);
+        expect(one, greaterThan(0));
+        expect(await count(300, withArgs: true), one);
       });
       test('configured scalars masked in parent and task journal', () async {
         final db = ExampleStore();
