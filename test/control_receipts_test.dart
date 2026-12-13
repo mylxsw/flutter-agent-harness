@@ -67,12 +67,18 @@ void main() {
       late ExampleStore sessions;
       late String id;
       late DurableSession a, b;
-      DurableSession open() => stored
-          ? DurableSession.stored(
-              Sessions(sessions).session(id),
-              suppliedWorkspace: work,
-            )
-          : DurableSession(dir);
+      DurableSession open({bool custom = false}) {
+        String mask(String text) =>
+            text.replaceAll(RegExp(r"Bearer \S+"), "[redacted]");
+        return stored
+            ? DurableSession.stored(
+                Sessions(sessions).session(id),
+                suppliedWorkspace: work,
+                redactJournal: custom ? mask : null,
+              )
+            : DurableSession(dir, redactJournal: custom ? mask : null);
+      }
+
       setUp(() async {
         root = Directory.systemTemp.createTempSync('receipt-');
         work = Directory('${root.path}/work')..createSync();
@@ -135,44 +141,130 @@ void main() {
           expect(jsonEncode((await b.read()).events), isNot(contains('beta')));
         },
       );
-      test('async grant owns the input boundary until its commit', () async {
-        final docs = _SlowRules();
-        final rules = Rules(
-          docs,
-          work.resolveSymbolicLinksSync(),
-          workspace: Workspace(work),
-        );
-        final run = a.submit(
-          'commit',
-          'write',
-          null,
-          (_) async => false,
-          client: _Client(
-            name: 'write_file',
-            args: {'path': 'fixture-grant', 'content': 'sample'},
-          ),
-          policy: PolicyOptions(
-            storedRules: rules,
-            decide: (_) async => 'workspace',
-          ),
-        );
-        await Future.any([run, docs.entered.future]);
-        try {
-          await expectLater(
-            a.queueAsync('Bearer fixture-grant', requestId: 'later'),
-            throwsA(isA<SessionBusy>()),
-          );
-        } finally {
-          docs.release.complete();
-          await run;
+      for (final custom in [false, true]) {
+        Future<void> setupMask() async {
+          if (custom) {
+            await a.close();
+            a = open(custom: true);
+          }
         }
-        expect((await rules.history()), hasLength(1));
-        expect(
-          (await b.read()).events.where((r) => r['type'] == 'inputReceived'),
-          isEmpty,
+
+        test(
+          'async grant owns the input boundary until its commit custom=$custom',
+          () async {
+            await setupMask();
+            final docs = _SlowRules();
+            final rules = Rules(
+              docs,
+              work.resolveSymbolicLinksSync(),
+              workspace: Workspace(work),
+            );
+            final run = a.submit(
+              'commit',
+              'write',
+              null,
+              (_) async => false,
+              client: _Client(
+                name: 'write_file',
+                args: {'path': 'fixture-grant', 'content': 'sample'},
+              ),
+              policy: PolicyOptions(
+                storedRules: rules,
+                decide: (_) async => 'workspace',
+              ),
+            );
+            await Future.any([run, docs.entered.future]);
+            try {
+              await expectLater(
+                a.queueAsync('Bearer fixture-grant', requestId: 'later'),
+                throwsA(isA<SessionBusy>()),
+              );
+            } finally {
+              docs.release.complete();
+              await run;
+            }
+            expect((await rules.history()), hasLength(1));
+            expect(
+              (await b.read()).events.where(
+                (r) => r['type'] == 'inputReceived',
+              ),
+              isEmpty,
+            );
+            expect(File('${work.path}/fixture-grant').existsSync(), true);
+          },
         );
-        expect(File('${work.path}/fixture-grant').existsSync(), true);
-      });
+
+        test(
+          'new protected scope while grant intent commits closes without a rule custom=$custom',
+          () async {
+            await setupMask();
+            Future<Json>? fileReceipt;
+            final staged = Completer<void>(), go = Completer<void>();
+            const marker = 'fixture-scope-92';
+            final home = Directory('${root.path}/rules');
+            sessions.beforeCommit = (batch) async {
+              if (batch.rows.any(
+                (r) => r['type'] == 'workspaceGrantRequested',
+              )) {
+                staged.complete();
+                await go.future;
+              }
+            };
+            final pending = a.submit(
+              'first',
+              'hello',
+              null,
+              (_) async => true,
+              client: _Client(
+                name: 'write_file',
+                args: {'path': marker, 'content': 'sample'},
+              ),
+              onEvent: (e) {
+                if (!stored && e['type'] == 'workspaceGrantRequested') {
+                  fileReceipt = a.queueAsync(
+                    'Bearer $marker',
+                    requestId: 'protected',
+                  );
+                  staged.complete();
+                }
+              },
+              policy: PolicyOptions(
+                policyHome: home,
+                decide: (_) async => 'workspace',
+              ),
+            );
+            await Future.any([pending, staged.future]);
+            final receipt =
+                fileReceipt ??
+                a.queueAsync('Bearer $marker', requestId: 'protected');
+            go.complete();
+            await receipt;
+            await pending;
+            expect(
+              RuleStore(home, work.resolveSymbolicLinksSync()).history(),
+              isEmpty,
+            );
+            expect(File('${work.path}/$marker').existsSync(), isFalse);
+            await b.recover();
+            final rows = (await b.read()).events;
+            final intent = rows.singleWhere(
+              (e) => e['type'] == 'workspaceGrantRequested',
+            );
+            expect(
+              rows.singleWhere(
+                (e) => e['type'] == 'workspaceGrantAborted',
+              )['operationId'],
+              intent['operationId'],
+            );
+            expect(
+              rows.singleWhere(
+                (e) => e['type'] == 'approvalDecided',
+              )['approved'],
+              false,
+            );
+          },
+        );
+      }
       test(
         'protected inherited mode is rejected before task admission',
         () async {
@@ -207,6 +299,56 @@ void main() {
           expect(runtime.tasks.records, isEmpty);
         },
       );
+      test('configuration reads are bounded per evidence event', () async {
+        final engine = await HarnessEngine.stored(
+          ExampleStore(),
+          namespace: 'tasks',
+        );
+        addTearDown(engine.close);
+        var reads = 0;
+        final caps = LocalCapabilities(
+          {},
+          environment: {},
+          currentConfiguration: () {
+            reads++;
+            return {};
+          },
+        );
+        addTearDown(caps.close);
+        Future<int> count(int n) async {
+          reads = 0;
+          await a.submit(
+            'list-$n',
+            'list',
+            null,
+            (_) async => true,
+            client: _Client(name: 'entries'),
+            tools: {
+              'entries': Tool(
+                (_) => {
+                  'entries': List.generate(
+                    n,
+                    (i) => {'name': 'item$i', 'size': i},
+                  ),
+                },
+              ),
+            },
+            orchestrator: engine.orchestrator,
+            taskEnvironment: (_, _, _) => TaskEnvironment(
+              model: () => _Client(),
+              tools: {},
+              permissionMode: 'default',
+              redact: (s) => caps.secrets.any(s.contains) ? 'masked' : s,
+              redactScalar: (v) => caps.secrets.contains('$v'),
+            ),
+          );
+          return reads;
+        }
+
+        final one = await count(1), many = await count(300);
+        expect(one, 1);
+        expect(many, one);
+      });
       test('configured scalars masked in parent and task journal', () async {
         final db = ExampleStore();
         final engine = await HarnessEngine.stored(db, namespace: 'tasks');
@@ -290,67 +432,6 @@ void main() {
         expect(jsonEncode(model.requests.last), isNot(contains('mutated')));
         expect(jsonEncode((await b.read()).events), isNot(contains('mutated')));
       });
-      if (stored)
-        test(
-          'new protected scope while grant intent commits closes without a rule',
-          () async {
-            final staged = Completer<void>(), go = Completer<void>();
-            const marker = 'fixture-scope-92';
-            final home = Directory('${root.path}/rules');
-            sessions.beforeCommit = (batch) async {
-              if (batch.rows.any(
-                (r) => r['type'] == 'workspaceGrantRequested',
-              )) {
-                staged.complete();
-                await go.future;
-              }
-            };
-            final pending = a.submit(
-              'first',
-              'hello',
-              null,
-              (_) async => true,
-              client: _Client(
-                name: 'write_file',
-                args: {'path': marker, 'content': 'sample'},
-              ),
-              policy: PolicyOptions(
-                policyHome: home,
-                decide: (_) async => 'workspace',
-              ),
-            );
-            await Future.any([pending, staged.future]);
-            final receipt = a.queueAsync(
-              'Bearer $marker',
-              requestId: 'protected',
-            );
-            go.complete();
-            await receipt;
-            await pending;
-            expect(
-              RuleStore(home, work.resolveSymbolicLinksSync()).history(),
-              isEmpty,
-            );
-            expect(File('${work.path}/$marker').existsSync(), isFalse);
-            await b.recover();
-            final rows = (await b.read()).events;
-            final intent = rows.singleWhere(
-              (e) => e['type'] == 'workspaceGrantRequested',
-            );
-            expect(
-              rows.singleWhere(
-                (e) => e['type'] == 'workspaceGrantAborted',
-              )['operationId'],
-              intent['operationId'],
-            );
-            expect(
-              rows.singleWhere(
-                (e) => e['type'] == 'approvalDecided',
-              )['approved'],
-              false,
-            );
-          },
-        );
       test('same queue receipt during consumption', () async {
         final original = await a.queueAsync('first', requestId: 'q');
         final model = _Client(hold: true);

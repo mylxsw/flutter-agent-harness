@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 import 'dart:convert';
+import 'src/evidence_scope.dart';
 import 'capability.dart';
 import 'approval_coordinator.dart';
 import 'credential_redaction.dart';
@@ -666,7 +667,7 @@ class Run {
           'at': DateTime.now().toUtc().toIso8601String(),
         ...data,
       };
-      final safe = evidence(event);
+      final safe = withEvidenceSnapshot(() => evidence(event));
       try {
         if (auditLog == null) {
           log.append(safe);

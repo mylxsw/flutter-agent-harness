@@ -1743,11 +1743,18 @@ class DurableSession {
         final discovered = <String>{
           ...?gate?.tools['mcp_invoke']?.credentialValues?.call(),
         };
+        // Display filters may remove a whole header. Authority checks still
+        // need the original values, even when none survive in the evidence.
+        if (isCredentialText(text)) {
+          discovered
+            ..add(text)
+            ..addAll(credentialValuesInText(text));
+        }
         final evidence =
             redactInputEvidence?.call(text, discovered.add) ?? text;
         final redacted = redactJournal?.call(evidence) ?? evidence;
         final protected = isCredentialText(redacted);
-        if (protected) {
+        if (protected && redacted != text) {
           discovered
             ..add(redacted)
             ..addAll(credentialValuesInText(redacted));

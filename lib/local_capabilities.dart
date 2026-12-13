@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'src/evidence_scope.dart';
 import 'configuration.dart';
 import 'dart:io';
 
@@ -171,7 +172,9 @@ final class LocalCapabilities {
     }
   }
 
-  Iterable<String> get secrets sync* {
+  Iterable<String> get secrets => evidenceValues(this, _readSecrets);
+
+  Iterable<String> _readSecrets() sync* {
     for (final key in credentialEnvironment) {
       final value = environment[key];
       if (value != null && value.isNotEmpty) yield value;
