@@ -1,0 +1,295 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'package:crypto/crypto.dart';
+import 'package:flutter_agent_harness/harness.dart';
+import 'package:flutter_agent_harness/providers/openai_chat.dart';
+import 'package:test/test.dart';
+import '../example/portable.dart' show ExampleDocuments, ExampleStore;
+import 'portable_sources_test.dart' show Skills;
+
+class _Paused extends Skills {
+  final entered = Completer<void>(), release = Completer<void>();
+  bool changed = false;
+  @override
+  Future<SkillDocument> load(String id) async {
+    final item = await super.load(id);
+    if (loads == 3) {
+      entered.complete();
+      await release.future;
+    }
+    return changed ? SkillDocument(version, [...bytes, 33]) : item;
+  }
+}
+
+class _Conditional extends Skills implements ConditionalSkillSource {
+  int checks = 0;
+  @override
+  Future<SkillDocument?> loadIfChanged(
+    String id,
+    String revision,
+    String hash,
+  ) async {
+    checks++;
+    if (revision == version && hash == sha256.convert(bytes).toString())
+      return null;
+    return load(id);
+  }
+}
+
+void main() {
+  late DurableSession session;
+  late Rules rules;
+  late Json settings;
+  setUp(() async {
+    final sessions = Sessions(ExampleStore());
+    session = DurableSession.stored(
+      sessions.session(await sessions.create(workspace: 'test')),
+    );
+    rules = Rules(ExampleDocuments(), 'test');
+    settings = {};
+    addTearDown(session.close);
+  });
+  Future<LocalCapabilities> capabilities({Skills? skills}) async {
+    final caps = await LocalCapabilities.load(
+      () async => jsonDecode(jsonEncode(settings)) as Json,
+      skills: skills,
+    );
+    addTearDown(caps.close);
+    return caps;
+  }
+
+  Future<TurnOutcome> run(LocalCapabilities caps, Model model) =>
+      session.submit(
+        newId(),
+        'test',
+        model,
+        (_) async => true,
+        policy: PolicyOptions(
+          storedRules: rules,
+          permissionMode: 'acceptEdits',
+          capabilities: caps.tools,
+        ),
+      );
+  test('unchanged skill only transfers the body once', () async {
+    final skills = _Conditional();
+    final caps = await capabilities(skills: skills);
+    await run(
+      caps,
+      (h, _) async => h.last['role'] == 'tool'
+          ? Reply.answer('done')
+          : Reply.call('skill_activate', {'id': 'skills:help'}),
+    );
+    expect(skills.loads, 1);
+    expect(skills.checks, 2);
+  });
+  test(
+    'backend failure escapes the tool loop without exposing diagnostics',
+    () async {
+      var failRead = false;
+      final caps = await LocalCapabilities.load(() {
+        if (failRead) throw StateError('private storage diagnostics');
+        return {};
+      });
+      addTearDown(caps.close);
+      await expectLater(
+        run(caps, (h, _) async {
+          failRead = true;
+          return Reply.call('capability_discover', {});
+        }),
+        throwsA(isA<HostFailure>()),
+      );
+      expect(
+        jsonEncode((await session.read()).events),
+        isNot(contains('private storage diagnostics')),
+      );
+    },
+  );
+  for (final change in ['pin', 'content', 'deny']) {
+    test('fresh snapshots during final load reject changed $change', () async {
+      final skills = _Paused();
+      settings['trustedSkills'] = {
+        'help': sha256.convert(skills.bytes).toString(),
+      };
+      final caps = await capabilities(skills: skills);
+      var attempts = 0;
+      final result = run(
+        caps,
+        (history, _) async => attempts++ == 0
+            ? Reply.call('skill_activate', {'id': 'skills:help'})
+            : Reply.answer('done'),
+      );
+      await skills.entered.future;
+      switch (change) {
+        case 'pin':
+          settings.clear();
+        case 'content':
+          skills.changed = true;
+        case 'deny':
+          await rules.add({
+            'effect': 'deny',
+            'scope': {'kind': 'any'},
+          }, 'deny');
+      }
+      skills.release.complete();
+      await result;
+      final end = (await session.read()).events.lastWhere(
+        (e) => e['type'] == 'toolFinished',
+      )['result'];
+      expect(end['trust'], isNull);
+      expect(end['instructions'], isNull);
+      expect(end['status'], isNot('ok'));
+    });
+  }
+  test(
+    'live HTTP MCP survives new gate and tracks additions and removals before requests',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final methods = <String>[];
+      server.listen((req) async {
+        final res = req.response;
+        if (req.method != 'POST') {
+          res.statusCode = 405;
+          await res.close();
+          return;
+        }
+        final msg = jsonDecode(await utf8.decoder.bind(req).join());
+        final method = msg['method'];
+        methods.add(method);
+        if (method == 'notifications/initialized') {
+          res.statusCode = 202;
+          await res.close();
+          return;
+        }
+        final result = switch (method) {
+          'initialize' => {
+            'protocolVersion': '2025-06-18',
+            'capabilities': {'tools': {}},
+          },
+          'tools/list' => {
+            'tools': [
+              {
+                'name': 'echo',
+                'inputSchema': {'type': 'object'},
+              },
+            ],
+          },
+          'tools/call' => {
+            'content': [
+              {'type': 'text', 'text': 'pong'},
+            ],
+          },
+          _ => throw StateError('Unexpected method'),
+        };
+        res.headers.contentType = ContentType.json;
+        res.write(
+          jsonEncode({'jsonrpc': '2.0', 'id': msg['id'], 'result': result}),
+        );
+        await res.close();
+      });
+      final caps = await capabilities();
+      var step = 0;
+      final inventories = <Set<String>>[];
+      Future<Reply> invoke(
+        List<Json> history,
+        Map<String, Json> schemas,
+      ) async {
+        inventories.add(schemas.keys.toSet());
+        switch (step++) {
+          case 0:
+            settings['mcp'] = {
+              'local': {'url': 'http://127.0.0.1:${server.port}/mcp'},
+            };
+            return Reply.call('capability_discover', {});
+          case 1:
+            return Reply.call('mcp_discover', {'id': 'mcp:local'});
+          case 3:
+            return Reply.call('mcp__local__echo', {});
+          case 4:
+            settings.clear();
+            return Reply.call('capability_discover', {});
+          default:
+            return Reply.answer('done');
+        }
+      }
+
+      await run(caps, invoke);
+      await run(caps, invoke);
+      expect(inventories, hasLength(6));
+      expect(inventories.first, isNot(contains('mcp_discover')));
+      expect(inventories[1], containsAll(['mcp_discover', 'mcp_invoke']));
+      for (final i in [2, 3, 4]) {
+        expect(inventories[i], contains('mcp__local__echo'));
+      }
+      expect(inventories.last.where((name) => name.startsWith('mcp')), isEmpty);
+      expect(methods.where((m) => m == 'initialize'), hasLength(1));
+      expect(methods, containsAllInOrder(['tools/list', 'tools/call']));
+      expect(methods.where((m) => m == 'tools/call'), hasLength(1));
+    },
+  );
+  test('stdio is unavailable without a host command runner', () async {
+    settings['mcp'] = {
+      'local': {'command': 'fixture'},
+    };
+    final caps = await capabilities();
+    await run(
+      caps,
+      (history, _) async => history.last['role'] == 'tool'
+          ? Reply.answer('ok')
+          : Reply.call('capability_discover', {}),
+    );
+    final result = (await session.read()).events.lastWhere(
+      (r) => r['type'] == 'toolFinished',
+    )['result'];
+    expect(result['mcp'].single['status'], 'unavailable');
+  });
+  test('model defaults construct a real wire request', () async {
+    final p = await ModelProfile.load(
+      () => {'model': 'fixture'},
+      instructions: () => 'intro',
+      projectMemory: () => 'note',
+    );
+    final requests = <Json>[];
+    final client = p.build(
+      OpenAiChatClient.new,
+      apiKey: 'fixture',
+      transport: (path, headers, body, stream, cancel) async* {
+        requests.add({'path': path, 'stream': stream, ...body});
+        yield {
+          'choices': [
+            {
+              'message': {'content': 'ok'},
+              'finish_reason': 'stop',
+            },
+          ],
+        };
+      },
+    );
+    final result = await session.submit(
+      'request',
+      'hello',
+      null,
+      (_) async => false,
+      client: client,
+    );
+    expect(result.answer, 'ok');
+    expect(requests.single['path'], 'chat/completions');
+    expect(requests.single['stream'], false);
+    expect(requests.single['model'], 'fixture');
+    expect(requests.single['messages'].first['content'], p.instructions);
+    for (final bad in <Json>[
+      {},
+      {'model': ''},
+      {'model': 'a', 'stream': 1},
+      {'model': 'a', 'maxOutputTokens': -1},
+      {'model': 'a', 'baseUrl': 'invalid'},
+    ]) {
+      await expectLater(ModelProfile.load(() => bad), throwsFormatException);
+    }
+    await expectLater(
+      ModelProfile.load(() => {'model': 'a'}, projectMemory: () => 'x' * 65537),
+      throwsFormatException,
+    );
+  });
+}

@@ -457,7 +457,9 @@ class DurableSession {
         () => state.events,
       );
       if (policy case final ConnectedToolRegistry connected
-          when registry.containsKey('mcp_invoke')) {
+          when registry.containsKey('mcp_invoke') ||
+              registry.containsKey('capability_discover')) {
+        registry.removeWhere((_, tool) => tool is ConnectedTool);
         for (final entry in (await connected.connectedTools()).entries) {
           registry.putIfAbsent(entry.key, () => entry.value);
         }

@@ -507,7 +507,7 @@ class Run {
     final blocks = [for (final image in images) image.toJson()];
     runId ??= newId();
     final evidenceSecrets = evidenceCredentials ?? <String>{};
-    final mcp = _tools['mcp_invoke'];
+    var mcp = _tools['mcp_invoke'];
     var protectedTurn = false;
     bool known(String value) =>
         evidenceSecrets.any(value.contains) ||
@@ -1378,7 +1378,25 @@ class Run {
       return null;
     }
 
+    Future<void> refreshInventory() async {
+      if (policy case final ConnectedToolRegistry registry
+          when mcp != null || _tools.containsKey('capability_discover')) {
+        final connected = await registry.connectedTools();
+        if (connected.isNotEmpty ||
+            _tools.values.any((tool) => tool is ConnectedTool)) {
+          _tools.removeWhere((_, tool) => tool is ConnectedTool);
+          for (final entry in connected.entries) {
+            _tools.putIfAbsent(entry.key, () => entry.value);
+          }
+          mcp = _tools['mcp_invoke'];
+          evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
+          _schemas = _snapshotSchemas();
+        }
+      }
+    }
+
     if (checkpointCalls.isNotEmpty) {
+      await refreshInventory();
       history.add({
         'role': 'assistant',
         'calls': checkpointCalls,
@@ -1389,17 +1407,7 @@ class Run {
     }
     for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
       if (cancellation.cancelled) return finish('cancelled');
-      if (policy case final ConnectedToolRegistry registry when mcp != null) {
-        final connected = await registry.connectedTools();
-        if (connected.isNotEmpty ||
-            _tools.values.any((tool) => tool is ConnectedTool)) {
-          _tools.removeWhere((_, tool) => tool is ConnectedTool);
-          for (final entry in connected.entries) {
-            _tools.putIfAbsent(entry.key, () => entry.value);
-          }
-          _schemas = _snapshotSchemas();
-        }
-      }
+      await refreshInventory();
       if (pendingInputs != null) {
         final inputs = pendingInputs!();
         for (final input in inputs) {

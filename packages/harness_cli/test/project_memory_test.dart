@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:flutter_agent_harness/configuration.dart';
 
 import 'package:harness_cli/src/app/project_memory.dart';
 import 'package:harness_cli/src/app/workspace_info.dart';
@@ -38,6 +39,14 @@ void main() {
     first.file.deleteSync();
     expect(same.read(), isNull);
     expect(projectRoot(temp).path, temp.path);
+  });
+
+  test('valid 64 KiB raw memory can expand during credential masking', () {
+    final memory = ProjectMemory(store, project);
+    memory.forEditing().writeAsStringSync('a' * 65532 + 'demo');
+    final masked = memory.read()!.replaceAll('demo', '[redacted]');
+    expect(masked.length, greaterThan(65536));
+    expect(appendProjectMemory('intro', masked), endsWith('[redacted]'));
   });
 
   test('invalid UTF-8 and oversized project memory fail closed', () {

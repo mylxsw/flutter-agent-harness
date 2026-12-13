@@ -550,7 +550,7 @@ class AgentController {
       if (notes != null)
         'Project instructions from ${notes!.name}:\n\n${notes!.text}',
     ];
-    return withProjectMemory(parts.join('\n\n'), _memoryText)!;
+    return appendProjectMemory(parts.join('\n\n'), _memoryText)!;
   }
 
   void loadProjectMemory() {

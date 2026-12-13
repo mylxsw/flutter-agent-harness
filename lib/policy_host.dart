@@ -61,6 +61,7 @@ class HarnessPolicy
   Workspace get workspace =>
       _workspace ?? (throw ToolFailure('workspaceUnavailable'));
   final CommandTools? _commands;
+  bool get commandsAvailable => _commands != null;
   CommandTools get commands =>
       _commands ?? (throw ToolFailure('commandsUnavailable'));
   List<Json>? _loaded;
@@ -76,13 +77,17 @@ class HarnessPolicy
 
   @override
   Future<void> refresh(String name, Json arguments) async {
+    await refreshRules();
+    for (final load in _refreshers) {
+      await load(name, arguments);
+    }
+  }
+
+  Future<void> refreshRules() async {
     if (options.storedRules case final stored?) {
       if (stored.workspaceId != workspaceId || rules != null)
         throw StateError('Conflicting rule scope');
       _loaded = await stored.history();
-    }
-    for (final load in _refreshers) {
-      await load(name, arguments);
     }
   }
 

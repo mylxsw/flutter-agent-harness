@@ -60,6 +60,16 @@ abstract interface class SkillSource {
   FutureOr<SkillDocument> load(String id);
 }
 
+/// Optional conditional read. Return null only if the id is still listed
+/// and both the version and the content digest are unchanged.
+abstract interface class ConditionalSkillSource implements SkillSource {
+  FutureOr<SkillDocument?> loadIfChanged(
+    String id,
+    String version,
+    String sha256,
+  );
+}
+
 /// [version] is an opaque source revision. Trust additionally requires the
 /// exact SHA-256 of the bytes in the operator's trustedSkills map.
 class SkillDocument {
@@ -105,14 +115,15 @@ final class LocalCapabilities {
     Map<String, String> environment = const {},
     String Function(String)? redact,
   }) async {
-    Json current = await source();
+    Json current = await readHostSource('capabilities', source);
     return LocalCapabilities(
       current,
       environment: environment,
       redact: redact,
       skillSource: skills,
       currentConfiguration: () => current,
-      reload: () async => current = await source(),
+      reload: () async =>
+          current = await readHostSource('capabilities', source),
     );
   }
 
@@ -180,18 +191,41 @@ final class LocalCapabilities {
     String? selectedId;
     if (skillSource != null || _reload != null) {
       gate.onRefresh((name, args) async {
-        if (name.isEmpty) return;
-        if (name == _discover || name == _activate || name.startsWith('mcp'))
-          await _reload?.call();
         if (name == _activate && skillSource != null) {
           final id = args['id'];
           if (id is! String || !_validSkillId(id))
             throw ToolFailure('unknownCapability');
-          if (!gate.canDiscover(_activate, CapabilityResource(id, '1')) ||
-              !(await catalog(gate)).any((item) => item['id'] == id))
+          if (!gate.canDiscover(_activate, CapabilityResource(id, '1')))
             throw ToolFailure('skillDenied');
-          selected = await skills.load(id);
+          final prior = selected;
+          if (skills is ConditionalSkillSource &&
+              selectedId == id &&
+              prior != null) {
+            selected =
+                await readHostSource(
+                  'skill',
+                  () => skills.loadIfChanged(
+                    id,
+                    prior.version,
+                    sha256.convert(prior.bytes).toString(),
+                  ),
+                ) ??
+                prior;
+          } else {
+            if (!(await catalog(gate)).any((item) => item['id'] == id))
+              throw ToolFailure('skillDenied');
+            selected = await readHostSource('skill', () => skills.load(id));
+          }
           selectedId = id;
+          // A source may block while an operator revokes a pin or denies access.
+          await _reload?.call();
+          await gate.refreshRules();
+          if (!gate.canDiscover(_activate, CapabilityResource(id, '1')))
+            throw ToolFailure('skillDenied');
+        } else if (name == _discover ||
+            name == _activate ||
+            name.startsWith('mcp')) {
+          await _reload?.call();
         }
       });
     }
@@ -200,7 +234,9 @@ final class LocalCapabilities {
         skillSource != null ||
         _sources('skills').isNotEmpty ||
         skillDirectories.any((location) => _skillDirectory(location) != null);
-    final configuredServers = servers().isNotEmpty;
+    bool available(Object? source) =>
+        gate.commandsAvailable || source is Json && source.containsKey('url');
+    bool configuredServers() => servers().values.any(available);
     final reserved = {
       ...gate.tools.keys,
       'ask_user',
@@ -466,7 +502,40 @@ final class LocalCapabilities {
       return result;
     }
 
+    Map<String, Tool> mcpTools() => configuredServers()
+        ? {
+            _inspect: _tool(
+              _inspect,
+              'Connect to a configured MCP server and discover its tools.',
+              const ['id'],
+              SideEffect.exec,
+              (args) => resolveMcp(args, invocation: false),
+              (args, context) => mcp(args, context, invoke: false),
+            ),
+            _invoke: _tool(
+              _invoke,
+              'Invoke a discovered MCP tool on a configured server '
+              'using its qualified id and revision. This is an external effect.',
+              const ['id', 'revision', 'arguments'],
+              SideEffect.exec,
+              (args) => resolveMcp(args, invocation: true),
+              (args, context) => mcp(args, context, invoke: true),
+            ),
+          }
+        : {};
+
     gate.refreshConnectedTools = () async {
+      await _reload?.call();
+      await gate.refreshRules();
+      final sources = servers();
+      catalogs.removeWhere((key, entry) {
+        if (!sources.containsKey(key)) return true;
+        try {
+          return entry.revision != _launch(gate, sources[key]).revision;
+        } on ToolFailure {
+          return true;
+        }
+      });
       for (final entry in catalogs.entries.toList()) {
         final saved = entry.value, source = entry.key;
         if (saved.client.closed || saved.version == saved.client.catalogVersion)
@@ -497,10 +566,10 @@ final class LocalCapabilities {
           if (e.reason != 'mcpCatalogChanged') catalogs.remove(source);
         }
       }
-      return aliases();
+      return {if (_reload != null) ...mcpTools(), ...aliases()};
     };
     return {
-      ...aliases(),
+      if (gate.options.storedRules == null) ...aliases(),
       _discover: _tool(
         _discover,
         'List available host tools, Skill headers and configured MCP sources. '
@@ -543,9 +612,11 @@ final class LocalCapabilities {
                 ))
                   {
                     'id': entry.key,
-                    'status': validMcpSource(entry.value)
+                    'status': !validMcpSource(entry.value)
+                        ? 'malformed'
+                        : available(entry.value)
                         ? 'configured'
-                        : 'malformed',
+                        : 'unavailable',
                   },
             ],
           };
@@ -579,25 +650,7 @@ final class LocalCapabilities {
             };
           },
         ),
-      if (configuredServers) ...{
-        _inspect: _tool(
-          _inspect,
-          'Connect to a configured MCP server and discover its tools.',
-          const ['id'],
-          SideEffect.exec,
-          (args) => resolveMcp(args, invocation: false),
-          (args, context) => mcp(args, context, invoke: false),
-        ),
-        _invoke: _tool(
-          _invoke,
-          'Invoke a discovered MCP tool on a configured server '
-          'using its qualified id and revision. This is an external effect.',
-          const ['id', 'revision', 'arguments'],
-          SideEffect.exec,
-          (args) => resolveMcp(args, invocation: true),
-          (args, context) => mcp(args, context, invoke: true),
-        ),
-      },
+      ...mcpTools(),
     };
   }
 
@@ -611,7 +664,10 @@ final class LocalCapabilities {
     final result = <Json>[];
     final seen = <String>{};
     final masked = secrets.toList();
-    for (final item in await skillSource!.catalog()) {
+    for (final item in await readHostSource(
+      'skill catalog',
+      skillSource!.catalog,
+    )) {
       final id = item['id'], description = item['description'];
       if (id is! String ||
           !_validSkillId(id) ||
@@ -693,7 +749,7 @@ final class LocalCapabilities {
     if (parameters.contains('arguments')) {
       schema['properties']['arguments'] = {'type': 'object'};
     }
-    return Tool(
+    final tool = Tool(
       (_) => throw ToolFailure('capabilityPolicyRequired'),
       schema: schema,
       meta: ToolMeta(name, '1.0.0', effect, resourceKind: 'capability'),
@@ -706,6 +762,17 @@ final class LocalCapabilities {
       discoveryRoles: _roles,
       credentialValues: name == _invoke ? () => secrets : null,
       start: start,
+    );
+    if (_reload == null || !{_invoke, _inspect}.contains(name)) return tool;
+    return ConnectedTool(
+      tool.execute,
+      schema: tool.schema,
+      modelSchema: tool.modelSchema,
+      meta: tool.meta,
+      resolveCapability: tool.resolveCapability,
+      discoveryRoles: tool.discoveryRoles,
+      credentialValues: tool.credentialValues,
+      start: tool.start,
     );
   }
 

@@ -27,7 +27,12 @@ export 'runtime.dart' show newId;
 export 'capability.dart';
 export 'configuration.dart';
 export 'local_capabilities.dart'
-    show LocalCapabilities, SkillSource, SkillDocument, SkillDirectory;
+    show
+        LocalCapabilities,
+        ConditionalSkillSource,
+        SkillSource,
+        SkillDocument,
+        SkillDirectory;
 export 'model.dart'
     show ModelDelta, TextDelta, CallFragment, AttemptCompleted, UsageReported;
 export 'workspace.dart' show Workspace;
