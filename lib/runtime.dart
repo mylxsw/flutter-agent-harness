@@ -363,6 +363,11 @@ class Run {
   final void Function(Json)? onDelta;
   final List<Json> Function()? pendingInputs;
   final Json? inputReceipt;
+
+  /// Finalize pending input records before writing the terminal event.
+  final FutureOr<void> Function(String)? finalizeInputs;
+
+  /// Called only after the terminal event was committed successfully.
   final FutureOr<void> Function(String)? onFinished;
   final List<Json> checkpointCalls;
   final Json? toolCheckpoint;
@@ -421,6 +426,7 @@ class Run {
     Map<String, Tool> tools = const {},
     this.pendingInputs,
     this.inputReceipt,
+    this.finalizeInputs,
     this.onFinished,
     this.checkpointCalls = const [],
     this.toolCheckpoint,
@@ -491,6 +497,7 @@ class Run {
         commit,
       );
       if (pending != null) await commit();
+      if (outcome != 'paused') await onFinished?.call(outcome);
       return outcome;
     } on _JournalFailure catch (error) {
       Error.throwWithStackTrace(error.cause, error.stack);
@@ -688,7 +695,7 @@ class Run {
       // Once terminal observers see an outcome, every consumer must see the
       // same status even if a signal interrupts observer cleanup.
       final outcome = {'status': status, ...details};
-      if (onFinished != null) await onFinished!(status);
+      if (finalizeInputs != null) await finalizeInputs!(status);
       emit('runFinished', outcome);
       if (hooks != null) {
         if (pending != null) await commit();
@@ -706,7 +713,7 @@ class Run {
         return finish('failed', {'reason': reason, ...details});
       await (onPause ?? shutdown)?.call();
       if (cancellation.cancelled) {
-        if (onFinished != null) await onFinished!('cancelled');
+        if (finalizeInputs != null) await finalizeInputs!('cancelled');
         const outcome = {'status': 'cancelled'};
         emit('runFinished', outcome);
         if (hooks != null) {
@@ -1451,11 +1458,18 @@ class Run {
 
     if (checkpointCalls.isNotEmpty) {
       await refreshInventory();
-      history.add({
-        'role': 'assistant',
-        'calls': checkpointCalls,
-        if (checkpointCalls.length == 1) ...checkpointCalls.first,
-      });
+      // Durable replay already restored the entire assistant message. A
+      // standalone Run can instead be given only the checkpoint.
+      final assistant = history.where((m) => m['role'] != 'tool').lastOrNull;
+      final restored = (assistant?['calls'] as List? ?? const [])
+          .map((c) => c['toolCallId'])
+          .toSet();
+      if (!checkpointCalls.every((c) => restored.contains(c['toolCallId'])))
+        history.add({
+          'role': 'assistant',
+          'calls': checkpointCalls,
+          if (checkpointCalls.length == 1) ...checkpointCalls.first,
+        });
       final outcome = await dispatch(checkpointCalls);
       if (outcome != null) return outcome;
     }

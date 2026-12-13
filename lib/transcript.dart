@@ -351,22 +351,33 @@ class Transcript {
     }
   }
 
-  List<Json> modelHistory({Json? Function(Json)? restoreContinuation}) {
+  List<Json> modelHistory({
+    Json? Function(Json)? restoreContinuation,
+    List<Json> checkpointCalls = const [],
+  }) {
     final history = <Json>[], group = <Json>[];
     final seen = <String>{};
     // Older deadline checkpoints wrote a skipped result for an unstarted call.
     final retrying = (pause?['checkpoint']?['next']?['toolCallIds'] as List?)
         ?.toSet();
+    // A signed provider response is indivisible. The checkpoint can also
+    // contain calls that had not reached toolProposed at the time of pause.
+    final pending = {
+      for (final call in checkpointCalls) call['toolCallId']: call,
+    };
     String? preamble;
     Json? continuation;
     void flush() {
       if (group.isEmpty) return;
       final messages = <Json>[], results = <Json>[];
-      for (final call in group) {
-        final result = calls[call['toolCallId']];
-        if (result == null ||
-            retrying?.contains(call['toolCallId']) == true ||
-            !['toolFinished', 'toolReconciled'].contains(result['type']))
+      for (final proposed in group) {
+        final id = proposed['toolCallId'];
+        final call = pending[id] ?? proposed;
+        final result = calls[id];
+        if (!pending.containsKey(id) &&
+            (result == null ||
+                retrying?.contains(call['toolCallId']) == true ||
+                !['toolFinished', 'toolReconciled'].contains(result['type'])))
           continue;
         final payload = {
           'name': call['name'],
@@ -378,7 +389,12 @@ class Transcript {
             'parentToolCallId': call['parentToolCallId'],
         };
         messages.add(payload);
-        results.add({'role': 'tool', ...payload, 'result': result['result']});
+        if (!pending.containsKey(id))
+          results.add({
+            'role': 'tool',
+            ...payload,
+            'result': result!['result'],
+          });
       }
       if (messages.isNotEmpty)
         history.addAll([
@@ -422,6 +438,9 @@ class Transcript {
           if (event['answer'] != null)
             history.add({'role': 'assistant', 'text': event['answer']});
       }
+    }
+    for (final call in checkpointCalls) {
+      if (seen.add(call['toolCallId'])) group.add(call);
     }
     flush();
     return history;

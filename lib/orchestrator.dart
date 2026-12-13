@@ -887,7 +887,7 @@ final class Orchestrator {
             steering: live.steering,
             redactCredentialEvidence: env.redact,
             resumed: resumed,
-            history: log.modelHistory(),
+            history: log.modelHistory(checkpoint),
             checkpointCalls: checkpoint,
             toolCheckpoint: toolCheckpoint,
             pendingInputs: () {
@@ -1464,7 +1464,8 @@ final class _TaskLog implements EventLog {
   int length = 0;
   Json? end;
   final _events = <Json>[];
-  List<Json> modelHistory() => Transcript.fold(_events).modelHistory();
+  List<Json> modelHistory(List<Json> checkpoint) =>
+      Transcript.fold(_events).modelHistory(checkpointCalls: checkpoint);
 
   @override
   void append(Json event) {

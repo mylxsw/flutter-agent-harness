@@ -102,6 +102,7 @@ final class AcpAgentView implements AgentView {
         }
       case 'toolProposed' ||
           'toolStarted' ||
+          'toolAttemptAborted' ||
           'toolFinished' ||
           'toolReconciled':
         _toolEvent(event);
@@ -160,7 +161,9 @@ final class AcpAgentView implements AgentView {
 
   void _toolEvent(Json row) {
     if (row['toolCallId'] case final String id) {
-      final result = row['result'];
+      final result = row['type'] == 'toolAttemptAborted'
+          ? {'status': 'skipped', 'reason': row['reason']}
+          : row['result'];
       final status = switch (row['type']) {
         'toolProposed' => 'pending',
         'toolStarted' => 'in_progress',

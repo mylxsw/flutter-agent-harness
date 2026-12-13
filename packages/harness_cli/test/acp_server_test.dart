@@ -5,6 +5,9 @@ import 'dart:io';
 import 'package:flutter_agent_harness/runtime.dart' show Json;
 import 'package:harness_cli/harness_cli.dart';
 import 'package:harness_cli/src/app/args.dart';
+import 'package:harness_cli/src/app/exec_command.dart' show ExecView;
+import 'package:flutter_agent_harness/session.dart'
+    show SessionStore, SessionWriter;
 import 'package:test/test.dart';
 
 import 'support/cli_terminal.dart';
@@ -283,6 +286,48 @@ void main() {
       -32000,
     );
   });
+
+  test(
+    'ACP replay and exec close an aborted attempt without a result',
+    () async {
+      start();
+      await client.initialize();
+      final id = await client.open();
+      await client.call('session/close', {'sessionId': id});
+      final dir = SessionStore(Directory('${root.path}/store')).resolveId(id);
+      final writer = await SessionWriter.open(dir);
+      final terminal = TestTerminal([]);
+      final exec = ExecView(terminal, json: true);
+      try {
+        for (final type in ['toolStarted', 'toolAttemptAborted']) {
+          final row = {
+            'type': type,
+            'runId': 'turn',
+            'toolCallId': 'call',
+            'name': 'write_file',
+            if (type == 'toolAttemptAborted') 'reason': 'deadline',
+          };
+          writer.record(row);
+          exec.event(row);
+        }
+      } finally {
+        writer.close();
+      }
+      final events = terminal.writes.map(jsonDecode);
+      expect(events.map((e) => e['type']), ['tool_started', 'tool_finished']);
+      expect(events.last['status'], 'skipped');
+      await client.call('session/load', {
+        'sessionId': id,
+        ...client.workspaceParams,
+      });
+      expect(
+        client.updates
+            .where((u) => u['toolCallId'] == 'call')
+            .map((u) => u['status']),
+        ['in_progress', 'failed'],
+      );
+    },
+  );
 
   test(
     'streams once, changes modes, lists and replays a durable session',

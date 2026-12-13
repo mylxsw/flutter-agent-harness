@@ -62,6 +62,28 @@ Future<bool> competingWriter(String path) => Isolate.run(() async {
 });
 
 void main() {
+  for (final cancel in [false, true]) {
+    test(
+      'direct Run never announces a failed terminal commit, cancel=$cancel',
+      () async {
+        final token = Cancellation(), statuses = <String>[];
+        final log = _Log((type) async {
+          if (type == 'runFinished') throw StateError('lost');
+        });
+        final run = Run(
+          log: log,
+          model: (_, _) async => Reply.answer('ok'),
+          deadline: cancel ? DateTime.utc(2000) : null,
+          cancellation: token,
+          onPause: () async => token.cancel(),
+          onFinished: statuses.add,
+        );
+        await expectLater(run.execute('go'), throwsStateError);
+        expect(log.events.last['status'], cancel ? 'cancelled' : 'completed');
+        expect(statuses, isEmpty);
+      },
+    );
+  }
   test('a transient flush failure escapes without a second flush', () async {
     var failures = 0, calls = 0;
     final error = StateError('one time');

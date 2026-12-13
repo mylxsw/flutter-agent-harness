@@ -1486,7 +1486,7 @@ class DurableSession {
         questionTimeout: questionTimeout,
         inputReceipt: inputReceipt,
         evidenceCredentials: _inputCredentials,
-        onFinished: client == null
+        finalizeInputs: client == null
             ? null
             : (status) async {
                 await closeInputs();
@@ -1589,6 +1589,7 @@ class DurableSession {
         client: client,
         modelIdentity: _attemptModel(policy),
         history: state.modelHistory(
+          checkpointCalls: checkpointCalls,
           restoreContinuation: (e) => continuations.read(e, client?.adapter),
         ),
         requestId: request,
