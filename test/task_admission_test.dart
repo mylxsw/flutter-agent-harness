@@ -779,7 +779,7 @@ void main() {
       final waiting = {...job(0), 'wait': true};
       final reused = {...job(0), 'idempotencyKey': 'reuse', 'wait': false};
       final other = {...job(1), 'idempotencyKey': 'other', 'wait': true};
-      void installHistory(List<Json> rows) {
+      void installHistory(List<Json> rows, [Directory? target]) {
         if (stored) {
           db.data[(
             collection: 'sessions',
@@ -789,7 +789,7 @@ void main() {
           );
         } else {
           File(
-            '${path.path}/events.jsonl',
+            '${(target ?? path).path}/events.jsonl',
           ).writeAsStringSync(rows.map((r) => '${jsonEncode(r)}\n').join());
         }
       }
@@ -878,6 +878,15 @@ void main() {
         'running',
         'conflict',
         'interrupted',
+        'conflict interrupted',
+        'hook',
+        'hook conflict interrupted',
+        'hook interrupted',
+        'hook wait',
+        'hook wait conflict',
+        'legacy hook',
+        'legacy hook wait conflict',
+        'legacy conflict interrupted',
       ]) {
         test('reuse after cancelling a wait: $scenario', () async {
           final entered = Completer<void>(), release = Completer<void>();
@@ -916,14 +925,17 @@ void main() {
             TaskState.succeeded,
           );
           if (scenario != 'running') await session.cancelPaused('stop');
-          final conflict = scenario == 'conflict';
+          final conflict = scenario.contains('conflict');
+          final hook = scenario.contains('hook');
           final second = await session.submit(
             'two',
             'continue',
             (_, _) async => Reply.calls([
               RequestedTool('task_dispatch', other),
               RequestedTool('task_dispatch', {
-                ...reused,
+                ...job(0),
+                'wait': scenario.contains('wait'),
+                if (!hook) 'idempotencyKey': 'reuse',
                 if (conflict) 'prompt': 'different',
               }),
             ]),
@@ -939,6 +951,19 @@ void main() {
             '',
             null,
             (_) async => true,
+            hooks: hook
+                ? SessionHooks(
+                    beforeToolCall: (event, _) {
+                      final args = event['arguments'] as Json;
+                      return args['title'] == reused['title']
+                          ? HookDecision.modify({
+                              ...args,
+                              'idempotencyKey': 'reuse',
+                            })
+                          : const HookDecision.allow();
+                    },
+                  )
+                : null,
             client: model,
             resume: true,
             outputReserve: 10,
@@ -963,9 +988,37 @@ void main() {
           expect(observed['taskReceipt']['taskId'], original);
           expect(observed['taskReceipt'], isNot(contains('output')));
           expect(rows.where((e) => e['type'] == 'taskTreeBound'), isEmpty);
-          final start = rows.lastIndexWhere((e) => e['type'] == 'toolStarted');
+          final start = rows.lastIndexWhere(
+            (e) =>
+                e['type'] == 'toolStarted' ||
+                e['type'] == 'taskDispatchRequested',
+          );
           expect(rows.indexOf(observed), lessThan(start));
-          if (scenario == 'interrupted') {
+          expect(observed['toolCallId'], rows[start]['toolCallId']);
+          final binding = observed['taskInvocation'];
+          final receipt = observed['taskReceipt'];
+          expect(binding['reuse'], !conflict);
+          expect(binding['idempotencyKey'], receipt['idempotencyKey']);
+          expect(
+            binding['requestDigest'] == receipt['requestDigest'],
+            !conflict,
+          );
+          if (scenario.startsWith('legacy')) {
+            // fe33f54 recorded only the original terminal receipt.
+            for (final row in rows.where(
+              (e) => e['type'] == 'taskTerminalObserved',
+            )) {
+              row.remove('toolCallId');
+              row.remove('taskInvocation');
+            }
+            for (final row in rows.where(
+              (e) => e['type'] == 'taskDispatchRequested',
+            )) {
+              row.remove('arguments');
+            }
+            installHistory(rows);
+          }
+          if (scenario.contains('interrupted')) {
             // Crash after announcing the reuse, before the result. Recovery
             // supplies an interrupted tool result with no task projection.
             installHistory(rows.take(start + 1).toList());
@@ -983,17 +1036,45 @@ void main() {
             );
             expect(next.status, 'completed');
           } else {
-            if (scenario == 'completed') {
-              final corrupt = (jsonDecode(jsonEncode(rows)) as List)
-                  .cast<Json>();
-              corrupt.lastWhere(
-                (e) => e['type'] == 'toolFinished',
-              )['result']['taskId'] = 'wrong';
-              installHistory(corrupt);
-              await session.setBudget('raise', 300, null, null);
-              await expectLater(resume('final'), throwsStateError);
-              expect(model.calls, 0);
-              installHistory(rows);
+            if (scenario == 'completed' || scenario == 'hook') {
+              for (final field in [
+                'taskId',
+                'state',
+                'toolCallId',
+                'reuse',
+                'requestDigest',
+                'arguments',
+              ]) {
+                final corrupt = (jsonDecode(jsonEncode(rows)) as List)
+                    .cast<Json>();
+                final proof = corrupt[rows.indexOf(observed)];
+                switch (field) {
+                  case 'taskId':
+                    corrupt.lastWhere(
+                      (e) => e['type'] == 'toolFinished',
+                    )['result'][field] = 'wrong';
+                  case 'state':
+                    proof['taskReceipt'][field] = 'failed';
+                  case 'toolCallId':
+                    proof[field] = 'wrong';
+                  case 'reuse':
+                    proof['taskInvocation'][field] = false;
+                  case 'requestDigest':
+                    proof['taskInvocation'][field] = '0' * 64;
+                    proof['taskInvocation']['reuse'] = false;
+                  case 'arguments':
+                    corrupt[start][field]['prompt'] = 'wrong';
+                }
+                installHistory(corrupt);
+                await session.setBudget('raise', 300, null, null);
+                await expectLater(
+                  resume('final'),
+                  throwsStateError,
+                  reason: field,
+                );
+                expect(model.calls, 0);
+                installHistory(rows);
+              }
             }
             await reopen();
             await session.setBudget('raise', 300, null, null);
@@ -1010,6 +1091,170 @@ void main() {
           );
         });
       }
+      for (final legacy in [true, false])
+        test(
+          'branch inherits terminal observations without task ownership legacy=$legacy',
+          () async {
+            final source = await session.submit(
+              'source',
+              'start',
+              (_, _) async =>
+                  Reply.call('task_dispatch', {...reused, 'wait': true}),
+              (_) async => true,
+              taskEnvironment: (_, _, _) => env(() => _Client()),
+            );
+            expect(source.status, 'paused');
+            final tasks = engine.orchestrator!;
+            final id = tasks.tasks.records.single.id;
+            await tasks.wait(owner, {
+              'taskIds': [id],
+            }, Cancellation());
+            await session.setBudget('low', 1, null, null);
+            final capped = await session.submit(
+              'switch',
+              '',
+              null,
+              (_) async => true,
+              client: _Client(),
+              outputReserve: 10,
+              resume: true,
+              taskEnvironment: (_, _, _) => env(() => _Client()),
+            );
+            expect(capped.status, 'paused');
+            expect(
+              (await session.read()).events.where(
+                (e) => e['type'] == 'taskTerminalObserved',
+              ),
+              hasLength(1),
+            );
+            await session.cancelPaused('cancel');
+            await session.setBudget('raise', 300, null, null);
+            await session.submit(
+              'cut',
+              'message',
+              (_, _) async => Reply.answer('answer'),
+              (_) async => true,
+            );
+            final sequence =
+                (await session.read()).events.lastWhere(
+                      (e) => e['type'] == 'modelResponded',
+                    )['sequence']
+                    as int;
+            final files = SessionStore(path.parent);
+            final sessions = Sessions(db);
+            if (legacy) {
+              final old = (await session.read()).events;
+              final observation = old.singleWhere(
+                (r) => r['type'] == 'taskTerminalObserved',
+              );
+              observation.remove('taskInvocation');
+              observation.remove('toolCallId');
+              installHistory(old);
+            }
+            Future<DurableSession> fork(String from, int cut) async {
+              final copy = stored
+                  ? DurableSession.stored(
+                      sessions.session(await sessions.branch(from, cut)),
+                      engine: engine,
+                    )
+                  : DurableSession(
+                      files.branch(work, from, cut),
+                      store: files,
+                      engine: engine,
+                    );
+              addTearDown(copy.close);
+              return copy;
+            }
+
+            Future<int> charges(DurableSession copy) async =>
+                Orchestrator.sessionUsage(
+                  stored ? null : tasks.tasks.directory,
+                  (await copy.read()).events,
+                  budgets: stored ? tasks.tasks.budgets : null,
+                ).tokens;
+            Future<TurnOutcome> query(DurableSession copy, _Client model) =>
+                copy.submit(
+                  newId(),
+                  'question',
+                  null,
+                  (_) async => true,
+                  client: model,
+                  outputReserve: 10,
+                );
+            final branch = await fork(owner, sequence);
+            final inherited = (await branch.read()).events;
+            final local = inherited.first['sessionId'] as String;
+            final model = _Client();
+            for (final field in [
+              'sourceSessionId',
+              'sourceSequence',
+              'sessionId',
+            ]) {
+              final bad = (jsonDecode(jsonEncode(inherited)) as List)
+                  .cast<Json>();
+              if (field == 'sessionId') {
+                bad.singleWhere(
+                  (r) => r['type'] == 'taskTerminalObserved',
+                )['taskReceipt'][field] = local;
+              } else {
+                bad.last[field] = field == 'sourceSequence'
+                    ? sequence + 1
+                    : '0' * 32;
+              }
+              installHistory(bad, stored ? null : branch.directory);
+              await expectLater(
+                query(branch, model),
+                field == 'sourceSequence'
+                    ? throwsFormatException
+                    : throwsStateError,
+              );
+              expect(model.calls, 0);
+              installHistory(inherited, stored ? null : branch.directory);
+            }
+            expect((await query(branch, model)).status, 'completed');
+            expect(await charges(branch), 20);
+            // Reusing the key here must start a local task, never authorize
+            // the branch to read or reuse the original owner's result.
+            final child = await branch.submit(
+              'local',
+              'same key',
+              null,
+              (_) async => true,
+              client: _Client(jobs: 1, dispatch: reused),
+              outputReserve: 10,
+              taskEnvironment: (_, _, _) => env(() => _Client()),
+            );
+            expect(child.status, 'completed');
+            final localTask = tasks.tasks.records.singleWhere(
+              (t) => t.id != id,
+            );
+            await tasks.wait(local, {
+              'taskIds': [localTask.id],
+            }, Cancellation());
+            expect(localTask.toJson()['sessionId'], local);
+            expect(await charges(session), 0);
+            expect(await charges(branch), 80);
+            final last =
+                (await branch.read()).events.lastWhere(
+                      (r) => r['type'] == 'modelResponded',
+                    )['sequence']
+                    as int;
+            // Either retain the original marker, or cut before it. Both
+            // paths keep the original receipt while charges follow the cut.
+            for (final cut in [sequence, last]) {
+              final descendant = await fork(local, cut);
+              final rows = (await descendant.read()).events;
+              expect(rows.last['sourceSessionId'], local);
+              if (cut == sequence)
+                expect(rows.last['inheritedSessionId'], owner);
+              final prior = cut == sequence ? 0 : 80;
+              expect(await charges(descendant), prior);
+              expect((await query(descendant, _Client())).status, 'completed');
+              expect(await charges(descendant), prior + 20);
+            }
+            expect(tasks.tasks.records, hasLength(2));
+          },
+        );
       test('metered receipt reused across turns and a client change', () async {
         await session.setBudget('initial', 300, 300, prices);
         final parent = _Client(jobs: 1, dispatch: reused);

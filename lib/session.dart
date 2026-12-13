@@ -150,7 +150,12 @@ abstract class SessionJournal
               original[field] != saved[field])
             invalid();
         }
-        for (final field in ['toolCallIds', 'taskWait', 'taskReceipt']) {
+        for (final field in [
+          'toolCallIds',
+          'taskWait',
+          'taskReceipt',
+          'taskInvocation',
+        ]) {
           if (!identical(original[field], saved[field]) &&
               jsonEncode(original[field]) != jsonEncode(saved[field]))
             invalid();
@@ -476,10 +481,12 @@ class SessionStore {
   Directory branch(Directory workspace, String sourceId, int sequence) {
     final path = workspace.resolveSymbolicLinksSync();
     final source = resolveId(sourceId);
-    final prefix = Session.history(
-      source,
-    ).take(sequence > 0 ? sequence : 0).toList();
-    prepareBranch(prefix, sourceId, sequence, path);
+    final prefix = branchPrefix(
+      Session.history(source),
+      sourceId,
+      sequence,
+      path,
+    );
     final root = _root();
     final id = newId();
     final staging = Directory(root).createTempSync('.branch-');
@@ -549,6 +556,74 @@ class SessionStore {
     }
     throw StateError('Unknown session');
   }
+}
+
+// A copied row belongs to the earliest branch cut that includes it.
+// Journal envelopes are local to the new session, task receipts are not.
+class BranchSources {
+  final _cuts = <({int through, String owner})>[];
+
+  BranchSources(List<Json> rows) {
+    var lastMarker = 0;
+    for (final (index, row) in rows.indexed) {
+      if (row['type'] != 'sessionBranched') continue;
+      final cut = row['sourceSequence'];
+      final source = row['sourceSessionId'];
+      final owner = row['inheritedSessionId'] ?? source;
+      if (cut is! int ||
+          cut <= lastMarker ||
+          cut > index ||
+          row['sequence'] != index + 1 ||
+          source is! String ||
+          owner is! String ||
+          source == row['sessionId'] ||
+          owner == row['sessionId'] ||
+          Session.messageAt(rows[cut - 1]) == null) {
+        throw const FormatException('Invalid session branch boundary');
+      }
+      for (var n = cut; n < index; n++) {
+        final event = rows[n];
+        if (event['type'] != 'grantRevoked' &&
+            !(event['type'] == 'runFinished' &&
+                event['status'] == 'branched')) {
+          throw const FormatException('Invalid branch suffix');
+        }
+      }
+      _cuts.add((through: cut, owner: owner));
+      lastMarker = index + 1;
+    }
+  }
+
+  String ownerAt(int sequence, String local) {
+    var low = 0, high = _cuts.length;
+    while (low < high) {
+      final mid = (low + high) ~/ 2;
+      if (_cuts[mid].through < sequence) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    return low < _cuts.length ? _cuts[low].owner : local;
+  }
+}
+
+List<Json> branchPrefix(
+  Iterable<Json> history,
+  String sourceId,
+  int sequence,
+  String? path,
+) {
+  final rows = history is List<Json> ? history : history.toList();
+  final owner = BranchSources(rows).ownerAt(sequence, sourceId);
+  final prefix = [
+    for (final row in rows.take(sequence > 0 ? sequence : 0)) {...row},
+  ];
+  prepareBranch(prefix, sourceId, sequence, path);
+  // A second branch may cut before the first marker. Carry the original
+  // owner of that segment without changing the direct source or receipts.
+  if (owner != sourceId) prefix.last['inheritedSessionId'] = owner;
+  return prefix;
 }
 
 void prepareBranch(

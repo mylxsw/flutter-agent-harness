@@ -93,11 +93,12 @@ class Sessions {
 
   Future<String> branch(String id, int sequence) async {
     final source = await store.read(_key(id));
-    final rows = [
-      for (final row in source.rows.take(sequence.clamp(0, source.rows.length)))
-        {...row},
-    ];
-    prepareBranch(rows, id, sequence, rows.firstOrNull?['workspace']);
+    final rows = branchPrefix(
+      source.rows,
+      id,
+      sequence,
+      source.rows.firstOrNull?['workspace'],
+    );
     final blobs = <String, List<int>>{};
     for (final row in rows) {
       final attempt = row['attemptId'];

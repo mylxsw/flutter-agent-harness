@@ -388,6 +388,10 @@ class Run {
   final bool? taskMetered;
   final FutureOr<void> Function(String key)? beforeTaskDispatch;
 
+  /// Bind the validated, post-hook request before a task can be started.
+  final FutureOr<void> Function(String callId, Json arguments)?
+  bindTaskDispatch;
+
   /// Finalize pending input records before writing the terminal event.
   final FutureOr<void> Function(String)? finalizeInputs;
 
@@ -455,6 +459,7 @@ class Run {
     this.fileRoot,
     this.taskMetered,
     this.beforeTaskDispatch,
+    this.bindTaskDispatch,
     this.finalizeInputs,
     this.onFinished,
     this.checkpointCalls = const [],
@@ -1416,6 +1421,11 @@ class Run {
 
                 if (tool.prepare case final prepare?) {
                   if (name == 'task_dispatch') {
+                    final admission = bindTaskDispatch?.call(
+                      call['toolCallId'],
+                      _freeze(arguments) as Json,
+                    );
+                    if (admission is Future<void>) await admission;
                     final binding = beforeTaskDispatch?.call(
                       arguments['idempotencyKey'] ?? call['toolCallId'],
                     );
@@ -1424,6 +1434,7 @@ class Run {
                   if (name == 'task_dispatch' && arguments['wait'] == true) {
                     emit('taskDispatchRequested', {
                       'toolCallId': call['toolCallId'],
+                      if (modifiedByHook) 'arguments': arguments,
                     });
                   }
                   try {

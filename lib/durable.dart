@@ -80,6 +80,58 @@ Map<String, Tool> _sessionTools(
   };
 }
 
+// A terminal key is conclusive for one invocation: either return its
+// existing task or reject a different request. Neither starts a new child.
+final class _TerminalObservation {
+  _TerminalObservation(Json receipt, this.original, this.effective)
+    : task = receipt['taskId'],
+      state = receipt['state'];
+
+  final String task, state;
+  final DispatchIdentity original;
+  // Earlier journals recorded only the terminal key. Recover the effective
+  // request from the subsequent tool event in that case.
+  final DispatchIdentity? effective;
+
+  bool covers(DispatchIdentity? request) =>
+      request != null &&
+      request.owner == original.owner &&
+      request.parent == original.parent &&
+      request.key == original.key &&
+      (effective == null || effective == request);
+
+  void checkResult(DispatchIdentity request, Json result, bool matched) {
+    // An interrupted attempt has no task payload. A completed one must
+    // agree with both the terminal observation and the actual request.
+    if (result.containsKey('taskId')) {
+      if (!matched ||
+          result['taskId'] != task ||
+          result['state'] != state ||
+          request != original) {
+        throw StateError('Mismatched task replay receipt');
+      }
+    } else if (result['reason'] == 'taskIdempotencyConflict' &&
+        request == original) {
+      throw StateError('Unexpected task conflict');
+    }
+  }
+}
+
+DispatchIdentity? _dispatchIdentity(Json row, String owner, String call) {
+  if (row['argumentsRedacted'] == true || row['argumentsError'] != null)
+    return null;
+  try {
+    return TaskRequest(
+      row['arguments'],
+      defaultKey: call,
+    ).identity(owner, null);
+  } on ToolFailure {
+    return null;
+  } on TypeError {
+    return null;
+  }
+}
+
 // A task outlives its caller's wait. Keep the origin and request identity
 // together: the task ledger can confirm the wait at dispatch, and the same
 // terminal receipt in toolFinished can confirm it during offline replay.
@@ -121,6 +173,30 @@ final class _TaskReceipts {
       ])
         field: data[field],
     };
+  }
+
+  _TerminalObservation? observation(Json row, String owner) {
+    final receipt = row['taskReceipt'];
+    final prior = receipt is Json ? confirmed(receipt) : null;
+    if (prior == null || prior.owner != owner) return null;
+    final data = row['taskInvocation'];
+    if (data == null && !row.containsKey('toolCallId')) {
+      return _TerminalObservation(receipt, prior, null);
+    }
+    if (row['toolCallId'] is! String ||
+        data is! Json ||
+        data['idempotencyKey'] != prior.key ||
+        data['requestDigest'] is! String ||
+        !RegExp(r'^[a-f0-9]{64}$').hasMatch(data['requestDigest']) ||
+        data['reuse'] != (data['requestDigest'] == prior.fingerprint)) {
+      return null;
+    }
+    return _TerminalObservation(receipt, prior, (
+      owner: owner,
+      parent: null,
+      key: prior.key,
+      fingerprint: data['requestDigest'] as String,
+    ));
   }
 
   // Older journals may have no result for the original call, e.g. when
@@ -814,10 +890,7 @@ class DurableSession {
     return result;
   }
 
-  static Set<String> _meteredTrees(
-    Iterable<Json> history,
-    _TaskReceipts receipts,
-  ) {
+  static Set<String> _meteredTrees(List<Json> history, _TaskReceipts receipts) {
     final required = <String>{};
     final metered = <String, bool>{};
     final mirrored = <String>{};
@@ -827,11 +900,14 @@ class DurableSession {
     // terminal reuse or a rejected key conflict. Missing evidence fails closed.
     final unmeteredCalls = <(String, String, DispatchIdentity?)>{};
     final unconfirmed = <(String, String)>{};
-    final verified = <(String, DispatchIdentity), String>{};
-    final proposals = <(String, String), DispatchIdentity>{};
+    final sources = BranchSources(history);
+    final verified = <(String, String), _TerminalObservation>{};
+    final proposals = <(String, String), DispatchIdentity?>{};
+    final current = <String, String>{};
     for (final row in history) {
       final id = row['runId'];
       if (id is! String) continue;
+      String owner() => sources.ownerAt(row['sequence'], row['sessionId']);
       switch (row['type']) {
         case 'runStarted' || 'runResumed':
           // A resume can replay a dispatch from an unmetered segment.
@@ -841,12 +917,19 @@ class DurableSession {
           }
           treeEnabled[id] = row['taskMetered'] == true;
         case 'taskTerminalObserved':
-          final receipt = row['taskReceipt'];
-          final identity = receipt is Json ? receipts.confirmed(receipt) : null;
-          if (identity == null) {
-            required.add(id);
-          } else {
-            verified[(id, identity)] = receipt['taskId'];
+          final call = row['toolCallId'] ?? current[id];
+          final observation = receipts.observation(row, owner());
+          if (call is! String ||
+              current[id] != call ||
+              verified.containsKey((id, call))) {
+            throw StateError('Mismatched task invocation');
+          }
+          if (observation == null) {
+            throw StateError('Missing task reservations');
+          }
+          verified[(id, call)] = observation;
+          if (observation.effective case final request?) {
+            proposals[(id, call)] = request;
           }
         case 'taskTreeBound':
           required.add(id);
@@ -869,41 +952,59 @@ class DurableSession {
           } else {
             metered[id] ??= false;
           }
-        case 'toolProposed' when row['name'] == 'task_dispatch':
+        case 'toolProposed':
+          current.remove(id);
           final call = row['toolCallId'];
-          final owner = row['sessionId'];
-          if (call is! String || owner is! String) continue;
-          proposals.remove((id, call));
-          if (row['argumentsRedacted'] == true || row['argumentsError'] != null)
-            continue;
-          try {
-            final request = TaskRequest(row['arguments'], defaultKey: call);
-            proposals[(id, call)] = request.identity(owner, null);
-          } on ToolFailure {
-            // Invalid proposals cannot establish an idempotent receipt.
-          } on TypeError {
-            // Incomplete legacy arguments cannot establish one either.
-          }
+          if (call is! String || row['name'] != 'task_dispatch') continue;
+          current[id] = call;
+          verified.remove((id, call));
+          proposals[(id, call)] = _dispatchIdentity(row, owner(), call);
         case 'toolFinished' when row['name'] == 'task_dispatch':
           final call = row['toolCallId'];
-          final identity = proposals[(id, call)];
+          if (call is! String) continue;
+          final proof = verified.remove((id, call));
+          if (current[id] == call) current.remove(id);
           final result = row['result'];
-          if (call is! String || identity == null || result is! Json) continue;
-          final matched = receipts.finish(id, identity, result);
-          if (matched) unconfirmed.remove((id, call));
-          final task = verified[(id, identity)];
-          if (task != null &&
-              result.containsKey('taskId') &&
-              (!matched || result['taskId'] != task)) {
-            throw StateError('Mismatched task replay receipt');
+          var identity = proposals.remove((id, call));
+          // prepare(wait: true) can reject a conflicting key without
+          // toolStarted. Older journals only expose hook edits at finish.
+          if (proof != null &&
+              row['recovered'] != true &&
+              row['argumentsRedacted'] != true &&
+              row.containsKey('arguments')) {
+            final actual = _dispatchIdentity(row, owner(), call);
+            if (!proof.covers(actual)) {
+              throw StateError('Mismatched task dispatch identity');
+            }
+            identity = actual;
           }
+          if (identity == null || result is! Json) continue;
+          final matched = receipts.finish(id, identity, result);
+          proof?.checkResult(identity, result, matched);
+          if (matched) unconfirmed.remove((id, call));
         case 'taskDispatchRequested' || 'toolStarted' || 'runPaused':
           if (row['taskWait'] == null &&
               row['type'] != 'taskDispatchRequested' &&
               row['name'] != 'task_dispatch')
             continue;
           final call = row['toolCallId'] ?? row['taskWait']?['toolCallId'];
+          final proof = verified[(id, call)];
+          if (proof != null && current[id] != call) {
+            throw StateError('Mismatched task invocation');
+          }
+          // A masked payload cannot reconstruct the digest. Only a bound
+          // observation for this invocation can supply it in that case.
+          if (call is String && row.containsKey('arguments')) {
+            proposals[(id, call)] = row['argumentsRedacted'] == true
+                ? proof?.effective
+                : _dispatchIdentity(row, owner(), call);
+          }
           final identity = proposals[(id, call)];
+          if (proof != null &&
+              !proof.covers(identity) &&
+              (proof.effective != null || row.containsKey('arguments'))) {
+            throw StateError('Mismatched task dispatch identity');
+          }
           final switching = metered[id] == false && treeEnabled[id] == true;
           final wait = row['taskWait'];
           if (!switching && identity != null && wait is Json) {
@@ -914,8 +1015,9 @@ class DurableSession {
           if (call is! String || metered[id] != false) {
             required.add(id);
           } else if (switching) {
-            if (!unmeteredCalls.contains((id, call, identity)) &&
-                !verified.containsKey((id, identity))) {
+            if (proof?.covers(identity) == true) {
+              unconfirmed.remove((id, call));
+            } else if (!unmeteredCalls.contains((id, call, identity))) {
               unconfirmed.add((id, call));
             }
           } else if (wait != null) {
@@ -2537,12 +2639,17 @@ class DurableSession {
         // the first parent model request. Commit both sides of the binding
         // at the normal prepare barrier. Only a committed terminal task
         // matching its journaled origin can bypass this zero-cost binding.
-        beforeTaskDispatch: scope == null || tree?.ledger == null
+        bindTaskDispatch: scope == null || tree?.ledger == null
             ? null
-            : (key) async {
+            : (call, arguments) async {
                 if (treeBound) return;
+                final request = TaskRequest(arguments, defaultKey: call);
                 final tasks = taskRuntime!.tasks;
-                final prior = tasks.findKey(writer.sessionId, null, key);
+                final prior = tasks.findKey(
+                  writer.sessionId,
+                  null,
+                  request.idempotencyKey,
+                );
                 final committed = prior == null
                     ? null
                     : tasks.committed(prior.id);
@@ -2551,7 +2658,16 @@ class DurableSession {
                   // request. Persist its terminal owner before either outcome.
                   final proof = receipts.terminalProof(committed);
                   if (proof != null) {
-                    record('taskTerminalObserved', {'taskReceipt': proof});
+                    final identity = request.identity(writer.sessionId, null);
+                    record('taskTerminalObserved', {
+                      'toolCallId': call,
+                      'taskInvocation': {
+                        'idempotencyKey': identity.key,
+                        'requestDigest': identity.fingerprint,
+                        'reuse': identity.matches(proof),
+                      },
+                      'taskReceipt': proof,
+                    });
                     return;
                   }
                   tree!.ledger!.emit('taskTreeOpened', {});
