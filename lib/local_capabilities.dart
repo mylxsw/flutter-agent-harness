@@ -88,14 +88,16 @@ class SkillDocument {
 }
 
 class _FileSkills implements SkillSource {
-  _FileSkills(this.host, this.gate);
+  _FileSkills(this.host, this.gate, this.snapshot);
+  final Json snapshot;
   final LocalCapabilities host;
   final HarnessPolicy gate;
   @override
-  List<Json> catalog() => host._skillCatalog(gate, host._skills(gate));
+  List<Json> catalog() =>
+      host._skillCatalog(gate, host._skills(gate, snapshot));
   @override
   SkillDocument load(String id) {
-    final sources = host._skills(gate, only: id);
+    final sources = host._skills(gate, snapshot, only: id);
     _id({'id': id}, sources);
     final entry = sources[id];
     final path = _allowedSkillPath(gate, id, entry);
@@ -187,7 +189,7 @@ final class LocalCapabilities {
     if (!_roles.contains(gate.role)) return {};
     final catalogs = _workspaceCatalogs.putIfAbsent(gate.workspaceId, () => {});
     String poolKey(String source) => '${gate.workspaceId}\x00$source';
-    final skills = skillSource ?? _FileSkills(this, gate);
+    final skills = skillSource;
     // A provider and its transport pool may be shared. The selected content
     // and configuration snapshot belong to this gate, never to another turn.
     Json current = configuration;
@@ -205,11 +207,32 @@ final class LocalCapabilities {
       return snapshot;
     }
 
+    // Bracket the rules read with two configuration snapshots. The
+    // authorization point is the rules snapshot, provided configuration was
+    // stable across it. Include a monotonic revision to detect change-back.
+    Future<Json> authority() async {
+      if (_reload == null) {
+        await gate.refreshRules();
+        return settings();
+      }
+      final before = await reload();
+      if (gate.options.storedRules == null) return before;
+      final version = digest(before);
+      await gate.refreshRules();
+      final after = await reload();
+      if (digest(after) != version) throw ToolFailure('capabilityChanged');
+      return after;
+    }
+
     final selected = <String, (SkillDocument, Json)>{};
     Future<(SkillDocument, Json)> loadSkill(String id) async {
       if (!_validSkillId(id)) throw ToolFailure('unknownCapability');
       if (!gate.canDiscover(_activate, CapabilityResource(id, '1')))
         throw ToolFailure('skillDenied');
+      if (skills == null) {
+        final config = await authority();
+        return (_FileSkills(this, gate, config).load(id), config);
+      }
       final prior = selected[id]?.$1;
       final SkillDocument item;
       if (skills is ConditionalSkillSource && prior != null) {
@@ -224,12 +247,11 @@ final class LocalCapabilities {
             ) ??
             prior;
       } else {
-        if (!(await catalog(gate)).any((item) => item['id'] == id))
+        if (!(await _hostCatalog()).any((item) => item['id'] == id))
           throw ToolFailure('skillDenied');
         item = await readHostSource('skill', () => skills.load(id));
       }
-      final pins = await reload();
-      await gate.refreshRules();
+      final pins = await authority();
       if (!gate.canDiscover(_activate, CapabilityResource(id, '1')))
         throw ToolFailure('skillDenied');
       return (item, pins);
@@ -249,9 +271,9 @@ final class LocalCapabilities {
       });
     }
     Json servers() => _sources('mcp', settings());
-    final configuredSkills =
+    bool configuredSkills() =>
         skillSource != null ||
-        _sources('skills').isNotEmpty ||
+        _sources('skills', settings()).isNotEmpty ||
         skillDirectories.any((location) => _skillDirectory(location) != null);
     bool available(Object? source) =>
         gate.commandsAvailable || source is Json && source.containsKey('url');
@@ -272,8 +294,15 @@ final class LocalCapabilities {
 
     CapabilityResource resolveSkill(Json args) {
       final id = args['id'] as String;
-      if (skills is _FileSkills)
-        return _activation(gate, id, skills.load(id), settings());
+      if (skills == null) {
+        final config = settings();
+        return _activation(
+          gate,
+          id,
+          _FileSkills(this, gate, config).load(id),
+          config,
+        );
+      }
       final value = selected[id] ?? (throw ToolFailure('skillUnavailable'));
       return _activation(gate, id, value.$1, value.$2);
     }
@@ -358,11 +387,7 @@ final class LocalCapabilities {
       }
       final secrets = launch.secrets;
       Future<void> recheck() async {
-        final config = await reload();
-        // The permission read must follow the last asynchronous configuration
-        // read, including when the source itself is entirely static.
-        await gate.refreshRules();
-        final latest = _sources('mcp', currentConfiguration?.call() ?? config);
+        final latest = _sources('mcp', await authority());
         if (permissionModeRevision != gate.tighteningRevision ||
             context.cancellation.cancelled ||
             _launch(gate, latest[source]).revision != launch.revision ||
@@ -401,6 +426,7 @@ final class LocalCapabilities {
         },
         (client) async {
           await recheck();
+          final version = client.catalogVersion;
           final catalog = await refreshCatalog(
             client,
             source,
@@ -436,6 +462,13 @@ final class LocalCapabilities {
           if (payload is! Json ||
               schemaErrors(tool['inputSchema'] as Json, payload).isNotEmpty) {
             throw ToolFailure('invalidMcpArguments');
+          }
+          final saved = catalogs[source];
+          if (client.closed ||
+              !identical(saved?.client, client) ||
+              saved?.version != version ||
+              client.catalogVersion != version) {
+            throw ToolFailure('mcpRediscoveryRequired');
           }
           final result = await client.request('tools/call', {
             'name': tool['name'],
@@ -544,6 +577,35 @@ final class LocalCapabilities {
           }
         : {};
 
+    Map<String, Tool> activationTools() => {
+      if (configuredSkills())
+        _activate: _tool(
+          _activate,
+          'Open an available Skill. Request each tool it '
+          'suggests separately through the normal tool interface.',
+          const ['id'],
+          SideEffect.exec,
+          resolveSkill,
+          (args, context) async {
+            final id = args['id'] as String;
+            final (item, config) = await loadSkill(id);
+            final target = _activation(gate, id, item, config);
+            _bound(target, context, gate);
+            final skill = _parseSkill(
+              id,
+              _skillText(item.bytes),
+              legacy: item.legacy,
+            );
+            return {
+              'status': 'ok',
+              'id': id,
+              'trust': target.trustedSkill ? 'trusted' : 'untrusted',
+              'instructions': _cleanText(skill.instructions, secrets.toList()),
+            };
+          },
+        ),
+    };
+
     gate.refreshConnectedTools = () async {
       if (_reload != null) await reload();
       await gate.refreshRules();
@@ -586,7 +648,11 @@ final class LocalCapabilities {
           if (e.reason != 'mcpCatalogChanged') catalogs.remove(source);
         }
       }
-      return {if (_dynamic) ...mcpTools(), ...aliases()};
+      return {
+        if (_dynamic) ...activationTools(),
+        if (_dynamic) ...mcpTools(),
+        ...aliases(),
+      };
     };
     return {
       if (gate.options.storedRules == null) ...aliases(),
@@ -603,9 +669,11 @@ final class LocalCapabilities {
             context,
             gate,
           );
-          final headers = await catalog(gate);
-          if (_reload != null) await reload();
-          await gate.refreshRules();
+          final hosted = skills == null ? null : await _hostCatalog();
+          final snapshot = await authority();
+          final headers = hosted == null
+              ? _FileSkills(this, gate, snapshot).catalog()
+              : _visibleSkills(gate, hosted);
           final active = aliases();
           return {
             'status': 'ok',
@@ -653,34 +721,7 @@ final class LocalCapabilities {
           };
         },
       ),
-      if (configuredSkills)
-        _activate: _tool(
-          _activate,
-          'Open an available Skill. Request each tool it '
-          'suggests separately through the normal tool interface.',
-          const ['id'],
-          SideEffect.exec,
-          resolveSkill,
-          (args, context) async {
-            final id = args['id'] as String;
-            final (item, config) = skills is _FileSkills
-                ? (skills.load(id), settings())
-                : await loadSkill(id);
-            final target = _activation(gate, id, item, config);
-            _bound(target, context, gate);
-            final skill = _parseSkill(
-              id,
-              _skillText(item.bytes),
-              legacy: item.legacy,
-            );
-            return {
-              'status': 'ok',
-              'id': id,
-              'trust': target.trustedSkill ? 'trusted' : 'untrusted',
-              'instructions': _cleanText(skill.instructions, secrets.toList()),
-            };
-          },
-        ),
+      ...activationTools(),
       ...mcpTools(),
     };
   }
@@ -691,7 +732,27 @@ final class LocalCapabilities {
       _standardSkillName.hasMatch(id.substring(7));
 
   Future<List<Json>> catalog(HarnessPolicy gate) async {
-    if (skillSource == null) return skillCatalog(gate);
+    final hosted = skillSource == null ? null : await _hostCatalog();
+    final snapshot = _reload == null
+        ? null
+        : await readHostSource('capabilities', _reload);
+    await gate.refreshRules();
+    return hosted == null
+        ? _FileSkills(
+            this,
+            gate,
+            snapshot ?? currentConfiguration?.call() ?? configuration,
+          ).catalog()
+        : _visibleSkills(gate, hosted);
+  }
+
+  List<Json> _visibleSkills(HarnessPolicy gate, List<Json> headers) => [
+    for (final header in headers)
+      if (gate.canDiscover(_activate, CapabilityResource(header['id'], '1')))
+        header,
+  ];
+
+  Future<List<Json>> _hostCatalog() async {
     final result = <Json>[];
     final seen = <String>{};
     final masked = secrets.toList();
@@ -706,14 +767,12 @@ final class LocalCapabilities {
           description.length > 1024 ||
           !seen.add(id))
         throw ToolFailure('malformedSkill');
-      if (gate.canDiscover(_activate, CapabilityResource(id, '1'))) {
-        result.add({
-          'id': id,
-          'name': id.substring(7),
-          'description': _cleanText(description, masked),
-          'source': 'host',
-        });
-      }
+      result.add({
+        'id': id,
+        'name': id.substring(7),
+        'description': _cleanText(description, masked),
+        'source': 'host',
+      });
     }
     return result;
   }
@@ -794,7 +853,8 @@ final class LocalCapabilities {
       credentialValues: name == _invoke ? () => secrets : null,
       start: start,
     );
-    if (!_dynamic || !{_invoke, _inspect}.contains(name)) return tool;
+    if (!_dynamic || !{_invoke, _inspect, _activate}.contains(name))
+      return tool;
     return ConnectedTool(
       tool.execute,
       schema: tool.schema,
@@ -807,8 +867,8 @@ final class LocalCapabilities {
     );
   }
 
-  Json _skills(HarnessPolicy gate, {String? only}) {
-    final sources = _sources('skills');
+  Json _skills(HarnessPolicy gate, Json snapshot, {String? only}) {
+    final sources = _sources('skills', snapshot);
     for (final location in skillDirectories) {
       try {
         final dir = _skillDirectory(location);
@@ -848,8 +908,11 @@ final class LocalCapabilities {
   }
 
   /// Metadata for the terminal and for the model's existing discovery tool.
-  List<Json> skillCatalog(HarnessPolicy gate) =>
-      _FileSkills(this, gate).catalog();
+  List<Json> skillCatalog(HarnessPolicy gate) => _FileSkills(
+    this,
+    gate,
+    currentConfiguration?.call() ?? configuration,
+  ).catalog();
 
   List<Json> _skillCatalog(HarnessPolicy gate, Json sources) => [
     for (final entry in sources.entries)

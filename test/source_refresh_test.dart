@@ -215,16 +215,134 @@ void main() {
     },
   );
 
-  for (final mode in ['hosted', 'sync', 'staticDeny', 'asyncDeny']) {
+  test(
+    'revoking a pin while the final rule read waits rejects the content',
+    () async {
+      final docs = _BlockedRules(), skills = _Paused();
+      rules = Rules(docs, 'test');
+      settings['trustedSkills'] = {
+        'help': sha256.convert(skills.bytes).toString(),
+      };
+      final caps = await capabilities(skills: skills);
+      final submitted = run(
+        caps,
+        (h, _) async => h.last['role'] == 'tool'
+            ? Reply.answer('done')
+            : Reply.call('skill_activate', {'id': 'skills:help'}),
+      );
+      await skills.entered.future;
+      docs.block = true;
+      skills.release.complete();
+      await docs.entered.future;
+      settings.clear();
+      docs.release.complete();
+      await submitted;
+      final result = (await session.read()).events.singleWhere(
+        (r) => r['type'] == 'toolFinished',
+      )['result'];
+      expect(result['status'], isNot('ok'));
+      expect(result['trust'], isNull);
+      expect(result['instructions'], isNull);
+    },
+  );
+
+  test(
+    'async settings select current file skills including after approval',
+    () async {
+      final dir = Directory.systemTemp.createTempSync();
+      addTearDown(() => dir.deleteSync(recursive: true));
+      for (final name in ['old', 'new']) {
+        File('${dir.path}/$name/SKILL.md')
+          ..createSync(recursive: true)
+          ..writeAsStringSync(
+            '---\nname: help\ndescription: $name\n---\n$name body\n',
+          );
+      }
+      final files = Workspace(dir);
+      final caps = await capabilities();
+      final sessions = Sessions(ExampleStore());
+      final target = DurableSession.stored(
+        sessions.session(await sessions.create(workspace: files.root)),
+        suppliedWorkspace: dir,
+      );
+      addTearDown(target.close);
+      Future<Json> call({
+        bool activate = false,
+        void Function()? approve,
+      }) async {
+        await target.submit(
+          newId(),
+          'test',
+          (history, schemas) async {
+            if (history.last['role'] == 'tool') return Reply.answer('done');
+            expect(
+              schemas.containsKey('skill_activate'),
+              settings.containsKey('skills'),
+            );
+            return activate
+                ? Reply.call('skill_activate', {'id': 'skills:help'})
+                : Reply.call('capability_discover', {});
+          },
+          (_) async {
+            approve?.call();
+            return true;
+          },
+          policy: PolicyOptions(capabilities: caps.tools),
+        );
+        return (await target.read()).events.lastWhere(
+          (e) => e['type'] == 'toolFinished',
+        )['result'];
+      }
+
+      expect((await call())['skills'], isEmpty);
+      settings['skills'] = {'help': 'old'};
+      expect((await call())['skills'].single['description'], 'old');
+      expect(
+        (await call(activate: true))['instructions'],
+        contains('old body'),
+      );
+      final changed = await call(
+        activate: true,
+        approve: () => settings['skills'] = {'help': 'new'},
+      );
+      expect(changed['instructions'], isNull);
+      expect((await call())['skills'].single['description'], 'new');
+      expect(
+        (await call(activate: true))['instructions'],
+        contains('new body'),
+      );
+      settings.clear();
+      expect((await call())['skills'], isEmpty);
+    },
+  );
+
+  for (final mode in [
+    'hosted',
+    'sync',
+    'staticDeny',
+    'asyncDeny',
+    'aliasChange',
+    'invokeChange',
+  ]) {
     test('live HTTP MCP inventory and final authorization $mode', () async {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => server.close(force: true));
-      final denying = mode.endsWith('Deny');
+      final change = mode.endsWith('Change');
+      final denying = mode.endsWith('Deny') || change;
+      final listener = Completer<HttpResponse>(), seen = Completer<void>();
       final entered = Completer<void>(), release = Completer<void>();
       var block = false;
       final methods = <String>[];
       server.listen((req) async {
         final res = req.response;
+        if (change && req.method == 'GET') {
+          res.headers.contentType = ContentType('text', 'event-stream');
+          res.bufferOutput = false;
+          res.write(': ready\n\n');
+          await res.flush();
+          listener.complete(res);
+          return;
+        }
         if (req.method != 'POST') {
           res.statusCode = 405;
           await res.close();
@@ -232,8 +350,16 @@ void main() {
         }
         final msg = jsonDecode(await utf8.decoder.bind(req).join());
         final method = msg['method'];
+        if (change && msg['id'] == 'ack') {
+          seen.complete();
+          res.statusCode = 202;
+          await res.close();
+          return;
+        }
         methods.add(method);
-        if (denying && methods.where((m) => m == 'tools/list').length == 2) {
+        if (denying &&
+            method == 'tools/list' &&
+            methods.where((m) => m == 'tools/list').length == 2) {
           if (mode == 'staticDeny') {
             entered.complete();
             await release.future;
@@ -322,21 +448,40 @@ void main() {
         var index = 0;
         final submitted = run(
           caps,
-          (_, _) async => switch (index++) {
+          (h, _) async => switch (index++) {
             0 => Reply.call('mcp_discover', {'id': 'mcp:local'}),
+            1 when mode == 'invokeChange' => Reply.call('mcp_invoke', {
+              'id': 'mcp:local:echo',
+              'revision': h.last['result']['tools'].single['revision'],
+              'arguments': <String, dynamic>{},
+            }),
             1 => Reply.call('mcp__local__echo', {}),
             _ => Reply.answer('done'),
           },
         );
         await entered.future;
-        await rules.add({
-          'tool': 'mcp_invoke',
-          'effect': 'deny',
-          'scope': {'kind': 'any'},
-        }, 'deny');
+        if (change) {
+          final events = await listener.future;
+          // The unsupported request after the notification acts as a barrier:
+          // its error reply proves the client consumed the preceding event.
+          events.write(
+            'data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n'
+            'data: {"jsonrpc":"2.0","method":"probe","id":"ack"}\n\n',
+          );
+          await events.flush();
+          await seen.future.timeout(const Duration(seconds: 3));
+        } else
+          await rules.add({
+            'tool': 'mcp_invoke',
+            'effect': 'deny',
+            'scope': {'kind': 'any'},
+          }, 'deny');
         release.complete();
         await submitted;
-        expect(methods.where((m) => m == 'tools/list'), hasLength(2));
+        expect(
+          methods.where((m) => m == 'tools/list').length,
+          greaterThanOrEqualTo(2),
+        );
         expect(methods, isNot(contains('tools/call')));
         return;
       }

@@ -64,4 +64,102 @@ void main() {
       }
     },
   );
+  test(
+    'connected aliases follow a same-name workspace override in one turn',
+    () async {
+      final root = Directory.systemTemp.createTempSync();
+      addTearDown(() => root.deleteSync(recursive: true));
+      final work = Directory('${root.path}/work')..createSync();
+      final workspace = work.resolveSymbolicLinksSync();
+      final file = File('${root.path}/settings.json');
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((req) async {
+        final res = req.response;
+        if (req.method != 'POST') {
+          res.statusCode = 405;
+          await res.close();
+          return;
+        }
+        final msg = jsonDecode(await utf8.decoder.bind(req).join());
+        if (msg['id'] == null) {
+          res.statusCode = 202;
+          await res.close();
+          return;
+        }
+        final result = msg['method'] == 'initialize'
+            ? {
+                'protocolVersion': '2025-06-18',
+                'capabilities': {'tools': {}},
+              }
+            : {
+                'tools': [
+                  {
+                    'name': req.uri.pathSegments.last,
+                    'inputSchema': {'type': 'object'},
+                  },
+                ],
+              };
+        res.headers.contentType = ContentType.json;
+        res.write(
+          jsonEncode({'jsonrpc': '2.0', 'id': msg['id'], 'result': result}),
+        );
+        await res.close();
+      });
+      Json source(String name) => {
+        'one': {'url': 'http://127.0.0.1:${server.port}/$name'},
+      };
+      void configure(bool override) => file.writeAsStringSync(
+        jsonEncode({
+          'schemaVersion': 2,
+          'mcpServers': source('global'),
+          if (override)
+            'capabilities': {
+              workspace: {'mcpServers': source('local')},
+            },
+        }),
+      );
+      configure(false);
+      final settings = Settings(
+        HarnessHost(TestTerminal([]), Platform.operatingSystem, {
+          'HARNESS_STORE': root.path,
+          'HARNESS_CONFIG': file.path,
+        }, work),
+        {},
+      );
+      final caps = workspaceLocalCapabilities(settings, workspace);
+      addTearDown(caps.close);
+      final store = SessionStore(Directory('${root.path}/data'));
+      final session = DurableSession(store.create(work), store: store);
+      addTearDown(session.close);
+      var step = 0;
+      final aliases = <List<String>>[];
+      await session.submit(
+        'turn',
+        'test',
+        (h, tools) async {
+          aliases.add(tools.keys.where((k) => k.startsWith('mcp__')).toList());
+          switch (step++) {
+            case 0 || 2 || 4:
+              return Reply.call('mcp_discover', {'id': 'mcp:one'});
+            case 1 || 3:
+              configure(step == 2);
+              return Reply.call('capability_discover', {});
+            default:
+              return Reply.answer('done');
+          }
+        },
+        (_) async => true,
+        policy: PolicyOptions(capabilities: caps.tools),
+      );
+      expect(aliases, [
+        [],
+        ['mcp__one__global'],
+        [],
+        ['mcp__one__local'],
+        [],
+        ['mcp__one__global'],
+      ]);
+    },
+  );
 }

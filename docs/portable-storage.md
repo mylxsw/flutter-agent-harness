@@ -27,3 +27,20 @@ Pass null only if the operator confirmed no receipt exists in the original
 store. If the store cannot be identified, leave the session blocked. This
 operation records a denial only. Call `recover` again and start a new turn
 for any action still needed.
+
+## Capability authorization
+
+Return a fresh, consistent JSON object on each configuration read. With
+asynchronous settings and rules, the authorization point is the rule snapshot
+between two matching configuration reads. Different snapshots reject the
+operation. Include a monotonic revision in the JSON to detect a change followed
+by a rollback. If both tables share a database, advance that revision in the
+same transaction as any rule, mapping or trust change. Without a joint revision,
+changes after the rule snapshot apply at the next authorization check. Independent
+stores cannot guarantee atomicity with an external service.
+
+Skill headers are filtered again after asynchronous reads. The approved
+resource binds the path or source version, content digest and trust state.
+Use the asynchronous `catalog` method for dynamically loaded settings.
+MCP calls require the same live transport and catalog version through dispatch.
+A list change requires fresh discovery.
