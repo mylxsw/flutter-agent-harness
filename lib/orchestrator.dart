@@ -326,11 +326,9 @@ final class Orchestrator {
       }
     }
     for (final row in rows) {
-      // The session's settlement is authoritative for a parent attempt.
-      // The tree might have conservatively settled it at the crash-time claim.
-      if (row['type'] != 'budgetReserved' ||
-          !attempts.containsKey(row['reservationId']))
-        fold(row);
+      // The parent journal owns its reservations too. A mirrored tree
+      // settlement cannot free capacity ahead of the session commit.
+      fold(row);
     }
 
     var tokens = 0, cost = 0;
@@ -350,13 +348,24 @@ final class Orchestrator {
 
   // Detached children keep their original turn limits, but the session cap
   // must see newer turns, including turns with task tools switched off.
-  void updateSessionBudget(String owner, BudgetCeiling Function() remaining) {
+  void updateSessionBudget(
+    String owner,
+    BudgetCeiling Function() remaining, {
+    ReservationGuard? guard,
+  }) {
     for (final tree in _trees.values) {
-      if (tree._owner == owner) tree.ledger?.sessionRemaining = remaining;
+      if (tree._owner != owner) continue;
+      tree.ledger?.sessionRemaining = remaining;
+      tree.ledger?.guardReservation = guard;
     }
   }
 
-  TreeBudget budget(String runId, BudgetLedger? root, {String? owner}) {
+  TreeBudget budget(
+    String runId,
+    BudgetLedger? root, {
+    String? owner,
+    Iterable<Json>? parentHistory,
+  }) {
     if (!_rootId.hasMatch(runId)) {
       throw ArgumentError('Invalid root run ID');
     }
@@ -386,7 +395,9 @@ final class Orchestrator {
           flush: true,
         );
       }
-      if (rows.isEmpty && (root.settled > 0 || root.spent > 0)) {
+      if (parentHistory == null &&
+          rows.isEmpty &&
+          (root.settled > 0 || root.spent > 0)) {
         final carry = {
           'schemaVersion': 1,
           'type': 'budgetSettled',
@@ -396,17 +407,33 @@ final class Orchestrator {
         write(carry);
         if (tasks.buffer == null) rows.add(carry);
       }
+      // A standalone continuation may have added parent charges only to
+      // the session. Replace mirrored reservations by ID, never by totals.
+      Iterable<Json> history = rows;
+      if (parentHistory != null) {
+        final parent = parentHistory
+            .where((e) => e['reservationId'] is String)
+            .toList();
+        final ids = parent.map((e) => e['reservationId']).toSet();
+        history = [
+          for (final row in rows)
+            if (row['carryForward'] != true &&
+                !ids.contains(row['reservationId']))
+              row,
+          ...parent,
+        ];
+      }
       final ledger = BudgetLedger(
         'tree:$runId',
         root.tokenLimit,
         (type, data) => write({'schemaVersion': 1, 'type': type, ...data}),
-        rows,
+        history,
         prices: root.prices,
         costLimit: root.costLimit,
       );
       // A crashed provider attempt may have incurred its full reservation.
       final unresolved = <String, Json>{};
-      for (final row in rows) {
+      for (final row in history) {
         if (row['reservationId'] case final String id) {
           if (row['type'] == 'budgetReserved') {
             unresolved[id] = row;
@@ -433,7 +460,8 @@ final class Orchestrator {
       tree.ledger!
         ..tokenLimit = root.tokenLimit
         ..costLimit = root.costLimit
-        ..sessionRemaining = root.sessionRemaining;
+        ..sessionRemaining = root.sessionRemaining
+        ..guardReservation = root.guardReservation;
       root.sessionRemaining = null;
       root.shared = tree.ledger;
     }

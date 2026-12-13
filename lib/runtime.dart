@@ -1621,12 +1621,18 @@ class Run {
         }
         return pause('contextOverflow');
       }
-      if (ledger != null &&
-          !ledger!.reserve(
-            attemptId,
-            inputEstimate + outputReserve,
-            output: outputReserve,
-          )) {
+      final guard = ledger?.shared?.guardReservation;
+      bool reserve() => ledger!.reserve(
+        attemptId,
+        inputEstimate + outputReserve,
+        output: outputReserve,
+      );
+      final admitted = ledger == null
+          ? true
+          : guard == null
+          ? reserve()
+          : guard(reserve);
+      if (!(admitted is bool ? admitted : await admitted)) {
         if (strictLimits) {
           final reason = ledger!.shortfall;
           return finish('incomplete', {'reason': reason, 'limit': reason});

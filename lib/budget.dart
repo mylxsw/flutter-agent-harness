@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 import 'runtime.dart';
 import 'model.dart';
 
@@ -37,12 +38,15 @@ int estimate(List<Json> history, Map<String, Json> schemas) =>
     estimateParts(history, schemas).values.fold(0, (sum, n) => sum + n);
 
 typedef BudgetCeiling = ({int? tokens, int? costMicros});
+typedef ReservationGuard = FutureOr<bool> Function(bool Function() reserve);
 typedef BudgetUsage = ({int tokens, int costMicros});
 
 class BudgetLedger {
   int? tokenLimit, costLimit;
   BudgetLedger? shared;
   BudgetCeiling Function()? sessionRemaining;
+  // Descendants can outlive the writer that supplied sessionRemaining.
+  ReservationGuard? guardReservation;
   final Json? prices;
   final _heldCosts = <String, int>{};
   int spent = 0;

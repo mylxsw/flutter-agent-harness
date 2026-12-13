@@ -554,22 +554,9 @@ class DurableSession {
           throw FormatException('Request id reused with different limits');
         return previous;
       }
-      final event = writer.record(data);
-      writer.afterCommit(() {
-        final runtime = engine?.orchestrator;
-        if (runtime == null) return;
-        final history = writer.rows;
-        runtime.updateSessionBudget(
-          writer.sessionId,
-          () => _remaining(
-            runtime.tasks.buffer == null ? runtime.tasks.directory : null,
-            runtime,
-            history,
-            event,
-          ),
-        );
-      });
-      return event;
+      // Detached children refresh under this same lease at admission.
+      // Do not initialize a task engine as a side effect of setting limits.
+      return writer.record(data);
     } finally {
       await writer.close();
     }
@@ -1450,6 +1437,7 @@ class DurableSession {
     final turnEnded = _turnEnded = Completer<void>();
     var turn = newId();
     Orchestrator? budgetRuntime;
+    var ownsBudgetView = true;
     int? standaloneBudgetLock;
     final token = _turnToken = cancel ?? Cancellation();
     Timer? timer;
@@ -1844,16 +1832,17 @@ class DurableSession {
                 (store == null
                     ? null
                     : Directory(p.join(store!.directory.path, 'tasks')));
+      final requiredTrees = <String>{
+        if (client != null && (sessionLimit != null || restoreTree))
+          for (final e in state.events)
+            if ((sessionLimit != null || e['runId'] == turn) &&
+                (e['taskWait'] != null ||
+                    e['type'] == 'taskDispatchRequested' ||
+                    e['name'] == 'task_dispatch' && e['type'] == 'toolStarted'))
+              e['runId'] as String,
+      };
       final standaloneTree =
-          restoreTree &&
-          accounting == null &&
-          client != null &&
-          rows.any(
-            (e) =>
-                e['taskWait'] != null ||
-                e['type'] == 'taskDispatchRequested' ||
-                e['name'] == 'task_dispatch' && e['type'] == 'toolStarted',
-          );
+          restoreTree && accounting == null && requiredTrees.contains(turn);
       if (client != null &&
           (sessionLimit != null || standaloneTree) &&
           accounting == null &&
@@ -1864,10 +1853,72 @@ class DurableSession {
         taskDirectory.createSync(recursive: true);
         standaloneBudgetLock = lockGraphDirectory(taskDirectory.path);
       }
-      final history = writer.rows;
+      List<Json>? standaloneEntries;
+      for (final id in requiredTrees) {
+        if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(id) ||
+            accounting == null && standaloneBudgetLock == null) {
+          throw StateError('Reopen the original task ledger to resume');
+        }
+        final file = taskDirectory == null
+            ? null
+            : File(p.join(taskDirectory.path, 'budgets', '$id.jsonl'));
+        final entries = file == null
+            ? accounting?.tasks.budgets[id]
+            : file.existsSync()
+            ? readTaskRows(file, repair: false).toList()
+            : null;
+        if (entries == null ||
+            !entries.any((row) => row['type'] == 'budgetReserved')) {
+          throw StateError('Missing task reservations');
+        }
+        if (standaloneTree && id == turn) standaloneEntries = entries;
+      }
+
+      // rows may be a snapshot. Keep a separate projection: claims count
+      // immediately, while releases and settlements follow commit receipts.
+      final history = [
+        if (sessionLimit != null || accounting != null)
+          for (final e in writer.rows)
+            if (e['type'] == 'runStarted' || e['reservationId'] != null) e,
+        if (!resume) {'type': 'runStarted', 'runId': turn},
+      ];
+      var caps = sessionLimit;
       BudgetCeiling sessionRemaining() =>
-          _remaining(taskDirectory, accounting, history, sessionLimit);
-      accounting?.updateSessionBudget(writer.sessionId, sessionRemaining);
+          _remaining(taskDirectory, accounting, history, caps);
+
+      // Only detached children need another read. Use the session lease so
+      // an independent cap update cannot race the reservation decision.
+      Future<bool> detached(bool Function() reserve) async {
+        final current = await repository.open();
+        try {
+          final snapshot = current.rows;
+          caps = snapshot
+              .where(
+                (e) =>
+                    e['type'] == 'constraintsDeclared' &&
+                    e['scope'] == 'session',
+              )
+              .lastOrNull;
+          history
+            ..clear()
+            ..addAll(
+              snapshot.where(
+                (e) => e['type'] == 'runStarted' || e['reservationId'] != null,
+              ),
+            );
+          return reserve();
+        } finally {
+          await current.close();
+        }
+      }
+
+      FutureOr<bool> guardReservation(bool Function() reserve) =>
+          ownsBudgetView ? reserve() : detached(reserve);
+      accounting?.updateSessionBudget(
+        writer.sessionId,
+        sessionRemaining,
+        guard: guardReservation,
+      );
 
       final tokenLimit = tokenBudget == null ? null : tokenBudget + extensions;
       final extendedCost = costLimit == null
@@ -1878,7 +1929,21 @@ class DurableSession {
                     .fold<int>(0, (n, e) => n + (e['costMicros'] as int? ?? 0));
       void record(String type, Json data) {
         final e = writer.record({'type': type, 'runId': turn, ...data});
-        writer.afterCommit(() => onEvent?.call(e));
+        final charge =
+            type == 'budgetReserved' ||
+                type == 'budgetReleased' ||
+                type == 'budgetSettled'
+            ? <String, dynamic>{
+                ...e,
+                if (e['actual'] case final Json actual)
+                  'actual': Map.of(actual),
+              }
+            : null;
+        if (type == 'budgetReserved') history.add(charge!);
+        writer.afterCommit(() {
+          if (charge != null && type != 'budgetReserved') history.add(charge);
+          onEvent?.call(e);
+        });
       }
 
       final ledger =
@@ -1909,20 +1974,7 @@ class DurableSession {
         disabled,
         client == null ? null : () => writer.rows,
       );
-      if (standaloneTree) {
-        // Only read this turn's file while holding the same lock as the
-        // engine. Missing evidence must never grant a fresh allowance.
-        if (standaloneBudgetLock == null ||
-            taskDirectory == null ||
-            !RegExp(r'^[a-f0-9]{32}$').hasMatch(turn)) {
-          throw StateError('Reopen the original task ledger to resume');
-        }
-        final file = File(p.join(taskDirectory.path, 'budgets', '$turn.jsonl'));
-        if (!file.existsSync()) throw StateError('Missing task budget');
-        final entries = readTaskRows(file, repair: false).toList();
-        if (!entries.any((row) => row['type'] == 'budgetReserved')) {
-          throw StateError('Missing task reservations');
-        }
+      if (standaloneEntries case final entries?) {
         final parent = Orchestrator.sessionUsage(null, rows);
         final combined = Orchestrator.sessionUsage(
           null,
@@ -1932,7 +1984,13 @@ class DurableSession {
         ledger!.settled += combined.tokens - parent.tokens;
         ledger.spent += combined.costMicros - parent.costMicros;
       }
-      final tree = budgetRuntime?.budget(turn, ledger, owner: writer.sessionId);
+      ledger?.guardReservation = guardReservation;
+      final tree = budgetRuntime?.budget(
+        turn,
+        ledger,
+        owner: writer.sessionId,
+        parentHistory: rows,
+      );
       final scope = taskRuntime == null || taskEnvironment == null
           ? null
           : TaskScope(
@@ -2124,6 +2182,7 @@ class DurableSession {
         try {
           await writer.close();
         } finally {
+          ownsBudgetView = false;
           _turnEnded = null;
           turnEnded.complete();
           budgetRuntime?.releaseBudget(turn);
