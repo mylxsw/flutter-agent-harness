@@ -401,6 +401,7 @@ class GraphState {
             !commits.keys.toSet().containsAll(task.dependencies) ||
             task.role.units > plan.budget - allocated ||
             row['attempt'] != (admissions[task.id]?.attempt ?? 0) + 1 ||
+            session == run ||
             !RegExp(r'^[a-f0-9]{32}$').hasMatch(session) ||
             (admissions[task.id]?.session ?? session) != session ||
             (admissions[task.id] == null && !_sessionIds.add(session)) ||

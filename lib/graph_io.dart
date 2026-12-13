@@ -604,6 +604,26 @@ class _Execution {
   ]);
 
   void verifyWorkers() {
+    if (directory case final root?) {
+      // Check the reverse mapping under the coordinator lock. A missing
+      // first worker is safe only if no published journal was left behind.
+      final admitted = {for (final a in state.admissions.values) a.session};
+      final workers = Directory(p.join(root.path, 'workers'));
+      final type = FileSystemEntity.typeSync(workers.path, followLinks: false);
+      if (type != FileSystemEntityType.notFound) {
+        if (type != FileSystemEntityType.directory) {
+          throw const FormatException('Invalid graph workers directory');
+        }
+        for (final entry in workers.listSync(followLinks: false)) {
+          final name = p.basename(entry.path);
+          // _initialize publishes only after renaming its staging directory.
+          if (entry is Directory && name.startsWith('.graph-')) continue;
+          if (entry is! Directory || !admitted.contains(name)) {
+            throw const FormatException('Worker directory without admission');
+          }
+        }
+      }
+    }
     for (final entry in state.admissions.entries) {
       final task = plan.tasks[entry.key]!;
       final rows = _history(task, entry.value);
