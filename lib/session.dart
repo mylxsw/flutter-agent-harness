@@ -289,11 +289,17 @@ class SessionWriter extends SessionJournal {
 class SessionFeed {
   final Directory directory;
   SessionFeed(this.directory);
-  Stream<String> lines({int after = 0, bool follow = false}) async* {
+  Stream<String> lines({
+    int after = 0,
+    bool follow = false,
+    bool Function()? keepFollowing,
+  }) async* {
     final file = File('${directory.path}/events.jsonl');
     var offset = 0, sequence = 0;
     if (after < 0) throw FormatException('Cursor beyond history');
     do {
+      // Check ownership before the final read to include the last receipt.
+      final more = follow && (keepFollowing?.call() ?? true);
       final reader = file.openSync();
       try {
         reader.setPositionSync(offset);
@@ -312,8 +318,9 @@ class SessionFeed {
         reader.closeSync();
       }
       if (after > sequence) throw FormatException('Cursor beyond history');
-      if (follow) await Future<void>.delayed(const Duration(milliseconds: 50));
-    } while (follow);
+      if (!more) return;
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    } while (true);
   }
 
   Stream<Json> events({int after = 0, bool follow = false}) =>

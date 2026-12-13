@@ -68,7 +68,12 @@ class InputInbox {
   }
 
   /// Revalidate a queue snapshot under the same lease that starts the run.
-  void verifyPending(Json receipt, String text, {required bool resume}) {
+  void verifyPending(
+    Json receipt,
+    String text, {
+    required bool resume,
+    required bool hasAttachments,
+  }) {
     if (resume ||
         receipt['kind'] == 'context' ||
         rows.any(
@@ -82,7 +87,7 @@ class InputInbox {
         )) {
       throw StateError('Input is not pending');
     }
-    if (liveText(receipt) != text) {
+    if (hasAttachments || liveText(receipt) != text) {
       throw const FormatException('Request id reused with different input');
     }
   }

@@ -10,6 +10,7 @@ final _credentialText = RegExp(
   r'|://[^/\s@]+:[^/\s@]+@'
   r'|[?&](?:access_token|api_key|password|secret|signature)=',
   caseSensitive: false,
+  multiLine: true,
 );
 
 // Preserve prose around credentials in display text. Structured data still
@@ -74,6 +75,15 @@ bool isCredentialTuple(List value) =>
     isCredentialName(value.first as String);
 
 bool isCredentialText(String text) => _credentialText.hasMatch(text);
+
+/// A provider can repeat a header value without its accompanying prose.
+Iterable<String> credentialValuesInText(String text) sync* {
+  for (final match in _inlineCredential.allMatches(text)) {
+    final prefix = match[1] ?? match[2] ?? match[3] ?? match[4]!;
+    final value = match[0]!.substring(prefix.length).trim();
+    if (value.isNotEmpty) yield value;
+  }
+}
 
 const redactedCredential = '[redacted]';
 

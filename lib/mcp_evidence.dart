@@ -70,6 +70,58 @@ Json redactMcpEvidence(
   return visit(event) as Json;
 }
 
+/// Mask a detached event, keeping routing IDs, status fields and checkpoint
+/// structure intact. A redacted checkpoint cannot supply executable arguments.
+void maskToolEvidence(Json event, Set<String> secrets) {
+  String mask(String text) => maskKnownCredentials(text, secrets);
+  Object? payload(Object? value) => switch (value) {
+    String text => mask(text),
+    List items => items.map(payload).toList(),
+    Json fields => {
+      for (final e in fields.entries) mask(e.key): payload(e.value),
+    },
+    _ => value,
+  };
+
+  void visit(Object? item) {
+    if (item is List) {
+      item.forEach(visit);
+    } else if (item is Json) {
+      for (final key in item.keys.toList()) {
+        final value = item[key];
+        switch (key) {
+          case 'arguments':
+            final masked = payload(value);
+            if (jsonEncode(value) != jsonEncode(masked))
+              item['argumentsRedacted'] = true;
+            item[key] = masked;
+          case 'result' ||
+              'diff' ||
+              'preview' ||
+              'hookModifiedArguments' ||
+              'argumentsError' ||
+              'resource' ||
+              'detail' ||
+              'command' ||
+              'remainingEditPaths' ||
+              'question' ||
+              'options' ||
+              'prompt':
+            item[key] = payload(value);
+          case 'checkpoint' ||
+              'next' ||
+              'remainingCalls' ||
+              'calls' ||
+              'taskWait':
+            visit(value);
+        }
+      }
+    }
+  }
+
+  visit(event);
+}
+
 /// Apply known values to prose and keys in a detached compaction document.
 Json protectMcpCompaction(
   Json document,

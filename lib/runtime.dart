@@ -538,6 +538,7 @@ class Run {
     String protectedText(String text) {
       if (isCredentialText(text)) {
         rememberSecret(text);
+        evidenceSecrets.addAll(credentialValuesInText(text));
         return redactedCredential;
       }
       if (known(text)) protectedTurn = true;
@@ -600,6 +601,7 @@ class Run {
           redact: redactCredentialEvidence,
         );
       }
+      if (proseSecrets.isNotEmpty) maskToolEvidence(sanitized, proseSecrets);
       return sanitized;
     }
 
@@ -637,7 +639,8 @@ class Run {
       }
       if (observe == null) return;
       final notification =
-          (type == 'runStarted' ||
+          (evidenceSecrets.isNotEmpty ||
+              type == 'runStarted' ||
               type == 'modelResponded' ||
               type == 'runFinished' ||
               event.containsKey('responseModel') ||
@@ -1760,7 +1763,8 @@ class Run {
             showDelta(display.add(event.text));
           }
           if (streaming && logDeltas) {
-            if (event is TextDelta && mcp == null) buffered.write(event.text);
+            if (event is TextDelta && mcp == null && evidenceSecrets.isEmpty)
+              buffered.write(event.text);
             if (event is CallFragment) {
               final previous = progress[event.index];
               progress[event.index] = {

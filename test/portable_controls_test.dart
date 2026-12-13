@@ -52,6 +52,216 @@ void main() {
         (_, _) async => Reply.answer('ok'),
         (_) async => true,
       );
+      test(
+        'automatic discard wins over the pre-recovery queue snapshot',
+        () async {
+          final model = _Echo();
+          final running = a.submit(
+            'one',
+            'start',
+            null,
+            (_) async => true,
+            client: model,
+          );
+          await model.entered.future;
+          final receipt = await a.queueAsync('next', requestId: 'q');
+          final prefix = (await b.read()).events;
+          model.release.complete();
+          await running;
+          if (stored) {
+            db.data[(collection: 'sessions', id: id)] = JournalData(prefix);
+          } else {
+            File('${dir.path}/events.jsonl').writeAsStringSync(
+              '${prefix.map(jsonEncode).join("\n")}\n',
+              flush: true,
+            );
+          }
+          final input = (await b.queuedInputAsync())!;
+          await expectLater(
+            send(input.requestId, input.text),
+            throwsStateError,
+          );
+          final rows = (await b.read()).events.where(
+            (e) => e['inputId'] == receipt['inputId'],
+          );
+          expect(rows.map((e) => e['type']), [
+            'inputReceived',
+            'inputDiscarded',
+          ]);
+        },
+      );
+
+      test('text receipt cannot authorize attachments', () async {
+        await b.queueAsync('first', requestId: 'q');
+        await expectLater(
+          a.submit(
+            'q',
+            'first',
+            (_, _) async => Reply.answer('wrong'),
+            (_) async => true,
+            images: [
+              ImageContent('image/png', [1, 2, 3]),
+            ],
+          ),
+          throwsFormatException,
+        );
+        expect((await send('q', 'first')).status, 'completed');
+      });
+
+      test(
+        'the starting request is reserved before dependency flush',
+        () async {
+          final tasks = ExampleStore();
+          final engine = await HarnessEngine.stored(tasks, namespace: 'tree');
+          addTearDown(engine.close);
+          final entered = Completer<void>(), release = Completer<void>();
+          await a.setBudget('cap', 50000, null, null);
+          tasks.beforeCommit = (_) async {
+            entered.complete();
+            await release.future;
+          };
+          engine.orchestrator!.tasks.recordBudget('a' * 32, {
+            'type': 'budgetReserved',
+            'reservationId': 'fixture',
+            'tokens': 1,
+          });
+          final model = _Echo()..release.complete();
+          final running = a.submit(
+            'key',
+            'first',
+            null,
+            (_) async => true,
+            client: model,
+            orchestrator: engine.orchestrator,
+          );
+          await entered.future;
+          try {
+            await expectLater(
+              a.queueAsync('second', requestId: 'key'),
+              throwsFormatException,
+            );
+          } finally {
+            release.complete();
+            await running;
+          }
+          expect(
+            (await b.read()).events.where((e) => e['type'] == 'inputReceived'),
+            isEmpty,
+          );
+        },
+      );
+
+      for (final line in ['\n', '\r', '\r\n']) {
+        test('multiline header is protected ${jsonEncode(line)}', () async {
+          final text =
+              'only a fixture${line}X-API-Key: imagined-record-41${line}end';
+          await expectLater(b.queueAsync(text), throwsFormatException);
+          final model = _Echo();
+          final running = a.submit(
+            'one',
+            'start',
+            null,
+            (_) async => true,
+            client: model,
+          );
+          await model.entered.future;
+          final receipt = await a.queueAsync(text, requestId: 'q');
+          model.release.complete();
+          await running;
+          expect(receipt['inputTextSha256'], isNotNull);
+          expect((await a.queuedInputAsync())?.text, text);
+          expect(
+            jsonEncode((await b.read()).events),
+            isNot(contains('imagined-record-41')),
+          );
+        });
+      }
+      test(
+        'ordinary tool uses original protected input with isolated evidence',
+        () async {
+          const text = 'Bearer invented-record-19';
+          final model = _Echo();
+          final running = a.submit(
+            'one',
+            'start',
+            null,
+            (_) async => true,
+            client: model,
+          );
+          await model.entered.future;
+          await a.queueAsync(text, requestId: 'q');
+          model.release.complete();
+          await running;
+          final input = (await a.queuedInputAsync())!;
+          final seen = <Json>[];
+          final notifications = <Json>[];
+          final result = await a.submit(
+            input.requestId,
+            input.text,
+            null,
+            (_) async => true,
+            client: _Echo(text),
+            onEvent: notifications.add,
+            tools: {
+              'echo': Tool((args) {
+                seen.add(args);
+                return {'echoed': args};
+              }),
+            },
+          );
+          expect(result.status, 'completed');
+          expect(seen.single['nested'][0]['value'], text);
+          final rows = (await b.read()).events;
+          for (final list in [rows, notifications]) {
+            expect(jsonEncode(list), isNot(contains('invented-record-19')));
+          }
+          expect(
+            rows.firstWhere(
+              (e) => e['type'] == 'toolProposed',
+            )['argumentsRedacted'],
+            true,
+          );
+        },
+      );
+
+      if (!stored)
+        test(
+          'late control during paused hook cannot cancel this checkpoint',
+          () async {
+            final entered = Completer<void>(), release = Completer<void>();
+            final result = a.submit(
+              'run',
+              'ask',
+              (_, _) async => Reply.call('ping', {}),
+              (_) async => true,
+              stallRepeat: 1,
+              tools: {
+                'ping': Tool((_) => {'ok': true}),
+              },
+              hooks: SessionHooks(
+                onTurnFinished: (e, _) async {
+                  entered.complete();
+                  await release.future;
+                },
+              ),
+            );
+            await entered.future;
+            try {
+              expect(await b.cancelAsync('late'), isNull);
+              await Future<void>.delayed(const Duration(milliseconds: 240));
+            } finally {
+              release.complete();
+              expect((await result).status, 'paused');
+            }
+            await b.recover();
+            final state = await b.read();
+            expect(state.pause, isNotNull);
+            expect(
+              state.events.where((e) => e['type'] == 'cancelRequested'),
+              isEmpty,
+            );
+          },
+        );
       test('discard invalidates a stale reader before submit', () async {
         final receipt = await a.queueAsync('discard me', requestId: 'q');
         final stale = (await a.queuedInputAsync())!;
@@ -348,4 +558,39 @@ void main() {
       expect((await submit(second)).status, 'completed');
     },
   );
+}
+
+class _Echo implements ModelClient {
+  _Echo([this.text]);
+  final String? text;
+  final entered = Completer<void>(), release = Completer<void>();
+  @override
+  String get adapter => 'fixture';
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    if (text == null) {
+      entered.complete();
+      await release.future;
+    } else if (history.last['role'] == 'user') {
+      expect(history.last['text'], text);
+      yield CallFragment(
+        0,
+        jsonEncode({
+          'nested': [
+            {'value': text},
+          ],
+        }),
+        name: 'echo',
+        id: 'fixture',
+      );
+      yield AttemptCompleted('toolUse', 'tool_use');
+      return;
+    }
+    yield TextDelta('ok');
+    yield AttemptCompleted('endTurn', 'stop');
+  }
 }

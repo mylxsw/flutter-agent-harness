@@ -223,23 +223,31 @@ class DurableSession {
       return turn;
     }
     if (_directory != null) {
-      final target = cancel(request);
+      final before = transcript;
+      final prior = _cancelledTurn(before.events, request);
+      if (prior != null) return prior;
+      final target = _forwardCancel(before, request);
       if (target == null) return null;
       final watch = Stopwatch()..start();
-      while (true) {
-        final active = SessionWriter.active(directory);
-        final state = await read();
-        final accepted = _cancelledTurn(state.events, request);
-        if (accepted != null) return accepted;
-        if (!active ||
-            state.finishes.containsKey(target) ||
-            state.pause?['runId'] == target)
-          return null;
-        if (watch.elapsed > const Duration(seconds: 10)) {
-          throw TimeoutException('Cancellation receipt not confirmed');
-        }
-        await Future<void>.delayed(const Duration(milliseconds: 40));
+      // Scan the committed prefix once, then only newly appended bytes.
+      final feed = SessionFeed(directory).lines(
+        after: before.events.length,
+        follow: true,
+        keepFollowing: () {
+          if (watch.elapsed > const Duration(seconds: 10)) {
+            throw TimeoutException('Cancellation receipt not confirmed');
+          }
+          return SessionWriter.active(directory);
+        },
+      );
+      await for (final line in feed) {
+        final e = jsonDecode(line) as Json;
+        if (e['runId'] != target) continue;
+        if (e['type'] == 'cancelRequested' && e['requestId'] == request)
+          return target;
+        if (_phaseEvents.contains(e['type'])) return null;
       }
+      return null;
     }
     return _cancelledTurn(await repository.history(), request);
   }
@@ -466,18 +474,36 @@ class DurableSession {
   }
 
   Directory get controls => Directory('${directory.path}/control');
+  static const _phaseEvents = {
+    'runStarted',
+    'runResumed',
+    'runPaused',
+    'runFinished',
+  };
+  static int? _activePhase(List<Json> rows, String turn) {
+    for (final e in rows.reversed) {
+      if (e['runId'] != turn || !_phaseEvents.contains(e['type'])) continue;
+      return e['type'] == 'runStarted' || e['type'] == 'runResumed'
+          ? e['sequence'] as int
+          : null;
+    }
+    return null;
+  }
+
   String? cancel(String request) {
     final state = transcript;
-    for (final e in state.events.where(
-      (e) => e['type'] == 'cancelRequested' && e['requestId'] == request,
-    )) {
-      return e['runId'];
-    }
-    final turn = state.unfinished.lastOrNull?['runId'];
-    if (turn == null || !SessionWriter.active(directory)) return null;
+    return _cancelledTurn(state.events, request) ??
+        _forwardCancel(state, request);
+  }
+
+  String? _forwardCancel(Transcript state, String request) {
+    final turn = state.unfinished.lastOrNull?['runId'] as String?;
+    if (turn == null) return null;
+    final phase = _activePhase(state.events, turn);
+    if (phase == null || !SessionWriter.active(directory)) return null;
     controls.createSync();
     final key = sha256.convert(utf8.encode(request));
-    final file = File('${controls.path}/cancel-$turn-$key.json');
+    final file = File('${controls.path}/cancel-$turn-$phase-$key.json');
     final tmp = File('${controls.path}/${newId()}.tmp');
     tmp.writeAsStringSync(jsonEncode(request), flush: true);
     try {
@@ -1454,7 +1480,8 @@ class DurableSession {
     }
 
     void recordCancel(String id) {
-      if (!active || !seen.add(id)) return;
+      if (!active || _activePhase(writer.rows, turn) == null || !seen.add(id))
+        return;
       writer.record({
         'type': 'cancelRequested',
         'runId': turn,
@@ -1476,7 +1503,9 @@ class DurableSession {
             redactInputEvidence?.call(text, _inputCredentials.add) ?? text;
         final redacted = redactJournal?.call(evidence) ?? evidence;
         if (isCredentialText(redacted)) {
-          _inputCredentials.add(redacted);
+          _inputCredentials
+            ..add(redacted)
+            ..addAll(credentialValuesInText(redacted));
           return redactedCredential;
         }
         return maskKnownCredentials(redacted, _inputCredentials);
@@ -1536,7 +1565,11 @@ class DurableSession {
           continue;
         }
         if (p.basename(f.path).startsWith('cancel-$turn-')) {
-          recordCancel(jsonDecode(f.readAsStringSync()) as String);
+          final phase = _activePhase(writer.rows, turn);
+          if (phase != null &&
+              p.basename(f.path).startsWith('cancel-$turn-$phase-')) {
+            _liveCancel?.call(jsonDecode(f.readAsStringSync()) as String);
+          }
           f.deleteSync();
         }
       }
@@ -1556,9 +1589,6 @@ class DurableSession {
           )
           .lastOrNull;
       inbox.discardUnavailableFollowUps(writer);
-      if (inputReceipt != null) {
-        inbox.verifyPending(inputReceipt, task, resume: resume);
-      }
       final workspace = _directory != null || suppliedWorkspace != null
           ? files(state)
           : null;
@@ -1592,6 +1622,14 @@ class DurableSession {
         }
         for (final event in state.recoveryRecords()) writer.record(event);
         state = Transcript.fold(writer.rows);
+      }
+      if (inputReceipt != null) {
+        inbox.verifyPending(
+          inputReceipt,
+          task,
+          resume: resume,
+          hasAttachments: images.isNotEmpty,
+        );
       }
       final pause = state.pause;
       List<Json> checkpointCalls = [];
@@ -1710,20 +1748,7 @@ class DurableSession {
         final prior = _cancelledTurn(writer.rows, id);
         if (prior != null) return prior;
         if (!active || token.cancelled) return null;
-        if (writer.rows.reversed
-                .where(
-                  (e) =>
-                      e['runId'] == turn &&
-                      const {
-                        'runPaused',
-                        'runResumed',
-                        'runFinished',
-                        'runStarted',
-                      }.contains(e['type']),
-                )
-                .firstOrNull?['type']
-            case 'runPaused' || 'runFinished' || null)
-          return null;
+        if (_activePhase(writer.rows, turn) == null) return null;
         recordCancel(id);
         return turn;
       };
@@ -1789,6 +1814,12 @@ class DurableSession {
           if (!active || token.cancelled) {
             throw StateError('No active turn to steer');
           }
+          // Admission may await another ledger before runStarted exists.
+          if (input['requestId'] == request) {
+            throw const FormatException(
+              'Request id belongs to the starting turn',
+            );
+          }
           return inbox.record(writer, input, turn);
         };
         if (_directory != null)
@@ -1801,7 +1832,7 @@ class DurableSession {
                 'Input addressed to an inactive turn',
               );
             }
-            inbox.record(writer, input, turn);
+            _liveInput!(input);
           });
       }
       final rows = state.events.where((e) => e['runId'] == turn);
