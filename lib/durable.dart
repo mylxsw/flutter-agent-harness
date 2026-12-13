@@ -52,6 +52,23 @@ class TurnOutcome {
   });
 }
 
+Map<String, Tool> _sessionTools(
+  HarnessPolicy? gate,
+  Workspace? workspace,
+  Map<String, Tool> tools,
+  Set<String> disabled,
+  List<Json> Function()? history,
+) => {
+  ...?gate?.tools,
+  if (gate == null && workspace != null) ...workspace.tools(writable: true),
+  ...tools,
+  if (history != null) ...{
+    if (!disabled.contains('ask_user')) 'ask_user': askUser,
+    if (!disabled.contains('history_search'))
+      'history_search': historySearch(history),
+  },
+};
+
 class DurableSession {
   final Directory? _directory;
   Directory get directory =>
@@ -206,6 +223,19 @@ class DurableSession {
 
   /// Deliver local steering without writing its original text to a spool.
   Json steer(String text, {String? requestId}) {
+    if (_directory == null)
+      throw StateError('Use steerAsync for stored sessions');
+    return _steer(text, requestId);
+  }
+
+  Future<Json> steerAsync(String text, {String? requestId}) async {
+    final writer = _jobWriter;
+    final receipt = _steer(text, requestId);
+    if (writer case final BufferedEventLog journal) await journal.flush();
+    return receipt;
+  }
+
+  Json _steer(String text, String? requestId) {
     final receive = _liveInput;
     if (receive == null) throw StateError('No active turn to steer');
     return receive({
@@ -379,7 +409,10 @@ class DurableSession {
   Future<Json> inspectContext(
     int window,
     int reserve,
-    PolicyOptions options, {
+    PolicyOptions? options, {
+    Map<String, Tool> tools = const {},
+    PolicyGate? hostPolicy,
+    Set<String> disabled = const {},
     bool compact = false,
     bool dryRun = false,
     num? compactionRatio,
@@ -391,31 +424,44 @@ class DurableSession {
           ? await read()
           : Transcript.fold(writer.rows);
       final planningEvents = [...state.events];
-      final gate = _directory == null
+      if (options != null && hostPolicy != null)
+        throw ArgumentError('Supply one policy');
+      final workspace = _directory != null || suppliedWorkspace != null
+          ? files(state)
+          : null;
+      final gate = options == null
+          ? null
+          : _directory == null
           ? HarnessPolicy.hosted(
               options,
               state.workspace ?? state.events.first['sessionId'],
+              files: workspace,
               history: state.events,
             )
           : createPolicy(
               options,
-              files(state),
+              workspace!,
               store?.directory,
               directory,
               state.events,
               (_) {},
             );
-      await gate.refresh('', const {});
-      final schemas = {
-        for (final e in {
-          ...gate.tools,
-          'ask_user': askUser,
-          'history_search': historySearch(() => state.events),
-        }.entries)
-          if (e.value.metaFor(e.key).visibility == ToolVisibility.model &&
-              e.value.discoverableBy(gate.role))
-            e.key: e.value.modelSchema,
-      };
+      await gate?.refresh('', const {});
+      final policy = hostPolicy ?? gate;
+      final registry = _sessionTools(
+        gate,
+        workspace,
+        tools,
+        disabled,
+        () => state.events,
+      );
+      if (policy case final ConnectedToolRegistry connected
+          when registry.containsKey('mcp_invoke')) {
+        for (final entry in (await connected.connectedTools()).entries) {
+          registry.putIfAbsent(entry.key, () => entry.value);
+        }
+      }
+      final schemas = modelSchemas(registry, policy?.role);
       Json? latest;
       Json? latestOutcome;
       final planner = ContextPlanner(
@@ -451,7 +497,7 @@ class DurableSession {
         inspect: true,
         protectEvidence: (document) => protectMcpCompaction(
           document,
-          gate.tools['mcp_invoke']?.credentialValues?.call() ?? const [],
+          registry['mcp_invoke']?.credentialValues?.call() ?? const [],
           redact: redactJournal,
         ),
       );
@@ -473,7 +519,7 @@ class DurableSession {
           inspect: !compact,
           protectEvidence: (document) => protectMcpCompaction(
             document,
-            gate.tools['mcp_invoke']?.credentialValues?.call() ?? const [],
+            registry['mcp_invoke']?.credentialValues?.call() ?? const [],
             redact: redactJournal,
           ),
         );
@@ -1280,7 +1326,7 @@ class DurableSession {
                     .fold<int>(0, (n, e) => n + (e['costMicros'] as int? ?? 0));
       void record(String type, Json data) {
         final e = writer.record({'type': type, 'runId': turn, ...data});
-        onEvent?.call(e);
+        writer.afterCommit(() => onEvent?.call(e));
       }
 
       final ledger =
@@ -1304,17 +1350,13 @@ class DurableSession {
                   ? sessionRemaining
                   : null,
             );
-      final baseTools = {
-        ...?gate?.tools,
-        if (gate == null && workspace != null)
-          ...workspace.tools(writable: true),
-        ...tools,
-        if (client != null) ...{
-          if (!disabled.contains('ask_user')) 'ask_user': askUser,
-          if (!disabled.contains('history_search'))
-            'history_search': historySearch(() => writer.rows),
-        },
-      };
+      final baseTools = _sessionTools(
+        gate,
+        workspace,
+        tools,
+        disabled,
+        client == null ? null : () => writer.rows,
+      );
       final scope = taskRuntime == null || taskEnvironment == null
           ? null
           : TaskScope(
@@ -1426,6 +1468,7 @@ class DurableSession {
                 record,
                 client,
                 ledger: ledger,
+                deadline: deadline,
                 commit: writer is BufferedEventLog
                     ? (writer as BufferedEventLog).flush
                     : null,

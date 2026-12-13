@@ -30,13 +30,18 @@ abstract class Continuations {
     final ref = event['continuation'];
     if (ref == null || ref['format'] != 1 || ref['adapter'] != adapter)
       return null;
-    final bytes = load(event['attemptId'], ref['bytes']);
+    if (ref['bytes'] is! int || ref['bytes'] < 0 || ref['bytes'] > 1024 * 1024)
+      return null;
+    return decode(ref, load(event['attemptId'], ref['bytes']));
+  }
+
+  static Json? decode(Json ref, List<int>? bytes) {
     if (bytes == null ||
         bytes.length != ref['bytes'] ||
         bytes.length > 1024 * 1024)
       return null;
     if (sha256.convert(bytes).toString() != ref['sha256']) return null;
-    return {'adapter': adapter, 'data': jsonDecode(utf8.decode(bytes))};
+    return {'adapter': ref['adapter'], 'data': jsonDecode(utf8.decode(bytes))};
   }
 }
 

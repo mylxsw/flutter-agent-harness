@@ -178,6 +178,7 @@ class ContextPlanner {
   final List<Json> Function() rows;
   final Emit emit;
   final Future<void> Function()? commit;
+  final DateTime? deadline;
   final ModelClient? client;
   final Json modelIdentity;
   final BudgetLedger? ledger;
@@ -189,6 +190,7 @@ class ContextPlanner {
     this.client, {
     this.ledger,
     this.commit,
+    this.deadline,
     this.modelIdentity = const {},
     this.compactionRatio = 0.8,
   });
@@ -565,6 +567,13 @@ class ContextPlanner {
             if (modelIdentity.isNotEmpty) 'model': modelIdentity,
           });
           if (this.commit != null) await this.commit!();
+          if (cancel.cancelled ||
+              deadline != null && !DateTime.now().isBefore(deadline!)) {
+            final reason = cancel.cancelled ? 'cancelled' : 'deadline';
+            emit('modelAttemptAborted', {...metadata, 'reason': reason});
+            ledger?.release(attempt, reason);
+            return messages;
+          }
           method = 'model';
           final assembler = ResponseAssembler(
             onAccounting: (data) => emit('modelUsageReported', {

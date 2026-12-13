@@ -22,7 +22,7 @@ void main() {
           effects++;
           return {'status': 'ok'};
         },
-        meta: const ToolMeta('post', '1', SideEffect.write),
+        // diff alone infers a write. Interrupted writes must block replay.
         diff: (_) => 'post',
       ),
     },

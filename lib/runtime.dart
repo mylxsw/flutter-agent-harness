@@ -288,6 +288,25 @@ abstract interface class BufferedEventLog implements EventLog {
   Future<void> flush();
 }
 
+abstract interface class CommitNotifications {
+  void afterCommit(void Function() notify);
+}
+
+// Preserve the original exception across the tool and provider error handlers.
+class _JournalFailure {
+  _JournalFailure(this.cause, this.stack);
+  final Object cause;
+  final StackTrace stack;
+}
+
+Map<String, Json> modelSchemas(Map<String, Tool> tools, String? role) =>
+    Map.unmodifiable({
+      for (final entry in tools.entries)
+        if (entry.value.metaFor(entry.key).visibility == ToolVisibility.model &&
+            entry.value.discoverableBy(role))
+          entry.key: _freeze(entry.value.modelSchema) as Json,
+    });
+
 class MemoryLog implements EventLog {
   @override
   final String sessionId = newId();
@@ -349,11 +368,7 @@ class Run {
   final String? parentRunId;
   final Json approvalContext;
   late Map<String, Json> _schemas = _snapshotSchemas();
-  Map<String, Json> _snapshotSchemas() => Map.unmodifiable(
-    Map.fromEntries(
-      _tools.entries.where((entry) => entry.value.discoverableBy(policy?.role)),
-    ).map((name, tool) => MapEntry(name, _freeze(tool.modelSchema) as Json)),
-  );
+  Map<String, Json> _snapshotSchemas() => modelSchemas(_tools, policy?.role);
   List<Json> get _inventory => List.unmodifiable([
     for (final entry in _schemas.entries)
       Map<String, dynamic>.unmodifiable({
@@ -437,7 +452,11 @@ class Run {
     final pending = log is BufferedEventLog ? log as BufferedEventLog : null;
     final notifications = <Json>[];
     Future<void> commit() async {
-      await pending!.flush();
+      try {
+        await pending!.flush();
+      } catch (e, stack) {
+        throw _JournalFailure(e, stack);
+      }
       final ready = notifications.toList();
       notifications.clear();
       for (final event in ready) {
@@ -446,7 +465,7 @@ class Run {
     }
 
     try {
-      return await _execute(
+      final outcome = await _execute(
         message,
         runId,
         images,
@@ -457,8 +476,10 @@ class Run {
         notifications,
         commit,
       );
-    } finally {
       if (pending != null) await commit();
+      return outcome;
+    } on _JournalFailure catch (error) {
+      Error.throwWithStackTrace(error.cause, error.stack);
     }
   }
 
@@ -473,6 +494,7 @@ class Run {
     List<Json> notifications,
     Future<void> Function() commit,
   ) async {
+    bool expired() => deadline != null && !now().isBefore(deadline!);
     final blocks = [for (final image in images) image.toJson()];
     runId ??= newId();
     final evidenceSecrets = evidenceCredentials ?? <String>{};
@@ -577,10 +599,14 @@ class Run {
         ...data,
       };
       final safe = evidence(event);
-      if (auditLog == null) {
-        log.append(safe);
-      } else {
-        auditLog.appendCheckpointAudit(safe);
+      try {
+        if (auditLog == null) {
+          log.append(safe);
+        } else {
+          auditLog.appendCheckpointAudit(safe);
+        }
+      } catch (e, stack) {
+        throw _JournalFailure(e, stack);
       }
       if (observe == null) return;
       final notification =
@@ -594,7 +620,9 @@ class Run {
                   (event['result'] as Json).containsKey('feedback')
           ? safe
           : event);
-      if (pending == null) {
+      if (log case final CommitNotifications committed) {
+        committed.afterCommit(() => observe!(notification));
+      } else if (pending == null) {
         observe!(notification);
       } else {
         notifications.add(notification);
@@ -1152,7 +1180,7 @@ class Run {
                 result = {'status': 'cancelled'};
               } else {
                 final command = name == 'run_command' || name == 'run_shell';
-                final effectiveTimeout =
+                int? remainingTimeout() =>
                     (command || tool.resolveCapability != null) &&
                         deadline != null
                     ? min(
@@ -1162,14 +1190,16 @@ class Run {
                         deadline!.difference(now()).inMilliseconds,
                       )
                     : null;
-                if (effectiveTimeout != null && effectiveTimeout <= 0)
+                final effectiveTimeout = remainingTimeout();
+                if (expired() ||
+                    effectiveTimeout != null && effectiveTimeout <= 0)
                   return await pauseCalls('deadline');
-                final context = ToolContext(
+                ToolContext context() => ToolContext(
                   cancellation,
                   (type, data) =>
                       emit(type, {'toolCallId': call['toolCallId'], ...data}),
                   resource,
-                  effectiveTimeout,
+                  remainingTimeout(),
                   (
                     sessionId: log.sessionId,
                     runId: runId!,
@@ -1183,17 +1213,27 @@ class Run {
                       : null,
                 );
                 if (tool.prepare case final prepare?) {
-                  auditLog?.syncCheckpointAudit();
+                  if (name == 'task_dispatch' && arguments['wait'] == true) {
+                    emit('taskDispatchRequested', {
+                      'toolCallId': call['toolCallId'],
+                    });
+                  }
+                  try {
+                    auditLog?.syncCheckpointAudit();
+                  } catch (e, stack) {
+                    throw _JournalFailure(e, stack);
+                  }
                   if (pending != null) await commit();
-                  prepare(arguments, context);
+                  if (cancellation.cancelled) throw ToolFailure('cancelled');
+                  if (expired()) return await pauseCalls('deadline');
+                  prepare(arguments, context());
                 }
                 started = true;
                 emit('toolStarted', {
                   if (effectiveTimeout != null)
                     'effectiveTimeoutMs': effectiveTimeout,
                   ...call,
-                  if (policy != null || tool.meta != null)
-                    'sideEffect': tool.metaFor(name).sideEffect.name,
+                  'sideEffect': tool.metaFor(name).sideEffect.name,
                   if (policy != null &&
                       tool.metaFor(name).sideEffect == SideEffect.write)
                     'expectedVersion': arguments['expectedVersion'] ?? 'absent',
@@ -1206,14 +1246,23 @@ class Run {
                 });
                 if (pending != null) await commit();
                 if (cancellation.cancelled) throw ToolFailure('cancelled');
+                if (expired() || (remainingTimeout() ?? 1) <= 0) {
+                  emit('toolFinished', {
+                    ...call,
+                    'result': {'status': 'skipped', 'reason': 'deadline'},
+                  });
+                  return await pauseCalls('deadline');
+                }
                 result =
                     answer ??
                     (tool.start == null
                         ? tool.execute(arguments)
-                        : await tool.start!(arguments, context));
+                        : await tool.start!(arguments, context()));
                 if (tool.diff != null) afterEffect?.call(call);
               }
             }
+          } on _JournalFailure {
+            rethrow;
           } on ToolSuspension catch (e) {
             return pause(
               e.reason,
@@ -1238,8 +1287,6 @@ class Run {
           } on Conflict {
             result = {'status': 'conflict'};
           } catch (e) {
-            // Never turn a failed journal write into a retryable tool result.
-            if (pending != null) await pending.flush();
             result = {'status': 'rejected', 'reason': e.toString()};
           }
         }
@@ -1451,6 +1498,25 @@ class Run {
           },
       });
       if (pending != null) await commit();
+      if (cancellation.cancelled || expired() || steering?.inputId != null) {
+        final reason = cancellation.cancelled
+            ? 'cancelled'
+            : steering?.inputId != null
+            ? 'superseded'
+            : 'deadline';
+        if (native != null)
+          emit('modelAttemptAborted', {
+            'attemptId': attemptId,
+            'reason': reason,
+            if (steering?.inputId != null) 'inputId': steering!.inputId,
+          });
+        ledger?.release(attemptId, reason);
+        if (reason == 'superseded') {
+          turn--;
+          continue;
+        }
+        return cancellation.cancelled ? finish('cancelled') : pause('deadline');
+      }
       late Reply reply;
       final assembler = ResponseAssembler(
         onAccounting: (data) =>
@@ -1585,6 +1651,8 @@ class Run {
         }
         showDelta(display.flush());
         reply = response;
+      } on _JournalFailure {
+        rethrow;
       } catch (e) {
         flush();
         ledger?.settle(

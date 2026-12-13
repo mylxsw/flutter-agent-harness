@@ -102,7 +102,7 @@ class InputInbox {
       },
     });
     if (protected) _liveText[id] = text;
-    onReceive?.call(row);
+    writer.afterCommit(() => onReceive?.call(row));
     return row;
   }
 
@@ -251,7 +251,7 @@ class InputInbox {
 
   Json _update(SessionJournal writer, Json data) {
     final row = writer.record(data);
-    onStatus?.call(row);
+    writer.afterCommit(() => onStatus?.call(row));
     return row;
   }
 

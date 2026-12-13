@@ -44,7 +44,8 @@ class Sessions {
       final attempt = row['attemptId'];
       if (source.blobs[attempt] case final List<int> bytes
           when row['continuation']?['format'] == 1) {
-        blobs[attempt] = bytes;
+        if (Continuations.decode(row['continuation'], bytes) != null)
+          blobs[attempt] = bytes;
       }
     }
     return _publish(rows, blobs);
@@ -128,6 +129,8 @@ class StoredJournal extends SessionJournal implements BufferedEventLog {
     stream?.add(buffer.rows.last);
   }
 
+  @override
+  void afterCommit(void Function() notify) => buffer.afterCommit(notify);
   @override
   void appendCheckpointAudit(Json event) => append(event);
   @override

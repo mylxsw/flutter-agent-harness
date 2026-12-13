@@ -110,9 +110,7 @@ class InputPolicy {
     InputPolicySource Function()? source, {
     bool hasCredentials = false,
   }) {
-    final prior = Session.history(
-      session,
-    ).where((row) => row['type'] == event).lastOrNull;
+    final prior = writer.rows.where((row) => row['type'] == event).lastOrNull;
     if (source == null) {
       // A generic host without a configured policy must preserve an existing
       // terminal binding, but cannot reuse it for new unmanaged credentials.

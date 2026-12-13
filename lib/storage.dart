@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:collection';
 
 import 'runtime.dart';
 
@@ -47,6 +48,15 @@ class JournalBuffer {
   final Map<String, List<int>> blobs;
   final _pending = <String, List<int>>{};
   int _committed;
+  final _notifications = Queue<(int, void Function())>();
+  void afterCommit(void Function() notify) {
+    if (_committed == rows.length) {
+      notify();
+    } else {
+      _notifications.add((rows.length, notify));
+    }
+  }
+
   Future<void>? _draining, _closing;
 
   void add(Json row) {
@@ -72,6 +82,10 @@ class JournalBuffer {
       _pending.clear();
       await lease.append(_committed, batch);
       _committed += batch.rows.length;
+      while (_notifications.isNotEmpty &&
+          _notifications.first.$1 <= _committed) {
+        _notifications.removeFirst().$2();
+      }
     }
     _draining = null;
   }

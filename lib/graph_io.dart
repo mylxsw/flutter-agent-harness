@@ -310,7 +310,6 @@ class GraphStore {
   }) async {
     graphId(id);
     Directory? dir;
-    int? lock;
     SessionJournal? writer;
     _GraphStreams? streams;
     try {
@@ -328,7 +327,6 @@ class GraphStore {
         if (FileSystemEntity.typeSync(dir.path, followLinks: false) !=
             FileSystemEntityType.directory)
           throw const FormatException('Unknown graph run');
-        lock = lockGraphDirectory(dir.path);
         writer = await SessionWriter.open(dir);
       }
       final rows = writer.rows;
@@ -379,14 +377,10 @@ class GraphStore {
       if (streams != null) execution.verifyWorkers();
       return await action(execution);
     } finally {
-      try {
-        if (streams != null) {
-          await streams.buffer.close();
-        } else {
-          await writer?.close();
-        }
-      } finally {
-        if (lock != null) closeGraphLock(lock);
+      if (streams != null) {
+        await streams.buffer.close();
+      } else {
+        await writer?.close();
       }
     }
   }

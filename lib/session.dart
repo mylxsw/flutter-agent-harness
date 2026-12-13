@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'storage.dart';
+import 'src/graph_files.dart' show lockGraphDirectory, closeGraphLock;
 export 'storage.dart' show SessionBusy;
 import 'dart:io';
 import 'package:path/path.dart' as p;
@@ -66,7 +67,10 @@ class Session implements EventLog {
   }
 }
 
-abstract class SessionJournal implements CheckpointAuditLog {
+abstract class SessionJournal
+    implements CheckpointAuditLog, CommitNotifications {
+  @override
+  void afterCommit(void Function() notify) => notify();
   List<Json> get rows;
   Continuations get continuations;
   FutureOr<void> close();
@@ -121,6 +125,7 @@ class SessionWriter extends SessionJournal {
   final String key;
   final String Function(String)? redact;
   final RandomAccessFile lock, journal;
+  final int? _directoryLock;
   @override
   final String sessionId;
   @override
@@ -130,6 +135,7 @@ class SessionWriter extends SessionJournal {
     this.rows,
     this.redact,
     this.lock,
+    this._directoryLock,
     this.journal,
     this.sessionId,
     this.length,
@@ -138,6 +144,13 @@ class SessionWriter extends SessionJournal {
     if (_claimed.contains(dir.resolveSymbolicLinksSync())) return true;
     final file = File('${dir.path}/writer.lock');
     if (!file.existsSync()) return false;
+    // A process-wide POSIX record lock alone cannot distinguish isolates.
+    try {
+      final fd = lockGraphDirectory(dir.path);
+      if (fd != null) closeGraphLock(fd);
+    } on SessionBusy {
+      return true;
+    }
     final lock = file.openSync();
     try {
       lock.lockSync(FileLock.shared);
@@ -157,7 +170,17 @@ class SessionWriter extends SessionJournal {
     final key = dir.resolveSymbolicLinksSync();
     if (!_claimed.add(key)) throw SessionBusy();
     RandomAccessFile? lock, journal;
+    int? directoryLock;
     try {
+      for (var retry = 0; ; retry++) {
+        try {
+          directoryLock = lockGraphDirectory(key);
+          break;
+        } on SessionBusy {
+          if (retry == 5) rethrow;
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+      }
       lock = File('$key/writer.lock').openSync(mode: FileMode.append);
       for (var retry = 0; ; retry++) {
         try {
@@ -189,15 +212,27 @@ class SessionWriter extends SessionJournal {
         rows,
         redact,
         lock,
+        directoryLock,
         journal,
         rows.first['sessionId'] as String,
         rows.length,
       );
     } catch (_) {
-      journal?.closeSync();
-      lock?.closeSync();
-      _claimed.remove(key);
+      try {
+        journal?.closeSync();
+      } finally {
+        _release(key, lock, directoryLock);
+      }
       rethrow;
+    }
+  }
+
+  static void _release(String key, RandomAccessFile? lock, int? fd) {
+    try {
+      lock?.closeSync();
+    } finally {
+      if (fd != null) closeGraphLock(fd);
+      _claimed.remove(key);
     }
   }
 
@@ -233,8 +268,7 @@ class SessionWriter extends SessionJournal {
         journal.closeSync();
       }
     } finally {
-      lock.closeSync();
-      _claimed.remove(key);
+      _release(key, lock, _directoryLock);
     }
   }
 }
