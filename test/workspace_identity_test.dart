@@ -379,10 +379,11 @@ void main() {
       );
     }
   }
-  for (final committed in [true, false])
+  for (final path in ['committed', 'absent', 'oldAbort', 'manual'])
     test(
-      'mixed policy history resolves the grant by its own invocation committed=$committed',
+      'mixed policy history resolves the grant by its own invocation path=$path',
       () async {
+        final committed = path == 'committed';
         final id = await sessions.create();
         final key = (collection: 'sessions', id: id);
         final repo = sessions.session(id);
@@ -438,7 +439,29 @@ void main() {
           s.recover(policy: old),
           throwsA(isA<GrantRecoveryRequired>()),
         );
-        await s.recover(policy: policy);
+        final memory = MemoryStore.stored(ExampleDocuments(), namespace: 'app');
+        final prior = await memory.bind(sessions, id);
+        if (path == 'manual') {
+          final intent = rows.singleWhere(
+            (e) => e['type'] == 'workspaceGrantRequested',
+          );
+          intent
+            ..remove('ruleSource')
+            ..remove('grantFingerprint');
+          await s.rejectLegacyGrant(
+            intent['operationId'],
+            policy: policy,
+            reviewedRuleId: null,
+          );
+        } else {
+          await s.recover(policy: policy);
+        }
+        if (path == 'oldAbort') {
+          final oldRows = db.data[key]!.rows;
+          oldRows
+              .singleWhere((e) => e['type'] == 'workspaceGrantAborted')
+              .remove('grantWorkspace');
+        }
         await s.recover(policy: policy);
         if (committed) {
           expect(
@@ -449,12 +472,17 @@ void main() {
           );
         } else {
           expect(await rules.history(), isEmpty);
-          expect(
-            (await s.read()).events.singleWhere(
-              (e) => e['type'] == 'workspaceGrantAborted',
-            )['grantWorkspace'],
-            files.root,
-          );
+          if (path != 'oldAbort')
+            expect(
+              (await s.read()).events.singleWhere(
+                (e) =>
+                    e['type'] ==
+                    (path == 'manual'
+                        ? 'approvalDecided'
+                        : 'workspaceGrantAborted'),
+              )['grantWorkspace'],
+              files.root,
+            );
         }
         expect(
           (await MemoryStore.stored(
@@ -463,6 +491,17 @@ void main() {
           ).bind(sessions, id)).workspace,
           files.root,
         );
+        if (prior.workspace != files.root) {
+          await expectLater(
+            prior.invoke(
+              'memory_recall',
+              {'query': 'old'},
+              operation: newId(),
+              policy: HarnessPolicy.hosted(old, id, files: files),
+            ),
+            throwsA(isA<ToolFailure>()),
+          );
+        }
         await s.inspectContext(10000, 100, policy);
         if (!committed) await s.cancelPaused('decline');
         final next = await s.submit(

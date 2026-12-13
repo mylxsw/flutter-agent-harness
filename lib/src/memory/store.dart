@@ -62,13 +62,15 @@ Future<T> _transaction<T>(
   required void Function() authorize,
   required PolicyGate policy,
 }) async {
-  // Only an unbound handle needs the session lease. Keep it until the
-  // memory commit or rollback, excluding a competing first directory bind.
-  final owner = await host._unbound?.open();
+  // A first binding or pending grant recovery can change the policy
+  // partition. Keep that identity stable through commit or rollback.
+  final owner = await host._bindingLease?.open();
   try {
     if (owner != null) {
       final state = Transcript.fold(owner.rows);
-      if (state.fileRoot != null || state.policyWorkspace() != host.workspace)
+      if (state.fileRoot != host._fileRoot ||
+          Transcript.pendingGrants(state.events).isNotEmpty ||
+          state.policyWorkspace() != host.workspace)
         throw ToolFailure('memoryDenied');
     }
     if (host._documents case final store?) {

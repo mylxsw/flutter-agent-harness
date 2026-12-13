@@ -103,9 +103,11 @@ class MemoryStore {
       () => true,
       partitionWorkspace: root,
       fileRoot: state.fileRoot,
-      unbound:
-          state.fileRoot == null &&
-              (state.workspace == null || documents == null)
+      bindingLease:
+          (state.fileRoot == null &&
+                  (state.workspace == null || documents == null)) ||
+              (state.workspace == null &&
+                  Transcript.pendingGrants(state.events).isNotEmpty)
           ? repository
           : null,
     );
@@ -208,7 +210,7 @@ final class WorkerMemory {
 class MemoryHost {
   final String _location, _partitionWorkspace;
   final String? _fileRoot;
-  final SessionRepository? _unbound;
+  final SessionRepository? _bindingLease;
   final DocumentStore? _documents;
   final String workspace, role, roleRevision;
   final Json _identity, _source;
@@ -227,9 +229,9 @@ class MemoryHost {
     this._active, {
     required String partitionWorkspace,
     required String? fileRoot,
-    SessionRepository? unbound,
+    SessionRepository? bindingLease,
     this.roleRevision = '1',
-  }) : _unbound = unbound,
+  }) : _bindingLease = bindingLease,
        _partitionWorkspace = partitionWorkspace,
        _fileRoot = fileRoot,
        _location = store.location,

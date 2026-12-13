@@ -95,6 +95,19 @@ class Transcript {
   String? get fileRoot => _fileRoot;
   String? get effectWorkspace => workspace ?? fileRoot;
 
+  static Map<String, Json> pendingGrants(Iterable<Json> events) {
+    final pending = <String, Json>{};
+    for (final row in events) {
+      if (row['operationId'] case final String id) {
+        if (row['type'] == 'workspaceGrantRequested') pending[id] = row;
+        if (row['type'] == 'approvalDecided' ||
+            row['type'] == 'workspaceGrantAborted')
+          pending.remove(id);
+      }
+    }
+    return pending;
+  }
+
   // Effect claims use the physical root when no logical ID was supplied.
   // Existing grants must keep their original rule partition independently.
   String policyWorkspace({String? suppliedRoot, Json? grant}) {
@@ -120,8 +133,29 @@ class Transcript {
             'approvalDecided',
             'workspaceGrantAborted',
           }.contains(row['type']) &&
-          row['grantWorkspace'] != null)
-        return scopeOf(row['grantWorkspace'])!;
+          row['operationId'] != null) {
+        if (scopeOf(row['grantWorkspace']) case final scope?) return scope;
+        // Older terminal receipts omitted the verified scope. Resolve the
+        // matching intent within this branch, never an adjacent tool's policy.
+        final intents = events.reversed
+            .skipWhile((e) => !identical(e, row))
+            .skip(1)
+            .takeWhile((e) => e['type'] != 'sessionBranched')
+            .where(
+              (e) =>
+                  e['type'] == 'workspaceGrantRequested' &&
+                  e['operationId'] == row['operationId'],
+            )
+            .toList();
+        if (intents.length != 1 ||
+            intents.single['runId'] != row['runId'] ||
+            intents.single['toolCallId'] != row['toolCallId'])
+          throw const GrantRecoveryRequired();
+        return policyWorkspace(
+          suppliedRoot: suppliedRoot,
+          grant: intents.single,
+        );
+      }
       if (row['type'] != 'policyEvaluated') continue;
       if (grant == null &&
           row['workspace'] != sessionId &&
@@ -139,6 +173,12 @@ class Transcript {
       }
     }
     if (recorded != null) return recorded;
+    if (grant != null &&
+        root != null &&
+        events.any(
+          (e) => e['type'] == 'policyEvaluated' && e['workspace'] != null,
+        ))
+      throw const GrantRecoveryRequired();
     // Intermediate builds recorded workspaceBound separately before the
     // first run, but used the session ID to select the rule store.
     if (events.any(

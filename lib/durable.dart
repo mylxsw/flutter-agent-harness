@@ -1102,19 +1102,6 @@ class DurableSession {
     });
   }
 
-  Map<String, Json> _pendingGrants(SessionJournal writer) {
-    final pending = <String, Json>{};
-    for (final row in writer.rows) {
-      if (row['operationId'] case final String id) {
-        if (row['type'] == 'workspaceGrantRequested') pending[id] = row;
-        if (row['type'] == 'approvalDecided' ||
-            row['type'] == 'workspaceGrantAborted')
-          pending.remove(id);
-      }
-    }
-    return pending;
-  }
-
   Future<List<Json>> _grantHistory(
     SessionJournal writer,
     PolicyOptions? options, {
@@ -1158,7 +1145,7 @@ class DurableSession {
   }) async {
     final writer = await _open();
     try {
-      final intent = _pendingGrants(writer)[operationId];
+      final intent = Transcript.pendingGrants(writer.rows)[operationId];
       if (intent == null) {
         _clearObsoleteApprovalPause(writer);
         return false;
@@ -1189,6 +1176,9 @@ class DurableSession {
         'approved': false,
         'recovered': true,
         'reason': 'legacyGrantRejected',
+        'grantWorkspace': Transcript.fold(
+          writer.rows,
+        ).policyWorkspace(grant: intent),
         if (reviewedRuleId != null) 'revokedRuleId': reviewedRuleId,
       });
       _clearObsoleteApprovalPause(writer);
@@ -1301,7 +1291,7 @@ class DurableSession {
     SessionJournal writer,
     PolicyOptions? options,
   ) async {
-    final pending = _pendingGrants(writer);
+    final pending = Transcript.pendingGrants(writer.rows);
     if (pending.isEmpty) {
       _clearObsoleteApprovalPause(writer);
       return;
