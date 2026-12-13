@@ -2,6 +2,14 @@
 
 A pure Dart runtime for adding tool-using agents to Flutter apps. The host supplies a model, tools, and an approval policy. Clients observe run events without managing the model loop.
 
+## Embed the library
+
+Import `package:flutter_agent_harness/harness.dart` and replace only the module
+you need. Run [one custom Skill source](example/portable_skill.dart) with
+`dart example/portable_skill.dart`, or run [an asynchronous session store](example/portable.dart)
+with `dart example/portable.dart`. Both work offline. See [portable storage](docs/portable-storage.md)
+for the default file implementations, optional extensions and recovery rules.
+
 ## Interactive CLI Quickstart
 
 Install the terminal agent from the repository root with Dart 3.14.2.

@@ -1,5 +1,86 @@
 # Portable storage
 
+## Replace one module
+
+Import `package:flutter_agent_harness/harness.dart`. Keep the default implementations
+for the modules you already use. For example, to supply Skills, implement
+`SkillSource.catalog` and `SkillSource.load`, pass the source to `LocalCapabilities`,
+and register its tools in `PolicyOptions`. This works with the existing model,
+rules and session store. The [runnable Skill example](../example/portable_skill.dart)
+uses the built-in `MemoryLog` and an offline model.
+
+To replace sessions alone, pass a `JournalStore` to `Sessions`. Use
+`await sessions.create()` and `DurableSession.stored(sessions.session(id))`.
+The [runnable session example](../example/portable.dart) calls a tool, closes
+the session and opens the same ID again. Its maps live for one process.
+Replace those maps with your own persistence layer for restart recovery.
+You can keep file rules by passing `PolicyOptions(policyHome: home)`.
+
+Run both examples from the repository root after `dart pub get`.
+
+```sh
+dart example/portable_skill.dart
+dart example/portable.dart
+```
+
+| Module | CLI file implementation | Public replacement |
+| --- | --- | --- |
+| Sessions, events, checkpoints and branching | `SessionStore`, `DurableSession(directory)`, `FileSessionRepository` | `Sessions(store)` owns journal creation and branching. An existing repository can instead implement `SessionRepository` and `SessionJournal`. |
+| Skill discovery and content | `LocalCapabilities` with file mappings or `SkillDirectory` | Supply `skillSource` or pass `skills` to `LocalCapabilities.load`. `ConditionalSkillSource` is optional for version-aware reads. |
+| MCP and capability settings | CLI configuration files and workspace overrides | Use `LocalCapabilities.load` with a `ConfigurationSource` or pass a static map. HTTP works without a directory. Local processes require a command host. |
+| Model settings, instructions and project memory | CLI provider configuration and project `MEMORY.md` | Use `ModelProfile.load` with a `ConfigurationSource` and optional `TextSource` callbacks. Pass credentials separately to `build`, or inject a `ModelClient` directly. |
+| Long-term memory | `MemoryStore(directory)` | Use `MemoryStore.stored(documents, namespace: tenant)`. Bind with `session` for file sessions or `bind` for `Sessions`. |
+| Rules | `RuleStore` under `policyHome` | Supply `Rules(documents, workspaceId)` as `PolicyOptions.storedRules`. |
+| Tasks | `HarnessEngine(taskDirectory: directory)` | Use `HarnessEngine.stored` with a journal and namespace. |
+| External watches and schedules | Directory constructors of `TaskWatcher` and `ScheduleManager` | Open either independently with `TaskWatcher.open` or `ScheduleManager.open`. |
+| Graphs, worker events and artifacts | `GraphStore(directory, policy, workers)` | Use `GraphStore.stored` with a journal and supply snapshot bytes to `runPlan`. |
+
+## Commit and recovery contracts
+
+A journal adapter implements `read` and `acquire`. Return a consistent detached
+snapshot of rows and blobs. Return an empty snapshot for a missing key. Give
+one writer a lease, reject competing writers with `SessionBusy`, and reject
+stale leases on every append. Commit each batch atomically before completing
+its future. `expectedLength` counts all rows in the journal. Each graph worker
+has its own sequence. Accept blob-only batches with zero rows. Release the
+lease on close. Keep model continuations private.
+
+Await `submit`, `queueAsync`, `steerAsync` and `cancelAsync` for durable receipts.
+Streaming text is provisional. A tool may already have run if its result
+commit fails. Reopen and inspect unresolved effects before attempting any
+retry. Reuse the original request ID with the same input. A custom policy
+must tolerate repeated `beforeExecution` checks, including after a commit wait.
+
+Use a `DocumentStore` for rules or memory alone. In `transact`, acquire the
+key before calling the synchronous change function once with a detached
+snapshot. Null replacement leaves it unchanged. Roll back on failure and
+release ownership after commit. File memory with stored rules completes
+the file update inside that callback. Stored memory with file rules holds a
+rule read lock through commit.
+
+Only when **both** memory and rules use document adapters does the memory
+adapter need to coordinate two keys. Implement `GuardedDocumentStore` for
+a shared adapter or `CoordinatedDocumentStore` for separate adapters. Keep the
+rule snapshot stable through the memory commit. If a source cannot guarantee
+that, reject the transaction. The session example shows both patterns in
+one isolate.
+
+Memory stays keyed by the original logical workspace or session ID. The
+policy scope comes from `Transcript.policyWorkspace()`. The canonical coding
+directory controls file access and must be separate from private memory.
+Rebind a previously unbound memory handle after the first directory binding.
+For a known intermediate build that keyed memory by the physical path,
+use `bind(..., useLegacyFileRoot: true)` to reach its original receipts.
+Directory identity follows the canonical path, including after asynchronous
+waits. Replacing a directory at the same canonical path preserves its identity.
+
+Subscribe to watcher events before starting the watcher. Commit the task
+update with `applyExternalWakeAsync` before `acknowledgeAsync`. For scheduled
+sessions, pass the schedule ID and occurrence to `Sessions.create` in its
+`schedule` argument. Supply `recoverSession` to look up this pair on restart.
+A claimed occurrence is never started twice. Close the engine before its
+watcher and await the schedule manager's close.
+
 ## Recovering workspace approvals
 
 Use the original policy when calling `session.recover(policy: options)`.
