@@ -853,6 +853,13 @@ class DurableSession {
         case 'toolFinished':
           finished.add((row['runId'], row['toolCallId']));
         case 'runPaused':
+          // Grant reconciliation must never supersede a cancellation with a
+          // smaller pending checkpoint, even after a partial file repair.
+          if (decisions.isNotEmpty &&
+              _pausedCancellation(writer.rows, row) != null) {
+            _recoverCancellation(writer, null);
+            return;
+          }
           if (rejected.isNotEmpty &&
               _removeRejectedCalls(writer, row, rejected, finished))
             return;
@@ -1043,7 +1050,7 @@ class DurableSession {
       final transcript = Transcript.fold(writer.rows);
       final pause = transcript.pause;
       if (pause == null) return null;
-      final intent = _pausedCancellation(transcript, pause);
+      final intent = _pausedCancellation(transcript.events, pause);
       if (intent == null) {
         writer.record({
           'type': 'cancelRequested',
@@ -1065,10 +1072,16 @@ class DurableSession {
     }
   }
 
-  Json? _pausedCancellation(Transcript state, Json pause) => state
-      .events
-      .reversed
-      .takeWhile((row) => !identical(row, pause))
+  // A replacement pause repairs the same checkpoint. Only starting or
+  // resuming a run establishes a new cancellation boundary.
+  Json? _pausedCancellation(List<Json> rows, Json pause) => rows.reversed
+      .takeWhile(
+        (row) => !const {
+          'runStarted',
+          'runResumed',
+          'runFinished',
+        }.contains(row['type']),
+      )
       .where(
         (row) =>
             row['type'] == 'cancelRequested' && row['runId'] == pause['runId'],
@@ -1084,7 +1097,7 @@ class DurableSession {
     final state = Transcript.fold(writer.rows);
     final pause = state.pause;
     if (pause == null) return state;
-    final intent = _pausedCancellation(state, pause);
+    final intent = _pausedCancellation(state.events, pause);
     if (intent == null) return state;
     _finishCancellation(
       writer,

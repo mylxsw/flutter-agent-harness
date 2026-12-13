@@ -94,6 +94,15 @@ class Transcript {
             'toolAttemptAborted' ||
             'toolFinished' ||
             'toolReconciled':
+          // Late recovery of a grant receipt is an audit decision. It cannot
+          // reopen an already finished or reconciled invocation.
+          if (e['type'] == 'approvalDecided' &&
+              e['recovered'] == true &&
+              const {
+                'toolFinished',
+                'toolReconciled',
+              }.contains(calls[e['toolCallId']]?['type']))
+            continue;
           calls[e['toolCallId']] = e;
       }
     }

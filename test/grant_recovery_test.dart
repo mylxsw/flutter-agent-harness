@@ -317,6 +317,71 @@ void main(List<String> args) {
           await writer.close();
         }
         final policy = PolicyOptions(permissionMode: 'acceptEdits');
+        final file = File('${dir.path}/events.jsonl');
+        final original = file.readAsLinesSync();
+        await target.cancelPaused('original-cancel');
+        final cancelled = file.readAsLinesSync();
+        for (
+          var count = original.length + 1;
+          count <= cancelled.length;
+          count++
+        ) {
+          file.writeAsStringSync(
+            '${cancelled.take(count).join("\n")}\n',
+            flush: true,
+          );
+          final rejecting = DurableSession(dir, store: store);
+          expect(
+            await rejecting.rejectLegacyGrant(
+              'old',
+              policy: policy,
+              reviewedRuleId: null,
+            ),
+            isTrue,
+          );
+          await rejecting.close();
+          final repairs = file.readAsLinesSync();
+          // Crash again after any committed repair, including just the decision.
+          for (var n = count + 1; n <= repairs.length; n++) {
+            file.writeAsStringSync(
+              '${repairs.take(n).join("\n")}\n',
+              flush: true,
+            );
+            final resumed = DurableSession(dir, store: store);
+            try {
+              await resumed.recover();
+              expect(await resumed.recover(), isFalse);
+              await expectLater(
+                resumed.submit(
+                  'resume',
+                  '',
+                  (_, _) async => Reply.answer('wrong'),
+                  (_) async => true,
+                  resume: true,
+                  policy: policy,
+                ),
+                throwsStateError,
+              );
+              final state = resumed.transcript;
+              expect(state.pause, isNull);
+              expect(state.finishes['run']?['requestId'], 'original-cancel');
+              expect(state.finishes['run']?['status'], 'cancelled');
+              expect(
+                state.events.where((e) => e['type'] == 'toolFinished'),
+                hasLength(pending.length),
+              );
+              expect(
+                state.calls.values.map((e) => e['result']['status']),
+                everyElement('cancelled'),
+              );
+              for (final name in ['a.txt', 'b.txt'])
+                expect(File('${files.root}/$name').existsSync(), isFalse);
+            } finally {
+              await resumed.close();
+            }
+          }
+        }
+        file.writeAsStringSync('${original.join("\n")}\n', flush: true);
         expect(
           await target.rejectLegacyGrant(
             'old',
@@ -326,7 +391,6 @@ void main(List<String> args) {
           true,
         );
         await target.close();
-        final file = File('${dir.path}/events.jsonl');
         final lines = file.readAsLinesSync();
         for (var n = lines.length - 2; n <= lines.length; n++) {
           file.writeAsStringSync('${lines.take(n).join('\n')}\n', flush: true);
