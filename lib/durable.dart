@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'runtime.dart';
 import 'engine.dart' show HarnessEngine;
 import 'orchestrator.dart';
+import 'tasks.dart' show DispatchIdentity, DispatchReceipt, TaskDispatch;
 import 'hooks.dart';
 import 'model.dart';
 import 'mcp_evidence.dart';
@@ -27,8 +28,6 @@ import 'src/graph_files.dart' show lockGraphDirectory, closeGraphLock;
 import 'workspace.dart';
 import 'src/workspace/search.dart' show verifyWorkspaceRoot;
 export 'transcript.dart' show GrantRecoveryRequired;
-
-typedef _DispatchIdentity = ({String owner, String key, String fingerprint});
 
 Json _attemptModel(PolicyOptions? options) => {
   for (final field in ['connection', 'provider', 'model'])
@@ -743,9 +742,7 @@ class DurableSession {
     if (call['name'] != 'task_dispatch' || ids.length != 1) unavailable();
     final req = TaskRequest(call['arguments'], defaultKey: call['toolCallId']);
     final result = results.single;
-    if (result['requestDigest'] != req.fingerprint ||
-        result['idempotencyKey'] != digest({'key': req.idempotencyKey}))
-      unavailable();
+    if (!req.identity(owner, null).matches(result)) unavailable();
     return result;
   }
 
@@ -757,9 +754,11 @@ class DurableSession {
     // Root tasks use a session-wide idempotency key across tool calls.
     // Keep only fingerprints. A later call can legitimately reuse an earlier
     // non-waiting dispatch, even after a checkpoint or a provider change.
-    final unmeteredCalls = <(String, String)>{};
-    final admitted = <_DispatchIdentity>{};
-    final proposals = <(String, String), _DispatchIdentity>{};
+    // A pause alone proves only that invocation. Other calls need the
+    // originating dispatch receipt, including its owner and request digest.
+    final unmeteredCalls = <(String, String, DispatchIdentity?)>{};
+    final admitted = <DispatchIdentity>{};
+    final proposals = <(String, String), DispatchIdentity>{};
     for (final row in history) {
       final id = row['runId'];
       if (id is! String) continue;
@@ -801,31 +800,23 @@ class DurableSession {
             continue;
           try {
             final request = TaskRequest(row['arguments'], defaultKey: call);
-            proposals[(id, call)] = (
-              owner: owner,
-              key: digest({'key': request.idempotencyKey}),
-              fingerprint: request.fingerprint,
-            );
+            proposals[(id, call)] = request.identity(owner, null);
           } on ToolFailure {
             // Invalid proposals cannot establish an idempotent receipt.
           } on TypeError {
             // Incomplete legacy arguments cannot establish one either.
           }
-        case 'toolFinished'
-            when row['name'] == 'task_dispatch' &&
-                metered[id] == false &&
-                treeEnabled[id] != true:
+        case 'toolFinished' when row['name'] == 'task_dispatch':
+          // Only the originating run can establish a receipt. Metering
+          // determines which tree pays, never whether a receipt is reusable.
           final identity = proposals[(id, row['toolCallId'])];
           final result = row['result'];
           if (identity != null &&
               result is Json &&
               result['taskId'] is String &&
-              result['sessionId'] == identity.owner &&
-              result['parentTaskId'] == null &&
               result['rootRunId'] == id &&
               result['runId'] == id &&
-              result['idempotencyKey'] == identity.key &&
-              result['requestDigest'] == identity.fingerprint) {
+              identity.matches(result)) {
             admitted.add(identity);
           }
         case 'taskDispatchRequested' || 'toolStarted' || 'runPaused':
@@ -835,17 +826,13 @@ class DurableSession {
             continue;
           final call = row['toolCallId'] ?? row['taskWait']?['toolCallId'];
           final identity = proposals[(id, call)];
-          final replay = identity != null
-              ? admitted.contains(identity)
-              : call is String && unmeteredCalls.contains((id, call));
+          final replay =
+              admitted.contains(identity) ||
+              call is String && unmeteredCalls.contains((id, call, identity));
           if (metered[id] != false || treeEnabled[id] == true && !replay) {
             required.add(id);
           } else if (row['taskWait'] != null && call is String) {
-            if (identity != null) {
-              admitted.add(identity);
-            } else {
-              unmeteredCalls.add((id, call));
-            }
+            unmeteredCalls.add((id, call, identity));
           }
       }
     }
@@ -2193,10 +2180,12 @@ class DurableSession {
                 (store == null
                     ? null
                     : Directory(p.join(store!.directory.path, 'tasks')));
+      // A turn-only limit still needs prior receipts to identify replays.
       final requiredTrees =
           client != null && (sessionLimit != null || restoreTree)
-          ? _meteredTrees(sessionLimit != null ? state.events : rows)
-          : const <String>{};
+          ? _meteredTrees(state.events)
+          : <String>{};
+      if (sessionLimit == null) requiredTrees.retainAll([turn]);
       final standaloneTree =
           restoreTree && accounting == null && requiredTrees.contains(turn);
       if (client != null &&
@@ -2456,12 +2445,11 @@ class DurableSession {
         beforeTaskDispatch: scope == null || tree?.ledger == null
             ? null
             : (key) async {
-                if (treeBound ||
-                    taskRuntime!.tasks
-                            .findKey(writer.sessionId, null, key)
-                            ?.state
-                            .terminal ==
-                        true)
+                if (treeBound) return;
+                final tasks = taskRuntime!.tasks;
+                final prior = tasks.findKey(writer.sessionId, null, key);
+                if (prior != null &&
+                    tasks.committed(prior.id)?.state.terminal == true)
                   return;
                 try {
                   tree!.ledger!.emit('taskTreeOpened', {});

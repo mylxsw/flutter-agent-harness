@@ -24,7 +24,7 @@ import 'src/workspace/search.dart' show verifyWorkspaceRoot;
 import 'watcher.dart';
 import 'worktree.dart';
 
-export 'tasks.dart';
+export 'tasks.dart' hide DispatchIdentity, DispatchReceipt, TaskDispatch;
 export 'worktree.dart';
 
 const taskToolNames = {
@@ -710,15 +710,11 @@ final class Orchestrator {
     if (_closing != null) throw ToolFailure('taskEngineClosing');
     sweep();
     parsePermissionMode(scope.environment.permissionMode);
-    final previous = tasks.findKey(
+    final previous = request.existing(
+      tasks,
       scope.sessionId,
       scope.parentTaskId,
-      request.idempotencyKey,
     );
-    if (previous != null &&
-        previous.toJson()['requestDigest'] != request.fingerprint) {
-      throw ToolFailure('taskIdempotencyConflict');
-    }
     final watcher = externalWatches;
     if (watcher != null && watcher.supports(request.target)) {
       // A terminal receipt is independent of the watcher. A speculative

@@ -18,12 +18,14 @@ class _Client implements ModelClient, TokenCounter {
     this.count = 40,
     this.actual = 20,
     this.jobs = 0,
+    this.dispatch,
     this.block,
     this.onStart,
     this.echo = false,
   });
   final int count, actual, jobs;
   final bool echo;
+  final Json? dispatch;
   final Future<void> Function()? block;
   final void Function()? onStart;
   int calls = 0;
@@ -54,7 +56,7 @@ class _Client implements ModelClient, TokenCounter {
       for (int i = 0; i < jobs; i++) {
         yield CallFragment(
           i,
-          jsonEncode(job(i)),
+          jsonEncode(dispatch ?? job(i)),
           name: 'task_dispatch',
           id: 'task$i',
         );
@@ -777,6 +779,164 @@ void main() {
       final waiting = {...job(0), 'wait': true};
       final reused = {...job(0), 'idempotencyKey': 'reuse', 'wait': false};
       final other = {...job(1), 'idempotencyKey': 'other', 'wait': true};
+      test('metered receipt reused across turns and a client change', () async {
+        await session.setBudget('initial', 300, 300, prices);
+        final parent = _Client(jobs: 1, dispatch: reused);
+        var starts = 0;
+        TaskEnvironment environment() => env(() {
+          starts++;
+          return _Client();
+        });
+        Future<void> drain() async {
+          final tasks = engine.orchestrator!;
+          await tasks.wait(owner, {
+            'taskIds': [for (final task in tasks.tasks.records) task.id],
+          }, Cancellation());
+        }
+
+        Future<({int tokens, int costMicros})> used() async {
+          final tasks = engine.orchestrator!.tasks;
+          return Orchestrator.sessionUsage(
+            stored ? null : tasks.directory,
+            (await session.read()).events,
+            budgets: stored ? tasks.budgets : null,
+          );
+        }
+
+        final first = await session.submit(
+          'first',
+          'start',
+          null,
+          (_) async => true,
+          client: parent,
+          prices: prices,
+          outputReserve: 10,
+          taskEnvironment: (_, _, _) => environment(),
+        );
+        expect(first.status, 'completed');
+        await drain();
+        expect(await used(), (tokens: 60, costMicros: 60));
+        final second = await session.submit(
+          'second',
+          'continue',
+          (_, _) async => Reply.calls([
+            RequestedTool('task_dispatch', other),
+            RequestedTool('task_dispatch', reused),
+          ]),
+          (_) async => true,
+          taskEnvironment: (_, _, _) => environment(),
+        );
+        expect(second.status, 'paused');
+        await drain();
+        final ids = engine.orchestrator!.tasks.records.map((r) => r.id).toSet();
+        expect(ids, hasLength(2));
+        await reopen();
+        final model = _Client();
+        Future<TurnOutcome> resume(String key) => session.submit(
+          key,
+          '',
+          null,
+          (_) async => true,
+          client: model,
+          prices: prices,
+          outputReserve: 10,
+          resume: true,
+          taskEnvironment: (_, _, _) => environment(),
+        );
+        await session.setBudget('cap', 61, 61, prices);
+        expect((await resume('again')).status, 'paused');
+        expect(model.calls, 0);
+        expect(await used(), (tokens: 60, costMicros: 60));
+        await reopen();
+        await session.setBudget('raise', 300, 300, prices);
+        Future<void> refused() async {
+          await expectLater(
+            resume('last'),
+            throwsA(
+              isA<StateError>().having(
+                (e) => e.message,
+                'message',
+                'Missing task reservations',
+              ),
+            ),
+          );
+          expect(model.calls, 0);
+        }
+
+        // A receipt copied from another scope or request cannot exempt
+        // the later turn from the requirement for its own budget tree.
+        final key = (collection: 'sessions', id: owner);
+        final journal = File('${path.path}/events.jsonl');
+        final original = stored
+            ? await db.read(key)
+            : JournalData((await session.read()).events);
+        void install(JournalData data) {
+          if (stored) {
+            db.data[key] = data;
+          } else {
+            journal.writeAsStringSync(
+              data.rows.map((r) => '${jsonEncode(r)}\n').join(),
+            );
+          }
+        }
+
+        for (final field in [
+          'sessionId',
+          'parentTaskId',
+          'rootRunId',
+          'runId',
+          'idempotencyKey',
+          'requestDigest',
+        ]) {
+          final rows = (jsonDecode(jsonEncode(original.rows)) as List)
+              .cast<Json>();
+          final receipt = rows.firstWhere(
+            (e) => e['type'] == 'toolFinished' && e['name'] == 'task_dispatch',
+          );
+          receipt['result'][field] = 'unrelated';
+          install(JournalData(rows, blobs: original.blobs));
+          try {
+            await refused();
+          } finally {
+            install(original);
+          }
+        }
+
+        // A valid replay must not forgive the *original* tree's charges.
+        if (stored) {
+          final ledger = ledgerStore.data.keys.single;
+          final data = ledgerStore.data[ledger]!;
+          ledgerStore.data[ledger] = JournalData([
+            for (final row in data.rows)
+              if (row['budgetRun'] != first.turnId) row,
+          ], blobs: data.blobs);
+          try {
+            await reopen();
+            await refused();
+          } finally {
+            ledgerStore.data[ledger] = data;
+            await reopen();
+          }
+        } else {
+          final budgets = engine.orchestrator!.tasks.directory;
+          final file = File('${budgets.path}/budgets/${first.turnId}.jsonl');
+          final bytes = file.readAsBytesSync();
+          file.deleteSync();
+          try {
+            await refused();
+          } finally {
+            file.writeAsBytesSync(bytes);
+          }
+        }
+        expect((await resume('last')).status, 'completed');
+        expect(model.calls, 1);
+        expect(await used(), (tokens: 80, costMicros: 80));
+        expect(starts, 2);
+        expect(
+          engine.orchestrator!.tasks.records.map((r) => r.id).toSet(),
+          ids,
+        );
+      });
       for (final group in [
         [waiting],
         [

@@ -108,6 +108,40 @@ final class TaskRequest {
   });
 }
 
+// The admission belongs to a run, but reuse is scoped to the session
+// and parent. Keep the same comparison for live and journaled receipts.
+typedef DispatchIdentity = ({
+  String owner,
+  String? parent,
+  String key,
+  String fingerprint,
+});
+
+extension TaskDispatch on TaskRequest {
+  DispatchIdentity identity(String owner, String? parent) => (
+    owner: owner,
+    parent: parent,
+    key: digest({'key': idempotencyKey}),
+    fingerprint: fingerprint,
+  );
+
+  TaskRecord? existing(TaskStore store, String owner, String? parent) {
+    final previous = store.findKey(owner, parent, idempotencyKey);
+    if (previous != null && !identity(owner, parent).matches(previous._data)) {
+      throw ToolFailure('taskIdempotencyConflict');
+    }
+    return previous;
+  }
+}
+
+extension DispatchReceipt on DispatchIdentity {
+  bool matches(Json data) =>
+      data['sessionId'] == owner &&
+      data['parentTaskId'] == parent &&
+      data['idempotencyKey'] == key &&
+      data['requestDigest'] == fingerprint;
+}
+
 final class TaskRecord {
   TaskRecord._(this._data, this.state, this.sequence);
 
@@ -289,13 +323,8 @@ final class TaskStore {
     bool Function(Object?)? redactScalar,
     required DateTime? deadlineAt,
   }) {
-    final previous = findKey(owner, parentTaskId, request.idempotencyKey);
-    if (previous != null) {
-      if (previous._data['requestDigest'] != request.fingerprint) {
-        throw ToolFailure('taskIdempotencyConflict');
-      }
-      return previous;
-    }
+    final previous = request.existing(this, owner, parentTaskId);
+    if (previous != null) return previous;
     // The target also becomes the executor. Substitution would change
     // the route, so refuse the request before persisting any task record.
     if (redact(request.target) != request.target) {
