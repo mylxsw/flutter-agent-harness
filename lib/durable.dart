@@ -1000,7 +1000,7 @@ class DurableSession {
       _flushJobEvents(writer);
       final before = writer.length;
       await _reconcileGrants(writer, policy);
-      final state = Transcript.fold(writer.rows);
+      final state = _recoverCancellation(writer, onInputStatus);
       final resume = state.interruptedExternalResume;
       if (externalResumeOnly && resume == null) return false;
       if (unresolvedEffects(state).isNotEmpty) {
@@ -1043,26 +1043,84 @@ class DurableSession {
       final transcript = Transcript.fold(writer.rows);
       final pause = transcript.pause;
       if (pause == null) return null;
-      final turn = pause['runId'], next = pause['checkpoint']['next'];
-      writer.record({
-        'type': 'cancelRequested',
-        'runId': turn,
-        'turnId': turn,
-        'requestId': request,
-      });
-      if (next['kind'] == 'question') {
-        final id = next['questionId'];
-        final call = transcript.calls[next['toolCallId']]!;
-        final outcome = questions(
-          transcript.events,
-        ).singleWhere((e) => e['questionId'] == id);
-        if (outcome['status'] == 'pending' || outcome['status'] == 'expired')
-          writer.record({
-            'type': 'questionClosed',
-            'reason': outcome['status'] == 'expired' ? 'expired' : 'cancelled',
-            'runId': turn,
-            'questionId': id,
-          });
+      final intent = _pausedCancellation(transcript, pause);
+      if (intent == null) {
+        writer.record({
+          'type': 'cancelRequested',
+          'runId': pause['runId'],
+          'turnId': pause['runId'],
+          'requestId': request,
+        });
+      }
+      _finishCancellation(
+        writer,
+        transcript,
+        pause,
+        intent?['requestId'] ?? request,
+        onInputStatus,
+      );
+      return pause['runId'];
+    } finally {
+      await writer.close();
+    }
+  }
+
+  Json? _pausedCancellation(Transcript state, Json pause) => state
+      .events
+      .reversed
+      .takeWhile((row) => !identical(row, pause))
+      .where(
+        (row) =>
+            row['type'] == 'cancelRequested' && row['runId'] == pause['runId'],
+      )
+      .lastOrNull;
+
+  // A file journal commits each row separately. Once the intent is durable,
+  // close this checkpoint under the writer lease before considering a resume.
+  Transcript _recoverCancellation(
+    SessionJournal writer,
+    void Function(Json)? onInputStatus,
+  ) {
+    final state = Transcript.fold(writer.rows);
+    final pause = state.pause;
+    if (pause == null) return state;
+    final intent = _pausedCancellation(state, pause);
+    if (intent == null) return state;
+    _finishCancellation(
+      writer,
+      state,
+      pause,
+      intent['requestId'],
+      onInputStatus,
+    );
+    return Transcript.fold(writer.rows);
+  }
+
+  void _finishCancellation(
+    SessionJournal writer,
+    Transcript transcript,
+    Json pause,
+    String request,
+    void Function(Json)? onInputStatus,
+  ) {
+    final turn = pause['runId'], next = pause['checkpoint']['next'];
+    if (next['kind'] == 'question') {
+      final id = next['questionId'];
+      final call = transcript.calls[next['toolCallId']]!;
+      final outcome = questions(
+        transcript.events,
+      ).singleWhere((e) => e['questionId'] == id);
+      if ((outcome['status'] == 'pending' || outcome['status'] == 'expired') &&
+          !transcript.events.any(
+            (e) => e['type'] == 'questionClosed' && e['questionId'] == id,
+          ))
+        writer.record({
+          'type': 'questionClosed',
+          'reason': outcome['status'] == 'expired' ? 'expired' : 'cancelled',
+          'runId': turn,
+          'questionId': id,
+        });
+      if (!['toolFinished', 'toolReconciled'].contains(call['type']))
         writer.record({
           ...call,
           'type': 'toolFinished',
@@ -1074,39 +1132,35 @@ class DurableSession {
                     : 'cancelled',
               },
         });
-      }
-      // Cancellation terminates the pending calls. Keep an uncertain
-      // side effect unresolved and let replay fall back to text in that case.
-      for (final call
-          in ((next['calls'] ?? next['remainingCalls']) as List? ?? const [])
-              .cast<Json>()) {
-        final last = transcript.calls[call['toolCallId']];
-        if (last != null &&
-            (last['type'] == 'toolStarted' && isEffect(last) ||
-                ['toolFinished', 'toolReconciled'].contains(last['type'])))
-          continue;
-        writer.record({
-          ...call,
-          'type': 'toolFinished',
-          'runId': turn,
-          'result': {'status': 'cancelled'},
-        });
-      }
-      InputInbox(
-        _directory,
-        journal: writer,
-        onStatus: onInputStatus,
-      ).discardForTurn(writer, turn, 'cancelled');
-      writer.record({
-        'type': 'runFinished',
-        'status': 'cancelled',
-        'runId': turn,
-        'requestId': request,
-      });
-      return turn;
-    } finally {
-      await writer.close();
     }
+    // Cancellation terminates the pending calls. Keep an uncertain
+    // side effect unresolved and let replay fall back to text in that case.
+    for (final call
+        in ((next['calls'] ?? next['remainingCalls']) as List? ?? const [])
+            .cast<Json>()) {
+      final last = transcript.calls[call['toolCallId']];
+      if (last != null &&
+          (last['type'] == 'toolStarted' && isEffect(last) ||
+              ['toolFinished', 'toolReconciled'].contains(last['type'])))
+        continue;
+      writer.record({
+        ...call,
+        'type': 'toolFinished',
+        'runId': turn,
+        'result': {'status': 'cancelled'},
+      });
+    }
+    InputInbox(
+      _directory,
+      journal: writer,
+      onStatus: onInputStatus,
+    ).discardForTurn(writer, turn, 'cancelled');
+    writer.record({
+      'type': 'runFinished',
+      'status': 'cancelled',
+      'runId': turn,
+      'requestId': request,
+    });
   }
 
   Future<TurnOutcome> submit(
@@ -1311,7 +1365,7 @@ class DurableSession {
     try {
       _flushJobEvents(writer);
       await _reconcileGrants(writer, policy);
-      var state = Transcript.fold(writer.rows);
+      var state = _recoverCancellation(writer, onEvent);
       final prior =
           duplicateResume(state, false) ??
           duplicate(state, request, task, active: false, images: images);

@@ -367,6 +367,7 @@ class Transcript {
       for (final call in checkpointCalls) call['toolCallId']: call,
     };
     int? expectedCalls;
+    var recoveredApproval = false;
     String? preamble;
     Json? continuation;
     void flush() {
@@ -402,9 +403,8 @@ class Transcript {
             'result': result!['result'],
           });
       }
-      if (messages.isNotEmpty &&
-          expectedCalls != null &&
-          messages.length != expectedCalls) {
+      final partial = expectedCalls != null && messages.length != expectedCalls;
+      if (messages.isNotEmpty && partial && !recoveredApproval) {
         // A permanent interruption may leave only a prefix of a signed
         // response. Never send an unmatched function call or invent results.
         history.add({
@@ -423,7 +423,9 @@ class Transcript {
         history.addAll([
           {
             'role': 'assistant',
-            if (continuation != null) 'continuation': continuation,
+            // An approval recovered after a crash can resume a known
+            // prefix only. Keep that prefix unsigned on every later replay.
+            if (!partial && continuation != null) 'continuation': continuation,
             if (preamble != null) 'preamble': preamble,
             'calls': messages,
           },
@@ -436,6 +438,7 @@ class Transcript {
       switch (event['type']) {
         case 'runStarted':
           flush();
+          recoveredApproval = false;
           expectedCalls = null;
           preamble = null;
           continuation = null;
@@ -450,6 +453,7 @@ class Transcript {
         case 'modelResponded':
           if (event['purpose'] == 'compaction') continue;
           flush();
+          recoveredApproval = false;
           expectedCalls = (event['calls'] as List?)?.length;
           continuation = restoreContinuation?.call(event);
           preamble =
@@ -458,6 +462,11 @@ class Transcript {
                   event['content'] != ''
               ? event['content']
               : null;
+        case 'runPaused':
+          if (event['recovered'] == true &&
+              event['reason'] == 'awaitingApproval') {
+            recoveredApproval = true;
+          }
         case 'toolProposed' || 'toolFinished' || 'toolReconciled':
           if (seen.add(event['toolCallId'])) group.add(event);
         case 'runFinished':

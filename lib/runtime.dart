@@ -795,7 +795,7 @@ class Run {
     }
 
     Future<String?> dispatch(List<Json> calls) async {
-      var revise = false;
+      var revise = false, stalled = false;
       for (final (index, proposedCall) in calls.indexed) {
         var call = proposedCall;
         if (revise || steering?.inputId != null) {
@@ -1446,10 +1446,18 @@ class Run {
           final fingerprint = jsonEncode([call['name'], arguments, result]);
           repeats = fingerprint == lastFingerprint ? repeats + 1 : 1;
           lastFingerprint = fingerprint;
-          if (repeats >= stallRepeat!)
-            return pauseCalls('stall', completed: true);
+          if (repeats >= stallRepeat!) {
+            // Finish skipping siblings before pausing. A fresh dispatch
+            // cannot infer a previous denial or steering interruption.
+            if (revise || steering?.inputId != null) {
+              stalled = true;
+            } else {
+              return pauseCalls('stall', completed: true);
+            }
+          }
         }
       }
+      if (stalled) return pause('stall');
       return null;
     }
 
