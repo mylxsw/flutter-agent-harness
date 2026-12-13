@@ -29,10 +29,11 @@ String _privateRoot(MemoryHost host) {
   }
   final path = host._location;
   final workspace = Platform.isMacOS
-      ? host.workspace.toLowerCase()
-      : host.workspace;
+      ? host._fileRoot?.toLowerCase()
+      : host._fileRoot;
   final target = Platform.isMacOS ? path.toLowerCase() : path;
-  if (p.equals(workspace, target) || p.isWithin(target, workspace)) {
+  if (workspace != null &&
+      (p.equals(workspace, target) || p.isWithin(target, workspace))) {
     throw ToolFailure('invalidMemoryLocation');
   }
   final parent = Directory(p.dirname(path));
@@ -62,6 +63,13 @@ Future<T> _transaction<T>(
   required PolicyGate policy,
 }) async {
   try {
+    // A pre-binding handle cannot keep its old authority once the host
+    // attaches a programming directory. Rebind it to the current policy.
+    if (host._unbound case final repository?) {
+      final state = Transcript.fold(await repository.history());
+      if (state.fileRoot != null || state.policyWorkspace() != host.workspace)
+        throw ToolFailure('memoryDenied');
+    }
     if (host._documents case final store?) {
       final key = (collection: 'memory', id: host._partition);
       ({T result, Json? replacement}) apply(Json? current) {
@@ -93,10 +101,18 @@ Future<T> _transaction<T>(
         }
         throw ToolFailure('atomicMemoryAuthorizationRequired');
       }
-      return await store.transact<T>(key, (current) {
-        authorize();
-        return apply(current);
-      });
+      void Function()? release;
+      try {
+        return await store.transact<T>(key, (current) {
+          // Enter after the memory lock, before the final policy read. A
+          // backend may suspend after the callback but before its commit.
+          if (policy is HarnessPolicy) release ??= policy.rules?.pin();
+          authorize();
+          return apply(current);
+        });
+      } finally {
+        release?.call();
+      }
     }
     final partition = Directory(p.join(_privateRoot(host), host._partition));
     if (_type(partition.path) == FileSystemEntityType.notFound) {

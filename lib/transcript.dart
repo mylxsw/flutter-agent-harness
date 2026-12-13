@@ -73,6 +73,16 @@ int completedToolExitCode(Iterable<Json> events) {
 String externalResumeRequest(Json pause) =>
     'external-${pause['runId']}-${pause['sequence']}';
 
+class GrantRecoveryRequired implements Exception {
+  const GrantRecoveryRequired({this.unboundOperation});
+  final String? unboundOperation;
+  @override
+  String toString() => unboundOperation == null
+      ? 'Supply the original workspace rule store to recover this approval'
+      : 'Unbound workspace approval. Review and revoke the old rule before '
+            'calling rejectLegacyGrant for $unboundOperation';
+}
+
 class Transcript {
   final jobs = <String, Json>{};
   final List<Json> events;
@@ -84,6 +94,57 @@ class Transcript {
   String? _fileRoot;
   String? get fileRoot => _fileRoot;
   String? get effectWorkspace => workspace ?? fileRoot;
+
+  // Effect claims use the physical root when no logical ID was supplied.
+  // Existing grants must keep their original rule partition independently.
+  String policyWorkspace({String? suppliedRoot, Json? grant}) {
+    if (workspace case final id?) return id;
+    final sessionId = events.first['sessionId'] as String;
+    final root = fileRoot ?? suppliedRoot;
+    // A claim in a mixed-version history belongs to the policy that
+    // evaluated that invocation, not an unrelated earlier or later call.
+    String? scopeOf(Object? value) {
+      if (value == null) return null;
+      if (value is String && (value == sessionId || value == root))
+        return value;
+      throw const GrantRecoveryRequired();
+    }
+
+    final recorded = scopeOf(grant?['grantWorkspace']);
+    for (final row in events.reversed) {
+      // A branch inherits audit history, never the parent's session rules.
+      if (row['type'] == 'sessionBranched')
+        return recorded ?? root ?? sessionId;
+      if (grant == null &&
+          row['type'] == 'approvalDecided' &&
+          row['grantWorkspace'] != null)
+        return scopeOf(row['grantWorkspace'])!;
+      if (row['type'] != 'policyEvaluated') continue;
+      if (grant == null &&
+          row['workspace'] != sessionId &&
+          row['workspace'] != root)
+        continue;
+      if (grant != null &&
+          (row['toolCallId'] != grant['toolCallId'] ||
+              row['runId'] != grant['runId'] ||
+              row['sequence'] >= grant['sequence']))
+        continue;
+      if (scopeOf(row['workspace']) case final scope?) {
+        if (recorded != null && recorded != scope)
+          throw const GrantRecoveryRequired();
+        return scope;
+      }
+    }
+    if (recorded != null) return recorded;
+    // Intermediate builds recorded workspaceBound separately before the
+    // first run, but used the session ID to select the rule store.
+    if (events.any(
+      (e) => e['type'] == 'workspaceBound' && e['legacy'] != true,
+    )) {
+      return sessionId;
+    }
+    return root ?? sessionId;
+  }
 
   static String? binding(Json row) => switch (row['type']) {
     'sessionCreated'

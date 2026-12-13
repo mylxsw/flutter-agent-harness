@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:convert';
 import 'package:flutter_agent_harness/harness.dart';
 import 'package:test/test.dart';
 import '../example/portable.dart' show ExampleStore, ExampleDocuments;
@@ -19,6 +20,52 @@ class _Waiting extends ExampleDocuments {
   }
 }
 
+class _Authority extends ExampleDocuments {
+  bool pinned = false;
+  @override
+  Future<T> transact<T>(
+    JournalKey key,
+    ({T result, Json? replacement}) Function(Json?) change,
+  ) async {
+    if (pinned) throw SessionBusy();
+    return super.transact(key, change);
+  }
+}
+
+class _Delayed extends ExampleDocuments {
+  final staged = Completer<void>(), commit = Completer<void>();
+  @override
+  Future<T> transact<T>(
+    JournalKey key,
+    ({T result, Json? replacement}) Function(Json?) change,
+  ) async {
+    final update = change(jsonDecode(values[key] ?? 'null') as Json?);
+    if (!staged.isCompleted) {
+      staged.complete();
+      await commit.future;
+    }
+    if (update.replacement != null)
+      values[key] = jsonEncode(update.replacement);
+    return update.result;
+  }
+
+  @override
+  Future<T> transactWithAuthority<T>(
+    JournalKey key,
+    DocumentStore authority,
+    JournalKey guard,
+    ({T result, Json? replacement}) Function(Json?, Json?) change,
+  ) async {
+    final rules = authority as _Authority;
+    rules.pinned = true;
+    try {
+      return await super.transactWithAuthority(key, rules, guard, change);
+    } finally {
+      rules.pinned = false;
+    }
+  }
+}
+
 void main() {
   late Directory root, work, home;
   late String scope;
@@ -33,6 +80,121 @@ void main() {
     sessions = Sessions(db);
   });
   tearDown(() => root.deleteSync(recursive: true));
+  test(
+    'absolute rule scope must match the filesystem used to verify rules',
+    () {
+      expect(
+        () => RuleStore(home, scope, workspace: Workspace(root)),
+        throwsArgumentError,
+      );
+    },
+  );
+  test('file memory cannot be stored in the private work directory', () async {
+    Process.runSync('chmod', ['700', work.path]);
+    final id = await sessions.create();
+    final s = DurableSession.stored(
+      sessions.session(id),
+      suppliedWorkspace: work,
+    );
+    addTearDown(s.close);
+    await s.submit(
+      'start',
+      'hello',
+      (_, _) async => Reply.answer('ok'),
+      (_) async => true,
+    );
+    final memory = await MemoryStore(work).bind(sessions, id);
+    await expectLater(
+      memory.invoke(
+        'memory_remember',
+        {'text': 'blue'},
+        policy: HarnessPolicy.hosted(PolicyOptions(), scope),
+        operation: newId(),
+        approve: (_) async => true,
+      ),
+      throwsA(
+        isA<ToolFailure>().having(
+          (e) => e.reason,
+          'reason',
+          'invalidMemoryLocation',
+        ),
+      ),
+    );
+    expect(work.listSync(), isEmpty);
+  });
+  for (final fileRules in [true, false]) {
+    for (final fail in [true, false]) {
+      test(
+        'keep authority through asynchronous commit fileRules=$fileRules rollback=$fail',
+        () async {
+          final storage = _Delayed();
+          final authority = _Authority();
+          final rules = Rules(authority, scope);
+          final gate = HarnessPolicy.hosted(
+            fileRules
+                ? PolicyOptions(policyHome: home)
+                : PolicyOptions(storedRules: rules),
+            scope,
+          );
+          final memory = await MemoryStore.stored(
+            storage,
+            namespace: 'private',
+          ).bind(sessions, await sessions.create(workspace: scope));
+          final op = newId();
+          Future<Json> write() => memory.invoke(
+            'memory_remember',
+            {'text': 'blue'},
+            policy: gate,
+            operation: op,
+            approve: (_) async => true,
+          );
+          final deny = {
+            'effect': 'deny',
+            'scope': {'kind': 'any'},
+          };
+          Future<void> revoke() async {
+            if (fileRules) {
+              RuleStore(home, scope).add(deny, 'deny');
+            } else {
+              await rules.add(deny, 'deny');
+            }
+          }
+
+          final pending = write();
+          await Future.any([pending, storage.staged.future]);
+          expect(storage.values, isEmpty);
+          try {
+            await expectLater(
+              revoke(),
+              throwsA(fileRules ? isA<SessionBusy>() : isA<HostFailure>()),
+            );
+          } finally {
+            if (fail) {
+              final failed = expectLater(pending, throwsA(isA<HostFailure>()));
+              storage.commit.completeError(StateError('rollback'));
+              await failed;
+              expect(storage.values, isEmpty);
+            } else {
+              storage.commit.complete();
+              await pending;
+            }
+          }
+          expect((await write())['duplicate'] == true, !fail);
+          await revoke();
+          await expectLater(
+            write(),
+            throwsA(
+              isA<ToolFailure>().having(
+                (e) => e.reason,
+                'reason',
+                'memoryDenied',
+              ),
+            ),
+          );
+        },
+      );
+    }
+  }
   for (final denied in [true, false]) {
     test('stored session with default file rules denied=$denied', () async {
       final rules = RuleStore(home, scope);
@@ -109,7 +271,7 @@ void main() {
       final store = file
           ? MemoryStore(Directory('${root.path}/private'))
           : MemoryStore.stored(ExampleDocuments(), namespace: 'app');
-      final policy = HarnessPolicy.hosted(PolicyOptions(), id);
+      var policy = HarnessPolicy.hosted(PolicyOptions(), id);
       final first = await store.bind(sessions, id);
       final op = newId();
       Future<Json> remember(MemoryHost memory) => memory.invoke(
@@ -133,18 +295,32 @@ void main() {
       );
       final second = await store.bind(sessions, id);
       expect(second.resource, first.resource);
+      await expectLater(remember(first), throwsA(isA<ToolFailure>()));
+      await expectLater(remember(second), throwsA(isA<ToolFailure>()));
+      policy = HarnessPolicy.hosted(PolicyOptions(), scope);
       expect(await remember(second), {...result, 'duplicate': true});
       final pathPolicy = HarnessPolicy.hosted(PolicyOptions(), scope);
       final legacy = await store.bind(sessions, id, useLegacyFileRoot: true);
       expect(legacy.resource, isNot(second.resource));
+      final legacyOp = newId();
       final saved = await legacy.invoke(
         'memory_remember',
         {'text': 'amber'},
-        operation: newId(),
+        operation: legacyOp,
         approve: (_) async => true,
         policy: pathPolicy,
       );
       final pathAgain = await store.bind(sessions, id, useLegacyFileRoot: true);
+      expect(
+        await pathAgain.invoke(
+          'memory_remember',
+          {'text': 'amber'},
+          operation: legacyOp,
+          approve: (_) async => true,
+          policy: pathPolicy,
+        ),
+        {...saved, 'duplicate': true},
+      );
       final amber = await pathAgain.invoke(
         'memory_recall',
         {'query': 'amber'},

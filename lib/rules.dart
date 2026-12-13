@@ -29,7 +29,10 @@ class RuleStore {
           sha256.convert(utf8.encode(root)).toString(),
           'rules.jsonl',
         ),
-      );
+      ) {
+    if (workspace != null && p.isAbsolute(root) && workspace.root != root)
+      throw ArgumentError('Workspace mismatch');
+  }
   static String _policyPath(Directory home) {
     var ancestor = home.absolute;
     while (!ancestor.existsSync()) {
@@ -146,14 +149,8 @@ class RuleStore {
       rows.add(_record(row, rows.length + 1));
       return row;
     }
-    file.parent.createSync(recursive: true);
-    final fence = Platform.isMacOS || Platform.isLinux
-        ? lockGraphDirectory(file.parent.path, blocking: true)
-        : null;
-    RandomAccessFile? lock;
+    final release = _lock(wait: true);
     try {
-      lock = File('${file.path}.lock').openSync(mode: FileMode.append);
-      lock.lockSync(FileLock.blockingExclusive);
       final record = build();
       final identity = File(p.join(file.parent.path, 'workspace.json'));
       if (!identity.existsSync()) {
@@ -185,11 +182,45 @@ class RuleStore {
       }
       return row;
     } finally {
+      release();
+    }
+  }
+
+  // A synchronous writer in this isolate must never wait for a lock that
+  // can only be released by a future on the same event loop.
+  static final _held = <String>{};
+
+  /// Hold the current file rules through an asynchronous authorization
+  /// transaction. Always invoke the returned release callback in finally.
+  void Function() pin() => _lock(wait: false);
+
+  void Function() _lock({required bool wait}) {
+    file.parent.createSync(recursive: true);
+    final key = file.parent.resolveSymbolicLinksSync();
+    if (!_held.add(key)) throw SessionBusy();
+    int? fence;
+    RandomAccessFile? lock;
+    var released = false;
+    void release() {
+      if (released) return;
+      released = true;
+      _held.remove(key);
       try {
         lock?.closeSync();
       } finally {
         if (fence != null) closeGraphLock(fence);
       }
+    }
+
+    try {
+      if (Platform.isMacOS || Platform.isLinux)
+        fence = lockGraphDirectory(key, blocking: wait);
+      lock = File('${file.path}.lock').openSync(mode: FileMode.append);
+      lock.lockSync(wait ? FileLock.blockingExclusive : FileLock.exclusive);
+      return release;
+    } catch (_) {
+      release();
+      rethrow;
     }
   }
 

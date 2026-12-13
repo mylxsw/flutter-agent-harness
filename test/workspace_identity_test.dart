@@ -3,6 +3,30 @@ import 'package:flutter_agent_harness/harness.dart';
 import 'package:test/test.dart';
 import '../example/portable.dart' show ExampleStore, ExampleDocuments;
 
+class _Search implements ModelClient {
+  @override
+  String get adapter => 'search';
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    if (history.last['role'] == 'tool') {
+      yield TextDelta('done');
+      yield AttemptCompleted('endTurn', 'stop');
+    } else {
+      yield CallFragment(
+        0,
+        '{"query":"hello"}',
+        name: 'history_search',
+        id: 'search',
+      );
+      yield AttemptCompleted('toolUse', 'tool_use');
+    }
+  }
+}
+
 void main() {
   late Directory root, work, other;
   late ExampleStore db;
@@ -35,6 +59,51 @@ void main() {
         throw StateError('lost $type');
     };
   }
+
+  test('a branch keeps policy audit but uses its own scope', () async {
+    final id = await sessions.create();
+    final parent = DurableSession.stored(sessions.session(id));
+    addTearDown(parent.close);
+    await parent.submit(
+      'first',
+      'hello',
+      null,
+      (_) async => true,
+      client: _Search(),
+      policy: PolicyOptions(),
+    );
+    final rows = (await parent.read()).events;
+    final branch = await sessions.branch(
+      id,
+      rows.lastWhere((e) => e['type'] == 'modelResponded')['sequence'],
+    );
+    final child = DurableSession.stored(sessions.session(branch));
+    addTearDown(child.close);
+    final policy = PolicyOptions(
+      storedRules: Rules(ExampleDocuments(), branch),
+    );
+    await child.inspectContext(10000, 100, policy);
+    await child.submit(
+      'again',
+      'hi',
+      (_, _) async => Reply.answer('ok'),
+      (_) async => true,
+      policy: policy,
+    );
+    expect(
+      (await child.read()).events.firstWhere(
+        (e) => e['type'] == 'policyEvaluated',
+      )['workspace'],
+      id,
+    );
+    expect(
+      (await MemoryStore.stored(
+        ExampleDocuments(),
+        namespace: 'app',
+      ).bind(sessions, branch)).workspace,
+      branch,
+    );
+  });
 
   for (final stored in [false, true]) {
     test(
@@ -159,6 +228,26 @@ void main() {
         )['ruleId'],
         (await rules.history()).single['ruleId'],
       );
+      await s.inspectContext(10000, 100, policy);
+      await s.submit(
+        'after',
+        'hi',
+        (_, _) async => Reply.answer('ok'),
+        (_) async => true,
+        policy: policy,
+      );
+      final branch = await sessions.branch(
+        id,
+        (await s.read()).events.lastWhere(
+          (e) => e['type'] == 'modelResponded',
+        )['sequence'],
+      );
+      final child = DurableSession.stored(
+        sessions.session(branch),
+        suppliedWorkspace: work,
+      );
+      addTearDown(child.close);
+      await child.inspectContext(10000, 100, policy);
       expect(File('${work.path}/note').existsSync(), isFalse);
     },
   );

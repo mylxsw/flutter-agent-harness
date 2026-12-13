@@ -25,21 +25,12 @@ import 'session.dart';
 import 'transcript.dart';
 import 'src/graph_files.dart' show lockGraphDirectory, closeGraphLock;
 import 'workspace.dart';
+export 'transcript.dart' show GrantRecoveryRequired;
 
 Json _attemptModel(PolicyOptions? options) => {
   for (final field in ['connection', 'provider', 'model'])
     if (options?.model[field] case final String value) field: value,
 };
-
-class GrantRecoveryRequired implements Exception {
-  const GrantRecoveryRequired({this.unboundOperation});
-  final String? unboundOperation;
-  @override
-  String toString() => unboundOperation == null
-      ? 'Supply the original workspace rule store to recover this approval'
-      : 'Unbound workspace approval. Review and revoke the old rule before '
-            'calling rejectLegacyGrant for $unboundOperation';
-}
 
 class UnknownEffect implements Exception {
   final String session, call;
@@ -441,45 +432,8 @@ class DurableSession {
     }
   }
 
-  // Effect claims use the physical root when no logical ID was supplied.
-  // Existing grants must keep their original rule partition independently.
-  String _scope(Transcript state, Workspace? workspace, {Json? grant}) {
-    if (state.workspace case final id?) return id;
-    final sessionId = state.events.first['sessionId'] as String;
-    final root = state.fileRoot ?? workspace?.root;
-    // A claim in a mixed-version history belongs to the policy that
-    // evaluated that invocation, not an unrelated earlier or later call.
-    String? scopeOf(Object? value) {
-      if (value == null) return null;
-      if (value is String && (value == sessionId || value == root))
-        return value;
-      throw const GrantRecoveryRequired();
-    }
-
-    final recorded = scopeOf(grant?['grantWorkspace']);
-    for (final row in state.events.reversed) {
-      if (row['type'] != 'policyEvaluated') continue;
-      if (grant != null &&
-          (row['toolCallId'] != grant['toolCallId'] ||
-              row['runId'] != grant['runId'] ||
-              row['sequence'] >= grant['sequence']))
-        continue;
-      if (scopeOf(row['workspace']) case final scope?) {
-        if (recorded != null && recorded != scope)
-          throw const GrantRecoveryRequired();
-        return scope;
-      }
-    }
-    if (recorded != null) return recorded;
-    // Intermediate builds recorded workspaceBound separately before the
-    // first run, but used the session ID to select the rule store.
-    if (state.events.any(
-      (e) => e['type'] == 'workspaceBound' && e['legacy'] != true,
-    )) {
-      return sessionId;
-    }
-    return root ?? sessionId;
-  }
+  String _scope(Transcript state, Workspace? workspace, {Json? grant}) =>
+      state.policyWorkspace(suppliedRoot: workspace?.root, grant: grant);
 
   void _verifyPolicy(
     Transcript state,
@@ -1360,6 +1314,7 @@ class DurableSession {
       for (final entry in pending.entries)
         entry.key: RuleStore.verifyGrant(rows, entry.value),
     };
+    final history = Transcript.fold(writer.rows);
     for (final entry in pending.entries) {
       final intent = entry.value;
       final ruleId = receipts[entry.key];
@@ -1377,6 +1332,7 @@ class DurableSession {
         if (committed) ...{
           'approved': true,
           'grant': 'workspace',
+          'grantWorkspace': history.policyWorkspace(grant: intent),
           'ruleId': ruleId,
         },
         'recovered': true,

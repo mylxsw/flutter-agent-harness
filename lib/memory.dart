@@ -49,7 +49,14 @@ class MemoryStore {
     bool useLegacyFileRoot = false,
   }) async {
     final rows = await sessions.session(id).history();
-    return _session(null, id, role, rows, useLegacyFileRoot: useLegacyFileRoot);
+    return _session(
+      null,
+      id,
+      role,
+      rows,
+      useLegacyFileRoot: useLegacyFileRoot,
+      repository: sessions.session(id),
+    );
   }
 
   /// Resolves the durable session from its owning store. Forks have new IDs.
@@ -70,6 +77,7 @@ class MemoryStore {
     String sessionId,
     String role,
     List<Json> rows, {
+    SessionRepository? repository,
     bool useLegacyFileRoot = false,
   }) {
     final state = Transcript.fold(rows);
@@ -86,13 +94,20 @@ class MemoryStore {
     }
     return MemoryHost._(
       this,
-      root,
+      state.policyWorkspace(),
       {'session': sessionId},
       {'session': sessionId, 'event': rows.first['sequence']},
       role,
       role == 'coding',
       const {},
       () => true,
+      partitionWorkspace: root,
+      fileRoot: state.fileRoot,
+      unbound:
+          state.fileRoot == null &&
+              (state.workspace == null || documents == null)
+          ? repository
+          : null,
     );
   }
 
@@ -125,17 +140,20 @@ class MemoryStore {
         throw ToolFailure('invalidMemoryArtifact');
       }
     }
+    final root = workspace is Directory
+        ? Workspace(workspace).root
+        : workspace as String;
     return MemoryHost._(
       this,
-      documents == null
-          ? Workspace(workspace as Directory).root
-          : workspace as String,
+      root,
       {'graph': run, 'task': task},
       {'session': session, 'attempt': attempt},
       role,
       writable,
       Map.unmodifiable(admitted),
       active,
+      partitionWorkspace: root,
+      fileRoot: workspace is Directory ? root : null,
       roleRevision: roleRevision,
     );
   }
@@ -186,7 +204,9 @@ final class WorkerMemory {
 }
 
 class MemoryHost {
-  final String _location;
+  final String _location, _partitionWorkspace;
+  final String? _fileRoot;
+  final SessionRepository? _unbound;
   final DocumentStore? _documents;
   final String workspace, role, roleRevision;
   final Json _identity, _source;
@@ -203,13 +223,19 @@ class MemoryHost {
     this._writable,
     this._admitted,
     this._active, {
+    required String partitionWorkspace,
+    required String? fileRoot,
+    SessionRepository? unbound,
     this.roleRevision = '1',
-  }) : _location = store.location,
+  }) : _unbound = unbound,
+       _partitionWorkspace = partitionWorkspace,
+       _fileRoot = fileRoot,
+       _location = store.location,
        _documents = store.documents;
 
   late final String _partition = digest({
     if (_documents != null) 'namespace': _location,
-    'workspace': workspace,
+    'workspace': _partitionWorkspace,
     ..._identity,
   });
   late final _target = CapabilityResource(
