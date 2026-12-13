@@ -299,9 +299,16 @@ void main() {
       final terminal = TestTerminal([]);
       final exec = ExecView(terminal, json: true);
       try {
-        for (final type in ['toolStarted', 'toolAttemptAborted']) {
-          final row = {
+        for (final type in [
+          'toolStarted',
+          'toolAttemptAborted',
+          'toolProposed',
+          'toolStarted',
+          'toolFinished',
+        ]) {
+          final row = <String, dynamic>{
             'type': type,
+            if (type == 'toolFinished') 'result': {'status': 'ok'},
             'runId': 'turn',
             'toolCallId': 'call',
             'name': 'write_file',
@@ -314,8 +321,14 @@ void main() {
         writer.close();
       }
       final events = terminal.writes.map(jsonDecode);
-      expect(events.map((e) => e['type']), ['tool_started', 'tool_finished']);
-      expect(events.last['status'], 'skipped');
+      expect(events.map((e) => e['type']), [
+        'tool_started',
+        'tool_finished',
+        'tool_started',
+        'tool_finished',
+      ]);
+      expect(events.elementAt(1)['status'], 'skipped');
+      expect(events.last['status'], 'ok');
       await client.call('session/load', {
         'sessionId': id,
         ...client.workspaceParams,
@@ -324,7 +337,7 @@ void main() {
         client.updates
             .where((u) => u['toolCallId'] == 'call')
             .map((u) => u['status']),
-        ['in_progress', 'failed'],
+        ['in_progress', 'failed', 'pending', 'in_progress', 'completed'],
       );
     },
   );

@@ -801,14 +801,18 @@ class Run {
           history.add({'role': 'tool', ...call, 'result': result});
           continue;
         }
-        Future<String> pauseCalls(String reason) => pause(
-          reason,
-          next: {
-            'kind': 'toolCalls',
-            'calls': calls.sublist(index),
-            'toolCallIds': [for (final c in calls.skip(index)) c['toolCallId']],
-          },
-        );
+        Future<String> pauseCalls(String reason, {bool completed = false}) {
+          final remaining = calls.sublist(index + (completed ? 1 : 0));
+          if (remaining.isEmpty) return pause(reason);
+          return pause(
+            reason,
+            next: {
+              'kind': 'toolCalls',
+              'calls': remaining,
+              'toolCallIds': [for (final c in remaining) c['toolCallId']],
+            },
+          );
+        }
 
         final exhausted = ledger?.exhausted;
         if (deadline != null && !now().isBefore(deadline!))
@@ -1429,7 +1433,8 @@ class Run {
           final fingerprint = jsonEncode([call['name'], arguments, result]);
           repeats = fingerprint == lastFingerprint ? repeats + 1 : 1;
           lastFingerprint = fingerprint;
-          if (repeats >= stallRepeat!) return pause('stall');
+          if (repeats >= stallRepeat!)
+            return pauseCalls('stall', completed: true);
         }
       }
       return null;

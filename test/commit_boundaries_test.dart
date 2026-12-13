@@ -62,6 +62,22 @@ Future<bool> competingWriter(String path) => Isolate.run(() async {
 });
 
 void main() {
+  test('direct finish follows durable event exactly once', () async {
+    final order = <String>[];
+    final log = _Log((type) async {
+      if (type == 'runFinished') order.add('commit');
+    });
+    final status = await Run(
+      log: log,
+      model: (_, _) async => Reply.answer('ok'),
+      observe: (e) {
+        if (e['type'] == 'runFinished') order.add('observed');
+      },
+      onFinished: order.add,
+    ).execute('test');
+    expect(status, 'completed');
+    expect(order, ['commit', 'observed', 'completed']);
+  });
   for (final cancel in [false, true]) {
     test(
       'direct Run never announces a failed terminal commit, cancel=$cancel',

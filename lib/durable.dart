@@ -1012,6 +1012,23 @@ class DurableSession {
               },
         });
       }
+      // Cancellation terminates the pending calls. Keep an uncertain
+      // side effect unresolved and let replay fall back to text in that case.
+      for (final call
+          in ((next['calls'] ?? next['remainingCalls']) as List? ?? const [])
+              .cast<Json>()) {
+        final last = transcript.calls[call['toolCallId']];
+        if (last != null &&
+            (last['type'] == 'toolStarted' && isEffect(last) ||
+                ['toolFinished', 'toolReconciled'].contains(last['type'])))
+          continue;
+        writer.record({
+          ...call,
+          'type': 'toolFinished',
+          'runId': turn,
+          'result': {'status': 'cancelled'},
+        });
+      }
       InputInbox(
         _directory,
         journal: writer,

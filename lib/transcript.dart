@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'runtime.dart';
 import 'workspace.dart' show observationPath;
 import 'inputs.dart' show renderInput;
@@ -365,6 +366,7 @@ class Transcript {
     final pending = {
       for (final call in checkpointCalls) call['toolCallId']: call,
     };
+    int? expectedCalls;
     String? preamble;
     Json? continuation;
     void flush() {
@@ -383,7 +385,11 @@ class Transcript {
           'name': call['name'],
           'arguments': call['arguments'],
           if (call['argumentsRedacted'] == true) 'argumentsRedacted': true,
-          'providerId': call['providerId'] ?? call['toolCallId'],
+          // A null provider ID is intentional (e.g. Gemini). Only pre-ID
+          // journals use the local identifier as their wire fallback.
+          'providerId': call.containsKey('providerId')
+              ? call['providerId']
+              : call['toolCallId'],
           'toolCallId': call['toolCallId'],
           if (call['parentToolCallId'] != null)
             'parentToolCallId': call['parentToolCallId'],
@@ -396,7 +402,24 @@ class Transcript {
             'result': result!['result'],
           });
       }
-      if (messages.isNotEmpty)
+      if (messages.isNotEmpty &&
+          expectedCalls != null &&
+          messages.length != expectedCalls) {
+        // A permanent interruption may leave only a prefix of a signed
+        // response. Never send an unmatched function call or invent results.
+        history.add({
+          'role': 'assistant',
+          'text': [
+            if (preamble != null) preamble,
+            for (final result in results)
+              jsonEncode({
+                'tool': result['name'],
+                'arguments': result['arguments'],
+                'result': result['result'],
+              }),
+          ].join('\n'),
+        });
+      } else if (messages.isNotEmpty)
         history.addAll([
           {
             'role': 'assistant',
@@ -413,6 +436,9 @@ class Transcript {
       switch (event['type']) {
         case 'runStarted':
           flush();
+          expectedCalls = null;
+          preamble = null;
+          continuation = null;
           history.add({
             'role': 'user',
             'text': event['message'],
@@ -424,6 +450,7 @@ class Transcript {
         case 'modelResponded':
           if (event['purpose'] == 'compaction') continue;
           flush();
+          expectedCalls = (event['calls'] as List?)?.length;
           continuation = restoreContinuation?.call(event);
           preamble =
               event['kind'] == 'call' &&
