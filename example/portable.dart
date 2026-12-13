@@ -2,7 +2,29 @@ import 'dart:convert';
 import 'package:flutter_agent_harness/harness.dart';
 
 /// A single-isolate example. Replace the maps with host transactions.
-class ExampleStore implements JournalStore {
+class ExampleStore implements JournalStore, WorkspaceEffectIndex {
+  @override
+  Future<({String sessionId, String toolCallId})?> unresolvedInWorkspace(
+    String workspace, {
+    required String excluding,
+  }) async {
+    // One in-memory scan. A persistent host can maintain a transactionally
+    // updated workspace index instead of loading each session.
+    for (final entry in data.entries) {
+      if (entry.key.collection != 'sessions' ||
+          entry.key.id == excluding ||
+          entry.value.rows.firstOrNull?['workspace'] != workspace)
+        continue;
+      final row = Transcript.fold(entry.value.rows).unresolved.firstOrNull;
+      if (row != null)
+        return (
+          sessionId: entry.key.id,
+          toolCallId: row['toolCallId'] as String,
+        );
+    }
+    return null;
+  }
+
   final data = <JournalKey, JournalData>{};
   final owners = <JournalKey, JournalLease>{};
   int reads = 0;

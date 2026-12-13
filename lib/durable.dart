@@ -210,6 +210,74 @@ class DurableSession {
       state.unresolved.where((row) => !_jobs.owns(row['result']?['jobId']));
 
   Json Function(Json)? _liveInput;
+  String? Function(String)? _liveCancel;
+
+  /// Cancel the active turn on this instance. File sessions also support
+  /// forwarding to another CLI process via the existing control directory.
+  Future<String?> cancelAsync(String request) async {
+    final writer = _jobWriter;
+    final callback = _liveCancel;
+    if (writer != null && callback != null) {
+      final turn = callback(request);
+      if (writer case final BufferedEventLog journal) await journal.flush();
+      return turn;
+    }
+    if (_directory != null) return cancel(request);
+    return _cancelledTurn(await repository.history(), request);
+  }
+
+  String? _cancelledTurn(List<Json> rows, String request) => rows
+      .where((e) => e['type'] == 'cancelRequested' && e['requestId'] == request)
+      .firstOrNull?['runId'];
+
+  /// Queue a follow-up. Protected text may only go to a live receiver.
+  Future<Json> queueAsync(String text, {String? requestId}) async {
+    final input = <String, dynamic>{
+      'kind': 'queue',
+      'text': text,
+      'requestId': requestId ?? newId(),
+    };
+    final receive = _liveInput;
+    if (receive != null) {
+      final writer = _jobWriter;
+      final receipt = receive(input);
+      if (writer case final BufferedEventLog journal) await journal.flush();
+      return receipt;
+    }
+    bool protected(String value) =>
+        hasInputCredential(value) ||
+        (redactJournal != null && redactJournal!(value) != value);
+    if (_directory != null) {
+      return InputInbox(directory).send(input, requiresLiveReceiver: protected);
+    }
+    final writer = await _open();
+    try {
+      final inbox = InputInbox(
+        null,
+        journal: writer,
+        redactText: redactJournal,
+      );
+      final previous = inbox.received(writer.rows, input);
+      if (previous != null) return previous;
+      if (protected(text))
+        throw const FormatException(
+          'Protected input requires an active session receiver',
+        );
+      return inbox.record(writer, input, null);
+    } finally {
+      await writer.close();
+    }
+  }
+
+  Future<Json> discardInput(String inputId, String request) async {
+    final writer = await _open();
+    try {
+      return InputInbox.discardFrom(writer, inputId, request);
+    } finally {
+      await writer.close();
+    }
+  }
+
   final _protectedInputs = <String, String>{};
   final _inputCredentials = <String>{};
 
@@ -221,9 +289,15 @@ class DurableSession {
   bool hasInputCredentialScalar(Object? value) =>
       matchesCredentialScalar(value, _inputCredentials);
 
-  ({String text, String evidence, String requestId})? get queuedInput {
-    final inbox = InputInbox(directory, liveText: _protectedInputs);
-    final row = inbox.queued;
+  ({String text, String evidence, String requestId})? get queuedInput =>
+      _queued(Session.history(directory).toList());
+
+  Future<({String text, String evidence, String requestId})?>
+  queuedInputAsync() async => _queued(await repository.history());
+
+  ({String text, String evidence, String requestId})? _queued(List<Json> rows) {
+    final inbox = InputInbox(_directory, liveText: _protectedInputs);
+    final row = inbox.queuedFrom(rows);
     if (row == null) return null;
     return (
       text: inbox.liveText(row),
@@ -262,6 +336,9 @@ class DurableSession {
   Workspace files(Transcript state) {
     final path = state.workspace,
         supplied = suppliedWorkspace?.resolveSymbolicLinksSync();
+    if (_directory == null && supplied != null) {
+      return Workspace(Directory(supplied))..restoreObservations(state.events);
+    }
     if (path != null && supplied != null && path != supplied)
       throw FormatException('Workspace differs from recorded path');
     if (path == null)
@@ -1280,6 +1357,7 @@ class DurableSession {
     var active = false;
     final seen = <String>{};
     Future<void> closeInputs() async {
+      _liveCancel = null;
       _liveInput = null;
       final channel = inputChannel;
       inputChannel = null;
@@ -1400,6 +1478,15 @@ class DurableSession {
         guard(state, workspace);
       } else if (unresolvedEffects(state).firstOrNull case final row?) {
         throw UnknownEffect(row['sessionId'], row['toolCallId']);
+      }
+      if (repository case final WorkspaceEffectIndex index
+          when state.workspace != null) {
+        final conflict = await index.unresolvedInWorkspace(
+          state.workspace!,
+          excluding: writer.sessionId,
+        );
+        if (conflict != null)
+          throw UnknownEffect(conflict.sessionId, conflict.toolCallId);
       }
       // Close what a crash left open first: a turn stuck at an approval
       // becomes a pause, which a new message must not run past.
@@ -1523,6 +1610,27 @@ class DurableSession {
       if (state.events.length != writer.length)
         state = Transcript.fold(writer.rows);
       active = true;
+      _liveCancel = (id) {
+        final prior = _cancelledTurn(writer.rows, id);
+        if (prior != null) return prior;
+        if (!active || token.cancelled) return null;
+        if (writer.rows.reversed
+                .where(
+                  (e) =>
+                      e['runId'] == turn &&
+                      const {
+                        'runPaused',
+                        'runResumed',
+                        'runFinished',
+                        'runStarted',
+                      }.contains(e['type']),
+                )
+                .firstOrNull?['type']
+            case 'runPaused' || 'runFinished' || null)
+          return null;
+        recordCancel(id);
+        return turn;
+      };
       token.signal.then((_) {
         if (active && seen.isEmpty) recordCancel(newId());
       });
@@ -1880,6 +1988,7 @@ class DurableSession {
         answer: end.finishes[turn]?['answer'],
       );
     } finally {
+      _liveCancel = null;
       _liveInput = null;
       active = false;
       timer?.cancel();

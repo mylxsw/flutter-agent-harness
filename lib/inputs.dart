@@ -65,7 +65,7 @@ class InputInbox {
         !const {'steer', 'queue', 'context'}.contains(input['kind'])) {
       throw const FormatException('Invalid input receipt');
     }
-    final existing = received(rows, input);
+    final existing = received(writer.rows, input);
     if (existing != null) return existing;
     final text = input['text'] as String;
     if (utf8.encode(text).length > 65536)
@@ -119,7 +119,7 @@ class InputInbox {
       try {
         if (input['kind'] == 'steer')
           throw StateError('No active turn to steer');
-        final retry = received(rows, input);
+        final retry = received(writer.rows, input);
         if (retry != null) return retry;
         if (requiresLiveReceiver?.call(input['text'] as String) == true) {
           throw const FormatException(
@@ -128,7 +128,7 @@ class InputInbox {
         }
         return InputPolicy.admitOffline<Json>(
           session,
-          rows,
+          writer.rows,
           Platform.environment,
           (credentials) {
             if (credentials.any((input['text'] as String).contains)) {
@@ -258,35 +258,40 @@ class InputInbox {
   Future<Json> discard(String inputId, String request) async {
     final writer = await SessionWriter.open(session);
     try {
-      final history = rows;
-      final prior = history
-          .where(
-            (e) => e['type'] == 'inputDiscarded' && e['inputId'] == inputId,
-          )
-          .lastOrNull;
-      if (prior != null) return prior;
-      if (!history.any(
-            (e) => e['type'] == 'inputReceived' && e['inputId'] == inputId,
-          ) ||
-          history.any(
-            (e) =>
-                ['inputApplied', 'runStarted'].contains(e['type']) &&
-                e['inputId'] == inputId,
-          ))
-        throw StateError('Input is not pending');
-      return writer.record({
-        'type': 'inputDiscarded',
-        'inputId': inputId,
-        'reason': 'user',
-        'requestId': request,
-      });
+      return discardFrom(writer, inputId, request);
     } finally {
       writer.close();
     }
   }
 
-  Iterable<Json> get _pending {
-    final history = rows;
+  static Json discardFrom(
+    SessionJournal writer,
+    String inputId,
+    String request,
+  ) {
+    final history = writer.rows;
+    final prior = history
+        .where((e) => e['type'] == 'inputDiscarded' && e['inputId'] == inputId)
+        .lastOrNull;
+    if (prior != null) return prior;
+    if (!history.any(
+          (e) => e['type'] == 'inputReceived' && e['inputId'] == inputId,
+        ) ||
+        history.any(
+          (e) =>
+              ['inputApplied', 'runStarted'].contains(e['type']) &&
+              e['inputId'] == inputId,
+        ))
+      throw StateError('Input is not pending');
+    return writer.record({
+      'type': 'inputDiscarded',
+      'inputId': inputId,
+      'reason': 'user',
+      'requestId': request,
+    });
+  }
+
+  Iterable<Json> _pending(List<Json> history) {
     final consumed = history
         .where(
           (e) => [
@@ -310,7 +315,7 @@ class InputInbox {
   }
 
   void discardUnavailableFollowUps(SessionJournal writer) {
-    for (final row in _pending.where(
+    for (final row in _pending(rows).where(
       (e) =>
           (e['kind'] == 'queue' || e['kind'] == 'steer') &&
           e['inputTextSha256'] != null &&
@@ -328,8 +333,9 @@ class InputInbox {
     }
   }
 
-  Json? get queued {
-    final pending = _pending.where(
+  Json? get queued => queuedFrom(rows);
+  Json? queuedFrom(List<Json> history) {
+    final pending = _pending(history).where(
       (e) =>
           e['inputTextSha256'] == null || _liveText.containsKey(e['inputId']),
     );

@@ -10,6 +10,15 @@ abstract interface class SessionRepository {
   Future<SessionJournal> open({String Function(String)? redact});
 }
 
+/// Optional bulk lookup across sibling sessions, scoped by a logical workspace.
+/// Update this index in the same commit as each session append.
+abstract interface class WorkspaceEffectIndex {
+  Future<({String sessionId, String toolCallId})?> unresolvedInWorkspace(
+    String workspace, {
+    required String excluding,
+  });
+}
+
 class FileSessionRepository implements SessionRepository {
   FileSessionRepository(this.directory);
   final Directory directory;
@@ -84,7 +93,18 @@ class Sessions {
   SessionRepository session(String id) => _Repository(store, id);
 }
 
-class _Repository implements SessionRepository {
+class _Repository implements SessionRepository, WorkspaceEffectIndex {
+  @override
+  Future<({String sessionId, String toolCallId})?> unresolvedInWorkspace(
+    String workspace, {
+    required String excluding,
+  }) async {
+    if (store case final WorkspaceEffectIndex index) {
+      return index.unresolvedInWorkspace(workspace, excluding: excluding);
+    }
+    return null;
+  }
+
   _Repository(this.store, this.id);
   final JournalStore store;
   final String id;

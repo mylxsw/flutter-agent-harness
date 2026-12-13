@@ -16,7 +16,12 @@ export 'runtime.dart'
         ToolFailure;
 export 'storage.dart' hide JournalBuffer;
 export 'session_repository.dart'
-    show Sessions, FileSessionRepository, SessionRepository;
+    show
+        Sessions,
+        FileSessionRepository,
+        SessionRepository,
+        WorkspaceEffectIndex;
+export 'continuations.dart' show Continuations;
 export 'session.dart' show SessionStore, SessionJournal;
 export 'transcript.dart' show Transcript;
 export 'graph.dart';
