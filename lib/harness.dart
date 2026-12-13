@@ -17,3 +17,5 @@ export 'session_repository.dart'
     show Sessions, FileSessionRepository, SessionRepository;
 export 'session.dart' show SessionStore, SessionJournal;
 export 'transcript.dart' show Transcript;
+export 'graph.dart';
+export 'graph_io.dart';

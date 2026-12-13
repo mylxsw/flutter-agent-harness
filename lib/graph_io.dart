@@ -12,6 +12,8 @@ import 'memory.dart';
 import 'policy_host.dart';
 import 'runtime.dart';
 import 'session.dart';
+import 'session_repository.dart';
+import 'storage.dart';
 import 'src/graph_files.dart';
 
 typedef GraphWorker = Future<Map<String, String>> Function(GraphWork work);
@@ -89,7 +91,10 @@ class GraphPause implements Exception {
 }
 
 class GraphStore {
-  final Directory directory;
+  final Directory? _directory;
+  Directory get directory =>
+      _directory ?? (throw StateError('Use runPlan with hosted graphs'));
+  final JournalStore? storage;
   final GraphPolicy policy;
   final Map<String, GraphWorker> _workers;
   final GraphEffects? effects;
@@ -98,14 +103,52 @@ class GraphStore {
   final String? workerBinding;
 
   GraphStore(
-    this.directory,
+    Directory directory,
     this.policy,
     Map<String, GraphWorker> workers, {
     this.effects,
     this.checkpoint,
     this.memory,
     this.workerBinding,
-  }) : _workers = Map.unmodifiable(workers);
+  }) : _directory = directory,
+       storage = null,
+       _workers = Map.unmodifiable(workers);
+
+  GraphStore.stored(
+    JournalStore store,
+    this.policy,
+    Map<String, GraphWorker> workers, {
+    this.effects,
+    this.checkpoint,
+    this.workerBinding,
+  }) : storage = store,
+       _directory = null,
+       memory = null,
+       _workers = Map.unmodifiable(workers);
+
+  Future<Json> runPlan(
+    String id,
+    Json manifest, {
+    Map<String, List<int>> sources = const {},
+    String? pauseAfterReceipt,
+  }) async {
+    final plan = _plan(manifest);
+    if (sources.length != plan.sources.length ||
+        !sources.keys.toSet().containsAll(plan.sources.keys)) {
+      throw const FormatException('Expected snapshot bytes for every alias');
+    }
+    var total = 0;
+    final captured = <String, Uint8List>{};
+    for (final entry in sources.entries) {
+      total += entry.value.length;
+      if (total > 8 * graphArtifactLimit ||
+          entry.value.length > graphArtifactLimit)
+        throw const FormatException('Graph snapshot exceeds size limit');
+      utf8.decode(entry.value);
+      captured[entry.key] = Uint8List.fromList(entry.value);
+    }
+    return _create(id, plan, captured, pauseAfterReceipt);
+  }
 
   Directory _run(String id) =>
       Directory(p.join(directory.path, graphPath(graphId(id))));
@@ -115,7 +158,7 @@ class GraphStore {
     File manifest, {
     String? pauseAfterReceipt,
   }) async {
-    final dir = _run(id);
+    graphId(id);
     final capture = supportsSnapshotCapture
         ? GraphCapture.open(manifest)
         : null;
@@ -126,12 +169,6 @@ class GraphStore {
           capture?.read(p.basename(manifest.path), graphArtifactLimit) ??
           _readBytes(manifest, graphArtifactLimit);
       plan = _plan(jsonDecode(utf8.decode(manifestBytes)) as Json);
-      if (pauseAfterReceipt != null &&
-          plan.tasks[graphId(pauseAfterReceipt)]?.role.effect == null) {
-        throw const FormatException(
-          'Pause target must name a graph task with an effect',
-        );
-      }
       if (capture == null && plan.sources.isNotEmpty) {
         throw const FormatException(
           'Secure graph snapshot capture is unavailable',
@@ -152,9 +189,24 @@ class GraphStore {
     } finally {
       capture?.close();
     }
+    return _create(id, plan, captured, pauseAfterReceipt);
+  }
+
+  Future<Json> _create(
+    String id,
+    GraphPlan plan,
+    Map<String, Uint8List> captured,
+    String? pauseAfterReceipt,
+  ) async {
+    graphId(id);
+    if (pauseAfterReceipt != null &&
+        plan.tasks[graphId(pauseAfterReceipt)]?.role.effect == null) {
+      throw const FormatException(
+        'Pause target must name a graph task with an effect',
+      );
+    }
     final generation = newId();
-    _initialize(dir, generation, (staging) {
-      final blobs = _Blobs(Directory(p.join(staging.path, 'blobs')));
+    Json header(_Blobs blobs) {
       return {
         'type': 'graphCreated',
         'run': id,
@@ -168,7 +220,28 @@ class GraphStore {
             entry.key: blobs.stageBytes(entry.value),
         },
       };
-    });
+    }
+
+    if (storage != null) {
+      final buffer = JournalBuffer(
+        await storage!.acquire((collection: 'graphs', id: id)),
+      );
+      try {
+        if (buffer.rows.isNotEmpty)
+          throw const FormatException('Graph journal already exists');
+        final row = header(_Blobs.stored(buffer));
+        StoredJournal(generation, buffer, null).record(row);
+      } finally {
+        await buffer.close();
+      }
+    } else {
+      _initialize(
+        _run(id),
+        generation,
+        (staging) => header(_Blobs(Directory(p.join(staging.path, 'blobs')))),
+      );
+    }
+
     return _locked(
       id,
       (execution) => execution.resume(),
@@ -219,16 +292,26 @@ class GraphStore {
     Future<Json> Function(_Execution) action, {
     String? pauseAfterReceipt,
   }) async {
-    final dir = _run(id);
-    if (FileSystemEntity.typeSync(dir.path, followLinks: false) !=
-        FileSystemEntityType.directory) {
-      throw const FormatException('Unknown graph run');
-    }
-    final lock = lockGraphDirectory(dir.path);
-    SessionWriter? writer;
+    graphId(id);
+    Directory? dir;
+    int? lock;
+    SessionJournal? writer;
+    _GraphStreams? streams;
     try {
-      writer = await SessionWriter.open(dir);
-      final rows = Session.history(dir).toList();
+      if (storage case final backend?) {
+        streams = _GraphStreams(
+          JournalBuffer(await backend.acquire((collection: 'graphs', id: id))),
+        );
+        writer = streams.root();
+      } else {
+        dir = _run(id);
+        if (FileSystemEntity.typeSync(dir.path, followLinks: false) !=
+            FileSystemEntityType.directory)
+          throw const FormatException('Unknown graph run');
+        lock = lockGraphDirectory(dir.path);
+        writer = await SessionWriter.open(dir);
+      }
+      final rows = writer.rows;
       final start = rows.first;
       if (start['type'] != 'graphCreated' || start['run'] != id) {
         throw const FormatException('Invalid graph header');
@@ -254,7 +337,9 @@ class GraphStore {
       }
       final execution = _Execution(
         this,
+        id,
         dir,
+        streams,
         writer,
         GraphState(plan, writer.sessionId),
         (start['snapshot'] as Json).cast<String, String>(),
@@ -274,7 +359,11 @@ class GraphStore {
       return await action(execution);
     } finally {
       try {
-        writer?.close();
+        if (streams != null) {
+          await streams.buffer.close();
+        } else {
+          await writer?.close();
+        }
       } finally {
         if (lock != null) closeGraphLock(lock);
       }
@@ -319,9 +408,37 @@ Uint8List _readBytes(File file, int limit) {
   }
 }
 
+/// Workers and coordinator share a single ordered graph transaction stream.
+/// Group once on open so status and replay require no per-worker queries.
+class _GraphStreams {
+  _GraphStreams(this.buffer);
+  final JournalBuffer buffer;
+  final histories = <String, List<Json>>{};
+  StoredJournal root() {
+    if (buffer.rows.isEmpty) throw const FormatException('Unknown graph run');
+    for (final row in buffer.rows) {
+      final rows = histories.putIfAbsent(row['sessionId'] as String, () => []);
+      if (row['sequence'] != rows.length + 1)
+        throw const FormatException('Corrupt graph sequence');
+      rows.add(row);
+    }
+    return writer(buffer.rows.first['sessionId']);
+  }
+
+  StoredJournal writer(String id) => StoredJournal(
+    id,
+    buffer,
+    null,
+    stream: histories.putIfAbsent(id, () => []),
+  );
+}
+
 class _Blobs {
-  final Directory directory;
-  _Blobs(this.directory);
+  final Directory? _directory;
+  Directory get directory => _directory!;
+  final JournalBuffer? buffer;
+  _Blobs(this._directory) : buffer = null;
+  _Blobs.stored(this.buffer) : _directory = null;
 
   File _file(String digest) {
     if (!RegExp(r'^[a-f0-9]{64}$').hasMatch(digest)) {
@@ -341,7 +458,13 @@ class _Blobs {
   String stageBytes(List<int> bytes, {int limit = graphArtifactLimit}) {
     if (bytes.length > limit)
       throw const FormatException('Graph output exceeds size limit');
-    final digest = graphDigest(bytes), file = _file(digest);
+    final digest = graphDigest(bytes);
+    if (buffer case final data?) {
+      if (!data.blobs.containsKey(digest)) data.put(digest, bytes);
+      readBytes(digest, length: bytes.length, limit: limit);
+      return digest;
+    }
+    final file = _file(digest);
     if (FileSystemEntity.typeSync(file.path, followLinks: false) ==
         FileSystemEntityType.notFound) {
       directory.createSync();
@@ -365,7 +488,14 @@ class _Blobs {
     int? length,
     int limit = graphArtifactLimit,
   }) {
-    final bytes = _readBytes(_file(digest), limit);
+    final bytes = buffer == null
+        ? _readBytes(_file(digest), limit)
+        : Uint8List.fromList(
+            buffer!.blobs[digest] ??
+                (throw const FormatException('Missing graph blob')),
+          );
+    if (bytes.length > limit)
+      throw const FormatException('Graph blob exceeds limit');
     if ((length != null && length != bytes.length) ||
         graphDigest(bytes) != digest) {
       throw const FormatException('Graph blob content failed verification');
@@ -378,18 +508,24 @@ const _aggregateLimit = 32 * graphArtifactLimit;
 
 class _Execution {
   final GraphStore host;
-  final Directory directory;
-  final SessionWriter journal;
+  final String id;
+  final Directory? directory;
+  final _GraphStreams? streams;
+  final SessionJournal journal;
   final GraphState state;
   final Map<String, String> snapshot;
   final String? pauseAfterReceipt;
   final issues = <String, Json>{};
   bool _journalFailed = false;
-  late final _Blobs blobs = _Blobs(Directory(p.join(directory.path, 'blobs')));
+  late final _Blobs blobs = streams != null
+      ? _Blobs.stored(streams!.buffer)
+      : _Blobs(Directory(p.join(directory!.path, 'blobs')));
 
   _Execution(
     this.host,
+    this.id,
     this.directory,
+    this.streams,
     this.journal,
     this.state,
     this.snapshot,
@@ -397,7 +533,6 @@ class _Execution {
   );
 
   GraphPlan get plan => state.plan;
-  String get id => p.basename(directory.path);
 
   void record(Json row) {
     if (_journalFailed) throw StateError('Graph journal needs recovery');
@@ -411,6 +546,7 @@ class _Execution {
   }
 
   Future<void> point(String point, [String? task]) async {
+    await streams?.buffer.flush();
     await host.checkpoint?.call(point, task);
     if (pauseAfterReceipt != null &&
         task == pauseAfterReceipt &&
@@ -460,7 +596,7 @@ class _Execution {
   }
 
   Directory _childDir(String session) =>
-      Directory(p.join(directory.path, 'workers', session));
+      Directory(p.join(directory!.path, 'workers', session));
 
   Json _inputArtifacts(GraphTask task) => {
     for (final binding in task.bindings.entries)
@@ -476,13 +612,19 @@ class _Execution {
       bindings.isEmpty ? null : graphDigest(utf8.encode(graphJson(bindings)));
 
   List<Json> _history(GraphTask task, GraphAdmission admission) {
-    final dir = _childDir(admission.session);
-    final type = FileSystemEntity.typeSync(dir.path, followLinks: false);
-    if (type == FileSystemEntityType.notFound) return [];
-    if (type != FileSystemEntityType.directory) {
-      throw const FormatException('Invalid graph worker directory');
+    final List<Json> rows;
+    if (streams != null) {
+      rows = streams!.histories[admission.session] ?? [];
+      if (rows.isEmpty) return [];
+    } else {
+      final dir = _childDir(admission.session);
+      final type = FileSystemEntity.typeSync(dir.path, followLinks: false);
+      if (type == FileSystemEntityType.notFound) return [];
+      if (type != FileSystemEntityType.directory) {
+        throw const FormatException('Invalid graph worker directory');
+      }
+      rows = Session.history(dir).toList();
     }
-    final rows = Session.history(dir).toList();
     if (rows.firstOrNull?['type'] != 'sessionCreated' ||
         rows.first['graph'] != state.run ||
         rows.first['task'] != task.id ||
@@ -642,6 +784,7 @@ class _Execution {
         if (wave.length == plan.parallel) break;
       }
       if (wave.isEmpty) break;
+      await streams?.buffer.flush();
       await Future.wait([
         for (final (task, admission) in wave) _execute(task, admission),
       ]);
@@ -658,22 +801,24 @@ class _Execution {
   Future<void> _execute(GraphTask task, GraphAdmission admission) async {
     final context = _context(task);
     final snapshotDigest = context['snapshotDigest'] as String?;
-    final dir = _childDir(admission.session);
+    final dir = streams == null ? _childDir(admission.session) : null;
+    final stored = streams?.writer(admission.session);
     if (_history(task, admission).isEmpty) {
-      _initialize(
-        dir,
-        admission.session,
-        (_) => {
-          'type': 'sessionCreated',
-          'graph': state.run,
-          'task': task.id,
-          'role': task.roleName,
-          'inputs': _inputArtifacts(task),
-          if (snapshotDigest != null) 'snapshotDigest': snapshotDigest,
-        },
-      );
+      final header = <String, dynamic>{
+        'type': 'sessionCreated',
+        'graph': state.run,
+        'task': task.id,
+        'role': task.roleName,
+        'inputs': _inputArtifacts(task),
+        if (snapshotDigest != null) 'snapshotDigest': snapshotDigest,
+      };
+      if (stored != null) {
+        stored.record(header);
+      } else {
+        _initialize(dir!, admission.session, (_) => header);
+      }
     }
-    final child = await SessionWriter.open(dir);
+    final SessionJournal child = stored ?? await SessionWriter.open(dir!);
     try {
       final rows = _history(task, admission);
       String? answer = _answer(task, admission, rows);
@@ -717,7 +862,7 @@ class _Execution {
               ? null
               : WorkerMemory(
                   memory,
-                  config!.policyFor(task.roleName, dir),
+                  config!.policyFor(task.roleName, dir!),
                   approve: config.approve == null
                       ? null
                       : (approval) => config.approve!(task.id, approval),
@@ -803,7 +948,7 @@ class _Execution {
     } on GraphPause {
       issues[task.id] = {'status': 'interrupted'};
     } finally {
-      child.close();
+      await child.close();
     }
   }
 
@@ -840,7 +985,7 @@ class _Execution {
 
   Future<String?> _effect(
     GraphTask task,
-    SessionWriter child,
+    SessionJournal child,
     List<Json> rows,
     String payload,
   ) async {
@@ -894,7 +1039,7 @@ class _Execution {
   }
 
   void _recordOutcome(
-    SessionWriter child,
+    SessionJournal child,
     String key,
     int dispatch,
     String outcome, {
@@ -945,7 +1090,9 @@ class _Execution {
           'Effect dispatch does not match pending intent',
         );
       }
-      final writer = await SessionWriter.open(_childDir(admission.session));
+      final SessionJournal writer =
+          streams?.writer(admission.session) ??
+          await SessionWriter.open(_childDir(admission.session));
       try {
         _recordOutcome(
           writer,
@@ -956,7 +1103,7 @@ class _Execution {
           source: 'operator',
         );
       } finally {
-        writer.close();
+        await writer.close();
       }
     }
     return status();

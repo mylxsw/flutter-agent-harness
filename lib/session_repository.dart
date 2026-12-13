@@ -107,20 +107,27 @@ class _Repository implements SessionRepository {
 }
 
 class StoredJournal extends SessionJournal implements BufferedEventLog {
-  StoredJournal(this.sessionId, this.buffer, this.redact);
+  StoredJournal(this.sessionId, this.buffer, this.redact, {this.stream});
+
+  /// When several journals share one lease only its owner releases it.
+  final List<Json>? stream;
   @override
   final String sessionId;
   @override
   final String Function(String)? redact;
   final JournalBuffer buffer;
   @override
-  List<Json> get rows => buffer.rows;
+  List<Json> get rows => stream ?? buffer.rows;
   @override
   int get length => rows.length;
   @override
   late final continuations = _Continuations(buffer, redact);
   @override
-  void append(Json event) => buffer.add(sanitize(event));
+  void append(Json event) {
+    buffer.add(sanitize(event));
+    stream?.add(buffer.rows.last);
+  }
+
   @override
   void appendCheckpointAudit(Json event) => append(event);
   @override
@@ -128,7 +135,7 @@ class StoredJournal extends SessionJournal implements BufferedEventLog {
   @override
   Future<void> flush() => buffer.flush();
   @override
-  Future<void> close() => buffer.close();
+  Future<void> close() => stream == null ? buffer.close() : flush();
 }
 
 class _Continuations extends Continuations {
