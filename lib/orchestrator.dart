@@ -49,6 +49,7 @@ final class TaskEnvironment {
     this.maxTurns = 12,
     this.outputReserve = 8192,
     this.redact = _unchanged,
+    this.redactScalar,
     this.deadline,
     this.privatePaths = const [],
     this.resumeContext,
@@ -64,30 +65,35 @@ final class TaskEnvironment {
   final Duration approvalTtl;
   final int maxTurns, outputReserve;
   final String Function(String) redact;
+  final bool Function(Object?)? redactScalar;
   final DateTime? deadline;
   final Iterable<String> privatePaths;
   final Json? resumeContext;
 
   /// Apply session protection to task evidence without editing the prompt
   /// or changing the host's environment shared by other sessions.
-  TaskEnvironment protectEvidence(String Function(String) protect) =>
-      TaskEnvironment(
-        workspace: workspace,
-        model: model,
-        permissionMode: permissionMode,
-        tools: tools,
-        policy: policy,
-        event: event,
-        approve: approve,
-        externalApprovals: externalApprovals,
-        approvalTtl: approvalTtl,
-        maxTurns: maxTurns,
-        outputReserve: outputReserve,
-        redact: (value) => protect(redact(value)),
-        deadline: deadline,
-        privatePaths: privatePaths,
-        resumeContext: resumeContext,
-      );
+  TaskEnvironment protectEvidence(
+    String Function(String) protect, {
+    bool Function(Object?)? scalar,
+  }) => TaskEnvironment(
+    workspace: workspace,
+    model: model,
+    permissionMode: permissionMode,
+    tools: tools,
+    policy: policy,
+    event: event,
+    approve: approve,
+    externalApprovals: externalApprovals,
+    approvalTtl: approvalTtl,
+    maxTurns: maxTurns,
+    outputReserve: outputReserve,
+    redact: (value) => protect(redact(value)),
+    redactScalar: (value) =>
+        scalar?.call(value) == true || redactScalar?.call(value) == true,
+    deadline: deadline,
+    privatePaths: privatePaths,
+    resumeContext: resumeContext,
+  );
 }
 
 String _unchanged(String text) => text;
@@ -1180,6 +1186,7 @@ final class Orchestrator {
       maxTurns: env.maxTurns,
       outputReserve: env.outputReserve,
       redact: env.redact,
+      redactScalar: env.redactScalar,
       deadline: task.deadlineAt,
       privatePaths: env.privatePaths,
     );
@@ -1387,9 +1394,11 @@ final class Orchestrator {
       if (schema == null) return {'status': status, 'output': answer};
       try {
         final original = log.end?['answer'] as String? ?? '';
-        final output = redactTaskData({
-          'output': jsonDecode(original),
-        }, env.redact)['output'];
+        final output = redactTaskData(
+          {'output': jsonDecode(original)},
+          env.redact,
+          scalar: env.redactScalar,
+        )['output'];
         if (schemaErrors(schema, output).isEmpty)
           return {'status': status, 'output': output};
       } on FormatException {

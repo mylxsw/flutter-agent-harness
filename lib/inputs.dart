@@ -31,6 +31,8 @@ class InputInbox {
   Directory get directory => Directory(p.join(session.path, 'control'));
   List<Json> get rows =>
       journal?.rows.toList() ?? Session.history(session).toList();
+  Json _receipt(Json row) => jsonDecode(jsonEncode(row)) as Json;
+
   Json? received(List<Json> events, Json input) {
     final existing = events
         .where(
@@ -64,7 +66,7 @@ class InputInbox {
           throw FormatException('Request id reused with different input');
       }
     }
-    return existing;
+    return existing == null ? null : _receipt(existing);
   }
 
   /// Revalidate a queue snapshot under the same lease that starts the run.
@@ -138,8 +140,8 @@ class InputInbox {
       },
     });
     if (protected) _liveText[id] = text;
-    writer.afterCommit(() => onReceive?.call(row));
-    return row;
+    writer.afterCommit(() => onReceive?.call(_receipt(row)));
+    return _receipt(row);
   }
 
   Future<Json> send(

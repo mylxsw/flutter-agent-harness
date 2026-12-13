@@ -994,6 +994,28 @@ class Run {
                 }
               }
             }
+            // Durable grants must store the exact resource they authorize.
+            // A protected path may be used once but never copied to a rule.
+            bool sensitive(Object? value) => switch (value) {
+              String text => known(text),
+              Map fields => fields.entries.any(
+                (e) => sensitive(e.key) || sensitive(e.value),
+              ),
+              List items => items.any(sensitive),
+              _ => matchesCredentialScalar(value, evidenceSecrets),
+            };
+            bool protectedScope() =>
+                proposal != null &&
+                (sensitive(proposal['resource']) ||
+                    proposal.containsKey('offeredScope') &&
+                        sensitive(proposal['offeredScope']));
+            final onceOnly = protectedScope();
+            if (onceOnly) {
+              proposal = {
+                ...proposal!,
+                'offers': ['once'],
+              }..remove('offeredScope');
+            }
             final binding = proposal == null
                 ? null
                 : {
@@ -1029,7 +1051,12 @@ class Run {
             Json denial = const {};
             Json saved = {};
             if (ask) {
-              final offers = gate?.offers(proposal!) ?? ['once'];
+              final offers = (gate?.offers(proposal!) ?? ['once'])
+                  .where(
+                    (grant) =>
+                        grant == 'once' || !onceOnly && !protectedScope(),
+                  )
+                  .toList(growable: false);
               final remainingEditPaths = <String>{
                 if (diff != null && arguments['path'] is String)
                   for (final pending in calls.skip(index + 1))
@@ -1139,7 +1166,9 @@ class Run {
                   deadline != null &&
                   !now().isBefore(deadline!))
                 return await pauseCalls('deadline');
-              allowed = offers.contains(answer.grant);
+              allowed =
+                  offers.contains(answer.grant) &&
+                  (answer.grant == 'once' || !onceOnly && !protectedScope());
               if (!cancellation.cancelled) {
                 final reason = answer.reason?.trim();
                 if (!allowed && decideWithReason != null) {

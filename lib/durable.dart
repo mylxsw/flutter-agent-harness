@@ -260,7 +260,13 @@ class DurableSession {
   }
 
   String? _cancelledTurn(List<Json> rows, String request) => rows
-      .where((e) => e['type'] == 'cancelRequested' && e['requestId'] == request)
+      .where(
+        (e) =>
+            e['type'] == 'cancelRequested' && e['requestId'] == request ||
+            e['type'] == 'runFinished' &&
+                e['status'] == 'cancelled' &&
+                e['cancelReceipt'] == request,
+      )
       .firstOrNull?['runId'];
 
   /// Queue a follow-up. Protected text may only go to a live receiver.
@@ -1412,7 +1418,14 @@ class DurableSession {
     String request, {
     void Function(Json)? onInputStatus,
   }) async {
-    final writer = await _open();
+    final SessionJournal writer;
+    try {
+      writer = await _open();
+    } on SessionBusy {
+      final prior = _cancelledTurn(await repository.history(), request);
+      if (prior != null) return prior;
+      rethrow;
+    }
     try {
       final transcript = Transcript.fold(writer.rows);
       final pause = transcript.pause;
@@ -1436,6 +1449,7 @@ class DurableSession {
         pause,
         intent?['requestId'] ?? request,
         onInputStatus,
+        receipt: request,
       );
       return pause['runId'];
     } finally {
@@ -1485,8 +1499,9 @@ class DurableSession {
     Transcript transcript,
     Json pause,
     String request,
-    void Function(Json)? onInputStatus,
-  ) {
+    void Function(Json)? onInputStatus, {
+    String? receipt,
+  }) {
     final turn = pause['runId'], next = pause['checkpoint']['next'];
     if (next['kind'] == 'question') {
       final id = next['questionId'];
@@ -1544,6 +1559,7 @@ class DurableSession {
       'status': 'cancelled',
       'runId': turn,
       'requestId': request,
+      if (receipt != null && receipt != request) 'cancelReceipt': receipt,
     });
   }
 
@@ -2258,6 +2274,7 @@ class DurableSession {
                       redactJournal?.call(value) ?? value,
                       _inputCredentials,
                     ),
+                    scalar: hasInputCredentialScalar,
                   ),
               budget: tree!,
             );

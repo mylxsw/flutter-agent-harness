@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import 'credential_redaction.dart' show redactedCredential;
 import 'policy_host.dart' show digest;
 import 'private_file.dart';
 import 'runtime.dart';
@@ -286,6 +287,11 @@ final class TaskStore {
       }
       return previous;
     }
+    // The target also becomes the executor. Substitution would change
+    // the route, so refuse the request before persisting any task record.
+    if (redact(request.target) != request.target) {
+      throw ToolFailure('protectedTaskTarget');
+    }
     final id = newId();
     return _append(id, TaskState.queued, 1, {
       'taskId': id,
@@ -419,13 +425,18 @@ Iterable<Json> readTaskRows(File file, {bool repair = true}) sync* {
   }
 }
 
-Json redactTaskData(Json data, String Function(String) redact) {
+Json redactTaskData(
+  Json data,
+  String Function(String) redact, {
+  bool Function(Object?)? scalar,
+}) {
   Object? safe(Object? value) => switch (value) {
     final String text => redact(text),
     final List list => list.map(safe).toList(),
     final Json map => {
       for (final entry in map.entries) redact(entry.key): safe(entry.value),
     },
+    _ when scalar?.call(value) == true => redactedCredential,
     _ => value,
   };
   return safe(data) as Json;
