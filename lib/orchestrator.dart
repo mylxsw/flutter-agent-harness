@@ -770,6 +770,7 @@ final class Orchestrator {
         parentTaskId: scope.parentTaskId,
         workspace: root,
         redact: env.redact,
+        redactScalar: env.redactScalar,
         deadlineAt: deadline,
       );
       if (external) return _dispatchExternal(task, scope, request, deadline);

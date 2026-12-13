@@ -254,9 +254,7 @@ class DurableSession {
       .where(
         (e) =>
             e['type'] == 'cancelRequested' && e['requestId'] == request ||
-            e['type'] == 'runFinished' &&
-                e['status'] == 'cancelled' &&
-                e['cancelReceipt'] == request,
+            e['type'] == 'runFinished' && e['cancelReceipt'] == request,
       )
       .firstOrNull?['runId'];
 

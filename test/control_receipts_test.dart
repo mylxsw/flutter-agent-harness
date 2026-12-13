@@ -12,6 +12,7 @@ class _Client implements ModelClient {
     this.answer = 'ok',
     this.hold = false,
   });
+  final requests = <List<Json>>[];
   final String? name;
   final Json args;
   final String answer;
@@ -25,6 +26,7 @@ class _Client implements ModelClient {
     Map<String, Json> schemas,
     Cancellation cancel,
   ) async* {
+    requests.add(history.toList());
     if (!entered.isCompleted) {
       entered.complete(history.toList());
       if (hold) await release.future;
@@ -88,6 +90,90 @@ void main() {
         return (await a.queuedInputAsync())!.text;
       }
 
+      test('status observer cannot change steering text or metadata', () async {
+        final model = _Client(hold: true);
+        final running = a.submit(
+          'first',
+          'hi',
+          null,
+          (_) async => true,
+          client: model,
+          onEvent: (e) {
+            if (e['type'] == 'inputApplied') {
+              e['text'] = 'mutated';
+              e['boundary']['kind'] = 'mutated';
+            }
+          },
+        );
+        await model.entered.future;
+        await a.steerAsync('original', requestId: 'steer');
+        model.release.complete();
+        await running;
+        expect(jsonEncode(model.requests.last), contains('original'));
+        expect(jsonEncode(model.requests.last), isNot(contains('mutated')));
+        expect(jsonEncode((await b.read()).events), isNot(contains('mutated')));
+      });
+      if (stored)
+        test(
+          'new protected scope while grant intent commits closes without a rule',
+          () async {
+            final staged = Completer<void>(), go = Completer<void>();
+            const marker = 'fixture-scope-92';
+            final home = Directory('${root.path}/rules');
+            sessions.beforeCommit = (batch) async {
+              if (batch.rows.any(
+                (r) => r['type'] == 'workspaceGrantRequested',
+              )) {
+                staged.complete();
+                await go.future;
+              }
+            };
+            final pending = a.submit(
+              'first',
+              'hello',
+              null,
+              (_) async => true,
+              client: _Client(
+                name: 'write_file',
+                args: {'path': marker, 'content': 'sample'},
+              ),
+              policy: PolicyOptions(
+                policyHome: home,
+                decide: (_) async => 'workspace',
+              ),
+            );
+            await Future.any([pending, staged.future]);
+            final receipt = a.queueAsync(
+              'Bearer $marker',
+              requestId: 'protected',
+            );
+            go.complete();
+            await receipt;
+            await pending;
+            expect(
+              RuleStore(home, work.resolveSymbolicLinksSync()).history(),
+              isEmpty,
+            );
+            expect(File('${work.path}/$marker').existsSync(), isFalse);
+            await b.recover();
+            final rows = (await b.read()).events;
+            final intent = rows.singleWhere(
+              (e) => e['type'] == 'workspaceGrantRequested',
+            );
+            expect(
+              rows.singleWhere(
+                (e) => e['type'] == 'workspaceGrantAborted',
+              )['operationId'],
+              intent['operationId'],
+            );
+            expect(
+              rows.singleWhere(
+                (e) => e['type'] == 'approvalDecided',
+              )['approved'],
+              false,
+            );
+          },
+        );
       test('same queue receipt during consumption', () async {
         final original = await a.queueAsync('first', requestId: 'q');
         final model = _Client(hold: true);
@@ -237,7 +323,20 @@ void main() {
             'requestId': 'original',
           });
           await writer.close();
-          expect(await b.cancelPaused('repeat'), first.turnId);
+          String scrub(String text) => text == 'cancelled' ? 'masked' : text;
+          final helper = stored
+              ? DurableSession.stored(
+                  Sessions(sessions).session(id),
+                  suppliedWorkspace: work,
+                  redactJournal: scrub,
+                )
+              : DurableSession(dir, redactJournal: scrub);
+          addTearDown(helper.close);
+          expect(await helper.cancelPaused('repeat'), first.turnId);
+          expect(
+            (await b.read()).finishes[first.turnId]?['status'],
+            'cancelled',
+          );
           final next = await pause('next');
           final fresh = open();
           addTearDown(fresh.close);
@@ -246,6 +345,48 @@ void main() {
           expect((await fresh.read()).pause?['runId'], next.turnId);
         },
       );
+      for (final field in ['pollIntervalMs', 'stallAfterMs', 'deadlineMs']) {
+        test('watch $field cannot persist protected controls', () async {
+          final text = await enqueue('874125');
+          final db = ExampleStore();
+          final engine = stored
+              ? await HarnessEngine.stored(db, namespace: 'jobs')
+              : HarnessEngine(taskDirectory: dir.parent);
+          addTearDown(engine.close);
+          final runtime = engine.orchestrator!;
+          await a.submit(
+            'q',
+            text,
+            null,
+            (_) async => true,
+            client: _Client(
+              name: 'task_dispatch',
+              args: {
+                'title': 'watch',
+                'target': 'subagent:reviewer',
+                'workspaceMode': 'inherit_readonly',
+                'prompt': 'check',
+                'watch': {field: 874125},
+              },
+            ),
+            orchestrator: runtime,
+            taskEnvironment: (_, _, _) => TaskEnvironment(
+              model: () => _Client(),
+              tools: {},
+              permissionMode: 'default',
+            ),
+          );
+          expect(runtime.tasks.records, isEmpty);
+          for (final data in db.data.values)
+            expect(jsonEncode(data.rows), isNot(contains('"$field":874125')));
+          for (final file
+              in root
+                  .listSync(recursive: true)
+                  .whereType<File>()
+                  .where((f) => f.path.endsWith('.jsonl')))
+            expect(file.readAsStringSync(), isNot(contains('"$field":874125')));
+        });
+      }
       for (final value in [874125, true, 984126, 'invented-route-19']) {
         test(
           'protected task value $value never persists in route or output',

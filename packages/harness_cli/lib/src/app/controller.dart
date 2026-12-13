@@ -894,6 +894,7 @@ class AgentController {
                       engine?.approvalTtl ?? const Duration(minutes: 15),
                   outputReserve: profile['maxOutputTokens'] as int? ?? 8192,
                   redact: redactApprovalValue,
+                  redactScalar: isApprovalCredentialScalar,
                   deadline: deadline,
                   privatePaths: [config.file.absolute.path],
                   resumeContext: taskResumeContext,

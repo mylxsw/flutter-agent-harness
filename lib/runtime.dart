@@ -1206,8 +1206,21 @@ class Run {
                   }
                   if (pending != null || commitDependencies != null)
                     await commit();
-                  if (cancellation.cancelled) throw ToolFailure('cancelled');
-                  if (expired()) return await pauseCalls('deadline');
+                  // The input receiver can discover a protected value while
+                  // resolving the authority or committing the grant intent.
+                  if (protectedScope()) {
+                    allowed = false;
+                    revise = true;
+                    denial = {'reason': 'protectedScope'};
+                    emit('workspaceGrantAborted', {
+                      'operationId': operation,
+                      'toolCallId': call['toolCallId'],
+                      ...denial,
+                    });
+                  } else {
+                    if (cancellation.cancelled) throw ToolFailure('cancelled');
+                    if (expired()) return await pauseCalls('deadline');
+                  }
                 }
                 if (allowed && gate != null) {
                   try {

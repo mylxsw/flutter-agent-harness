@@ -98,6 +98,19 @@ abstract class SessionJournal
     // Redaction can change payloads, but never the routing, receipt or
     // ownership fields used by replay and atomic effect claims.
     if (redact != null) {
+      // A terminal status is a protocol enum, including for cancellation
+      // aliases. Never persist a redactor's substitute for a known state.
+      if (event['type'] == 'runFinished' &&
+          const {
+            'completed',
+            'failed',
+            'incomplete',
+            'cancelled',
+            'interrupted',
+            'branched',
+          }.contains(event['status'])) {
+        row['status'] = event['status'];
+      }
       for (final field in const {
         'type',
         'sequence',

@@ -289,7 +289,7 @@ class InputInbox {
 
   Json _update(SessionJournal writer, Json data) {
     final row = writer.record(data);
-    writer.afterCommit(() => onStatus?.call(row));
+    writer.afterCommit(() => onStatus?.call(_receipt(row)));
     return row;
   }
 
