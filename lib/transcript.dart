@@ -90,6 +90,7 @@ class Transcript {
             'approvalRequested' ||
             'approvalDecided' ||
             'toolStarted' ||
+            'toolAttemptAborted' ||
             'toolFinished' ||
             'toolReconciled':
           calls[e['toolCallId']] = e;
@@ -353,6 +354,9 @@ class Transcript {
   List<Json> modelHistory({Json? Function(Json)? restoreContinuation}) {
     final history = <Json>[], group = <Json>[];
     final seen = <String>{};
+    // Older deadline checkpoints wrote a skipped result for an unstarted call.
+    final retrying = (pause?['checkpoint']?['next']?['toolCallIds'] as List?)
+        ?.toSet();
     String? preamble;
     Json? continuation;
     void flush() {
@@ -361,6 +365,7 @@ class Transcript {
       for (final call in group) {
         final result = calls[call['toolCallId']];
         if (result == null ||
+            retrying?.contains(call['toolCallId']) == true ||
             !['toolFinished', 'toolReconciled'].contains(result['type']))
           continue;
         final payload = {

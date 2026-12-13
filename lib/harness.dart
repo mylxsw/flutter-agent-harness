@@ -36,3 +36,4 @@ export 'local_capabilities.dart'
 export 'model.dart'
     show ModelDelta, TextDelta, CallFragment, AttemptCompleted, UsageReported;
 export 'workspace.dart' show Workspace;
+export 'hooks.dart';

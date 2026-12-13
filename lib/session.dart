@@ -140,13 +140,18 @@ class SessionWriter extends SessionJournal {
     this.sessionId,
     this.length,
   );
+  // Keep the original Dart file lock on other IO platforms. macOS and
+  // Linux also need an isolate-independent descriptor lock.
+  static int? _directoryFence(String path) =>
+      Platform.isMacOS || Platform.isLinux ? lockGraphDirectory(path) : null;
+
   static bool active(Directory dir) {
     if (_claimed.contains(dir.resolveSymbolicLinksSync())) return true;
     final file = File('${dir.path}/writer.lock');
     if (!file.existsSync()) return false;
     // A process-wide POSIX record lock alone cannot distinguish isolates.
     try {
-      final fd = lockGraphDirectory(dir.path);
+      final fd = _directoryFence(dir.path);
       if (fd != null) closeGraphLock(fd);
     } on SessionBusy {
       return true;
@@ -174,7 +179,7 @@ class SessionWriter extends SessionJournal {
     try {
       for (var retry = 0; ; retry++) {
         try {
-          directoryLock = lockGraphDirectory(key);
+          directoryLock = _directoryFence(key);
           break;
         } on SessionBusy {
           if (retry == 5) rethrow;

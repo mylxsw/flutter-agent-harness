@@ -232,6 +232,7 @@ class ContextPlanner {
     List<Json> history,
     Map<String, Json> tools,
     Cancellation cancel, {
+    DateTime Function()? clock,
     bool force = false,
     bool inspect = false,
     bool skipCompaction = false,
@@ -568,9 +569,11 @@ class ContextPlanner {
           });
           if (this.commit != null) await this.commit!();
           if (cancel.cancelled ||
-              deadline != null && !DateTime.now().isBefore(deadline!)) {
+              deadline != null &&
+                  !(clock ?? DateTime.now)().isBefore(deadline!)) {
             final reason = cancel.cancelled ? 'cancelled' : 'deadline';
             emit('modelAttemptAborted', {...metadata, 'reason': reason});
+            emit('compactionFailed', {'compactionId': id, 'reason': reason});
             ledger?.release(attempt, reason);
             return messages;
           }

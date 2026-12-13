@@ -683,9 +683,12 @@ class Run {
       // Once terminal observers see an outcome, every consumer must see the
       // same status even if a signal interrupts observer cleanup.
       final outcome = {'status': status, ...details};
-      if (hooks != null) await endHooks(outcome);
       if (onFinished != null) await onFinished!(status);
       emit('runFinished', outcome);
+      if (hooks != null) {
+        if (pending != null) await commit();
+        await endHooks(outcome);
+      }
       return status;
     }
 
@@ -697,21 +700,25 @@ class Run {
       if (nonInteractive && reason != 'awaitingTasks')
         return finish('failed', {'reason': reason, ...details});
       await (onPause ?? shutdown)?.call();
-      if (hooks != null) {
-        if (cancellation.cancelled) {
-          const outcome = {'status': 'cancelled'};
+      if (cancellation.cancelled) {
+        if (onFinished != null) await onFinished!('cancelled');
+        const outcome = {'status': 'cancelled'};
+        emit('runFinished', outcome);
+        if (hooks != null) {
+          if (pending != null) await commit();
           await endHooks(outcome);
-          if (onFinished != null) await onFinished!('cancelled');
-          emit('runFinished', outcome);
-          return 'cancelled';
         }
-        await endHooks({'status': 'paused', 'reason': reason});
+        return 'cancelled';
       }
       emit('runPaused', {
         'reason': reason,
         ...details,
         'checkpoint': {'next': next},
       });
+      if (hooks != null) {
+        if (pending != null) await commit();
+        await endHooks({'status': 'paused', 'reason': reason});
+      }
       return 'paused';
     }
 
@@ -1289,10 +1296,8 @@ class Run {
                 if (pending != null) await commit();
                 if (cancellation.cancelled) throw ToolFailure('cancelled');
                 if (expired() || (remainingTimeout() ?? 1) <= 0) {
-                  emit('toolFinished', {
-                    ...call,
-                    'result': {'status': 'skipped', 'reason': 'deadline'},
-                  });
+                  // Close the attempt, keeping the logical provider call pending.
+                  emit('toolAttemptAborted', {...call, 'reason': 'deadline'});
                   return await pauseCalls('deadline');
                 }
                 result =
@@ -1438,6 +1443,7 @@ class Run {
             _schemas,
             cancellation,
             force: forceReduce,
+            clock: now,
             protectEvidence: (document) => protectMcpCompaction(
               document,
               evidenceSecrets,
@@ -1490,6 +1496,14 @@ class Run {
       if (recovery != null) view = recovery.rebuild(view);
       int? counted;
       if (native is TokenCounter) {
+        if (pending != null) await commit();
+        if (cancellation.cancelled) return finish('cancelled');
+        if (expired()) return pause('deadline');
+        if (steering?.inputId != null) {
+          if (pendingInputs == null) return pause('superseded');
+          turn--;
+          continue;
+        }
         try {
           counted = await (native as TokenCounter).countInput(
             view,
