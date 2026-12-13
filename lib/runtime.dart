@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:math';
 import 'dart:convert';
+import 'src/task_wait.dart';
+import 'src/evidence_scope.dart';
+import 'src/digest.dart' show digest;
 import 'capability.dart';
 import 'approval_coordinator.dart';
 import 'credential_redaction.dart';
@@ -103,6 +106,9 @@ class Cancellation {
 }
 
 class Steering {
+  // During the rule transaction, a new protected input cannot change
+  // what is safe to persist. Existing receipts can still be replayed.
+  bool committingGrant = false;
   String? inputId;
   Cancellation? attempt;
   void interrupt(String id) {
@@ -194,16 +200,49 @@ abstract interface class ConnectedToolRegistry {
   Future<Map<String, Tool>> connectedTools();
 }
 
+abstract interface class RefreshablePolicy {
+  Future<void> refresh(String name, Json arguments);
+}
+
+/// An adapter failed. Keep backend diagnostics out of model-visible results.
+class HostFailure implements Exception {
+  HostFailure(this.source, this.cause);
+  final String source;
+  final Object cause;
+  @override
+  String toString() => 'Host unavailable ($source)';
+}
+
+abstract interface class WorkspaceGrantPolicy {
+  Future<Json> grantBinding(String name, Json decision, Json call);
+  Future<void> refreshRules();
+}
+
 abstract interface class PolicyGate {
   Json decision(String name, Tool tool, Json args);
   List<String> offers(Json decision);
-  Json persist(String answer, String name, Json decision, Json call);
+  FutureOr<Json> persist(String answer, String name, Json decision, Json call);
   Json snapshot();
+
+  /// Refresh authority before a possible effect. This can run repeatedly
+  /// for one call, including after a journal commit. Keep it idempotent.
   Future<void> beforeExecution(Json call);
   String get role;
 }
 
+const fileToolNames = {
+  'list_dir',
+  'glob_files',
+  'search_text',
+  'read_file',
+  'write_file',
+  'edit_file',
+  'delete_file',
+};
+
 class Tool {
+  /// Canonical root of a built-in file tool. Virtual host tools leave it null.
+  final String? workspaceRoot;
   final Json Function(Json) execute;
   final Json schema;
 
@@ -211,7 +250,7 @@ class Tool {
   final Json modelSchema;
   final ToolMeta? meta;
   final Future<Json> Function(Json, ToolContext)? start;
-  final void Function(Json, ToolContext)? prepare;
+  final FutureOr<void> Function(Json, ToolContext)? prepare;
   ToolMeta metaFor(String name) =>
       meta ??
       ToolMeta(
@@ -235,6 +274,7 @@ class Tool {
       resolveCapability == null || (discoveryRoles?.contains(role) ?? false);
   Tool(
     this.execute, {
+    this.workspaceRoot,
     this.schema = const {},
     Json? modelSchema,
     this.meta,
@@ -278,6 +318,31 @@ abstract interface class CheckpointAuditLog implements EventLog {
   void syncCheckpointAudit();
 }
 
+/// Synchronous producers reserve sequence numbers immediately. Run waits for
+/// persistence before crossing a model, approval, prepare or execution boundary.
+abstract interface class BufferedEventLog implements EventLog {
+  Future<void> flush();
+}
+
+abstract interface class CommitNotifications {
+  void afterCommit(void Function() notify);
+}
+
+// Preserve the original exception across the tool and provider error handlers.
+class _JournalFailure {
+  _JournalFailure(this.cause, this.stack);
+  final Object cause;
+  final StackTrace stack;
+}
+
+Map<String, Json> modelSchemas(Map<String, Tool> tools, String? role) =>
+    Map.unmodifiable({
+      for (final entry in tools.entries)
+        if (entry.value.metaFor(entry.key).visibility == ToolVisibility.model &&
+            entry.value.discoverableBy(role))
+          entry.key: _freeze(entry.value.modelSchema) as Json,
+    });
+
 class MemoryLog implements EventLog {
   @override
   final String sessionId = newId();
@@ -299,6 +364,7 @@ class Run {
   final Set<String>? evidenceCredentials;
   final String Function(String, void Function(String))? redactInputEvidence;
   final String Function(String)? redactCredentialEvidence;
+  final bool Function(Object?)? redactScalar;
   final List<Json> history;
   final String? requestId;
   final void Function(Json)? beforeEffect, afterEffect;
@@ -320,8 +386,21 @@ class Run {
   final void Function(Json)? onDelta;
   final List<Json> Function()? pendingInputs;
   final Json? inputReceipt;
+  final String? fileRoot;
+  final bool? taskMetered;
+  final FutureOr<void> Function(String key)? beforeTaskDispatch;
+
+  /// Bind the validated, post-hook request before a task can be started.
+  final FutureOr<void> Function(String callId, Json arguments)?
+  bindTaskDispatch;
+
+  /// Finalize pending input records before writing the terminal event.
+  final FutureOr<void> Function(String)? finalizeInputs;
+
+  /// Called only after the terminal event was committed successfully.
   final FutureOr<void> Function(String)? onFinished;
   final List<Json> checkpointCalls;
+  final Map<String, Json> completedCalls;
   final Json? toolCheckpoint;
   final List<String>? externalWakeIds;
   final bool resumed, batchCheckpointAudit;
@@ -331,6 +410,7 @@ class Run {
   final Duration? questionTimeout;
   final int? stallRepeat;
   final ContextPlanner? planner;
+  final Future<void> Function()? commitDependencies;
   final BudgetLedger? ledger;
   final int outputReserve;
   final DateTime Function() now;
@@ -339,11 +419,7 @@ class Run {
   final String? parentRunId;
   final Json approvalContext;
   late Map<String, Json> _schemas = _snapshotSchemas();
-  Map<String, Json> _snapshotSchemas() => Map.unmodifiable(
-    Map.fromEntries(
-      _tools.entries.where((entry) => entry.value.discoverableBy(policy?.role)),
-    ).map((name, tool) => MapEntry(name, _freeze(tool.modelSchema) as Json)),
-  );
+  Map<String, Json> _snapshotSchemas() => modelSchemas(_tools, policy?.role);
   List<Json> get _inventory => List.unmodifiable([
     for (final entry in _schemas.entries)
       Map<String, dynamic>.unmodifiable({
@@ -382,8 +458,14 @@ class Run {
     Map<String, Tool> tools = const {},
     this.pendingInputs,
     this.inputReceipt,
+    this.fileRoot,
+    this.taskMetered,
+    this.beforeTaskDispatch,
+    this.bindTaskDispatch,
+    this.finalizeInputs,
     this.onFinished,
     this.checkpointCalls = const [],
+    this.completedCalls = const {},
     this.toolCheckpoint,
     this.externalWakeIds,
     this.resumed = false,
@@ -394,6 +476,7 @@ class Run {
     this.questionTimeout,
     this.stallRepeat,
     this.planner,
+    this.commitDependencies,
     this.ledger,
     this.outputReserve = 8192,
     DateTime Function()? clock,
@@ -401,6 +484,7 @@ class Run {
     this.redactInputEvidence,
     this.evidenceCredentials,
     this.redactCredentialEvidence,
+    this.redactScalar,
     this.parentRunId,
     this.approvalContext = const {},
     this.observe,
@@ -424,14 +508,66 @@ class Run {
     bool externalApprovals = false,
     Duration approvalTtl = const Duration(minutes: 15),
   }) async {
+    final pending = log is BufferedEventLog ? log as BufferedEventLog : null;
+    final notifications = <Json>[];
+    Future<void> commit() async {
+      try {
+        if (commitDependencies != null) await commitDependencies!();
+        await pending?.flush();
+      } catch (e, stack) {
+        throw _JournalFailure(e, stack);
+      }
+      final ready = notifications.toList();
+      notifications.clear();
+      for (final event in ready) {
+        observe?.call(event);
+      }
+    }
+
+    try {
+      final outcome = await _execute(
+        message,
+        runId,
+        images,
+        approvals,
+        externalApprovals,
+        approvalTtl,
+        pending,
+        notifications,
+        commit,
+      );
+      if (pending != null || commitDependencies != null) await commit();
+      if (outcome != 'paused') await onFinished?.call(outcome);
+      return outcome;
+    } on _JournalFailure catch (error) {
+      Error.throwWithStackTrace(error.cause, error.stack);
+    }
+  }
+
+  Future<String> _execute(
+    String message,
+    String? runId,
+    List<ImageContent> images,
+    ApprovalCoordinator? approvals,
+    bool externalApprovals,
+    Duration approvalTtl,
+    BufferedEventLog? pending,
+    List<Json> notifications,
+    Future<void> Function() commit,
+  ) async {
+    bool expired() => deadline != null && !now().isBefore(deadline!);
     final blocks = [for (final image in images) image.toJson()];
     runId ??= newId();
     final evidenceSecrets = evidenceCredentials ?? <String>{};
-    final mcp = _tools['mcp_invoke'];
+    var mcp = _tools['mcp_invoke'];
     var protectedTurn = false;
     bool known(String value) =>
         evidenceSecrets.any(value.contains) ||
         (redactCredentialEvidence?.call(value) ?? value) != value;
+    bool knownScalar(Object? value) =>
+        matchesCredentialScalar(value, evidenceSecrets) ||
+        redactScalar?.call(value) == true ||
+        (value is num || value is bool) && known('$value');
     void rememberSecret(String secret) {
       evidenceSecrets.add(secret);
       protectedTurn = true;
@@ -440,6 +576,7 @@ class Run {
     String protectedText(String text) {
       if (isCredentialText(text)) {
         rememberSecret(text);
+        evidenceSecrets.addAll(credentialValuesInText(text));
         return redactedCredential;
       }
       if (known(text)) protectedTurn = true;
@@ -466,12 +603,12 @@ class Run {
       return values;
     }
 
-    Json evidence(Json event) {
+    Json evidence(Json event) => withEvidenceSnapshot(() {
       evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
       final sanitized = redactMcpEvidence(
         event,
         known: known,
-        knownScalar: (value) => matchesCredentialScalar(value, evidenceSecrets),
+        knownScalar: knownScalar,
         found: rememberSecret,
       );
       final proseSecrets = displaySecrets();
@@ -502,8 +639,18 @@ class Run {
           redact: redactCredentialEvidence,
         );
       }
+      if (proseSecrets.isNotEmpty ||
+          redactScalar != null ||
+          redactCredentialEvidence != null) {
+        maskToolEvidence(
+          sanitized,
+          proseSecrets,
+          redact: redactCredentialEvidence,
+          knownScalar: knownScalar,
+        );
+      }
       return sanitized;
-    }
+    });
 
     void emit(
       String type, [
@@ -528,23 +675,26 @@ class Run {
         ...data,
       };
       final safe = evidence(event);
-      if (auditLog == null) {
-        log.append(safe);
-      } else {
-        auditLog.appendCheckpointAudit(safe);
+      try {
+        if (auditLog == null) {
+          log.append(safe);
+        } else {
+          auditLog.appendCheckpointAudit(safe);
+        }
+      } catch (e, stack) {
+        throw _JournalFailure(e, stack);
       }
-      observe?.call(
-        type == 'runStarted' ||
-                type == 'modelResponded' ||
-                type == 'runFinished' ||
-                event.containsKey('responseModel') ||
-                isMcpInvocation(event['name']) ||
-                event.containsKey('feedback') ||
-                event['result'] is Json &&
-                    (event['result'] as Json).containsKey('feedback')
-            ? safe
-            : event,
-      );
+      if (observe == null) return;
+      // Observers and approvers can edit their copy without changing
+      // execution, the persisted event, or each other's view.
+      final notification = jsonDecode(jsonEncode(safe)) as Json;
+      if (log case final CommitNotifications committed) {
+        committed.afterCommit(() => observe!(notification));
+      } else if (pending == null) {
+        observe!(notification);
+      } else {
+        notifications.add(notification);
+      }
     }
 
     Json hookEvent(String type, [Json data = const {}]) =>
@@ -585,6 +735,9 @@ class Run {
 
     Future<String> finish(String status, [Json details = const {}]) async {
       await shutdown?.call();
+      // A file log writes immediately, and closing a buffered log drains it.
+      // Settle the separate tree ledger before even staging a terminal row.
+      if (commitDependencies != null) await commit();
       if (cancellation.cancelled) {
         status = 'cancelled';
         details = const {};
@@ -592,9 +745,12 @@ class Run {
       // Once terminal observers see an outcome, every consumer must see the
       // same status even if a signal interrupts observer cleanup.
       final outcome = {'status': status, ...details};
-      if (hooks != null) await endHooks(outcome);
-      if (onFinished != null) await onFinished!(status);
+      if (finalizeInputs != null) await finalizeInputs!(status);
       emit('runFinished', outcome);
+      if (hooks != null) {
+        if (pending != null || commitDependencies != null) await commit();
+        await endHooks(outcome);
+      }
       return status;
     }
 
@@ -606,21 +762,26 @@ class Run {
       if (nonInteractive && reason != 'awaitingTasks')
         return finish('failed', {'reason': reason, ...details});
       await (onPause ?? shutdown)?.call();
-      if (hooks != null) {
-        if (cancellation.cancelled) {
-          const outcome = {'status': 'cancelled'};
+      if (commitDependencies != null) await commit();
+      if (cancellation.cancelled) {
+        if (finalizeInputs != null) await finalizeInputs!('cancelled');
+        const outcome = {'status': 'cancelled'};
+        emit('runFinished', outcome);
+        if (hooks != null) {
+          if (pending != null || commitDependencies != null) await commit();
           await endHooks(outcome);
-          if (onFinished != null) await onFinished!('cancelled');
-          emit('runFinished', outcome);
-          return 'cancelled';
         }
-        await endHooks({'status': 'paused', 'reason': reason});
+        return 'cancelled';
       }
       emit('runPaused', {
         'reason': reason,
         ...details,
         'checkpoint': {'next': next},
       });
+      if (hooks != null) {
+        if (pending != null || commitDependencies != null) await commit();
+        await endHooks({'status': 'paused', 'reason': reason});
+      }
       return 'paused';
     }
 
@@ -639,6 +800,8 @@ class Run {
     ];
     if (resumed) {
       emit('runResumed', {
+        if (fileRoot != null) 'fileRoot': fileRoot,
+        if (taskMetered != null) 'taskMetered': taskMetered,
         'requestId': requestId,
         if (externalWakeIds != null) 'externalWakeIds': externalWakeIds,
       });
@@ -647,6 +810,8 @@ class Run {
       final messageEvidence = inputEvidence(message);
       if (inputReceipt?['inputTextSha256'] != null) protectedTurn = true;
       emit('runStarted', {
+        if (fileRoot != null) 'fileRoot': fileRoot,
+        if (taskMetered != null) 'taskMetered': taskMetered,
         'message': inputReceipt?['inputTextSha256'] == null
             ? messageEvidence
             : inputReceipt!['text'],
@@ -660,6 +825,7 @@ class Run {
       });
     }
     if (!resumed && policy != null) emit('configSnapshot', policy!.snapshot());
+    if (pending != null || commitDependencies != null) await commit();
     if (hooks?.beforeTurn case final callback?) {
       final decision = await guard(callback, 'beforeTurn', {
         'resumed': resumed,
@@ -678,9 +844,12 @@ class Run {
     }
 
     Future<String?> dispatch(List<Json> calls) async {
-      var revise = false;
+      var revise = false, stalled = false;
       for (final (index, proposedCall) in calls.indexed) {
         var call = proposedCall;
+        final waiting = toolCheckpoint?['toolCallId'] == call['toolCallId']
+            ? toolCheckpoint
+            : null;
         if (revise || steering?.inputId != null) {
           final result = {
             'status': 'skipped',
@@ -690,14 +859,28 @@ class Run {
           history.add({'role': 'tool', ...call, 'result': result});
           continue;
         }
-        Future<String> pauseCalls(String reason) => pause(
-          reason,
-          next: {
-            'kind': 'toolCalls',
-            'calls': calls.sublist(index),
-            'toolCallIds': [for (final c in calls.skip(index)) c['toolCallId']],
-          },
-        );
+        if (identical(calls, checkpointCalls) &&
+            completedCalls.containsKey(call['toolCallId'])) {
+          final result = completedCalls[call['toolCallId']]!;
+          emit('toolFinished', {...call, 'result': result, 'recovered': true});
+          history.add({'role': 'tool', ...call, 'result': result});
+          continue;
+        }
+        Future<String> pauseCalls(String reason, {bool completed = false}) {
+          final remaining = calls.sublist(index + (completed ? 1 : 0));
+          if (remaining.isEmpty) return pause(reason);
+          return pause(
+            reason,
+            details: !completed && waiting != null
+                ? {'taskWait': waiting}
+                : const {},
+            next: {
+              'kind': 'toolCalls',
+              'calls': remaining,
+              'toolCallIds': [for (final c in remaining) c['toolCallId']],
+            },
+          );
+        }
 
         final exhausted = ledger?.exhausted;
         if (deadline != null && !now().isBefore(deadline!))
@@ -734,15 +917,15 @@ class Run {
             if (call['argumentsRedacted'] == true) {
               throw ToolFailure('protectedArgumentsUnavailable');
             }
+            final error = call['argumentsError'];
+            if (error != null)
+              throw ToolFailure('invalidArguments', {
+                'detail': error['code'] == 'invalidJson'
+                    ? 'Arguments are not valid JSON'
+                    : 'Arguments must be a JSON object',
+                if (error['raw'] case final String raw) 'rawArguments': raw,
+              });
             if (client != null) {
-              final error = call['argumentsError'];
-              if (error != null)
-                throw ToolFailure('invalidArguments', {
-                  'detail': error['code'] == 'invalidJson'
-                      ? 'Arguments are not valid JSON'
-                      : 'Arguments must be a JSON object',
-                  if (error['raw'] case final String raw) 'rawArguments': raw,
-                });
               final errors = schemaErrors(tool.schema, arguments);
               if (errors.isNotEmpty)
                 throw ToolFailure('invalidArguments', {'errors': errors});
@@ -794,9 +977,12 @@ class Run {
             }
 
             Json? resource;
+            if (gate is RefreshablePolicy)
+              await (gate as RefreshablePolicy).refresh(name, arguments);
             var proposal = decidePhase('proposal');
             if (proposal?['verdict'] != 'deny' &&
                 hooks?.beforeToolCall != null) {
+              if (pending != null || commitDependencies != null) await commit();
               final decision = await guard(
                 hooks!.beforeToolCall!,
                 'beforeToolCall',
@@ -813,6 +999,17 @@ class Run {
               if (decision.action == HookAction.modify) {
                 final modified = _freeze(decision.arguments) as Json;
                 final original = arguments;
+                if (waiting != null &&
+                    switch (name) {
+                      'task_wait' => !sameTaskWait(waiting, modified),
+                      'task_dispatch' => digest(modified) != digest(original),
+                      _ => false,
+                    }) {
+                  throw PolicyDenied({
+                    'reason': 'taskResumeMismatch',
+                    'executed': false,
+                  });
+                }
                 final baseline = proposal;
                 arguments = modified;
                 call = {...call, 'arguments': arguments};
@@ -821,6 +1018,8 @@ class Run {
                   if (schemaErrors(tool.schema, arguments).isNotEmpty) {
                     throw PolicyDenied({'reason': 'invalidHookArguments'});
                   }
+                  if (gate is RefreshablePolicy)
+                    await (gate as RefreshablePolicy).refresh(name, arguments);
                   proposal = decidePhase('hookModification');
                   if (_elevatesHookCall(
                     original,
@@ -839,6 +1038,28 @@ class Run {
                   });
                 }
               }
+            }
+            // Durable grants must store the exact resource they authorize.
+            // A protected path may be used once but never copied to a rule.
+            bool sensitive(Object? value) => switch (value) {
+              String text => known(text),
+              Map fields => fields.entries.any(
+                (e) => sensitive(e.key) || sensitive(e.value),
+              ),
+              List items => items.any(sensitive),
+              _ => knownScalar(value),
+            };
+            bool protectedScope() =>
+                proposal != null &&
+                (sensitive(proposal['resource']) ||
+                    proposal.containsKey('offeredScope') &&
+                        sensitive(proposal['offeredScope']));
+            final onceOnly = protectedScope();
+            if (onceOnly) {
+              proposal = {
+                ...proposal!,
+                'offers': ['once'],
+              }..remove('offeredScope');
             }
             final binding = proposal == null
                 ? null
@@ -875,7 +1096,12 @@ class Run {
             Json denial = const {};
             Json saved = {};
             if (ask) {
-              final offers = gate?.offers(proposal!) ?? ['once'];
+              final offers = (gate?.offers(proposal!) ?? ['once'])
+                  .where(
+                    (grant) =>
+                        grant == 'once' || !onceOnly && !protectedScope(),
+                  )
+                  .toList(growable: false);
               final remainingEditPaths = <String>{
                 if (diff != null && arguments['path'] is String)
                   for (final pending in calls.skip(index + 1))
@@ -905,18 +1131,21 @@ class Run {
                   ...proposal!,
                 },
               };
-              Future<ApprovalDecision> answerLocally(Json proposal) =>
-                  decideWithReason?.call(proposal) ??
-                  (decide?.call(proposal) ??
-                          (approve?.call(proposal) ?? Future.value(false)).then(
-                            (yes) => yes ? 'once' : 'deny',
-                          ))
-                      .then(ApprovalDecision.new);
+              Future<ApprovalDecision> answerLocally(Json request) {
+                final proposal = jsonDecode(jsonEncode(request)) as Json;
+                return decideWithReason?.call(proposal) ??
+                    (decide?.call(proposal) ??
+                            (approve?.call(proposal) ?? Future.value(false))
+                                .then((yes) => yes ? 'once' : 'deny'))
+                        .then(ApprovalDecision.new);
+              }
 
               ApprovalRequest? ticket;
               final ApprovalDecision answer;
               if (approvals == null) {
                 emit('approvalRequested', request);
+                if (pending != null || commitDependencies != null)
+                  await commit();
                 answer = await Future.any([
                   answerLocally(request),
                   cancellation.signal.then(
@@ -945,6 +1174,8 @@ class Run {
                 final visible = {...request, ...approval.envelope};
                 try {
                   emit('approvalRequested', visible);
+                  if (pending != null || commitDependencies != null)
+                    await commit();
                   final response = !externalApprovals
                       ? Future.sync(() => answerLocally(visible)).then((
                           decision,
@@ -981,7 +1212,9 @@ class Run {
                   deadline != null &&
                   !now().isBefore(deadline!))
                 return await pauseCalls('deadline');
-              allowed = offers.contains(answer.grant);
+              allowed =
+                  offers.contains(answer.grant) &&
+                  (answer.grant == 'once' || !onceOnly && !protectedScope());
               if (!cancellation.cancelled) {
                 final reason = answer.reason?.trim();
                 if (!allowed && decideWithReason != null) {
@@ -990,11 +1223,67 @@ class Run {
                       ? {'reason': 'userDeniedWithoutReason'}
                       : {'feedback': reason};
                 }
-                if (allowed && gate != null)
-                  saved = gate.persist(answer.grant, name, proposal!, {
+                final operation =
+                    allowed &&
+                        gate is WorkspaceGrantPolicy &&
+                        answer.grant == 'workspace'
+                    ? newId()
+                    : null;
+                if (operation != null) {
+                  final binding = await (gate as WorkspaceGrantPolicy)
+                      .grantBinding(name, proposal!, {
+                        ...call,
+                        'sessionId': log.sessionId,
+                      });
+                  emit('workspaceGrantRequested', {
+                    ...binding,
                     ...call,
-                    'sessionId': log.sessionId,
+                    ...approvalContext,
+                    'approved': true,
+                    'grant': 'workspace',
+                    'operationId': operation,
                   });
+                  try {
+                    auditLog?.syncCheckpointAudit();
+                  } catch (e, stack) {
+                    throw _JournalFailure(e, stack);
+                  }
+                  if (pending != null || commitDependencies != null)
+                    await commit();
+                  // The input receiver can discover a protected value while
+                  // resolving the authority or committing the grant intent.
+                  if (protectedScope()) {
+                    allowed = false;
+                    revise = true;
+                    denial = {'reason': 'protectedScope'};
+                    emit('workspaceGrantAborted', {
+                      'operationId': operation,
+                      'toolCallId': call['toolCallId'],
+                      ...denial,
+                    });
+                  } else {
+                    if (cancellation.cancelled) throw ToolFailure('cancelled');
+                    if (expired()) return await pauseCalls('deadline');
+                  }
+                }
+                if (allowed && gate != null) {
+                  try {
+                    if (operation != null) steering?.committingGrant = true;
+                    saved = await gate.persist(answer.grant, name, proposal!, {
+                      ...call,
+                      'sessionId': log.sessionId,
+                      if (operation != null) 'operationId': operation,
+                    });
+                  } on ToolFailure {
+                    rethrow;
+                  } on HostFailure {
+                    rethrow;
+                  } catch (e) {
+                    throw HostFailure('grant', e);
+                  } finally {
+                    if (operation != null) steering?.committingGrant = false;
+                  }
+                }
                 emit('approvalDecided', {
                   ...call,
                   ...approvalContext,
@@ -1003,8 +1292,10 @@ class Run {
                   'approved': allowed,
                   if (gate != null && allowed) 'grant': answer.grant,
                   ...denial,
+                  if (operation != null) 'operationId': operation,
                   ...saved,
                 });
+                if (operation != null && pending != null) await commit();
               }
             } else if (diff != null && gate != null) {
               emit('effectPreviewed', {
@@ -1064,6 +1355,8 @@ class Run {
                         .toIso8601String(),
                 };
                 emit('questionAsked', question);
+                if (pending != null || commitDependencies != null)
+                  await commit();
                 answer = await respond?.call(question);
                 if (answer == null) {
                   if (nonInteractive || !pauseOnUnansweredQuestion) {
@@ -1089,7 +1382,7 @@ class Run {
                 result = {'status': 'cancelled'};
               } else {
                 final command = name == 'run_command' || name == 'run_shell';
-                final effectiveTimeout =
+                int? remainingTimeout() =>
                     (command || tool.resolveCapability != null) &&
                         deadline != null
                     ? min(
@@ -1099,14 +1392,16 @@ class Run {
                         deadline!.difference(now()).inMilliseconds,
                       )
                     : null;
-                if (effectiveTimeout != null && effectiveTimeout <= 0)
+                final effectiveTimeout = remainingTimeout();
+                if (expired() ||
+                    effectiveTimeout != null && effectiveTimeout <= 0)
                   return await pauseCalls('deadline');
-                final context = ToolContext(
+                ToolContext context() => ToolContext(
                   cancellation,
                   (type, data) =>
                       emit(type, {'toolCallId': call['toolCallId'], ...data}),
                   resource,
-                  effectiveTimeout,
+                  remainingTimeout(),
                   (
                     sessionId: log.sessionId,
                     runId: runId!,
@@ -1115,21 +1410,74 @@ class Run {
                     role: gate?.role,
                   ),
                   _inventory,
-                  toolCheckpoint?['toolCallId'] == call['toolCallId']
-                      ? toolCheckpoint
-                      : null,
+                  waiting,
                 );
+                // The previous authorization may predate a slow journal
+                // append. Resolve the same resource after the final wait.
+                Future<void> refreshAuthority() async {
+                  if (gate is WorkspaceGrantPolicy) {
+                    await (gate as WorkspaceGrantPolicy).refreshRules();
+                  } else if (gate is RefreshablePolicy) {
+                    await (gate as RefreshablePolicy).refresh(name, arguments);
+                  } else {
+                    await gate?.beforeExecution(call);
+                  }
+                }
+
+                void verifyAuthority() {
+                  final latest = decidePhase('dispatch')!;
+                  final stale = _stale(proposal!, latest, saved, human: ask);
+                  if (stale != null)
+                    throw PolicyDenied({
+                      'reason': 'stale',
+                      'cause': stale,
+                      'executed': false,
+                    });
+                  resource = latest['resource'];
+                }
+
                 if (tool.prepare case final prepare?) {
-                  auditLog?.syncCheckpointAudit();
-                  prepare(arguments, context);
+                  if (name == 'task_dispatch') {
+                    final admission = bindTaskDispatch?.call(
+                      call['toolCallId'],
+                      _freeze(arguments) as Json,
+                    );
+                    if (admission is Future<void>) await admission;
+                    final binding = beforeTaskDispatch?.call(
+                      arguments['idempotencyKey'] ?? call['toolCallId'],
+                    );
+                    if (binding is Future<void>) await binding;
+                  }
+                  if (name == 'task_dispatch' && arguments['wait'] == true) {
+                    emit('taskDispatchRequested', {
+                      'toolCallId': call['toolCallId'],
+                      if (modifiedByHook) 'arguments': arguments,
+                    });
+                  }
+                  try {
+                    auditLog?.syncCheckpointAudit();
+                  } catch (e, stack) {
+                    throw _JournalFailure(e, stack);
+                  }
+                  if (pending != null || commitDependencies != null)
+                    await commit();
+                  if (gate != null && !cancellation.cancelled && !expired()) {
+                    await refreshAuthority();
+                    verifyAuthority();
+                  }
+                  if (cancellation.cancelled) throw ToolFailure('cancelled');
+                  if (expired()) return await pauseCalls('deadline');
+                  final preparing = prepare(arguments, context());
+                  if (preparing is Future<void>) await preparing;
                 }
                 started = true;
                 emit('toolStarted', {
                   if (effectiveTimeout != null)
                     'effectiveTimeoutMs': effectiveTimeout,
                   ...call,
-                  if (policy != null)
-                    'sideEffect': tool.metaFor(name).sideEffect.name,
+                  if (fileToolNames.contains(name))
+                    'localFile': tool.workspaceRoot != null,
+                  'sideEffect': tool.metaFor(name).sideEffect.name,
                   if (policy != null &&
                       tool.metaFor(name).sideEffect == SideEffect.write)
                     'expectedVersion': arguments['expectedVersion'] ?? 'absent',
@@ -1140,21 +1488,37 @@ class Run {
                     'isolation': resource?['isolation'] ?? 'none',
                   if (resource?['kind'] == 'capability') 'capability': resource,
                 });
+                if (pending != null || commitDependencies != null)
+                  await commit();
+                if (gate != null && !cancellation.cancelled && !expired()) {
+                  await refreshAuthority();
+                  verifyAuthority();
+                }
+                if (cancellation.cancelled) throw ToolFailure('cancelled');
+                if (expired() || (remainingTimeout() ?? 1) <= 0) {
+                  // Close the attempt, keeping the logical provider call pending.
+                  emit('toolAttemptAborted', {...call, 'reason': 'deadline'});
+                  return await pauseCalls('deadline');
+                }
                 result =
                     answer ??
                     (tool.start == null
                         ? tool.execute(arguments)
-                        : await tool.start!(arguments, context));
+                        : await tool.start!(arguments, context()));
                 if (tool.diff != null) afterEffect?.call(call);
               }
             }
+          } on HostFailure {
+            rethrow;
+          } on _JournalFailure {
+            rethrow;
           } on ToolSuspension catch (e) {
             return pause(
               e.reason,
               details: e.details,
               next: {
                 'kind': 'toolCalls',
-                'calls': calls.sublist(index),
+                'calls': [call, ...calls.skip(index + 1)],
                 'toolCallIds': [
                   for (final c in calls.skip(index)) c['toolCallId'],
                 ],
@@ -1190,6 +1554,7 @@ class Run {
           };
         }
         emit('toolFinished', {...call, 'result': result});
+        if (pending != null || commitDependencies != null) await commit();
         if (started && hooks?.afterToolCall != null) {
           await notify(hooks!.afterToolCall, 'afterToolCall', {
             ...call,
@@ -1212,24 +1577,24 @@ class Run {
           final fingerprint = jsonEncode([call['name'], arguments, result]);
           repeats = fingerprint == lastFingerprint ? repeats + 1 : 1;
           lastFingerprint = fingerprint;
-          if (repeats >= stallRepeat!) return pause('stall');
+          if (repeats >= stallRepeat!) {
+            // Finish skipping siblings before pausing. A fresh dispatch
+            // cannot infer a previous denial or steering interruption.
+            if (revise || steering?.inputId != null) {
+              stalled = true;
+            } else {
+              return pauseCalls('stall', completed: true);
+            }
+          }
         }
       }
+      if (stalled) return pause('stall');
       return null;
     }
 
-    if (checkpointCalls.isNotEmpty) {
-      history.add({
-        'role': 'assistant',
-        'calls': checkpointCalls,
-        if (checkpointCalls.length == 1) ...checkpointCalls.first,
-      });
-      final outcome = await dispatch(checkpointCalls);
-      if (outcome != null) return outcome;
-    }
-    for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
-      if (cancellation.cancelled) return finish('cancelled');
-      if (policy case final ConnectedToolRegistry registry when mcp != null) {
+    Future<void> refreshInventory() async {
+      if (policy case final ConnectedToolRegistry registry
+          when mcp != null || _tools.containsKey('capability_discover')) {
         final connected = await registry.connectedTools();
         if (connected.isNotEmpty ||
             _tools.values.any((tool) => tool is ConnectedTool)) {
@@ -1237,9 +1602,33 @@ class Run {
           for (final entry in connected.entries) {
             _tools.putIfAbsent(entry.key, () => entry.value);
           }
+          mcp = _tools['mcp_invoke'];
+          evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
           _schemas = _snapshotSchemas();
         }
       }
+    }
+
+    if (checkpointCalls.isNotEmpty) {
+      await refreshInventory();
+      // Durable replay already restored the entire assistant message. A
+      // standalone Run can instead be given only the checkpoint.
+      final assistant = history.where((m) => m['role'] != 'tool').lastOrNull;
+      final restored = (assistant?['calls'] as List? ?? const [])
+          .map((c) => c['toolCallId'])
+          .toSet();
+      if (!checkpointCalls.every((c) => restored.contains(c['toolCallId'])))
+        history.add({
+          'role': 'assistant',
+          'calls': checkpointCalls,
+          if (checkpointCalls.length == 1) ...checkpointCalls.first,
+        });
+      final outcome = await dispatch(checkpointCalls);
+      if (outcome != null) return outcome;
+    }
+    for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
+      if (cancellation.cancelled) return finish('cancelled');
+      await refreshInventory();
       if (pendingInputs != null) {
         final inputs = pendingInputs!();
         for (final input in inputs) {
@@ -1270,6 +1659,7 @@ class Run {
             _schemas,
             cancellation,
             force: forceReduce,
+            clock: now,
             protectEvidence: (document) => protectMcpCompaction(
               document,
               evidenceSecrets,
@@ -1322,6 +1712,14 @@ class Run {
       if (recovery != null) view = recovery.rebuild(view);
       int? counted;
       if (native is TokenCounter) {
+        if (pending != null || commitDependencies != null) await commit();
+        if (cancellation.cancelled) return finish('cancelled');
+        if (expired()) return pause('deadline');
+        if (steering?.inputId != null) {
+          if (pendingInputs == null) return pause('superseded');
+          turn--;
+          continue;
+        }
         try {
           counted = await (native as TokenCounter).countInput(
             view,
@@ -1350,12 +1748,25 @@ class Run {
         }
         return pause('contextOverflow');
       }
-      if (ledger != null &&
-          !ledger!.reserve(
-            attemptId,
-            inputEstimate + outputReserve,
-            output: outputReserve,
-          )) {
+      bool reserve() => ledger!.reserve(
+        attemptId,
+        inputEstimate + outputReserve,
+        output: outputReserve,
+      );
+      bool stopped() => cancellation.cancelled || expired();
+      bool? admitted = ledger == null ? true : null;
+      while (admitted == null && !stopped()) {
+        // A newer turn may have taken over the session while this child
+        // waited. Do not wait on its lease if it can now admit us directly.
+        final guard = ledger?.shared?.guardReservation;
+        final result = guard == null ? reserve() : guard(reserve, stopped);
+        admitted = result is Future<bool?> ? await result : result;
+        if (admitted == null)
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      if (admitted != true) {
+        if (cancellation.cancelled) return finish('cancelled');
+        if (expired()) return pause('deadline');
         if (strictLimits) {
           final reason = ledger!.shortfall;
           return finish('incomplete', {'reason': reason, 'limit': reason});
@@ -1365,6 +1776,7 @@ class Run {
           details: {'remaining': ledger!.remaining},
         );
       }
+      if (ledger?.shared != null && commitDependencies != null) await commit();
       emit('modelRequested', {
         ...metadata,
         if (native != null)
@@ -1381,6 +1793,29 @@ class Run {
             },
           },
       });
+      if (pending != null || commitDependencies != null) await commit();
+      if (cancellation.cancelled || expired() || steering?.inputId != null) {
+        final reason = cancellation.cancelled
+            ? 'cancelled'
+            : steering?.inputId != null
+            ? 'superseded'
+            : 'deadline';
+        if (native != null)
+          emit('modelAttemptAborted', {
+            'attemptId': attemptId,
+            'reason': reason,
+            if (steering?.inputId != null) 'inputId': steering!.inputId,
+          });
+        ledger?.release(attemptId, reason);
+        if (ledger != null && (pending != null || commitDependencies != null))
+          await commit();
+        if (reason == 'superseded') {
+          if (pendingInputs == null) return pause('superseded');
+          turn--;
+          continue;
+        }
+        return cancellation.cancelled ? finish('cancelled') : pause('deadline');
+      }
       late Reply reply;
       final assembler = ResponseAssembler(
         onAccounting: (data) =>
@@ -1401,7 +1836,7 @@ class Run {
         if (estimateMissing && assembler.usage.isEmpty)
           'usage': {
             'inputTokens': inputEstimate,
-            'outputTokens': tokens(assembler.text.toString()),
+            'outputTokens': assembler.estimatedOutputTokens,
             'source': 'estimated',
             'partial': true,
           },
@@ -1462,7 +1897,8 @@ class Run {
             showDelta(display.add(event.text));
           }
           if (streaming && logDeltas) {
-            if (event is TextDelta && mcp == null) buffered.write(event.text);
+            if (event is TextDelta && mcp == null && evidenceSecrets.isEmpty)
+              buffered.write(event.text);
             if (event is CallFragment) {
               final previous = progress[event.index];
               progress[event.index] = {
@@ -1503,7 +1939,9 @@ class Run {
               if (steering?.inputId != null) 'inputId': steering!.inputId,
               ...interruptedEvidence(),
             });
-          ledger?.settle(attemptId, inputEstimate);
+          ledger?.settleAttempt(attemptId, assembler, inputEstimate);
+          if (ledger != null && (pending != null || commitDependencies != null))
+            await commit();
           if (!cancellation.cancelled && steering?.inputId != null) {
             turn--;
             attempt = 1;
@@ -1515,12 +1953,13 @@ class Run {
         }
         showDelta(display.flush());
         reply = response;
+      } on _JournalFailure {
+        rethrow;
       } catch (e) {
         flush();
-        ledger?.settle(
-          attemptId,
-          inputEstimate + tokens(assembler.text.toString()),
-        );
+        ledger?.settleAttempt(attemptId, assembler, inputEstimate);
+        if (ledger != null && (pending != null || commitDependencies != null))
+          await commit();
         if (native == null) return finish('failed', {'reason': e.toString()});
         final error = e is ModelError ? e : const ModelError('protocol');
         if (error is ContinuationRecovery && recovery == null) {
@@ -1598,12 +2037,7 @@ class Run {
         timeout?.cancel();
         completed.complete();
       }
-      ledger?.settle(
-        attemptId,
-        (assembler.usage['inputTokens'] as int? ?? inputEstimate) +
-            (assembler.usage['outputTokens'] as int? ?? tokens(reply.text)),
-        output: assembler.usage['outputTokens'] as int? ?? tokens(reply.text),
-      );
+      ledger?.settleAttempt(attemptId, assembler, inputEstimate);
       attempt = 1;
       forceReduce = false;
       recovery = null;
@@ -1659,6 +2093,11 @@ class Run {
           'calls': responseCalls,
         },
       });
+      // The session projection publishes actual usage on commit. Do not
+      // dispatch calls or publish a final answer against the old claim.
+      if (ledger != null && (pending != null || commitDependencies != null)) {
+        await commit();
+      }
       if (cancellation.cancelled) return finish('cancelled');
       if (strictLimits && ledger?.costOverrun == true) {
         return finish('incomplete', {
@@ -1697,6 +2136,8 @@ class Run {
           {
             'toolCallId': newId(),
             'name': request.name,
+            if (fileToolNames.contains(request.name))
+              'localFile': _tools[request.name]?.workspaceRoot != null,
             'arguments': _freeze(request.arguments),
             'providerId': request.providerId,
             if (guidance != null) 'parentToolCallId': guidance,

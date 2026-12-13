@@ -167,6 +167,8 @@ class Repl extends AgentController implements AgentView, RemotePromptView {
         if (e['elapsedMs'] - previousProgress < 5000) break;
         previousProgress = e['elapsedMs'];
         line("    ... ${e['elapsedMs']} ms ${e['lastLine'] ?? ''}");
+      case 'toolAttemptAborted':
+        line("  < skipped (${e['reason']})");
       case 'toolFinished':
         if (e['name'] == 'ask_user') input.interrupt();
         line("  < ${toolResult(e['result'])}");

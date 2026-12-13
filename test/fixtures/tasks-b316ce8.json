@@ -1,0 +1,277 @@
+[
+  {
+    "schemaVersion": 1,
+    "type": "sessionCreated",
+    "sessionId": "056edb8561795526959692558ae3ba87",
+    "sequence": 1
+  },
+  {
+    "schemaVersion": 1,
+    "sessionId": "056edb8561795526959692558ae3ba87",
+    "runId": "82ce320db8288d38c567fedfa4fb5371",
+    "sequence": 2,
+    "type": "runStarted",
+    "taskMetered": false,
+    "message": "go",
+    "requestInputSha256": "4cd0e21a9a0795a14ec9aa5f0e7d1abff0492565770e43eafdf1e3e8afed1f33",
+    "requestId": "one"
+  },
+  {
+    "schemaVersion": 1,
+    "sessionId": "056edb8561795526959692558ae3ba87",
+    "runId": "82ce320db8288d38c567fedfa4fb5371",
+    "sequence": 3,
+    "type": "modelRequested"
+  },
+  {
+    "schemaVersion": 1,
+    "sessionId": "056edb8561795526959692558ae3ba87",
+    "runId": "82ce320db8288d38c567fedfa4fb5371",
+    "sequence": 4,
+    "type": "modelResponded",
+    "kind": "call",
+    "text": "task_dispatch, task_dispatch"
+  },
+  {
+    "schemaVersion": 1,
+    "sessionId": "056edb8561795526959692558ae3ba87",
+    "runId": "82ce320db8288d38c567fedfa4fb5371",
+    "sequence": 5,
+    "type": "toolProposed",
+    "toolCallId": "ea661194b6d98ca523444bc0e34da840",
+    "name": "task_dispatch",
+    "arguments": {
+      "target": "subagent:reviewer",
+      "title": "worker 0",
+      "prompt": "job 0",
+      "workspaceMode": "inherit_readonly",
+      "wait": true
+    },
+    "providerId": null
+  },
+  {
+    "schemaVersion": 1,
+    "sessionId": "056edb8561795526959692558ae3ba87",
+    "runId": "82ce320db8288d38c567fedfa4fb5371",
+    "sequence": 6,
+    "type": "taskDispatchRequested",
+    "toolCallId": "ea661194b6d98ca523444bc0e34da840"
+  },
+  {
+    "schemaVersion": 1,
+    "sessionId": "056edb8561795526959692558ae3ba87",
+    "runId": "82ce320db8288d38c567fedfa4fb5371",
+    "sequence": 7,
+    "type": "runPaused",
+    "reason": "awaitingTasks",
+    "taskWait": {
+      "taskIds": [
+        "3054897c5004fdaa1ce3f696e74756dc"
+      ],
+      "toolCallId": "ea661194b6d98ca523444bc0e34da840",
+      "afterSequence": {
+        "3054897c5004fdaa1ce3f696e74756dc": 2
+      }
+    },
+    "checkpoint": {
+      "next": {
+        "kind": "toolCalls",
+        "calls": [
+          {
+            "toolCallId": "ea661194b6d98ca523444bc0e34da840",
+            "name": "task_dispatch",
+            "arguments": {
+              "target": "subagent:reviewer",
+              "title": "worker 0",
+              "prompt": "job 0",
+              "workspaceMode": "inherit_readonly",
+              "wait": true
+            },
+            "providerId": null
+          },
+          {
+            "toolCallId": "bbef3d2c879e9e9fb406e03079755d8d",
+            "name": "task_dispatch",
+            "arguments": {
+              "target": "subagent:reviewer",
+              "title": "worker 1",
+              "prompt": "job 1",
+              "workspaceMode": "inherit_readonly",
+              "wait": true
+            },
+            "providerId": null
+          }
+        ],
+        "toolCallIds": [
+          "ea661194b6d98ca523444bc0e34da840",
+          "bbef3d2c879e9e9fb406e03079755d8d"
+        ]
+      }
+    }
+  },
+  {
+    "type": "constraintsDeclared",
+    "scope": "session",
+    "requestId": "cap",
+    "tokenBudget": 100,
+    "schemaVersion": 1,
+    "sessionId": "056edb8561795526959692558ae3ba87",
+    "sequence": 8
+  },
+  {
+    "schemaVersion": 1,
+    "sessionId": "056edb8561795526959692558ae3ba87",
+    "runId": "82ce320db8288d38c567fedfa4fb5371",
+    "sequence": 9,
+    "type": "runResumed",
+    "taskMetered": true,
+    "requestId": "second"
+  },
+  {
+    "schemaVersion": 1,
+    "sessionId": "056edb8561795526959692558ae3ba87",
+    "runId": "82ce320db8288d38c567fedfa4fb5371",
+    "sequence": 10,
+    "type": "toolProposed",
+    "toolCallId": "ea661194b6d98ca523444bc0e34da840",
+    "name": "task_dispatch",
+    "arguments": {
+      "target": "subagent:reviewer",
+      "title": "worker 0",
+      "prompt": "job 0",
+      "workspaceMode": "inherit_readonly",
+      "wait": true
+    },
+    "providerId": null
+  },
+  {
+    "schemaVersion": 1,
+    "sessionId": "056edb8561795526959692558ae3ba87",
+    "runId": "82ce320db8288d38c567fedfa4fb5371",
+    "sequence": 11,
+    "type": "taskDispatchRequested",
+    "toolCallId": "ea661194b6d98ca523444bc0e34da840"
+  },
+  {
+    "schemaVersion": 1,
+    "sessionId": "056edb8561795526959692558ae3ba87",
+    "runId": "82ce320db8288d38c567fedfa4fb5371",
+    "sequence": 12,
+    "type": "toolStarted",
+    "toolCallId": "ea661194b6d98ca523444bc0e34da840",
+    "name": "task_dispatch",
+    "arguments": {
+      "target": "subagent:reviewer",
+      "title": "worker 0",
+      "prompt": "job 0",
+      "workspaceMode": "inherit_readonly",
+      "wait": true
+    },
+    "providerId": null,
+    "sideEffect": "read"
+  },
+  {
+    "schemaVersion": 1,
+    "sessionId": "056edb8561795526959692558ae3ba87",
+    "runId": "82ce320db8288d38c567fedfa4fb5371",
+    "sequence": 13,
+    "type": "toolFinished",
+    "toolCallId": "ea661194b6d98ca523444bc0e34da840",
+    "name": "task_dispatch",
+    "arguments": {
+      "target": "subagent:reviewer",
+      "title": "worker 0",
+      "prompt": "job 0",
+      "workspaceMode": "inherit_readonly",
+      "wait": true
+    },
+    "providerId": null,
+    "result": {
+      "taskId": "3054897c5004fdaa1ce3f696e74756dc",
+      "taskTitle": "worker 0",
+      "sessionId": "056edb8561795526959692558ae3ba87",
+      "runId": "82ce320db8288d38c567fedfa4fb5371",
+      "rootRunId": "82ce320db8288d38c567fedfa4fb5371",
+      "workspace": "/fixture/work",
+      "workspaceMode": "inherit_readonly",
+      "idempotencyKey": "c290ca02c3d29766e682f60978429d7c88197affd3dea6e55b229c2ee1b50c98",
+      "requestDigest": "39f0f676889872ebac6082223d4ee106af1f1f4966fd2dbf3fa2dccd66c96403",
+      "target": "subagent:reviewer",
+      "pollCount": 0,
+      "watch": {},
+      "executor": "subagent:reviewer",
+      "permissionMode": "default",
+      "childRunId": "39dd5bda4d492a37a2ce019c3bc593de",
+      "status": "completed",
+      "output": "done",
+      "approval": null,
+      "input": null,
+      "state": "succeeded",
+      "sequence": 4
+    }
+  },
+  {
+    "schemaVersion": 1,
+    "sessionId": "056edb8561795526959692558ae3ba87",
+    "runId": "82ce320db8288d38c567fedfa4fb5371",
+    "sequence": 14,
+    "type": "toolProposed",
+    "toolCallId": "bbef3d2c879e9e9fb406e03079755d8d",
+    "name": "task_dispatch",
+    "arguments": {
+      "target": "subagent:reviewer",
+      "title": "worker 1",
+      "prompt": "job 1",
+      "workspaceMode": "inherit_readonly",
+      "wait": true
+    },
+    "providerId": null
+  },
+  {
+    "schemaVersion": 1,
+    "sessionId": "056edb8561795526959692558ae3ba87",
+    "runId": "82ce320db8288d38c567fedfa4fb5371",
+    "sequence": 15,
+    "type": "taskDispatchRequested",
+    "toolCallId": "bbef3d2c879e9e9fb406e03079755d8d"
+  },
+  {
+    "schemaVersion": 1,
+    "sessionId": "056edb8561795526959692558ae3ba87",
+    "runId": "82ce320db8288d38c567fedfa4fb5371",
+    "sequence": 16,
+    "type": "runPaused",
+    "reason": "awaitingTasks",
+    "taskWait": {
+      "taskIds": [
+        "f258ce4f4da09092b9c9b630f6a75c7d"
+      ],
+      "toolCallId": "bbef3d2c879e9e9fb406e03079755d8d",
+      "afterSequence": {
+        "f258ce4f4da09092b9c9b630f6a75c7d": 2
+      }
+    },
+    "checkpoint": {
+      "next": {
+        "kind": "toolCalls",
+        "calls": [
+          {
+            "toolCallId": "bbef3d2c879e9e9fb406e03079755d8d",
+            "name": "task_dispatch",
+            "arguments": {
+              "target": "subagent:reviewer",
+              "title": "worker 1",
+              "prompt": "job 1",
+              "workspaceMode": "inherit_readonly",
+              "wait": true
+            },
+            "providerId": null
+          }
+        ],
+        "toolCallIds": [
+          "bbef3d2c879e9e9fb406e03079755d8d"
+        ]
+      }
+    }
+  }
+]

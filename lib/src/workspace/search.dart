@@ -162,7 +162,19 @@ bool _ignored(List<_Ignore> rules, String path, bool directory) {
   return false;
 }
 
+// The root is canonical at admission. Recheck at the access boundary,
+// including searches that start later in a worker isolate.
+void verifyWorkspaceRoot(String root) {
+  try {
+    if (Directory(root).resolveSymbolicLinksSync() == root) return;
+  } on FileSystemException {
+    // A missing or inaccessible root is no longer the admitted workspace.
+  }
+  throw ToolFailure('workspaceChanged');
+}
+
 Iterable<(String, File)> _files(String root, String scope) sync* {
+  verifyWorkspaceRoot(root);
   Iterable<(String, File)> visit(
     Directory dir,
     String base,
@@ -254,9 +266,14 @@ Json searchFiles(String root, String scope, Json args, String? executable) {
           executable,
         )
       : null;
+  verifyWorkspaceRoot(root);
   final matches = <Json>[], searched = <String>[], skipped = <String>[];
   for (final (path, file) in files) {
     try {
+      // Enumeration and the external prefilter can be separated from this
+      // read by an arbitrary delay. Reject redirected parents and leaves.
+      if (file.resolveSymbolicLinksSync() != file.path)
+        throw ToolFailure('workspaceChanged');
       // Bound the read independently of the file length observed by stat.
       final handle = file.openSync();
       final List<int> bytes;
@@ -316,6 +333,13 @@ Set<String>? _ripgrepCandidates(
   const batchSize = 128;
   try {
     for (var start = 0; start < paths.length; start += batchSize) {
+      verifyWorkspaceRoot(root);
+      final batch = paths.skip(start).take(batchSize);
+      for (final path in batch) {
+        final file = File(p.join(root, path));
+        if (file.resolveSymbolicLinksSync() != file.path)
+          throw ToolFailure('workspaceChanged');
+      }
       final result = Process.runSync(executable, [
         '--json',
         '--no-config',
@@ -327,7 +351,7 @@ Set<String>? _ripgrepCandidates(
         '--regexp',
         query,
         '--',
-        for (final path in paths.skip(start).take(batchSize)) './$path',
+        for (final path in batch) './$path',
       ], workingDirectory: root);
       if (result.exitCode != 0 && result.exitCode != 1) return null;
       for (final line in const LineSplitter().convert(
@@ -346,6 +370,8 @@ Set<String>? _ripgrepCandidates(
       }
     }
     return candidates;
+  } on FileSystemException {
+    return null;
   } on ProcessException {
     return null;
   } on FormatException {

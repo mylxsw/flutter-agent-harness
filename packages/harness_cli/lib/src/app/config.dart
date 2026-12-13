@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter_agent_harness/configuration.dart';
 import 'dart:io';
 import 'paths.dart';
 import 'package:flutter_agent_harness/runtime.dart';
@@ -79,15 +80,13 @@ class Settings {
       'favorites': <String>[],
     };
     if (file.existsSync()) {
-      final text = _original = file.readAsStringSync();
-      Object? decoded;
+      final Json decoded;
       try {
-        decoded = jsonDecode(text);
+        decoded = JsonFileSource(file).read(onRead: (text) => _original = text);
       } on FormatException catch (e) {
+        if (e.offset == null) rethrow;
         throw FormatException('Invalid config JSON at offset ${e.offset}.');
       }
-      if (decoded is! Json)
-        throw const FormatException('Invalid config schema.');
       if (decoded['schemaVersion'] != 2) {
         throw const FormatException('Invalid config schema version.');
       }

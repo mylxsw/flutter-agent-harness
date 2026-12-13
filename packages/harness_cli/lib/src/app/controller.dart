@@ -27,6 +27,7 @@ import 'init.dart';
 import 'l10n.dart';
 import 'providers.dart';
 import 'project_memory.dart';
+import 'package:flutter_agent_harness/configuration.dart';
 import 'usage.dart';
 import 'workspace_info.dart';
 import 'workspace_capabilities.dart';
@@ -548,10 +549,8 @@ class AgentController {
               'Markdown.',
       if (notes != null)
         'Project instructions from ${notes!.name}:\n\n${notes!.text}',
-      if (_memoryText case final text?)
-        'Project memory from MEMORY.md:\n\n$text',
     ];
-    return parts.join('\n\n');
+    return appendProjectMemory(parts.join('\n\n'), _memoryText)!;
   }
 
   void loadProjectMemory() {
@@ -894,7 +893,13 @@ class AgentController {
                   approvalTtl:
                       engine?.approvalTtl ?? const Duration(minutes: 15),
                   outputReserve: profile['maxOutputTokens'] as int? ?? 8192,
-                  redact: redactApprovalValue,
+                  // Journal evidence includes prose such as denial feedback.
+                  // Preserve context while removing each known value.
+                  redact: (value) => s.redactInputCredentials(value, [
+                    ...config.secrets,
+                    ...capabilities.secrets,
+                  ]),
+                  redactScalar: isApprovalCredentialScalar,
                   deadline: deadline,
                   privatePaths: [config.file.absolute.path],
                   resumeContext: taskResumeContext,

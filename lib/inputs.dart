@@ -12,12 +12,15 @@ import 'session.dart';
 class InputInbox {
   static const terminalSteering = 'terminal-steering';
 
-  final Directory session;
+  final Directory? _session;
+  Directory get session => _session!;
+  final SessionJournal? journal;
   final void Function(Json)? onReceive, onStatus;
   final String Function(String)? redactText;
   final Map<String, String> _liveText;
   InputInbox(
-    this.session, {
+    this._session, {
+    this.journal,
     this.onReceive,
     this.onStatus,
     this.redactText,
@@ -26,7 +29,10 @@ class InputInbox {
 
   String _identity(String text) => sha256.convert(utf8.encode(text)).toString();
   Directory get directory => Directory(p.join(session.path, 'control'));
-  List<Json> get rows => Session.history(session).toList();
+  List<Json> get rows =>
+      journal?.rows.toList() ?? Session.history(session).toList();
+  Json _receipt(Json row) => jsonDecode(jsonEncode(row)) as Json;
+
   Json? received(List<Json> events, Json input) {
     final existing = events
         .where(
@@ -35,6 +41,14 @@ class InputInbox {
               e['requestId'] == input['requestId'],
         )
         .lastOrNull;
+    if (existing == null &&
+        events.any(
+          (e) =>
+              (e['type'] == 'runStarted' || e['type'] == 'runResumed') &&
+              e['requestId'] == input['requestId'],
+        )) {
+      throw const FormatException('Request id already belongs to a turn');
+    }
     if (existing != null) {
       for (final key in [
         'kind',
@@ -52,24 +66,52 @@ class InputInbox {
           throw FormatException('Request id reused with different input');
       }
     }
-    return existing;
+    return existing == null ? null : _receipt(existing);
   }
 
-  Json record(SessionWriter writer, Json input, String? turn) {
+  /// Revalidate a queue snapshot under the same lease that starts the run.
+  void verifyPending(
+    Json receipt,
+    String text, {
+    required bool resume,
+    required bool hasAttachments,
+  }) {
+    if (resume ||
+        receipt['kind'] == 'context' ||
+        rows.any(
+          (row) =>
+              row['inputId'] == receipt['inputId'] &&
+              const {
+                'inputApplied',
+                'inputDiscarded',
+                'runStarted',
+              }.contains(row['type']),
+        )) {
+      throw StateError('Input is not pending');
+    }
+    if (hasAttachments || liveText(receipt) != text) {
+      throw const FormatException('Request id reused with different input');
+    }
+  }
+
+  Json record(SessionJournal writer, Json input, String? turn) {
     if (input['text'] is! String ||
         input['requestId'] is! String ||
         !const {'steer', 'queue', 'context'}.contains(input['kind'])) {
       throw const FormatException('Invalid input receipt');
     }
-    final existing = received(rows, input);
+    final existing = received(writer.rows, input);
     if (existing != null) return existing;
     final text = input['text'] as String;
     if (utf8.encode(text).length > 65536)
       throw FormatException('Input too large (limit 65536 bytes)');
     final id = newId();
-    final evidence = redactText?.call(text) ?? text;
-    final protected = evidence != text;
-    if (turn == null && (protected || isCredentialText(text))) {
+    final candidate = redactText?.call(text) ?? text;
+    final evidence = isCredentialText(candidate)
+        ? redactedCredential
+        : candidate;
+    final protected = evidence != text || isCredentialText(text);
+    if (turn == null && protected) {
       throw const FormatException(
         'Protected input requires an active session receiver',
       );
@@ -98,8 +140,8 @@ class InputInbox {
       },
     });
     if (protected) _liveText[id] = text;
-    onReceive?.call(row);
-    return row;
+    writer.afterCommit(() => onReceive?.call(_receipt(row)));
+    return _receipt(row);
   }
 
   Future<Json> send(
@@ -115,7 +157,7 @@ class InputInbox {
       try {
         if (input['kind'] == 'steer')
           throw StateError('No active turn to steer');
-        final retry = received(rows, input);
+        final retry = received(writer.rows, input);
         if (retry != null) return retry;
         if (requiresLiveReceiver?.call(input['text'] as String) == true) {
           throw const FormatException(
@@ -124,7 +166,7 @@ class InputInbox {
         }
         return InputPolicy.admitOffline<Json>(
           session,
-          rows,
+          writer.rows,
           Platform.environment,
           (credentials) {
             if (credentials.any((input['text'] as String).contains)) {
@@ -169,7 +211,7 @@ class InputInbox {
   Future<InputChannel> listen(void Function(Json) receive) =>
       InputChannel.open(_endpoint, receive);
 
-  List<Json> apply(SessionWriter writer, String turn) {
+  List<Json> apply(SessionJournal writer, String turn) {
     final history = rows;
     final applied = history
         .where((r) => ['inputApplied', 'inputDiscarded'].contains(r['type']))
@@ -207,7 +249,7 @@ class InputInbox {
   }
 
   void discardForTurn(
-    SessionWriter writer,
+    SessionJournal writer,
     String turn,
     String reason, {
     bool keepFollowUps = false,
@@ -245,44 +287,49 @@ class InputInbox {
     }
   }
 
-  Json _update(SessionWriter writer, Json data) {
+  Json _update(SessionJournal writer, Json data) {
     final row = writer.record(data);
-    onStatus?.call(row);
+    writer.afterCommit(() => onStatus?.call(_receipt(row)));
     return row;
   }
 
   Future<Json> discard(String inputId, String request) async {
     final writer = await SessionWriter.open(session);
     try {
-      final history = rows;
-      final prior = history
-          .where(
-            (e) => e['type'] == 'inputDiscarded' && e['inputId'] == inputId,
-          )
-          .lastOrNull;
-      if (prior != null) return prior;
-      if (!history.any(
-            (e) => e['type'] == 'inputReceived' && e['inputId'] == inputId,
-          ) ||
-          history.any(
-            (e) =>
-                ['inputApplied', 'runStarted'].contains(e['type']) &&
-                e['inputId'] == inputId,
-          ))
-        throw StateError('Input is not pending');
-      return writer.record({
-        'type': 'inputDiscarded',
-        'inputId': inputId,
-        'reason': 'user',
-        'requestId': request,
-      });
+      return discardFrom(writer, inputId, request);
     } finally {
       writer.close();
     }
   }
 
-  Iterable<Json> get _pending {
-    final history = rows;
+  static Json discardFrom(
+    SessionJournal writer,
+    String inputId,
+    String request,
+  ) {
+    final history = writer.rows;
+    final prior = history
+        .where((e) => e['type'] == 'inputDiscarded' && e['inputId'] == inputId)
+        .lastOrNull;
+    if (prior != null) return prior;
+    if (!history.any(
+          (e) => e['type'] == 'inputReceived' && e['inputId'] == inputId,
+        ) ||
+        history.any(
+          (e) =>
+              ['inputApplied', 'runStarted'].contains(e['type']) &&
+              e['inputId'] == inputId,
+        ))
+      throw StateError('Input is not pending');
+    return writer.record({
+      'type': 'inputDiscarded',
+      'inputId': inputId,
+      'reason': 'user',
+      'requestId': request,
+    });
+  }
+
+  Iterable<Json> _pending(List<Json> history) {
     final consumed = history
         .where(
           (e) => [
@@ -305,8 +352,8 @@ class InputInbox {
     );
   }
 
-  void discardUnavailableFollowUps(SessionWriter writer) {
-    for (final row in _pending.where(
+  void discardUnavailableFollowUps(SessionJournal writer) {
+    for (final row in _pending(rows).where(
       (e) =>
           (e['kind'] == 'queue' || e['kind'] == 'steer') &&
           e['inputTextSha256'] != null &&
@@ -324,8 +371,9 @@ class InputInbox {
     }
   }
 
-  Json? get queued {
-    final pending = _pending.where(
+  Json? get queued => queuedFrom(rows);
+  Json? queuedFrom(List<Json> history) {
+    final pending = _pending(history).where(
       (e) =>
           e['inputTextSha256'] == null || _liveText.containsKey(e['inputId']),
     );

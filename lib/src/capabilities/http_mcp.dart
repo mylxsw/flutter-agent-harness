@@ -36,7 +36,16 @@ class StreamableHttpMcpTransport extends McpTransport {
   }
 
   Future<HttpClientResponse> _post(Json message) async {
+    final version = catalogVersion;
     final req = await _open('POST', _legacyPost ?? endpoint);
+    // Opening an HTTP connection can yield to a catalog notification.
+    if (message['method'] == 'tools/call' &&
+        (closed || version != catalogVersion)) {
+      dispatched = false;
+      req.done.ignore();
+      req.abort();
+      throw ToolFailure('mcpRediscoveryRequired');
+    }
     req.headers.contentType = ContentType.json;
     req.add(utf8.encode(jsonEncode(message)));
     return req.close();

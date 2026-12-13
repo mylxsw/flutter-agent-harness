@@ -43,7 +43,7 @@ class OpenAiResponsesClient extends WireClient {
         if (m['role'] == 'tool')
           {
             'type': 'function_call_output',
-            'call_id': m['providerId'],
+            'call_id': requiredCallId(m),
             'output': jsonEncode(m['result']),
           }
         else if ((m['preamble'] ?? m['text']) != null ||
@@ -67,7 +67,7 @@ class OpenAiResponsesClient extends WireClient {
           {
             'type': 'function_call',
             'name': c['name'],
-            'call_id': c['providerId'],
+            'call_id': requiredCallId(c),
             'arguments': arguments(c),
           },
       ],

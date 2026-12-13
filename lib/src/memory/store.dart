@@ -29,10 +29,11 @@ String _privateRoot(MemoryHost host) {
   }
   final path = host._location;
   final workspace = Platform.isMacOS
-      ? host.workspace.toLowerCase()
-      : host.workspace;
+      ? host._fileRoot?.toLowerCase()
+      : host._fileRoot;
   final target = Platform.isMacOS ? path.toLowerCase() : path;
-  if (p.equals(workspace, target) || p.isWithin(target, workspace)) {
+  if (workspace != null &&
+      (p.equals(workspace, target) || p.isWithin(target, workspace))) {
     throw ToolFailure('invalidMemoryLocation');
   }
   final parent = Directory(p.dirname(path));
@@ -58,9 +59,64 @@ String _privateRoot(MemoryHost host) {
 Future<T> _transaction<T>(
   MemoryHost host,
   T Function(_Snapshot) use, {
-  void Function()? authorize,
+  required void Function() authorize,
+  required PolicyGate policy,
 }) async {
+  // A first binding or pending grant recovery can change the policy
+  // partition. Keep that identity stable through commit or rollback.
+  final owner = await host._bindingLease?.open();
   try {
+    if (owner != null) {
+      final state = Transcript.fold(owner.rows);
+      if (state.fileRoot != host._fileRoot ||
+          Transcript.pendingGrants(state.events).isNotEmpty ||
+          state.policyWorkspace() != host.workspace)
+        throw ToolFailure('memoryDenied');
+    }
+    if (host._documents case final store?) {
+      final key = (collection: 'memory', id: host._partition);
+      ({T result, Json? replacement}) apply(Json? current) {
+        final state = _Snapshot.decode(current, host._partition);
+        final result = use(state);
+        if (state.changed &&
+            !state.fits(utf8.encode(jsonEncode(state.data)).length))
+          throw ToolFailure('memoryCapacity');
+        return (result: result, replacement: state.changed ? state.data : null);
+      }
+
+      if (policy is HarnessPolicy && policy.options.storedRules != null) {
+        final rules = policy.options.storedRules!;
+        ({T result, Json? replacement}) checked(Json? current, Json? locked) {
+          policy.checkLockedRules(locked, authorize);
+          return apply(current);
+        }
+
+        if (store is GuardedDocumentStore && identical(store, rules.store)) {
+          return await store.transactGuarded<T>(key, rules.key, checked);
+        }
+        if (store is CoordinatedDocumentStore) {
+          return await store.transactWithAuthority<T>(
+            key,
+            rules.store,
+            rules.key,
+            checked,
+          );
+        }
+        throw ToolFailure('atomicMemoryAuthorizationRequired');
+      }
+      void Function()? release;
+      try {
+        return await store.transact<T>(key, (current) {
+          // Enter after the memory lock, before the final policy read. A
+          // backend may suspend after the callback but before its commit.
+          if (policy is HarnessPolicy) release ??= policy.rules?.pin();
+          authorize();
+          return apply(current);
+        });
+      } finally {
+        release?.call();
+      }
+    }
     final partition = Directory(p.join(_privateRoot(host), host._partition));
     if (_type(partition.path) == FileSystemEntityType.notFound) {
       partition.createSync();
@@ -78,32 +134,50 @@ Future<T> _transaction<T>(
       }
     }
     try {
-      authorize?.call();
-      final snapshot = File(p.join(partition.path, 'snapshot.json'));
-      final staging = File(p.join(partition.path, 'pending.json'));
-      // An interrupted pre-rename write never becomes visible.
-      final pendingType = _type(staging.path);
-      if (pendingType == FileSystemEntityType.file) {
-        staging.deleteSync();
-      } else if (pendingType != FileSystemEntityType.notFound) {
-        throw ToolFailure('memoryStorageUnavailable');
-      }
-      final state = _Snapshot.load(snapshot, host._partition);
-      final result = use(state);
-      if (state.changed) {
-        final bytes = utf8.encode(jsonEncode(state.data));
-        if (!state.fits(bytes.length)) throw ToolFailure('memoryCapacity');
-        try {
-          staging.writeAsBytesSync(bytes, flush: true);
-          staging.renameSync(snapshot.path);
-          syncLockedDirectory(lock);
-          syncStorageDirectory(partition.parent.path);
-          syncStorageDirectory(partition.parent.parent.path);
-        } finally {
-          if (staging.existsSync()) staging.deleteSync();
+      T commit() {
+        final snapshot = File(p.join(partition.path, 'snapshot.json'));
+        final staging = File(p.join(partition.path, 'pending.json'));
+        // An interrupted pre-rename write never becomes visible.
+        final pendingType = _type(staging.path);
+        if (pendingType == FileSystemEntityType.file) {
+          staging.deleteSync();
+        } else if (pendingType != FileSystemEntityType.notFound) {
+          throw ToolFailure('memoryStorageUnavailable');
         }
+        final state = _Snapshot.load(snapshot, host._partition);
+        final result = use(state);
+        if (state.changed) {
+          final bytes = utf8.encode(jsonEncode(state.data));
+          if (!state.fits(bytes.length)) throw ToolFailure('memoryCapacity');
+          try {
+            staging.writeAsBytesSync(bytes, flush: true);
+            staging.renameSync(snapshot.path);
+            syncLockedDirectory(lock!);
+            syncStorageDirectory(partition.parent.path);
+            syncStorageDirectory(partition.parent.parent.path);
+          } finally {
+            if (staging.existsSync()) staging.deleteSync();
+          }
+        }
+        return result;
       }
-      return result;
+
+      if (policy is HarnessPolicy && policy.options.storedRules != null) {
+        // A response can be delayed after releasing the rules key. Perform
+        // the synchronous read/rename inside its ownership window instead.
+        final rules = policy.options.storedRules!;
+        return await rules.store.transact<T>(rules.key, (current) {
+          policy.checkLockedRules(current, authorize);
+          return (result: commit(), replacement: null);
+        });
+      }
+      final release = policy is HarnessPolicy ? policy.rules?.pin() : null;
+      try {
+        authorize();
+        return commit();
+      } finally {
+        release?.call();
+      }
     } finally {
       closeGraphLock(lock);
     }
@@ -115,6 +189,11 @@ Future<T> _transaction<T>(
     throw ToolFailure('invalidMemorySnapshot');
   } on TypeError {
     throw ToolFailure('invalidMemorySnapshot');
+  } catch (e) {
+    if (host._documents == null) rethrow;
+    throw HostFailure('memory', e);
+  } finally {
+    if (owner != null) await owner.close();
   }
 }
 
@@ -126,7 +205,18 @@ class _Snapshot {
 
   factory _Snapshot.load(File file, String partition) {
     final type = _type(file.path);
-    if (type == FileSystemEntityType.notFound) {
+    if (type == FileSystemEntityType.notFound)
+      return _Snapshot.decode(null, partition);
+    if (type != FileSystemEntityType.file ||
+        file.lengthSync() > _snapshotLimit) {
+      throw const FormatException();
+    }
+    final data = jsonDecode(file.readAsStringSync()) as Json;
+    return _Snapshot.decode(data, partition);
+  }
+
+  factory _Snapshot.decode(Json? data, String partition) {
+    if (data == null) {
       return _Snapshot({
         'version': 1,
         'partition': partition,
@@ -135,11 +225,6 @@ class _Snapshot {
         'receipts': <String, dynamic>{},
       });
     }
-    if (type != FileSystemEntityType.file ||
-        file.lengthSync() > _snapshotLimit) {
-      throw const FormatException();
-    }
-    final data = jsonDecode(file.readAsStringSync()) as Json;
     if (data['version'] != 1 ||
         data['partition'] != partition ||
         !_memoryId.hasMatch(data['key'] as String) ||

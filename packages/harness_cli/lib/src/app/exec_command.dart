@@ -26,10 +26,10 @@ int execFailure(
   Map<String, String> flags,
   int code,
   String message,
-) => _ExecView(terminal, json: flags.containsKey('--json')).fail(code, message);
+) => ExecView(terminal, json: flags.containsKey('--json')).fail(code, message);
 
 int execArgumentError(Terminal terminal, String message) =>
-    _ExecView(terminal, json: true).fail(1, message);
+    ExecView(terminal, json: true).fail(1, message);
 
 ({Directory workspace, ExecOptions execution, JsonSchema? schema})
 validateExecOptions(Settings config) {
@@ -84,7 +84,7 @@ Future<int> runExec(
   ScheduledExecution? schedule,
 }) async {
   final terminal = host.terminal;
-  final view = _ExecView(terminal, json: flags.containsKey('--json'));
+  final view = ExecView(terminal, json: flags.containsKey('--json'));
   final cancel = Cancellation();
   final signals = terminal.interrupts.listen((_) => cancel.cancel());
   AgentController? controller;
@@ -247,7 +247,7 @@ Future<String> readExecInput(Terminal terminal, Cancellation cancel) async {
   }
 }
 
-final class _ExecView implements AgentView {
+final class ExecView implements AgentView {
   final Terminal terminal;
   final bool json;
   String Function(String) redact = _unchanged;
@@ -255,7 +255,7 @@ final class _ExecView implements AgentView {
   String? sessionId, turnId;
   bool streamAnswer = true, emittedDelta = false;
 
-  _ExecView(this.terminal, {required this.json});
+  ExecView(this.terminal, {required this.json});
 
   static String _unchanged(String text) => text;
 
@@ -318,10 +318,12 @@ final class _ExecView implements AgentView {
       case 'runStarted' || 'runResumed':
         turnId = id as String;
         emit('turn_started');
-      case 'toolStarted' || 'toolFinished':
+      case 'toolStarted' || 'toolFinished' || 'toolAttemptAborted':
         final started = event['type'] == 'toolStarted';
         final result = event['result'] as Json?;
-        final status = result?['status'];
+        final status = event['type'] == 'toolAttemptAborted'
+            ? 'skipped'
+            : result?['status'];
         final exitCode = result?['exitCode'];
         emit(started ? 'tool_started' : 'tool_finished', {
           'toolCallId': event['toolCallId'],

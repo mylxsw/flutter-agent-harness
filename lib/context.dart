@@ -177,6 +177,8 @@ class ContextPlanner {
   final double compactionRatio;
   final List<Json> Function() rows;
   final Emit emit;
+  final Future<void> Function()? commit;
+  final DateTime? deadline;
   final ModelClient? client;
   final Json modelIdentity;
   final BudgetLedger? ledger;
@@ -187,6 +189,8 @@ class ContextPlanner {
     this.emit,
     this.client, {
     this.ledger,
+    this.commit,
+    this.deadline,
     this.modelIdentity = const {},
     this.compactionRatio = 0.8,
   });
@@ -228,6 +232,7 @@ class ContextPlanner {
     List<Json> history,
     Map<String, Json> tools,
     Cancellation cancel, {
+    DateTime Function()? clock,
     bool force = false,
     bool inspect = false,
     bool skipCompaction = false,
@@ -486,6 +491,7 @@ class ContextPlanner {
               purpose: 'compaction',
             ))
           throw CompactionBudget(ledger!.shortfall);
+        if (ledger?.shared != null && this.commit != null) await this.commit!();
         final compactionBefore = size();
         emit('compactionStarted', {
           'compactionId': id,
@@ -562,6 +568,16 @@ class ContextPlanner {
             ...metadata,
             if (modelIdentity.isNotEmpty) 'model': modelIdentity,
           });
+          if (this.commit != null) await this.commit!();
+          if (cancel.cancelled ||
+              deadline != null &&
+                  !(clock ?? DateTime.now)().isBefore(deadline!)) {
+            final reason = cancel.cancelled ? 'cancelled' : 'deadline';
+            emit('modelAttemptAborted', {...metadata, 'reason': reason});
+            emit('compactionFailed', {'compactionId': id, 'reason': reason});
+            ledger?.release(attempt, reason);
+            return messages;
+          }
           method = 'model';
           final assembler = ResponseAssembler(
             onAccounting: (data) => emit('modelUsageReported', {
@@ -621,15 +637,8 @@ class ContextPlanner {
             method = 'mechanical';
             summary = mechanicalSummary();
           } finally {
-            final output =
-                assembler.usage['outputTokens'] as int? ??
-                tokens(assembler.text.toString());
-            ledger?.settle(
-              attempt,
-              (assembler.usage['inputTokens'] as int? ?? inputEstimate) +
-                  output,
-              output: output,
-            );
+            ledger?.settleAttempt(attempt, assembler, inputEstimate);
+            if (ledger != null && this.commit != null) await this.commit!();
           }
         }
         final documents = {'summary': summary, 'taskState': taskState};

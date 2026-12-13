@@ -1,6 +1,13 @@
+import 'dart:convert';
+import 'package:path/path.dart' as p;
 import 'runtime.dart';
 import 'workspace.dart' show observationPath;
 import 'inputs.dart' show renderInput;
+
+// Historical journals predate the provenance marker. Require confirmation
+// for ambiguous names instead of treating an old local write as virtual.
+bool requiresLocalFiles(Json event) =>
+    event['localFile'] != false && fileToolNames.contains(event['name']);
 
 bool isWrite(Json event) =>
     ['write_file', 'edit_file', 'delete_file'].contains(event['name']);
@@ -66,6 +73,16 @@ int completedToolExitCode(Iterable<Json> events) {
 String externalResumeRequest(Json pause) =>
     'external-${pause['runId']}-${pause['sequence']}';
 
+class GrantRecoveryRequired implements Exception {
+  const GrantRecoveryRequired({this.unboundOperation});
+  final String? unboundOperation;
+  @override
+  String toString() => unboundOperation == null
+      ? 'Supply the original workspace rule store to recover this approval'
+      : 'Unbound workspace approval. Review and revoke the old rule before '
+            'calling rejectLegacyGrant for $unboundOperation';
+}
+
 class Transcript {
   final jobs = <String, Json>{};
   final List<Json> events;
@@ -74,8 +91,120 @@ class Transcript {
       calls = <String, Json>{};
   final requests = <String, Json>{};
   String? workspace;
+  String? _fileRoot;
+  String? get fileRoot => _fileRoot;
+  String? get effectWorkspace => workspace ?? fileRoot;
+
+  static Map<String, Json> pendingGrants(Iterable<Json> events) {
+    final pending = <String, Json>{};
+    for (final row in events) {
+      if (row['operationId'] case final String id) {
+        if (row['type'] == 'workspaceGrantRequested') pending[id] = row;
+        if (row['type'] == 'approvalDecided' ||
+            row['type'] == 'workspaceGrantAborted')
+          pending.remove(id);
+      }
+    }
+    return pending;
+  }
+
+  // Effect claims use the physical root when no logical ID was supplied.
+  // Existing grants must keep their original rule partition independently.
+  String policyWorkspace({String? suppliedRoot, Json? grant}) {
+    if (workspace case final id?) return id;
+    final sessionId = events.first['sessionId'] as String;
+    final root = fileRoot ?? suppliedRoot;
+    // A claim in a mixed-version history belongs to the policy that
+    // evaluated that invocation, not an unrelated earlier or later call.
+    String? scopeOf(Object? value) {
+      if (value == null) return null;
+      if (value is String && (value == sessionId || value == root))
+        return value;
+      throw const GrantRecoveryRequired();
+    }
+
+    final recorded = scopeOf(grant?['grantWorkspace']);
+    for (final row in events.reversed) {
+      // A branch inherits audit history, never the parent's session rules.
+      if (row['type'] == 'sessionBranched')
+        return recorded ?? root ?? sessionId;
+      if (grant == null &&
+          const {
+            'approvalDecided',
+            'workspaceGrantAborted',
+          }.contains(row['type']) &&
+          row['operationId'] != null) {
+        if (scopeOf(row['grantWorkspace']) case final scope?) return scope;
+        // Older terminal receipts omitted the verified scope. Resolve the
+        // matching intent within this branch, never an adjacent tool's policy.
+        final intents = events.reversed
+            .skipWhile((e) => !identical(e, row))
+            .skip(1)
+            .takeWhile((e) => e['type'] != 'sessionBranched')
+            .where(
+              (e) =>
+                  e['type'] == 'workspaceGrantRequested' &&
+                  e['operationId'] == row['operationId'],
+            )
+            .toList();
+        if (intents.length != 1 ||
+            intents.single['runId'] != row['runId'] ||
+            intents.single['toolCallId'] != row['toolCallId'])
+          throw const GrantRecoveryRequired();
+        return policyWorkspace(
+          suppliedRoot: suppliedRoot,
+          grant: intents.single,
+        );
+      }
+      if (row['type'] != 'policyEvaluated') continue;
+      if (grant == null &&
+          row['workspace'] != sessionId &&
+          row['workspace'] != root)
+        continue;
+      if (grant != null &&
+          (row['toolCallId'] != grant['toolCallId'] ||
+              row['runId'] != grant['runId'] ||
+              row['sequence'] >= grant['sequence']))
+        continue;
+      if (scopeOf(row['workspace']) case final scope?) {
+        if (recorded != null && recorded != scope)
+          throw const GrantRecoveryRequired();
+        return scope;
+      }
+    }
+    if (recorded != null) return recorded;
+    if (grant != null &&
+        root != null &&
+        events.any(
+          (e) => e['type'] == 'policyEvaluated' && e['workspace'] != null,
+        ))
+      throw const GrantRecoveryRequired();
+    // Intermediate builds recorded workspaceBound separately before the
+    // first run, but used the session ID to select the rule store.
+    if (events.any(
+      (e) => e['type'] == 'workspaceBound' && e['legacy'] != true,
+    )) {
+      return sessionId;
+    }
+    return root ?? sessionId;
+  }
+
+  static String? binding(Json row) => switch (row['type']) {
+    'sessionCreated'
+        when row['workspace'] is String && p.isAbsolute(row['workspace']) =>
+      row['workspace'],
+    'workspaceBound' ||
+    'runStarted' ||
+    'runResumed' => row['fileRoot'] as String?,
+    _ => null,
+  };
   Transcript.fold(Iterable<Json> rows) : events = rows.toList() {
     for (final e in events) {
+      if (binding(e) case final root?) {
+        if (!p.isAbsolute(root) || _fileRoot != null && _fileRoot != root)
+          throw const FormatException('Invalid workspace binding');
+        _fileRoot = root;
+      }
       switch (e['type']) {
         case 'sessionCreated':
           workspace = e['workspace'];
@@ -90,8 +219,18 @@ class Transcript {
             'approvalRequested' ||
             'approvalDecided' ||
             'toolStarted' ||
+            'toolAttemptAborted' ||
             'toolFinished' ||
             'toolReconciled':
+          // Late recovery of a grant receipt is an audit decision. It cannot
+          // reopen an already finished or reconciled invocation.
+          if (e['type'] == 'approvalDecided' &&
+              e['recovered'] == true &&
+              const {
+                'toolFinished',
+                'toolReconciled',
+              }.contains(calls[e['toolCallId']]?['type']))
+            continue;
           calls[e['toolCallId']] = e;
       }
     }
@@ -214,6 +353,7 @@ class Transcript {
             'parentToolCallId',
             'argumentsError',
             'argumentsRedacted',
+            'localFile',
           ])
             if (e.containsKey(k)) k: e[k],
         },
@@ -227,14 +367,25 @@ class Transcript {
     final last = interrupted.lastOrNull?['runId'];
     final resume = interruptedExternalResume;
     for (final run in interrupted) {
-      final external = resume != null && resume['runId'] == run['runId'];
+      final rows = events.where((e) => e['runId'] == run['runId']);
+      // A committed cancellation ends the active attempt even if the
+      // process died before an approval could turn into a checkpoint.
+      final cancel = rows
+          .toList()
+          .reversed
+          .takeWhile(
+            (e) => e['type'] != 'runResumed' && e['type'] != 'runStarted',
+          )
+          .where((e) => e['type'] == 'cancelRequested')
+          .lastOrNull;
+      final external =
+          cancel == null && resume != null && resume['runId'] == run['runId'];
       final intervention = external
           ? {'interventionRequired': true, 'requestId': resume['requestId']}
           : const <String, dynamic>{};
-      final awaiting = run['runId'] == last
+      final awaiting = cancel == null && run['runId'] == last
           ? awaitingApproval(run['runId'])
           : const <Json>[];
-      final rows = events.where((e) => e['runId'] == run['runId']);
       for (final start in rows) {
         String? end, key;
         Json extra = {};
@@ -305,11 +456,13 @@ class Transcript {
       for (final e in calls.values.where((e) => e['runId'] == run['runId'])) {
         if (['toolFinished', 'toolReconciled'].contains(e['type'])) continue;
         if (awaiting.any((a) => a['toolCallId'] == e['toolCallId'])) continue;
-        final status = switch (e['type']) {
-          'toolProposed' => 'notStarted',
-          'approvalDecided' when e['approved'] == false => 'denied',
-          _ => 'interrupted',
-        };
+        final status = cancel != null
+            ? 'cancelled'
+            : switch (e['type']) {
+                'toolProposed' => 'notStarted',
+                'approvalDecided' when e['approved'] == false => 'denied',
+                _ => 'interrupted',
+              };
         yield {
           ...e,
           'type': 'toolFinished',
@@ -342,7 +495,8 @@ class Transcript {
       yield {
         'runId': run['runId'],
         'type': 'runFinished',
-        'status': 'interrupted',
+        'status': cancel == null ? 'interrupted' : 'cancelled',
+        if (cancel != null) 'requestId': cancel['requestId'],
         if (external) 'reason': 'externalResumeInterrupted',
         ...intervention,
         'recovered': true,
@@ -350,36 +504,84 @@ class Transcript {
     }
   }
 
-  List<Json> modelHistory({Json? Function(Json)? restoreContinuation}) {
+  List<Json> modelHistory({
+    Json? Function(Json)? restoreContinuation,
+    List<Json> checkpointCalls = const [],
+  }) {
     final history = <Json>[], group = <Json>[];
     final seen = <String>{};
+    // Older deadline checkpoints wrote a skipped result for an unstarted call.
+    final retrying = (pause?['checkpoint']?['next']?['toolCallIds'] as List?)
+        ?.toSet();
+    // A signed provider response is indivisible. The checkpoint can also
+    // contain calls that had not reached toolProposed at the time of pause.
+    final pending = {
+      for (final call in checkpointCalls) call['toolCallId']: call,
+    };
+    int? expectedCalls;
+    var recoveredApproval = false;
     String? preamble;
     Json? continuation;
     void flush() {
       if (group.isEmpty) return;
       final messages = <Json>[], results = <Json>[];
-      for (final call in group) {
-        final result = calls[call['toolCallId']];
-        if (result == null ||
-            !['toolFinished', 'toolReconciled'].contains(result['type']))
+      for (final proposed in group) {
+        final id = proposed['toolCallId'];
+        // The task checkpoint carries the effective post-hook request.
+        // The assistant message must retain the provider's original call.
+        final call = proposed['name'] == 'task_dispatch'
+            ? proposed
+            : pending[id] ?? proposed;
+        final result = calls[id];
+        if (!pending.containsKey(id) &&
+            (result == null ||
+                retrying?.contains(call['toolCallId']) == true ||
+                !['toolFinished', 'toolReconciled'].contains(result['type'])))
           continue;
         final payload = {
           'name': call['name'],
           'arguments': call['arguments'],
           if (call['argumentsRedacted'] == true) 'argumentsRedacted': true,
-          'providerId': call['providerId'] ?? call['toolCallId'],
+          // A null provider ID is intentional (e.g. Gemini). Only pre-ID
+          // journals use the local identifier as their wire fallback.
+          'providerId': call.containsKey('providerId')
+              ? call['providerId']
+              : call['toolCallId'],
           'toolCallId': call['toolCallId'],
           if (call['parentToolCallId'] != null)
             'parentToolCallId': call['parentToolCallId'],
         };
         messages.add(payload);
-        results.add({'role': 'tool', ...payload, 'result': result['result']});
+        if (!pending.containsKey(id))
+          results.add({
+            'role': 'tool',
+            ...payload,
+            'result': result!['result'],
+          });
       }
-      if (messages.isNotEmpty)
+      final partial = expectedCalls != null && messages.length != expectedCalls;
+      if (messages.isNotEmpty && partial && !recoveredApproval) {
+        // A permanent interruption may leave only a prefix of a signed
+        // response. Never send an unmatched function call or invent results.
+        history.add({
+          'role': 'assistant',
+          'text': [
+            if (preamble != null) preamble,
+            for (final result in results)
+              jsonEncode({
+                'tool': result['name'],
+                'arguments': result['arguments'],
+                'result': result['result'],
+              }),
+          ].join('\n'),
+        });
+      } else if (messages.isNotEmpty)
         history.addAll([
           {
             'role': 'assistant',
-            if (continuation != null) 'continuation': continuation,
+            // An approval recovered after a crash can resume a known
+            // prefix only. Keep that prefix unsigned on every later replay.
+            if (!partial && continuation != null) 'continuation': continuation,
             if (preamble != null) 'preamble': preamble,
             'calls': messages,
           },
@@ -392,6 +594,10 @@ class Transcript {
       switch (event['type']) {
         case 'runStarted':
           flush();
+          recoveredApproval = false;
+          expectedCalls = null;
+          preamble = null;
+          continuation = null;
           history.add({
             'role': 'user',
             'text': event['message'],
@@ -403,6 +609,8 @@ class Transcript {
         case 'modelResponded':
           if (event['purpose'] == 'compaction') continue;
           flush();
+          recoveredApproval = false;
+          expectedCalls = (event['calls'] as List?)?.length;
           continuation = restoreContinuation?.call(event);
           preamble =
               event['kind'] == 'call' &&
@@ -410,6 +618,11 @@ class Transcript {
                   event['content'] != ''
               ? event['content']
               : null;
+        case 'runPaused':
+          if (event['recovered'] == true &&
+              event['reason'] == 'awaitingApproval') {
+            recoveredApproval = true;
+          }
         case 'toolProposed' || 'toolFinished' || 'toolReconciled':
           if (seen.add(event['toolCallId'])) group.add(event);
         case 'runFinished':
@@ -417,6 +630,9 @@ class Transcript {
           if (event['answer'] != null)
             history.add({'role': 'assistant', 'text': event['answer']});
       }
+    }
+    for (final call in checkpointCalls) {
+      if (seen.add(call['toolCallId'])) group.add(call);
     }
     flush();
     return history;

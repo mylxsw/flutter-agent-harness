@@ -48,7 +48,7 @@ T _path<T>(String path, T Function(Pointer<Utf8>) use) {
 /// POSIX Dart file locks are process-scoped. flock belongs to the opened
 /// descriptor, so separately opened locks contend even within one process.
 /// Windows continues to use SessionWriter's handle-scoped OS lock.
-int? lockGraphDirectory(String path) {
+int? lockGraphDirectory(String path, {bool blocking = false}) {
   if (Platform.isWindows) return null;
   final flags = Platform.isMacOS
       ? _darwinDirectory | _darwinCloseOnExec | _darwinNoFollowAny
@@ -64,7 +64,7 @@ int? lockGraphDirectory(String path) {
   if (fd < 0)
     throw const FileSystemException('Cannot open graph lock directory');
   const lockExclusiveNonblocking = 2 | 4;
-  if (_flock(fd, lockExclusiveNonblocking) != 0) {
+  if (_flock(fd, blocking ? 2 : lockExclusiveNonblocking) != 0) {
     _close(fd);
     throw SessionBusy();
   }

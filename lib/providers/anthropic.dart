@@ -64,7 +64,7 @@ class AnthropicClient extends WireClient {
       if (m['role'] == 'tool') {
         blocks.add({
           'type': 'tool_result',
-          'tool_use_id': m['providerId'],
+          'tool_use_id': requiredCallId(m),
           'content': jsonEncode(m['result']),
           'is_error': [
             'failed',
@@ -92,7 +92,7 @@ class AnthropicClient extends WireClient {
       for (final c in calls(m)) {
         blocks.add({
           'type': 'tool_use',
-          'id': c['providerId'],
+          'id': requiredCallId(c),
           'name': c['name'],
           'input': c['arguments'],
         });

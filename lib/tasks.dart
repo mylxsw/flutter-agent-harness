@@ -3,9 +3,11 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import 'credential_redaction.dart' show redactedCredential;
 import 'policy_host.dart' show digest;
 import 'private_file.dart';
 import 'runtime.dart';
+import 'storage.dart';
 import 'src/graph_files.dart';
 
 enum TaskState {
@@ -31,7 +33,11 @@ enum TaskState {
 
   bool permits(TaskState next) => switch (this) {
     queued => next == dispatching || next == cancelled,
-    dispatching => next == running || next == failed,
+    dispatching =>
+      next == running ||
+          next == failed ||
+          next == timedOut ||
+          next == cancelled,
     running => next.intervention || next.terminal,
     waitingApproval || waitingInput => next == running || next == cancelled,
     _ => false,
@@ -102,6 +108,40 @@ final class TaskRequest {
   });
 }
 
+// The admission belongs to a run, but reuse is scoped to the session
+// and parent. Keep the same comparison for live and journaled receipts.
+typedef DispatchIdentity = ({
+  String owner,
+  String? parent,
+  String key,
+  String fingerprint,
+});
+
+extension TaskDispatch on TaskRequest {
+  DispatchIdentity identity(String owner, String? parent) => (
+    owner: owner,
+    parent: parent,
+    key: digest({'key': idempotencyKey}),
+    fingerprint: fingerprint,
+  );
+
+  TaskRecord? existing(TaskStore store, String owner, String? parent) {
+    final previous = store.findKey(owner, parent, idempotencyKey);
+    if (previous != null && !identity(owner, parent).matches(previous._data)) {
+      throw ToolFailure('taskIdempotencyConflict');
+    }
+    return previous;
+  }
+}
+
+extension DispatchReceipt on DispatchIdentity {
+  bool matches(Json data) =>
+      data['sessionId'] == owner &&
+      data['parentTaskId'] == parent &&
+      data['idempotencyKey'] == key &&
+      data['requestDigest'] == fingerprint;
+}
+
 final class TaskRecord {
   TaskRecord._(this._data, this.state, this.sequence);
 
@@ -126,12 +166,50 @@ final class TaskRecord {
   Json toJson() => jsonDecode(jsonEncode(_projection)) as Json;
 }
 
+// A wait is an attachment to one admission, not a new dispatch request.
+// Store only the routing evidence, never the prompt or the raw key.
+extension WaitingTask on TaskRecord {
+  Json get dispatchBinding => {
+    for (final field in const [
+      'taskId',
+      'sessionId',
+      'parentTaskId',
+      'rootRunId',
+      'runId',
+      'idempotencyKey',
+      'requestDigest',
+    ])
+      field: _data[field],
+  };
+
+  bool matchesWait(Json wait, DispatchIdentity request) {
+    final binding = wait['dispatch'];
+    if (wait['taskIds'] case [final String expected] when expected == id) {
+      return request.matches(_data) &&
+          (!wait.containsKey('dispatch') ||
+              binding is Json &&
+                  dispatchBinding.entries.every(
+                    (e) => binding[e.key] == e.value,
+                  ));
+    }
+    return false;
+  }
+}
+
 /// The ledger is authoritative. The index is a replaceable projection.
 /// One engine owns the store, including when several clients use its daemon.
 final class TaskStore {
+  // Keep all journals, budget files and the index under the same canonical
+  // directory as the lock, even if the caller's store alias is redirected.
+  static Directory _openDirectory(Directory store) {
+    final tasks = Directory(p.join(store.path, 'tasks'))
+      ..createSync(recursive: true);
+    return Directory(tasks.resolveSymbolicLinksSync());
+  }
+
   TaskStore(Directory store)
-    : directory = Directory(p.join(store.path, 'tasks')) {
-    directory.createSync(recursive: true);
+    : _directory = _openDirectory(store),
+      buffer = null {
     _lock = lockGraphDirectory(directory.path);
     if (_lock == null)
       throw UnsupportedError('Task store locking is unavailable');
@@ -142,21 +220,9 @@ final class TaskStore {
         if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(id)) continue;
         final file = _journal(id);
         if (!file.existsSync()) continue;
-        TaskRecord? previous;
         for (final row in readTaskRows(file)) {
-          final task = TaskRecord.read(row);
-          if (row['schemaVersion'] != 1 ||
-              task.id != id ||
-              task.sequence != (previous?.sequence ?? 0) + 1 ||
-              (previous == null
-                  ? task.state != TaskState.queued
-                  : previous.state != task.state &&
-                        !previous.state.permits(task.state))) {
-            throw const FormatException('Invalid task history');
-          }
-          previous = task;
+          _restore(id, row);
         }
-        if (previous != null) _records[id] = previous;
       }
       _snapshot();
     } catch (_) {
@@ -165,9 +231,98 @@ final class TaskStore {
     }
   }
 
-  final Directory directory;
+  final Directory? _directory;
+  Directory get directory => _directory ?? (throw StateError('Hosted tasks'));
+  final JournalBuffer? buffer;
+  final childHeads = <String, Json>{};
+  final budgets = <String, List<Json>>{};
+
+  TaskStore.stored(JournalBuffer journal)
+    : _directory = null,
+      buffer = journal {
+    for (final row in journal.rows) {
+      if (row['childTask'] case final String id) {
+        final task = _records[id];
+        if (task == null ||
+            task.state.terminal ||
+            row['sequence'] != (childHeads[id]?['sequence'] ?? 0) + 1 ||
+            row['runId'] != task.toJson()['childRunId']) {
+          throw const FormatException('Invalid child journal binding');
+        }
+        childHeads[id] = row;
+        continue;
+      }
+      if (row['budgetRun'] case final String run) {
+        budgets.putIfAbsent(run, () => []).add(row);
+      } else {
+        _restore(row['task']['taskId'], row);
+      }
+    }
+  }
+  void _restore(String id, Json row) {
+    final previous = _records[id];
+    final task = TaskRecord.read(row);
+    if (row['schemaVersion'] != 1 ||
+        task.id != id ||
+        task.sequence != (previous?.sequence ?? 0) + 1 ||
+        (previous == null
+            ? task.state != TaskState.queued
+            : previous.state != task.state &&
+                  !previous.state.permits(task.state))) {
+      throw const FormatException('Invalid task history');
+    }
+    _published[id] = _records[id] = task;
+  }
+
+  void Function(HostFailure, StackTrace)? onFailure;
+  Future<void> flush() async {
+    try {
+      await buffer?.flush();
+    } catch (e, stack) {
+      final failure = HostFailure('tasks', e);
+      onFailure?.call(failure, stack);
+      Error.throwWithStackTrace(failure, stack);
+    }
+  }
+
+  Future<void> finish() async {
+    if (buffer == null) {
+      close();
+    } else {
+      try {
+        await buffer!.close();
+      } catch (e) {
+        throw HostFailure('tasks', e);
+      }
+    }
+  }
+
+  void recordBudget(String run, Json row) {
+    final entry = {'budgetRun': run, ...row};
+    buffer!.add(entry);
+    final rows = budgets.putIfAbsent(run, () => []);
+    // Pending claims already consume capacity. Never release a claim or
+    // reduce its cost until the settlement is committed.
+    if (entry['type'] == 'budgetReserved' || entry['carryForward'] == true) {
+      rows.add(entry);
+    } else {
+      afterCommit(() => rows.add(entry));
+    }
+  }
+
   int? _lock;
   final _records = <String, TaskRecord>{};
+  final _published = <String, TaskRecord>{};
+  Iterable<TaskRecord> get published => List.unmodifiable(_published.values);
+  TaskRecord? committed(String id) => _published[id];
+  void afterCommit(void Function() callback) {
+    if (buffer == null) {
+      callback();
+    } else {
+      buffer!.afterCommit(callback);
+    }
+  }
+
   bool indexDirty = false;
 
   Iterable<TaskRecord> get records => List.unmodifiable(_records.values);
@@ -193,15 +348,35 @@ final class TaskStore {
     required String rootRunId,
     String? parentTaskId,
     required String workspace,
+    String? fileRoot,
     required String Function(String) redact,
+    bool Function(Object?)? redactScalar,
     required DateTime? deadlineAt,
   }) {
-    final previous = findKey(owner, parentTaskId, request.idempotencyKey);
-    if (previous != null) {
-      if (previous._data['requestDigest'] != request.fingerprint) {
-        throw ToolFailure('taskIdempotencyConflict');
-      }
-      return previous;
+    final previous = request.existing(this, owner, parentTaskId);
+    if (previous != null) return previous;
+    // The target also becomes the executor. Substitution would change
+    // the route, so refuse the request before persisting any task record.
+    if (redact(request.target) != request.target) {
+      throw ToolFailure('protectedTaskTarget');
+    }
+    // These values control execution. Never substitute a different route,
+    // permission mode or timer just to make the evidence safe to store.
+    for (final value in [
+      workspace,
+      fileRoot,
+      request.workspaceMode.wire,
+      request.requestedPermissionMode,
+    ].nonNulls) {
+      if (redact(value) != value) throw ToolFailure('protectedTaskControl');
+    }
+    for (final value in [
+      request.pollIntervalMs,
+      request.deadlineMs,
+      request.stallAfterMs,
+    ].nonNulls) {
+      if (redactScalar?.call(value) == true || redact('$value') != '$value')
+        throw ToolFailure('protectedTaskControl');
     }
     final id = newId();
     return _append(id, TaskState.queued, 1, {
@@ -212,6 +387,7 @@ final class TaskStore {
       'rootRunId': rootRunId,
       if (parentTaskId != null) 'parentTaskId': parentTaskId,
       'workspace': workspace,
+      if (fileRoot != null) 'fileRoot': fileRoot,
       'workspaceMode': request.workspaceMode.wire,
       'idempotencyKey': digest({'key': request.idempotencyKey}),
       'requestDigest': request.fingerprint,
@@ -249,25 +425,34 @@ final class TaskStore {
   File _journal(String id) => File(p.join(directory.path, id, 'events.jsonl'));
 
   TaskRecord _append(String id, TaskState state, int sequence, Json data) {
-    if (_lock == null) throw StateError('Task store is closed');
-    final file = _journal(id);
-    if (sequence == 1) {
+    if (buffer == null && _lock == null)
+      throw StateError('Task store is closed');
+    final file = buffer == null ? _journal(id) : null;
+    if (file != null && sequence == 1) {
       file.parent.createSync();
       file.createSync(exclusive: true);
       restrictPrivateFile(file);
     }
-    final record = TaskRecord._(data, state, sequence);
-    final event = jsonEncode({
+    final TaskRecord record;
+    final event = <String, dynamic>{
       'schemaVersion': 1,
       'sequence': sequence,
       'time': DateTime.now().toUtc().toIso8601String(),
       'state': state.wire,
       'task': data,
-    });
-    file.writeAsStringSync('$event\n', mode: FileMode.append, flush: true);
+    };
+    if (file == null) {
+      buffer!.add(event);
+      record = TaskRecord.read(buffer!.rows.last);
+    } else {
+      final encoded = jsonEncode(event);
+      file.writeAsStringSync('$encoded\n', mode: FileMode.append, flush: true);
+      record = TaskRecord.read(jsonDecode(encoded) as Json);
+    }
     _records[id] = record;
+    afterCommit(() => _published[id] = record);
     // A failed projection write must never cause a committed effect to retry.
-    _snapshot();
+    if (file != null) _snapshot();
     return record;
   }
 
@@ -327,13 +512,18 @@ Iterable<Json> readTaskRows(File file, {bool repair = true}) sync* {
   }
 }
 
-Json redactTaskData(Json data, String Function(String) redact) {
+Json redactTaskData(
+  Json data,
+  String Function(String) redact, {
+  bool Function(Object?)? scalar,
+}) {
   Object? safe(Object? value) => switch (value) {
     final String text => redact(text),
     final List list => list.map(safe).toList(),
     final Json map => {
       for (final entry in map.entries) redact(entry.key): safe(entry.value),
     },
+    _ when scalar?.call(value) == true => redactedCredential,
     _ => value,
   };
   return safe(data) as Json;

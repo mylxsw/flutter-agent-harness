@@ -1,12 +1,15 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:convert';
 
 import 'package:path/path.dart' as p;
+
+import 'storage.dart';
 
 import 'adapters/storage.dart';
 import 'external_agent.dart';
 import 'policy_host.dart' show digest;
-import 'runtime.dart' show Json;
+import 'runtime.dart' show Json, HostFailure;
 import 'src/graph_files.dart';
 import 'tasks.dart' show redactTaskData;
 
@@ -98,7 +101,8 @@ final class TaskWatcher {
     Map<String, ExternalAgentAdapter> adapters, {
     String Function(String)? redact,
     Map<String, String> workspaces = const {},
-  }) : _directory = privateDirectory(directory),
+  }) : _files = privateDirectory(directory),
+       _journal = null,
        _adapters = Map.unmodifiable(adapters),
        _workspaces = Map.unmodifiable(workspaces),
        _redact = redact {
@@ -112,9 +116,7 @@ final class TaskWatcher {
             !RegExp(r'^[0-9a-f]{64}$').hasMatch(id)) {
           continue;
         }
-        final watch = _Watch(id, readExternalJson(file)!);
-        _records[id] = watch;
-        if ((watch.row['watch'] as Json)['active'] == true) _active[id] = watch;
+        _restore(id, readExternalJson(file)!);
       }
     } catch (_) {
       closeGraphLock(_lock!);
@@ -122,12 +124,97 @@ final class TaskWatcher {
     }
   }
 
-  final Directory _directory;
+  TaskWatcher._stored(
+    this._journal,
+    this._adapters,
+    this._workspaces,
+    this._redact,
+  ) : _files = null;
+
+  /// Restore all watch states and unacknowledged wakes in one snapshot.
+  /// Subscribe before start(). Close the watcher after its orchestrator.
+  static Future<TaskWatcher> open(
+    JournalStore store, {
+    required String namespace,
+    required Map<String, ExternalAgentAdapter> adapters,
+    String Function(String)? redact,
+    Map<String, String> workspaces = const {},
+  }) async {
+    final journal = await JournalBuffer.acquire(store, (
+      collection: 'watches',
+      id: namespace,
+    ));
+    try {
+      final watcher = TaskWatcher._stored(
+        journal,
+        Map.unmodifiable(adapters),
+        Map.unmodifiable(workspaces),
+        redact,
+      );
+      for (final entry in journal.rows) {
+        watcher._restore(entry['watchId'], entry['record']);
+      }
+      return watcher;
+    } catch (_) {
+      await journal.close();
+      rethrow;
+    }
+  }
+
+  void _restore(String id, Json row) {
+    final watch = _Watch(id, row);
+    final previous = _published[id];
+    if (row['schemaVersion'] != 1 ||
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(id) ||
+        previous != null &&
+            (previous['parent'] != row['parent'] ||
+                previous['target'] != row['target'] ||
+                previous['fingerprint'] != row['fingerprint'] ||
+                previous['receipt'] != null &&
+                    previous['receipt'] != row['receipt'] ||
+                previous['watch']['active'] == false &&
+                    row['watch']['active'] == true)) {
+      throw const FormatException('Invalid watch history');
+    }
+    _published[id] = row;
+    _records[id] = watch;
+    _active.remove(id);
+    if (row['watch']['active'] == true) _active[id] = watch;
+  }
+
+  final Directory? _files;
+  Directory get _directory => _files!;
+  final JournalBuffer? _journal;
+  final _published = <String, Json>{};
+  bool get stored => _journal != null;
+  bool _closed = false;
+  HostFailure? _failure;
+
+  /// A failed writer cannot observe further progress until reopened.
+  HostFailure? get failure => _failure;
+  bool get _open => !_closed && _failure == null;
+  Future<void>? _closing;
+
+  Future<void> flush() async {
+    try {
+      await _journal?.flush();
+    } catch (error, stack) {
+      final first = _failure == null;
+      final failure = _failure ??= HostFailure('watches', error);
+      if (first && !_closed) _wakes.addError(failure, stack);
+      Error.throwWithStackTrace(failure, stack);
+    }
+  }
+
   final Map<String, ExternalAgentAdapter> _adapters;
   final Map<String, String> _workspaces;
   final String Function(String)? _redact;
   final _records = <String, _Watch>{};
   final _active = <String, _Watch>{};
+  final _clears = StreamController<String>.broadcast();
+
+  /// Parent IDs whose committed intervention cleared without a new wake.
+  Stream<String> get interventionCleared => _clears.stream;
   final _wakes = StreamController<TaskWake>.broadcast();
   int? _lock;
   bool _started = false;
@@ -137,20 +224,23 @@ final class TaskWatcher {
 
   static String taskId(String parent, String idempotencyKey) =>
       externalKey(parent, idempotencyKey);
-  Set<String> get activeTaskIds => Set.unmodifiable(_active.keys);
+  Set<String> get activeTaskIds => Set.unmodifiable(
+    _published.keys.where((id) => _published[id]!['watch']['active'] == true),
+  );
   bool get hasPendingWork =>
       _active.isNotEmpty ||
-      _records.values.any(
-        (watch) =>
-            watch.row['cancelPending'] == true ||
-            (watch.row['wakes'] as List).isNotEmpty,
+      _published.values.any(
+        (row) =>
+            row['watch']['active'] == true ||
+            row['cancelPending'] == true ||
+            (row['wakes'] as List).isNotEmpty,
       );
-  int? pollCount(String id) => _records[id]?.row['pollCount'] as int?;
+  int? pollCount(String id) => _published[id]?['pollCount'] as int?;
   Json? status(String id) {
     final watch = _records[id];
     // The private retry intent may contain the original prompt.
     if (watch == null) return null;
-    final row = readExternalJson(_file(id));
+    final row = jsonDecode(jsonEncode(_published[id])) as Json?;
     if (row == null) return null;
     row.remove('retryDispatch');
     if (_isActive(watch) && !watch.busy && watch.nextPoll != null) {
@@ -161,13 +251,25 @@ final class TaskWatcher {
 
   Iterable<TaskWake> get pendingWakeups => [
     for (final watch in _records.values)
-      for (final row in watch.row['wakes'] as List) _wake(watch, row as Json),
+      for (final row in _published[watch.id]?['wakes'] as List? ?? const [])
+        _wake(watch, row as Json),
   ];
 
+  Future<void> acknowledgeAsync(String id) async {
+    _acknowledge(id);
+    await flush();
+  }
+
   void acknowledge(String id) {
+    if (stored) throw StateError('Use acknowledgeAsync for stored watches');
+    _acknowledge(id);
+  }
+
+  void _acknowledge(String id) {
     _requireStarted();
     final task = _records[id.split('/').first];
-    if (task == null) return;
+    if (task == null || !(task.row['wakes'] as List).any((w) => w['id'] == id))
+      return;
     _commit(task, {
       ...task.row,
       'wakes': [
@@ -179,7 +281,7 @@ final class TaskWatcher {
 
   /// Subscribe before calling start, or enumerate pendingWakeups afterward.
   void start() {
-    if (_lock == null) throw StateError('Watcher closed');
+    if (!_open) throw StateError('Watcher closed');
     if (_started) return;
     _started = true;
     for (final wake in pendingWakeups) {
@@ -201,7 +303,46 @@ final class TaskWatcher {
     }
   }
 
+  Future<String> dispatchAsync({
+    required String target,
+    required String parent,
+    required String idempotencyKey,
+    required String prompt,
+    required String workspace,
+    WatchOptions? options,
+  }) async {
+    final id = _admit(
+      target: target,
+      parent: parent,
+      idempotencyKey: idempotencyKey,
+      prompt: prompt,
+      workspace: workspace,
+      options: options,
+    );
+    await flush();
+    return id;
+  }
+
   String dispatch({
+    required String target,
+    required String parent,
+    required String idempotencyKey,
+    required String prompt,
+    required String workspace,
+    WatchOptions? options,
+  }) {
+    if (stored) throw StateError('Use dispatchAsync for stored watches');
+    return _admit(
+      target: target,
+      parent: parent,
+      idempotencyKey: idempotencyKey,
+      prompt: prompt,
+      workspace: workspace,
+      options: options,
+    );
+  }
+
+  String _admit({
     required String target,
     required String parent,
     required String idempotencyKey,
@@ -277,7 +418,7 @@ final class TaskWatcher {
   (ExternalAgentAdapter, ExternalReceipt) _session(String id) {
     _requireStarted();
     final watch = _active[id];
-    final receipt = watch?.receipt;
+    final receipt = _published[id]?['receipt'] == null ? null : watch?.receipt;
     if (watch == null || receipt == null) throw StateError('No active session');
     final agent = _adapters[watch.target];
     if (agent == null) throw StateError('External agent unavailable');
@@ -292,7 +433,7 @@ final class TaskWatcher {
     final watch = _records[id];
     return watch?.row['cancelPending'] == true
         ? _cancelAdapter(watch!)
-        : Future.value();
+        : flush();
   }
 
   Future<void> _stop(_Watch watch, TaskState state) {
@@ -309,13 +450,14 @@ final class TaskWatcher {
   }
 
   Future<void> _requestCancel(_Watch watch) async {
+    if (stored) await flush();
     final agent = _adapters[watch.target];
-    if (agent == null) return;
+    if (agent == null || !_open) return;
     try {
       await agent.cancel(watch.id, watch.receipt);
-      if (_lock != null) _commit(watch, {...watch.row, 'cancelPending': false});
+      if (_open) _commit(watch, {...watch.row, 'cancelPending': false});
     } on Exception {
-      if (_lock == null) return;
+      if (!_open) return;
       // Cleanup has its own backoff and never reactivates status observation.
       watch.cancelRetry = Timer(watch.cancelDelay, () {
         _background(_cancelAdapter(watch));
@@ -324,6 +466,7 @@ final class TaskWatcher {
         milliseconds: (watch.cancelDelay.inMilliseconds * 2).clamp(200, 30000),
       );
     }
+    if (stored) await flush();
   }
 
   Future<void> _dispatch(_Watch watch, ExternalDispatch request) async {
@@ -335,6 +478,8 @@ final class TaskWatcher {
       if (watch.retryDispatch != null) {
         _commit(watch, {...watch.row}..remove('retryDispatch'));
       }
+      if (stored) await flush();
+      if (!_isActive(watch) || _expired(watch, DateTime.now())) return;
       ExternalReceipt? receipt;
       try {
         receipt = await _adapters[watch.target]!.dispatch(request);
@@ -364,7 +509,9 @@ final class TaskWatcher {
 
   void _attach(_Watch watch, ExternalReceipt receipt) {
     _commit(watch, {...watch.row, 'receipt': receipt.id});
-    _subscribe(watch);
+    _afterCommit(() {
+      if (_isActive(watch)) _subscribe(watch);
+    });
   }
 
   void _subscribe(_Watch watch) {
@@ -401,7 +548,7 @@ final class TaskWatcher {
     _arm(watch);
   }
 
-  bool _isActive(_Watch watch) => _lock != null && _active[watch.id] == watch;
+  bool _isActive(_Watch watch) => _open && _active[watch.id] == watch;
 
   DateTime? _stallAt(_Watch watch) {
     final duration = watch.options.stallAfter;
@@ -475,6 +622,8 @@ final class TaskWatcher {
             },
           );
         } else {
+          if (stored) await flush();
+          if (!_isActive(watch) || _expired(watch, DateTime.now())) return;
           polled = true;
           observation = await agent.poll(receipt);
         }
@@ -545,12 +694,20 @@ final class TaskWatcher {
             ),
           );
     var sequence = watch.row['wakeSequence'] as int;
-    final safe = _redact == null
-        ? observation.toJson()
-        : {
-            ...observation.toJson(),
-            'data': redactTaskData(observation.data, _redact),
-          };
+    // Detach mutable adapter data before either the durable or live path
+    // captures it. Later adapter mutations must not change a wake.
+    final safe =
+        jsonDecode(
+              jsonEncode(
+                _redact == null
+                    ? observation.toJson()
+                    : {
+                        ...observation.toJson(),
+                        'data': redactTaskData(observation.data, _redact),
+                      },
+              ),
+            )
+            as Json;
     final wakes = [
       for (final reason in reasons)
         {
@@ -578,9 +735,18 @@ final class TaskWatcher {
     if (observation.state.terminal) row.remove('retryDispatch');
     _commit(watch, row);
     if (observation.state.terminal) _unregister(watch);
-    for (final wake in wakes) {
-      _wakes.add(_wake(watch, wake));
+    if (previous.state.intervention &&
+        !observation.state.intervention &&
+        !observation.state.terminal) {
+      _afterCommit(() {
+        if (_open) _clears.add(row['parent'] as String);
+      });
     }
+    if (wakes.isNotEmpty)
+      _afterCommit(() {
+        if (!_open) return;
+        for (final wake in wakes) _wakes.add(_wake(watch, wake));
+      });
   }
 
   TaskWake _wake(_Watch watch, Json wake) => (
@@ -588,7 +754,9 @@ final class TaskWatcher {
     taskId: watch.id,
     parent: watch.row['parent'] as String,
     reason: TaskWakeReason.values.byName(wake['reason'] as String),
-    observation: ExternalObservation.fromJson(wake['observation'] as Json),
+    observation: ExternalObservation.fromJson(
+      jsonDecode(jsonEncode(wake['observation'])) as Json,
+    ),
   );
 
   void _unregister(_Watch watch) {
@@ -603,27 +771,45 @@ final class TaskWatcher {
 
   File _file(String id) => File(p.join(_directory.path, '$id.json'));
 
+  void _afterCommit(void Function() notify) {
+    if (_journal == null) {
+      notify();
+    } else {
+      _journal.afterCommit(notify);
+    }
+  }
+
   void _commit(_Watch watch, Json row) {
-    writeExternalJson(_file(watch.id), row);
+    if (_journal == null) {
+      writeExternalJson(_file(watch.id), row);
+    } else {
+      _journal.add({'watchId': watch.id, 'record': row});
+    }
     watch.row = row;
+    final snapshot = _journal?.rows.last['record'] as Json? ?? row;
+    _afterCommit(() => _published[watch.id] = snapshot);
+    if (stored) _background(flush());
   }
 
   void _requireStarted() {
-    if (_lock == null || !_started) throw StateError('Watcher is not running');
+    if (_failure case final failure?) throw failure;
+    if (!_open || !_started) throw StateError('Watcher is not running');
   }
 
   void _background(Future<void> operation) {
     unawaited(
       operation.catchError((Object error, StackTrace stack) {
-        if (_lock != null) _wakes.addError(error, stack);
+        if (_open) _wakes.addError(error, stack);
       }),
     );
   }
 
   /// Stops local observation. Active records remain eligible for recovery.
-  void close() {
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
+    _closed = true;
     final lock = _lock;
-    if (lock == null) return;
     for (final watch in _active.values.toList()) {
       _unregister(watch);
     }
@@ -631,7 +817,13 @@ final class TaskWatcher {
       watch.cancelRetry?.cancel();
     }
     _lock = null;
-    closeGraphLock(lock);
+    if (lock != null) closeGraphLock(lock);
+    unawaited(_clears.close());
     unawaited(_wakes.close());
+    try {
+      await _journal?.close();
+    } catch (error) {
+      throw HostFailure('watches', error);
+    }
   }
 }

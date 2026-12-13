@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 import 'runtime.dart';
 import 'model.dart';
 
@@ -37,12 +38,19 @@ int estimate(List<Json> history, Map<String, Json> schemas) =>
     estimateParts(history, schemas).values.fold(0, (sum, n) => sum + n);
 
 typedef BudgetCeiling = ({int? tokens, int? costMicros});
+
+/// Null means the lease was busy and no reservation was attempted.
+/// Resolve the current guard again before retrying.
+typedef ReservationGuard =
+    FutureOr<bool?> Function(bool Function() reserve, bool Function() stopped);
 typedef BudgetUsage = ({int tokens, int costMicros});
 
 class BudgetLedger {
   int? tokenLimit, costLimit;
   BudgetLedger? shared;
   BudgetCeiling Function()? sessionRemaining;
+  // Descendants can outlive the writer that supplied sessionRemaining.
+  ReservationGuard? guardReservation;
   final Json? prices;
   final _heldCosts = <String, int>{};
   int spent = 0;
@@ -118,7 +126,15 @@ class BudgetLedger {
     int claim, {
     int output = 0,
     String purpose = 'turn',
-  }) {
+  }) => _reserve(id, claim, output, purpose, scope);
+
+  bool _reserve(
+    String id,
+    int claim,
+    int output,
+    String purpose,
+    String origin,
+  ) {
     if (claim < 0 || _reserved.containsKey(id))
       throw ArgumentError('Invalid reservation');
     final projected = cost(claim - output, output);
@@ -138,7 +154,7 @@ class BudgetLedger {
     }
     if (session?.tokens case final amount? when claim > amount) return false;
     if (shared case final parent?) {
-      if (!parent.reserve(id, claim, output: output, purpose: purpose)) {
+      if (!parent._reserve(id, claim, output, purpose, origin)) {
         shortfall = parent.shortfall;
         return false;
       }
@@ -150,11 +166,20 @@ class BudgetLedger {
       if (prices != null) 'costMicros': projected,
       'purpose': purpose,
       'scopes': [scope, if (parentScope != null) parentScope],
+      if (origin != scope) 'originScope': origin,
       'bound': 'estimate',
     });
     _reserved[id] = claim;
     _heldCosts[id] = projected;
     return true;
+  }
+
+  /// Usage frames are cumulative and can omit one side of the charge.
+  void settleAttempt(String id, ResponseAssembler attempt, int inputEstimate) {
+    final input = attempt.usage['inputTokens'] as int? ?? inputEstimate;
+    final output =
+        attempt.usage['outputTokens'] as int? ?? attempt.estimatedOutputTokens;
+    settle(id, input + output, output: output);
   }
 
   void settle(String id, int actual, {int output = 0, int? costMicros}) {

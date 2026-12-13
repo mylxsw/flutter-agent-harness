@@ -36,7 +36,7 @@ class OpenAiChatClient extends WireClient {
         if (m['role'] == 'tool')
           {
             'role': 'tool',
-            'tool_call_id': m['providerId'],
+            'tool_call_id': requiredCallId(m),
             'content': jsonEncode(m['result']),
           }
         else if (calls(m).isNotEmpty)
@@ -46,7 +46,7 @@ class OpenAiChatClient extends WireClient {
             'tool_calls': [
               for (final c in calls(m))
                 {
-                  'id': c['providerId'],
+                  'id': requiredCallId(c),
                   'type': 'function',
                   'function': {'name': c['name'], 'arguments': arguments(c)},
                 },

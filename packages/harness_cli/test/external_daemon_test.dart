@@ -7,6 +7,7 @@ import 'dart:io';
 
 import 'package:flutter_agent_harness/runtime.dart' show Json, newId;
 import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/rules.dart' show RuleStore;
 import 'package:flutter_agent_harness/src/graph_files.dart';
 import 'package:harness_cli/src/daemon/transport.dart';
 import 'package:harness_cli/src/app/providers.dart' show providers;
@@ -590,6 +591,47 @@ void _externalDaemonCase(
           watch.writeAsStringSync(jsonEncode(pendingWake), flush: true);
         }
       }
+      // Recreate the file boundary after the workspace rule committed but
+      // before the killed automatic continuation could record its decision.
+      final operation = newId();
+      if (interruptResume && hold == null) {
+        final rules = RuleStore(
+          Directory(p.join(store.path, 'policy')),
+          workspace.path,
+        );
+        final writer = await SessionWriter.open(journal);
+        final call = {
+          'runId': resume['runId'],
+          'toolCallId': newId(),
+          'name': 'write_file',
+          'arguments': {'path': 'proof.txt', 'content': 'value'},
+        };
+        final rule = {
+          'effect': 'allow',
+          'role': 'coding',
+          'tool': 'write_file',
+          'toolMajor': 1,
+          'scope': {'kind': 'path', 'path': 'proof.txt', 'match': 'exact'},
+          'source': 'approval',
+          'sessionId': session,
+          'toolCallId': call['toolCallId'],
+        };
+        try {
+          writer.record({...call, 'type': 'approvalRequested'});
+          writer.record({
+            ...call,
+            'type': 'workspaceGrantRequested',
+            'operationId': operation,
+            'grant': 'workspace',
+            'approved': true,
+            'ruleSource': rules.identity,
+            'grantFingerprint': RuleStore.grantFingerprint(rule),
+          });
+          rules.add(rule, operation);
+        } finally {
+          writer.close();
+        }
+      }
       int? scheduleLock;
       void releaseScheduleLock() {
         if (scheduleLock case final lock?) closeGraphLock(lock);
@@ -704,6 +746,24 @@ void _externalDaemonCase(
       expect(watchRow()['wakes'], isEmpty);
       await finalClient.call('daemon.stop');
       expect(await third.exitCode, 0, reason: output.toString());
+      if (interruptResume && hold == null) {
+        final (fourth, restarted) = await start();
+        await restarted.call('task.list', {'sessionId': session});
+        await restarted.call('daemon.stop');
+        expect(await fourth.exitCode, 0);
+        expect(
+          events(
+            'approvalDecided',
+          ).where((row) => row['operationId'] == operation).single,
+          allOf(
+            containsPair('approved', true),
+            containsPair('recovered', true),
+          ),
+        );
+        expect(events('runFinished'), hasLength(1));
+        expect(File(p.join(workspace.path, 'proof.txt')).existsSync(), false);
+        expect(dispatches, 1);
+      }
       final settledWatch = watchRow();
       final terminalTask =
           File(

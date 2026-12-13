@@ -1,7 +1,7 @@
 import 'dart:io';
 import 'package:flutter_agent_harness/model.dart';
 import 'package:flutter_agent_harness/runtime.dart';
-import 'package:flutter_agent_harness/http_io.dart';
+import 'package:flutter_agent_harness/configuration.dart';
 import 'scripted_client.dart';
 import 'package:flutter_agent_harness/providers/openai_chat.dart'; // adapter:openai
 import 'package:flutter_agent_harness/providers/openai_responses.dart'; // adapter:openai
@@ -76,17 +76,12 @@ class ClientFactory {
     final entry =
         providers[profile['provider']] ??
         (throw FormatException('Unknown protocol ${profile['provider']}.'));
-    final client = entry.$4(
-      profile['model'],
-      apiKey,
-      ioTransport(profile['baseUrl']),
-      profile['stream'],
-      profile['maxOutputTokens'],
-    );
-    if (profile['instructionsFile'] != null)
-      client.instructions = File(
-        profile['instructionsFile'],
-      ).readAsStringSync();
+    final client = ModelProfile(
+      profile,
+      instructions: profile['instructionsFile'] == null
+          ? null
+          : File(profile['instructionsFile']).readAsStringSync(),
+    ).build(entry.$4, apiKey: apiKey);
     if (profile['provider'] == 'anthropic')
       client.thinkingBudget = int.tryParse(
         env['ANTHROPIC_THINKING_BUDGET'] ?? '',

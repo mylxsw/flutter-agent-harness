@@ -12,7 +12,22 @@ final class WorktreeLease {
 /// All Git operations are host-owned. Models only see confined workspace tools.
 final class WorktreeManager {
   WorktreeManager(Directory store)
-    : directory = Directory(p.join(store.path, 'worktrees'));
+    : directory = Directory(p.join(store.absolute.path, 'worktrees')),
+      _bound = _canonicalDirectory(store.absolute);
+
+  static String _canonicalDirectory(Directory store) {
+    // The store need not exist until the first local checkout is requested.
+    final parts = <String>['worktrees'];
+    while (!store.existsSync()) {
+      if (store.parent.path == store.path)
+        throw ToolFailure('workspaceChanged');
+      parts.add(p.basename(store.path));
+      store = store.parent;
+    }
+    return p.normalize(
+      p.joinAll([store.resolveSymbolicLinksSync(), ...parts.reversed]),
+    );
+  }
 
   final Directory directory;
 
@@ -23,7 +38,30 @@ final class WorktreeManager {
   }
 
   String _branch(String id) => 'harness/task-${id.substring(0, 16)}';
-  String _path(String id) => p.join(directory.path, id);
+  // Keep Git on the canonical path even when the caller supplied an alias.
+  final String _bound;
+  String get verifiedDirectory {
+    final path = _canonicalDirectory(directory.parent);
+    final kind = FileSystemEntity.typeSync(path, followLinks: false);
+    if (_bound != path ||
+        (kind != FileSystemEntityType.notFound &&
+            kind != FileSystemEntityType.directory)) {
+      throw ToolFailure('workspaceChanged');
+    }
+    return path;
+  }
+
+  String _path(String id) => p.join(verifiedDirectory, id);
+
+  String _verifyCheckout(String id) {
+    _checkId(id);
+    final path = _path(id);
+    if (FileSystemEntity.typeSync(path, followLinks: false) !=
+            FileSystemEntityType.directory ||
+        Directory(path).resolveSymbolicLinksSync() != path)
+      throw ToolFailure('workspaceChanged');
+    return path;
+  }
 
   ProcessResult _run(
     String root,
@@ -51,6 +89,7 @@ final class WorktreeManager {
     environment: {
       'PATH': '/usr/bin:/bin',
       'GIT_TERMINAL_PROMPT': '0',
+      'GIT_OPTIONAL_LOCKS': '0',
       'GIT_CONFIG_NOSYSTEM': '1',
       'GIT_CONFIG_GLOBAL': '/dev/null',
       ...environment,
@@ -117,7 +156,7 @@ final class WorktreeManager {
     if (!p.equals(Directory(gitRoot).resolveSymbolicLinksSync(), root)) {
       throw ToolFailure('taskWorkspaceMustBeRepositoryRoot');
     }
-    directory.createSync(recursive: true);
+    Directory(verifiedDirectory).createSync(recursive: true);
     if (FileSystemEntity.typeSync(directory.path, followLinks: false) !=
             FileSystemEntityType.directory ||
         FileSystemEntity.typeSync(_path(id), followLinks: false) !=
@@ -126,8 +165,14 @@ final class WorktreeManager {
     }
     final base = _git(root, ['rev-parse', '--verify', 'HEAD^{commit}']).trim();
     beforeCreate();
-    _git(root, ['worktree', 'add', '-b', _branch(id), '--', _path(id), base]);
-    return WorktreeLease(root, _path(id), 'refs/heads/${_branch(id)}', base);
+    final path = _path(id);
+    _git(root, ['worktree', 'add', '-b', _branch(id), '--', path, base]);
+    return WorktreeLease(
+      root,
+      _verifyCheckout(id),
+      'refs/heads/${_branch(id)}',
+      base,
+    );
   }
 
   Json _capture(WorktreeLease lease) {
@@ -157,6 +202,9 @@ final class WorktreeManager {
   }
 
   Json prepareReview(WorktreeLease lease) {
+    final id = p.basename(lease.directory);
+    if (_verifyCheckout(id) != lease.directory)
+      throw ToolFailure('workspaceChanged');
     final artifacts = _capture(lease);
     final commit = _git(
       lease.root,
@@ -179,7 +227,7 @@ final class WorktreeManager {
     return {...artifacts, 'reviewCommit': commit};
   }
 
-  /// A host explicitly supplies the reviewed tree hash. Compare a fresh capture
+  /// A host explicitly supplies the reviewed tree hash. Verify without staging
   /// and fast-forward a clean workspace only while its HEAD still matches.
   String verifyReview(
     String root,
@@ -205,7 +253,11 @@ final class WorktreeManager {
       throw ToolFailure('taskMergePreconditionFailed');
     }
     final commit = artifacts['reviewCommit'] as String;
-    if (_capture(lease)['tree'] != reviewedTree ||
+    // Capturing a review stages changes. Verification must never touch the
+    // real index, including when staged content differs from the worktree.
+    if (FileSystemEntity.typeSync(lease.directory, followLinks: false) !=
+            FileSystemEntityType.directory ||
+        !unchangedSinceReview(id, artifacts) ||
         _git(root, ['rev-parse', lease.branchRef]).trim() != commit ||
         _git(root, ['rev-parse', '$commit^{tree}']).trim() != reviewedTree ||
         _git(root, ['rev-parse', '$commit^']).trim() != base) {
@@ -221,7 +273,35 @@ final class WorktreeManager {
   bool containsCommit(String root, String commit) =>
       _run(root, ['merge-base', '--is-ancestor', commit, 'HEAD']).exitCode == 0;
 
-  void remove(String root, String id) {
+  // Recovery and expiry must not force-remove edits made after review.
+  bool unchangedSinceReview(String id, Json artifacts) {
+    _checkId(id);
+    final path = _path(id);
+    if (FileSystemEntity.typeSync(path, followLinks: false) ==
+        FileSystemEntityType.notFound)
+      return true;
+    _verifyCheckout(id);
+    return _git(path, ['rev-parse', 'HEAD']).trim() ==
+            artifacts['reviewCommit'] &&
+        _git(path, ['symbolic-ref', 'HEAD']).trim() ==
+            'refs/heads/${_branch(id)}' &&
+        _run(path, [
+              'diff',
+              '--cached',
+              '--quiet',
+              artifacts['reviewCommit'] as String,
+              '--',
+            ]).exitCode ==
+            0 &&
+        _git(path, [
+          'status',
+          '--porcelain',
+          '--untracked-files=all',
+          '--ignored',
+        ]).isEmpty;
+  }
+
+  void remove(String root, String id, {bool reviewed = false}) {
     _checkId(id);
     final worktrees = _git(root, [
       'worktree',
@@ -229,11 +309,17 @@ final class WorktreeManager {
       '--porcelain',
       '-z',
     ]).split('\x00');
-    if (worktrees.contains('worktree ${_path(id)}')) {
-      _git(root, ['worktree', 'remove', '--force', '--', _path(id)]);
-    } else if (FileSystemEntity.typeSync(_path(id), followLinks: false) ==
-        FileSystemEntityType.directory) {
-      Directory(_path(id)).deleteSync(recursive: true);
+    final path = _path(id);
+    final exists =
+        FileSystemEntity.typeSync(path, followLinks: false) !=
+        FileSystemEntityType.notFound;
+    if (worktrees.contains('worktree $path')) {
+      if (exists) _verifyCheckout(id);
+      _git(root, ['worktree', 'remove', if (!reviewed) '--force', '--', path]);
+    } else if (exists ||
+        worktrees.contains('branch refs/heads/${_branch(id)}')) {
+      // A matching directory name alone never establishes ownership.
+      throw ToolFailure('workspaceChanged');
     }
     if (_run(root, [
           'show-ref',

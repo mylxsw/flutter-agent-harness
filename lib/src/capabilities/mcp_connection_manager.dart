@@ -100,6 +100,7 @@ class McpConnectionManager {
             await slot.reset();
           }
           if (dispatched) throw const EffectOutcomeUnknown('mcpOutcomeUnknown');
+          if (error is HostFailure) rethrow;
           if (!disconnected || attempt >= 2) throw failure;
           await Future<void>.delayed(Duration(milliseconds: 50 << attempt));
         }

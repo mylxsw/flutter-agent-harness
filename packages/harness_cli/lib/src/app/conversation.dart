@@ -637,6 +637,14 @@ class ConversationScreen implements AgentView, RemotePromptView {
         );
         push(b);
         tools[id] = b;
+      case 'toolAttemptAborted':
+        if (tools[id] case final block?) {
+          block.state = ToolState.failed;
+          block.summary = l('Paused before execution', '已在执行前暂停');
+          block.awaiting = false;
+          block.lastLine = '';
+          block.note = null;
+        }
       case 'toolFinished' || 'toolReconciled':
         final b = tools[id], result = row['result'] as Json? ?? {};
         if (b != null) {

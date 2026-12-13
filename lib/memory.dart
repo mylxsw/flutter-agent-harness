@@ -13,6 +13,8 @@ import 'graph.dart';
 import 'policy_host.dart';
 import 'runtime.dart';
 import 'session.dart';
+import 'session_repository.dart';
+import 'storage.dart';
 import 'src/graph_files.dart';
 import 'transcript.dart';
 import 'workspace.dart';
@@ -23,10 +25,39 @@ final _memoryId = RegExp(r'^[0-9a-f]{32}$');
 const _textLimit = 16384;
 
 class MemoryStore {
-  final Directory directory;
-  const MemoryStore(this.directory);
+  final Directory? _directory;
+  Directory get directory => _directory ?? (throw StateError('Hosted memory'));
+  final DocumentStore? documents;
+  final String? _namespace;
+  const MemoryStore(Directory directory)
+    : _directory = directory,
+      documents = null,
+      _namespace = null;
+  const MemoryStore.stored(DocumentStore store, {required String namespace})
+    : documents = store,
+      _namespace = namespace,
+      _directory = null;
 
-  String get location => _canonicalLocation(directory);
+  String get location => _namespace ?? _canonicalLocation(directory);
+
+  /// Memory uses the original logical workspace or the session ID. Set
+  /// [useLegacyFileRoot] only for a known intermediate path-keyed partition.
+  Future<MemoryHost> bind(
+    Sessions sessions,
+    String id, {
+    String role = 'coding',
+    bool useLegacyFileRoot = false,
+  }) async {
+    final rows = await sessions.session(id).history();
+    return _session(
+      null,
+      id,
+      role,
+      rows,
+      useLegacyFileRoot: useLegacyFileRoot,
+      repository: sessions.session(id),
+    );
+  }
 
   /// Resolves the durable session from its owning store. Forks have new IDs.
   MemoryHost session(
@@ -38,26 +69,54 @@ class MemoryStore {
     final root = Workspace(workspace).root;
     final session = sessions.resolveId(sessionId);
     final rows = Session.history(session).toList();
-    final recorded = Transcript.fold(rows).workspace;
-    if (recorded != root || rows.first['sessionId'] != sessionId) {
+    return _session(root, sessionId, role, rows);
+  }
+
+  MemoryHost _session(
+    String? expected,
+    String sessionId,
+    String role,
+    List<Json> rows, {
+    SessionRepository? repository,
+    bool useLegacyFileRoot = false,
+  }) {
+    final state = Transcript.fold(rows);
+    if (useLegacyFileRoot &&
+        (state.workspace != null || state.fileRoot == null)) {
+      throw ToolFailure('unknownMemoryScope');
+    }
+    final root = useLegacyFileRoot
+        ? state.fileRoot!
+        : state.workspace ?? sessionId;
+    if (expected != null && expected != root ||
+        rows.first['sessionId'] != sessionId) {
       throw ToolFailure('unknownMemoryScope');
     }
     return MemoryHost._(
       this,
-      root,
+      state.policyWorkspace(),
       {'session': sessionId},
       {'session': sessionId, 'event': rows.first['sequence']},
       role,
       role == 'coding',
       const {},
       () => true,
+      partitionWorkspace: root,
+      fileRoot: state.fileRoot,
+      bindingLease:
+          (state.fileRoot == null &&
+                  (state.workspace == null || documents == null)) ||
+              (state.workspace == null &&
+                  Transcript.pendingGrants(state.events).isNotEmpty)
+          ? repository
+          : null,
     );
   }
 
   /// For graph coordinators. The caller supplies only admitted, verified input
   /// artifacts and controls the lifetime of this worker admission.
   MemoryHost graph(
-    Directory workspace, {
+    Object workspace, {
     required String run,
     required String task,
     required String session,
@@ -68,6 +127,8 @@ class MemoryStore {
     required Map<String, (GraphArtifact, String)> admitted,
     required bool Function() active,
   }) {
+    if (documents == null && workspace is! Directory)
+      throw ArgumentError('File memory requires a workspace directory');
     if (!_memoryId.hasMatch(run) ||
         !_memoryId.hasMatch(session) ||
         attempt < 1) {
@@ -83,15 +144,20 @@ class MemoryStore {
         throw ToolFailure('invalidMemoryArtifact');
       }
     }
+    final root = workspace is Directory
+        ? Workspace(workspace).root
+        : workspace as String;
     return MemoryHost._(
       this,
-      Workspace(workspace).root,
+      root,
       {'graph': run, 'task': task},
       {'session': session, 'attempt': attempt},
       role,
       writable,
       Map.unmodifiable(admitted),
       active,
+      partitionWorkspace: root,
+      fileRoot: workspace is Directory ? root : null,
       roleRevision: roleRevision,
     );
   }
@@ -126,7 +192,7 @@ final class WorkerMemory {
   }) : _host = host,
        _policy = policy,
        _approve = approve {
-    if (policy.workspace.root != host.workspace || policy.role != host.role) {
+    if (policy.workspaceId != host.workspace || policy.role != host.role) {
       throw ToolFailure('memoryDenied');
     }
   }
@@ -142,7 +208,10 @@ final class WorkerMemory {
 }
 
 class MemoryHost {
-  final String _location;
+  final String _location, _partitionWorkspace;
+  final String? _fileRoot;
+  final SessionRepository? _bindingLease;
+  final DocumentStore? _documents;
   final String workspace, role, roleRevision;
   final Json _identity, _source;
   final bool _writable;
@@ -158,10 +227,21 @@ class MemoryHost {
     this._writable,
     this._admitted,
     this._active, {
+    required String partitionWorkspace,
+    required String? fileRoot,
+    SessionRepository? bindingLease,
     this.roleRevision = '1',
-  }) : _location = store.location;
+  }) : _bindingLease = bindingLease,
+       _partitionWorkspace = partitionWorkspace,
+       _fileRoot = fileRoot,
+       _location = store.location,
+       _documents = store.documents;
 
-  late final String _partition = digest({'workspace': workspace, ..._identity});
+  late final String _partition = digest({
+    if (_documents != null) 'namespace': _location,
+    'workspace': _partitionWorkspace,
+    ..._identity,
+  });
   late final _target = CapabilityResource(
     'memory:$_partition',
     roleRevision,
@@ -196,6 +276,7 @@ class MemoryHost {
             this,
             (state) => state.apply(this, entry.key, args, context.operation),
             authorize: context.revalidate,
+            policy: context.policy,
           );
         },
         resolveCapability: (_) => _target,
@@ -235,6 +316,8 @@ class MemoryHost {
     }
     final args = Map<String, dynamic>.unmodifiable(arguments);
     _validate(name, args);
+    if (policy is HarnessPolicy && policy.options.storedRules != null)
+      await policy.refresh(name, const {});
     _checkAuthority(policy, name);
     final proposal = _decision(policy, name, tool, args);
     final artifact = name == 'memory_import' ? _admitted[args['alias']] : null;
@@ -267,7 +350,7 @@ class MemoryHost {
 
     return tool.start!(
       args,
-      _MemoryCall(this, operation, () {
+      _MemoryCall(this, operation, policy, () {
         _checkAuthority(policy, name);
         if (digest(_decision(policy, name, tool, args)) != digest(execution)) {
           throw ToolFailure('staleMemoryApproval');
@@ -283,7 +366,7 @@ class MemoryHost {
   }) {
     if (checkLease && !_active() ||
         policy.role != role ||
-        policy is HarnessPolicy && policy.workspace.root != workspace ||
+        policy is HarnessPolicy && policy.workspaceId != workspace ||
         _write(name) && !_writable) {
       throw ToolFailure('memoryDenied');
     }
@@ -326,14 +409,18 @@ class MemoryHost {
     }
 
     if (!_active()) throw ToolFailure('memoryDenied');
-    authorize();
+    final hosted =
+        policy is HarnessPolicy && policy.options.storedRules != null;
+    if (!hosted) authorize();
     return MemoryMaintenance._(() async {
+      if (hosted) await policy.initialize();
       authorize();
       await policy.beforeExecution({'name': name, 'resource': resource});
       await _transaction<void>(
         this,
         (state) => state.invalidateDerivatives(),
         authorize: authorize,
+        policy: policy,
       );
     });
   }
@@ -344,7 +431,8 @@ class _MemoryCall extends ToolContext {
   final String operation;
   final void Function() revalidate;
 
-  _MemoryCall(this.host, this.operation, this.revalidate)
+  final PolicyGate policy;
+  _MemoryCall(this.host, this.operation, this.policy, this.revalidate)
     : super(Cancellation(), (_, _) {}, host.resource);
 }
 

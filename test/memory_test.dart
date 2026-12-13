@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/graph.dart';
+import 'package:flutter_agent_harness/rules.dart' show Rules;
+import '../example/portable.dart' show ExampleDocuments;
 import 'package:flutter_agent_harness/graph_io.dart';
 import 'package:flutter_agent_harness/memory.dart';
 import 'package:flutter_agent_harness/policy_host.dart';
@@ -293,6 +295,36 @@ void main() {
           ),
           failure('invalidMemoryLocation'),
         );
+      },
+    );
+
+    test(
+      'hosted rule revocation while file memory waits for its lock',
+      () async {
+        final host = store.session(sessions, work, session);
+        await call(host, 'remember', {'text': 'blue'});
+        final rules = Rules(ExampleDocuments(), host.workspace);
+        final gate = HarnessPolicy.hosted(
+          PolicyOptions(storedRules: rules),
+          host.workspace,
+        );
+        final dir = store.directory.listSync().whereType<Directory>().single;
+        final lock = lockGraphDirectory(dir.path)!;
+        late Future<void> rejected;
+        try {
+          rejected = expectLater(
+            host.maintenance(policy: gate).compact(),
+            failure('memoryDenied'),
+          );
+          await Future<void>.delayed(Duration.zero);
+          await rules.add({
+            'effect': 'deny',
+            'scope': {'kind': 'any'},
+          }, newId());
+        } finally {
+          closeGraphLock(lock);
+        }
+        await rejected;
       },
     );
 

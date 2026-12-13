@@ -1,0 +1,60 @@
+/// Embedded host API. File-based CLI adapters are optional.
+library;
+
+export 'engine.dart';
+export 'durable.dart'
+    show DurableSession, TurnOutcome, UnknownEffect, GrantRecoveryRequired;
+export 'runtime.dart'
+    show
+        BufferedEventLog,
+        ToolContext,
+        ToolMeta,
+        SideEffect,
+        PolicyGate,
+        ToolSuspension,
+        HostFailure,
+        ToolFailure;
+export 'storage.dart' hide JournalBuffer;
+export 'session_repository.dart'
+    show
+        Sessions,
+        FileSessionRepository,
+        SessionRepository,
+        WorkspaceEffectIndex,
+        WorkspaceEffectLease;
+export 'continuations.dart' show Continuations;
+export 'session.dart' show SessionStore, SessionJournal;
+export 'transcript.dart' show Transcript;
+export 'graph.dart';
+export 'graph_io.dart';
+export 'memory.dart';
+export 'policy_host.dart' show HarnessPolicy, PolicyOptions;
+export 'rules.dart' show Rules, RuleStore;
+export 'runtime.dart' show newId;
+export 'capability.dart';
+export 'configuration.dart';
+export 'local_capabilities.dart'
+    show
+        LocalCapabilities,
+        ConditionalSkillSource,
+        SkillSource,
+        SkillDocument,
+        SkillDirectory;
+export 'http_transport.dart' show WireClient, Transport, HttpStatusError;
+export 'model.dart'
+    show
+        TokenCounter,
+        ModelInstructions,
+        StreamingMode,
+        ModelError,
+        ResponseModelReported,
+        ModelDelta,
+        TextDelta,
+        CallFragment,
+        AttemptCompleted,
+        UsageReported;
+export 'workspace.dart' show Workspace;
+export 'hooks.dart';
+export 'watcher.dart';
+export 'external_agent.dart';
+export 'schedule.dart';

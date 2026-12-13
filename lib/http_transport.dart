@@ -32,6 +32,10 @@ String? errorCode(Object? error) {
 
 abstract class WireClient
     implements ModelClient, StreamingMode, TokenCounter, ModelInstructions {
+  // Some sources (e.g. Gemini) legitimately omit IDs. Adapters that
+  // require one must use the same stable ID for the call and its response.
+  String requiredCallId(Json call) => call['providerId'] ?? call['toolCallId'];
+
   Map<String, String> get errorKinds;
   ModelError mappedError(
     Object? payload, [

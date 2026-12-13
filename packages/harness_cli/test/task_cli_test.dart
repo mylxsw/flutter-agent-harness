@@ -112,7 +112,7 @@ void main() {
       final daemon = await Process.start(
         binary,
         ['daemon', 'serve', '--store', store.path],
-        environment: {'TASK_TEST_FIXTURE_KEY': 'fixture-only'},
+        environment: {'TASK_TEST_FIXTURE_KEY': '874125'},
       );
       final output = StringBuffer();
       daemon.stdout.transform(utf8.decoder).listen(output.write);
@@ -343,6 +343,25 @@ void main() {
       });
       expect(git(['status', '--porcelain']), isEmpty);
 
+      await turn('structured reviewer');
+      await untilAsync(
+        () async => (await list()).any(
+          (e) => e['taskTitle'] == 'structured' && e['state'] == 'succeeded',
+        ),
+      );
+      expect(
+        (await list()).singleWhere(
+          (e) => e['taskTitle'] == 'structured',
+        )['output'],
+        {'value': '[redacted]'},
+      );
+      for (final f
+          in store
+              .listSync(recursive: true, followLinks: false)
+              .whereType<File>()
+              .where((f) => f.path.endsWith('.jsonl'))) {
+        expect(f.readAsStringSync(), isNot(contains('"value":874125')));
+      }
       await closeFeed();
       await client.call('daemon.stop');
       expect(
@@ -434,6 +453,17 @@ Future<Json> reply(Json input, Future<void> reviewer) async {
         'mode': 'all',
       });
     }
+  } else if (user == 'structured reviewer') {
+    if (results.isEmpty)
+      offer('task_dispatch', {
+        'target': 'subagent:reviewer',
+        'title': 'structured',
+        'prompt': 'inspect fixture',
+        'workspaceMode': 'inherit_readonly',
+        'outputSchema': {'type': 'object'},
+      });
+  } else if (user == 'inspect fixture') {
+    answer = '{"value":874125}';
   } else if (user == 'delegate cancel') {
     if (results.isEmpty) delegate('cancel', 'write cancel');
   } else if (user == 'review shared') {

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter_agent_harness/configuration.dart';
 import 'dart:io';
 import 'package:flutter_agent_harness/local_capabilities.dart';
 import 'package:flutter_agent_harness/runtime.dart';
@@ -18,7 +19,7 @@ LocalCapabilities workspaceLocalCapabilities(
       // A settings link can change after startup. Resolve it again before
       // admitting any source or reopening an approval.
       return workspaceCapabilities(
-        jsonDecode(privateMcpFile(config, workspace).readAsStringSync()),
+        JsonFileSource(privateMcpFile(config, workspace)).read(),
         workspace,
       );
     } on FormatException {

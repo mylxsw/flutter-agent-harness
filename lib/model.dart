@@ -157,6 +157,12 @@ class ResponseAssembler {
 
   final text = StringBuffer();
   final _calls = <int, _Call>{};
+
+  // Count bytes before validation, including rejected fragments, without
+  // retaining a second copy of provider output.
+  int _outputBytes = 0;
+  int get estimatedOutputTokens => (_outputBytes + 2) ~/ 3;
+
   final usage = <String, dynamic>{};
   String? responseModel;
   AttemptCompleted? terminal;
@@ -166,6 +172,13 @@ class ResponseAssembler {
       'usage': {...usage, 'source': 'provider', if (partial) 'partial': true},
   };
   void add(ModelDelta event) {
+    if (event is TextDelta) {
+      _outputBytes += utf8.encode(event.text).length;
+    } else if (event is CallFragment) {
+      _outputBytes +=
+          utf8.encode(event.name ?? '').length +
+          utf8.encode(event.arguments).length;
+    }
     if (terminal != null)
       throw FormatException('Unexpected data after terminal event');
     switch (event) {
