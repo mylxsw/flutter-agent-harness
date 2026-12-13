@@ -202,11 +202,14 @@ final class TaskStore {
     _published[id] = _records[id] = task;
   }
 
+  void Function(HostFailure, StackTrace)? onFailure;
   Future<void> flush() async {
     try {
       await buffer?.flush();
-    } catch (e) {
-      throw HostFailure('tasks', e);
+    } catch (e, stack) {
+      final failure = HostFailure('tasks', e);
+      onFailure?.call(failure, stack);
+      Error.throwWithStackTrace(failure, stack);
     }
   }
 

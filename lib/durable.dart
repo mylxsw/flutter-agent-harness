@@ -1597,18 +1597,22 @@ class DurableSession {
                 e['type'] == 'constraintsDeclared' && e['scope'] == 'session',
           )
           .lastOrNull;
+      // Disabling task tools for this turn must not erase prior child costs.
+      final accounting = taskEnvironment != null || sessionLimit != null
+          ? orchestrator ?? engine?.orchestrator
+          : null;
       final taskRuntime = budgetRuntime = taskEnvironment == null
           ? null
-          : orchestrator ?? engine?.orchestrator;
-      final taskDirectory = taskRuntime?.tasks.buffer != null
+          : accounting;
+      final taskDirectory = accounting?.tasks.buffer != null
           ? null
-          : taskRuntime?.tasks.directory ??
+          : accounting?.tasks.directory ??
                 (store == null
                     ? null
                     : Directory(p.join(store!.directory.path, 'tasks')));
       if (client != null &&
           sessionLimit != null &&
-          taskRuntime == null &&
+          accounting == null &&
           taskDirectory != null &&
           (Platform.isMacOS || Platform.isLinux)) {
         // Standalone calls must not race a different process reserving in a
@@ -1631,9 +1635,9 @@ class DurableSession {
         final used = Orchestrator.sessionUsage(
           taskDirectory,
           history,
-          budgets: taskRuntime?.tasks.buffer == null
+          budgets: accounting?.tasks.buffer == null
               ? null
-              : taskRuntime!.tasks.budgets,
+              : accounting!.tasks.budgets,
         );
         final tokenCap = caps['tokenBudget'] as int?;
         final costCap = caps['costMicros'] as int?;

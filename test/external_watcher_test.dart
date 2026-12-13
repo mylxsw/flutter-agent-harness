@@ -8,7 +8,9 @@ import 'dart:io';
 import 'package:flutter_agent_harness/adapters/http.dart';
 import 'package:flutter_agent_harness/external_agent.dart';
 import 'package:flutter_agent_harness/engine.dart';
-import 'package:flutter_agent_harness/runtime.dart' show ToolFailure;
+import 'package:flutter_agent_harness/runtime.dart'
+    show ToolFailure, HostFailure;
+import '../example/portable.dart' show ExampleStore;
 import 'package:flutter_agent_harness/watcher.dart';
 import 'package:test/test.dart';
 
@@ -88,6 +90,81 @@ void main() {
         options: settings ?? options(),
       );
 
+  test(
+    'waiting callers see a failed wake commit and no premature readiness',
+    () async {
+      const target = 'mcp:fixture';
+      watcher = TaskWatcher(root, {target: _Adapter()})..start();
+      final db = ExampleStore();
+      final runtime = await Orchestrator.open(
+        db,
+        namespace: 'wakes',
+        approvals: ApprovalCoordinator(),
+        externalWatches: watcher,
+      );
+      final owner = TaskScope(
+        sessionId: 'owner',
+        runId: 'a' * 32,
+        budget: TreeBudget(),
+        environment: TaskEnvironment(
+          workspace: 'fixture',
+          model: () => throw StateError('external'),
+          permissionMode: 'default',
+          tools: {},
+          resumeContext: {},
+        ),
+      );
+      final task = await runtime.dispatchAsync(
+        owner,
+        TaskRequest({
+          'target': target,
+          'title': 'test',
+          'prompt': 'test',
+          'workspaceMode': 'remote',
+        }, defaultKey: 'job'),
+      );
+      final spec = {
+        'taskIds': [task.id],
+      };
+      final entered = Completer<void>(), release = Completer<void>();
+      final error = StateError('wake failed');
+      final failed = throwsA(
+        isA<HostFailure>().having((e) => e.cause, 'cause', same(error)),
+      );
+      db.beforeCommit = (batch) async {
+        if (batch.rows.any((e) => e['state'] == 'succeeded')) {
+          entered.complete();
+          await release.future;
+          throw error;
+        }
+      };
+      final waiting = expectLater(
+        runtime
+            .wait(owner.sessionId, spec, Cancellation())
+            .timeout(const Duration(seconds: 4)),
+        failed,
+      );
+      final id = task.externalWatchId!;
+      final applying = expectLater(
+        runtime.applyExternalWakeAsync((
+          id: '$id/1',
+          taskId: id,
+          parent: task.id,
+          reason: TaskWakeReason.terminal,
+          observation: const ExternalObservation(TaskState.succeeded),
+        )),
+        failed,
+      );
+      await entered.future;
+      expect(runtime.readyToResume(owner.sessionId, spec), isFalse);
+      expect(runtime.statusFor(owner.sessionId, task.id)['state'], 'running');
+      release.complete();
+      await Future.wait([waiting, applying]);
+      expect(runtime.readyToResume(owner.sessionId, spec), isFalse);
+      await expectLater(runtime.close(), failed);
+      expect(db.owners, isEmpty);
+    },
+  );
   test(
     'restored external jobs share the root concurrency limit with new jobs',
     () async {

@@ -200,6 +200,10 @@ final class Orchestrator {
         retention,
         worktrees,
       );
+      runtime.tasks.onFailure = (error, stack) {
+        runtime._failure ??= (error, stack);
+        runtime._notify();
+      };
       runtime._recover();
       await journal.flush();
       return runtime;
@@ -495,6 +499,7 @@ final class Orchestrator {
     for (final task in tasks.records) {
       final data = task.toJson();
       _refreshExternalIntervention(task);
+      if (_merges.containsKey(task.id)) continue;
       final expiry = DateTime.tryParse(data['artifactsExpireAt'] ?? '');
       if (task.state.terminal &&
           (task.state != TaskState.succeeded ||
@@ -510,6 +515,9 @@ final class Orchestrator {
     if (data['workspaceMode'] != 'worktree' || data['worktreePending'] != true)
       return;
     try {
+      if (data['artifacts'] case final Json artifacts) {
+        if (!worktrees.unchangedSinceReview(task.id, artifacts)) return;
+      }
       worktrees.remove(data['workspace'] as String, task.id);
       tasks.update(task.id, {
         'worktreePending': false,
@@ -768,10 +776,12 @@ final class Orchestrator {
       _transition(task.id, state, data);
     }
     if (state.terminal) {
-      if (_externalBudgets.remove(task.id) case final budget?) {
-        budget._active--;
-        _discardIdleBudget(task.rootRunId);
-      }
+      tasks.afterCommit(() {
+        if (_externalBudgets.remove(task.id) case final budget?) {
+          budget._active--;
+          _discardIdleBudget(task.rootRunId);
+        }
+      });
     }
     return task.owner;
   }
@@ -1078,9 +1088,23 @@ final class Orchestrator {
         childRun,
       );
       toolCheckpoint = state['taskWait'] as Json;
-      _selected(parent.sessionId, toolCheckpoint, id);
-      await wait(parent.sessionId, toolCheckpoint, live.token);
       checkpoint = (state['checkpoint']['next']['calls'] as List).cast<Json>();
+      // Recover each waiting child from the original bound dispatch, never
+      // enqueue from replay. Each child restores its own descendants in turn.
+      final children = _selected(parent.sessionId, toolCheckpoint, id);
+      for (final child in children) {
+        if (live.token.cancelled) break;
+        if (!_canReattach(child) || _live.containsKey(child.id)) continue;
+        if (!available.containsKey('task_dispatch'))
+          throw ToolFailure('taskResumeMismatch');
+        final request = log.childRequest(child, checkpoint);
+        if (tasks.findKey(scope.sessionId, id, request.idempotencyKey)?.id !=
+            child.id) {
+          throw ToolFailure('taskResumeMismatch');
+        }
+        await dispatchAsync(scope, request);
+      }
+      await wait(parent.sessionId, toolCheckpoint, live.token);
       resumed = true;
     }
     while (!live.token.cancelled) {
@@ -1363,8 +1387,14 @@ final class Orchestrator {
       return tasks.lookup(id)!.toJson();
     }
     final live = _live[id];
-    if (live == null && _canReattach(task))
+    if (live == null && _canReattach(task)) {
       _transition(id, TaskState.cancelled);
+      for (final child in tasks.records.where(
+        (t) => t.parentTaskId == id && !t.state.terminal,
+      )) {
+        await cancel(owner, child.id, parent: id);
+      }
+    }
     _stop(id, TaskState.cancelled);
     await live?.finished.future;
     await tasks.flush();
@@ -1426,7 +1456,7 @@ final class Orchestrator {
         !const {'all', 'any'}.contains(spec['mode'] ?? 'all')) {
       throw ToolFailure('invalidTaskWait');
     }
-    return [for (final id in ids) _owned(owner, id, parent)];
+    return [for (final id in ids) _published(owner, id, parent)];
   }
 
   bool _ready(List<TaskRecord> records, Json spec) {
@@ -1511,14 +1541,26 @@ final class Orchestrator {
     return _merge(owner, id, reviewedTree) as String;
   }
 
+  final _merges = <String, Future<void>>{};
   Future<String> mergeAsync(
     String owner,
     String id,
     String reviewedTree,
   ) async {
-    final commit = await _merge(owner, id, reviewedTree);
-    await tasks.flush();
-    return commit;
+    if (_closing != null) throw ToolFailure('taskEngineClosing');
+    final done = Completer<void>();
+    final prior = _merges[id];
+    _merges[id] = done.future;
+    try {
+      if (prior != null) await prior;
+      _checkFailure();
+      final commit = await _merge(owner, id, reviewedTree);
+      await tasks.flush();
+      return commit;
+    } finally {
+      done.complete();
+      if (identical(_merges[id], done.future)) _merges.remove(id);
+    }
   }
 
   FutureOr<String> _merge(String owner, String id, String reviewedTree) {
@@ -1548,7 +1590,28 @@ final class Orchestrator {
       return commit;
     }
 
-    if (tasks.buffer != null) return tasks.flush().then((_) => integrate());
+    if (tasks.buffer != null)
+      return tasks.flush().then((_) {
+        final latest = _published(owner, id);
+        final current = latest.toJson();
+        if (latest.state != TaskState.succeeded ||
+            current['worktreePending'] != true ||
+            current['mergeIntent'] != commit ||
+            current['workspace'] != root ||
+            !DateTime.now().isBefore(
+              DateTime.parse(current['artifactsExpireAt']),
+            ) ||
+            worktrees.verifyReview(
+                  root,
+                  id,
+                  current['artifacts'],
+                  reviewedTree,
+                ) !=
+                commit) {
+          throw ToolFailure('taskMergePreconditionFailed');
+        }
+        return integrate();
+      });
     return integrate();
   }
 
@@ -1559,7 +1622,7 @@ final class Orchestrator {
     }
     await Future.wait(entries.map((entry) => entry.value.finished.future));
     try {
-      await Future.wait(_admissions.values.toList());
+      await Future.wait([..._admissions.values, ..._merges.values]);
     } finally {
       await tasks.finish();
     }
@@ -1833,6 +1896,22 @@ final class _StoredTaskLog extends _TaskLog
     };
     store.buffer!.add(row);
     store.childHeads[taskId] = row;
+  }
+
+  TaskRequest childRequest(TaskRecord child, List<Json> checkpoint) {
+    final data = child.toJson();
+    for (final call in [...checkpoint, ..._events.reversed]) {
+      if (call['name'] != 'task_dispatch' || call['arguments'] is! Json)
+        continue;
+      final request = TaskRequest(
+        call['arguments'],
+        defaultKey: call['toolCallId'],
+      );
+      if (digest({'key': request.idempotencyKey}) == data['idempotencyKey'] &&
+          request.fingerprint == data['requestDigest'])
+        return request;
+    }
+    throw ToolFailure('taskResumeMismatch');
   }
 
   Json restore(Json head, String prompt, String run) {

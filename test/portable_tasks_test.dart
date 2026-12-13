@@ -221,6 +221,233 @@ void main() {
     expect(wire, hasLength(3));
   });
 
+  for (final file in [false, true]) {
+    test(
+      'failed settlement cannot leak a completed session file=$file',
+      () async {
+        final ledger = ExampleStore();
+        final engine = await HarnessEngine.stored(
+          ledger,
+          namespace: 'settlement',
+        );
+        final sessions = Sessions(db);
+        final dir = file ? Directory.systemTemp.createTempSync() : null;
+        if (dir != null) addTearDown(() => dir.deleteSync(recursive: true));
+        final store = dir == null
+            ? null
+            : SessionStore(Directory('${dir.path}/store'));
+        final target = store == null
+            ? DurableSession.stored(
+                sessions.session(await sessions.create()),
+                engine: engine,
+              )
+            : DurableSession(
+                store.create(Directory('${dir!.path}/work')..createSync()),
+                store: store,
+                engine: engine,
+              );
+        addTearDown(target.close);
+        ledger.beforeCommit = (batch) async {
+          if (batch.rows.any((e) => e['type'] == 'budgetSettled'))
+            throw StateError('lost settlement');
+        };
+        final events = <String>[];
+        calls = 1;
+        await expectLater(
+          target.submit(
+            newId(),
+            'go',
+            null,
+            (_) async => true,
+            client: model(),
+            outputReserve: 128,
+            tokenBudget: 100000,
+            onEvent: (e) => events.add(e['type']),
+            taskEnvironment: (_, _, _) => TaskEnvironment(
+              model: model,
+              permissionMode: 'default',
+              tools: {},
+            ),
+          ),
+          throwsA(isA<HostFailure>()),
+        );
+        expect(events, isNot(contains('runFinished')));
+        expect((await target.read()).finishes, isEmpty);
+        expect(wire, hasLength(1));
+        await expectLater(engine.close(), throwsA(isA<HostFailure>()));
+        expect(ledger.owners, isEmpty);
+      },
+    );
+  }
+
+  test(
+    'nested escaped secrets never reach a decoded continuation blob',
+    () async {
+      const secret = 'private\n"quoted"';
+      final engine = await HarnessEngine.stored(db, namespace: 'app');
+      addTearDown(engine.close);
+      final runtime = engine.orchestrator!;
+      final root = TaskScope(
+        sessionId: owner,
+        runId: run,
+        budget: TreeBudget(),
+        environment: TaskEnvironment(
+          permissionMode: 'default',
+          tools: taskToolNames,
+          redact: (s) => s.replaceAll(secret, 'masked'),
+          model: () => GeminiClient(
+            'fixture',
+            '',
+            (_, _, body, _, _) async* {
+              final prompt = body['contents'].first['parts'].first['text'];
+              final first =
+                  prompt == request.prompt && body['contents'].length == 1;
+              yield {
+                'candidates': [
+                  {
+                    'content': {
+                      'parts': first
+                          ? [
+                              {
+                                'thoughtSignature': 'must-drop',
+                                'functionCall': {
+                                  'name': 'task_dispatch',
+                                  'args': {...args, 'prompt': secret},
+                                },
+                              },
+                            ]
+                          : [
+                              {'text': 'done'},
+                            ],
+                    },
+                    'finishReason': 'STOP',
+                  },
+                ],
+              };
+            },
+            false,
+            128,
+          ),
+        ),
+      );
+      await settle(runtime, await runtime.dispatchAsync(root, request));
+      expect(runtime.list(root), hasLength(2));
+      for (final blob in db.data.values.single.blobs.values) {
+        final decoded = jsonDecode(utf8.decode(blob)).toString();
+        expect(decoded, isNot(contains(secret)));
+        expect(decoded, isNot(contains('must-drop')));
+      }
+    },
+  );
+
+  for (final cancel in [false, true]) {
+    test(
+      'three-level committed wait reattaches its children cancel=$cancel',
+      () async {
+        final sent = <String>[];
+        final resuming = Completer<void>();
+        var reopened = false;
+        TaskScope tree() => TaskScope(
+          sessionId: owner,
+          runId: run,
+          budget: TreeBudget(maxDepth: 3),
+          environment: TaskEnvironment(
+            permissionMode: 'default',
+            tools: taskToolNames,
+            model: () => GeminiClient(
+              'fixture',
+              '',
+              (_, _, body, _, token) async* {
+                final prompt =
+                    body['contents'].first['parts'].first['text'] as String;
+                sent.add(prompt);
+                final next = prompt == request.prompt
+                    ? 'B'
+                    : prompt == 'B'
+                    ? 'C'
+                    : null;
+                if (reopened && cancel && prompt == 'B') {
+                  resuming.complete();
+                  await token.signal;
+                  return;
+                }
+                final first = next != null && body['contents'].length == 1;
+                yield {
+                  'candidates': [
+                    {
+                      'content': {
+                        'parts': first
+                            ? [
+                                {
+                                  'thoughtSignature': 'signature-$prompt',
+                                  'functionCall': {
+                                    'name': 'task_dispatch',
+                                    'args': {...args, 'prompt': next},
+                                  },
+                                },
+                              ]
+                            : [
+                                {'text': 'done'},
+                              ],
+                      },
+                      'finishReason': 'STOP',
+                    },
+                  ],
+                };
+              },
+              false,
+              128,
+            ),
+          ),
+        );
+        Future<Orchestrator> open() => Orchestrator.open(
+          db,
+          namespace: 'tree',
+          approvals: ApprovalCoordinator(),
+          maxDepth: 3,
+        );
+        final initial = await open();
+        final root = tree();
+        final task = await initial.dispatchAsync(root, request);
+        await settle(initial, task);
+        final child = initial
+            .list(root)
+            .singleWhere((e) => e['parentTaskId'] == task.id)['taskId'];
+        await initial.close();
+        final key = db.data.keys.single;
+        final data = db.data[key]!;
+        final stop = data.rows.indexWhere(
+          (e) => e['type'] == 'runResumed' && e['childTask'] == child,
+        );
+        expect(stop, isPositive);
+        db.data[key] = JournalData(
+          data.rows.take(stop).toList(),
+          blobs: data.blobs,
+        );
+        reopened = true;
+        final runtime = await open();
+        addTearDown(runtime.close);
+        final again = tree();
+        final resumed = await runtime.dispatchAsync(again, request);
+        if (cancel) {
+          await resuming.future.timeout(const Duration(seconds: 4));
+          await runtime.cancel(owner, resumed.id);
+          expect(runtime.statusFor(owner, child)['state'], 'cancelled');
+          expect(runtime.statusFor(owner, resumed.id)['state'], 'cancelled');
+        } else {
+          await settle(runtime, resumed);
+          expect(sent.skip(5), ['B', request.prompt]);
+        }
+        expect(sent.where((p) => p == 'C'), hasLength(1));
+        expect(runtime.list(again), hasLength(3));
+        expect(
+          db.data[key]!.rows.where((e) => e['state'] == 'queued'),
+          hasLength(3),
+        );
+      },
+    );
+  }
+
   for (final failed in [false, true]) {
     test(
       'public stored session and independent task budget, failure=$failed',

@@ -694,6 +694,9 @@ class Run {
 
     Future<String> finish(String status, [Json details = const {}]) async {
       await shutdown?.call();
+      // A file log writes immediately, and closing a buffered log drains it.
+      // Settle the separate tree ledger before even staging a terminal row.
+      if (commitDependencies != null) await commit();
       if (cancellation.cancelled) {
         status = 'cancelled';
         details = const {};
@@ -718,6 +721,7 @@ class Run {
       if (nonInteractive && reason != 'awaitingTasks')
         return finish('failed', {'reason': reason, ...details});
       await (onPause ?? shutdown)?.call();
+      if (commitDependencies != null) await commit();
       if (cancellation.cancelled) {
         if (finalizeInputs != null) await finalizeInputs!('cancelled');
         const outcome = {'status': 'cancelled'};

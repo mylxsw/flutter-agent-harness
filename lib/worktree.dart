@@ -221,6 +221,23 @@ final class WorktreeManager {
   bool containsCommit(String root, String commit) =>
       _run(root, ['merge-base', '--is-ancestor', commit, 'HEAD']).exitCode == 0;
 
+  // Recovery and expiry must not force-remove edits made after review.
+  bool unchangedSinceReview(String id, Json artifacts) {
+    _checkId(id);
+    final path = _path(id);
+    if (FileSystemEntity.typeSync(path, followLinks: false) ==
+        FileSystemEntityType.notFound)
+      return true;
+    return _git(path, ['rev-parse', 'HEAD']).trim() ==
+            artifacts['reviewCommit'] &&
+        _git(path, [
+          'status',
+          '--porcelain',
+          '--untracked-files=all',
+          '--ignored',
+        ]).isEmpty;
+  }
+
   void remove(String root, String id) {
     _checkId(id);
     final worktrees = _git(root, [

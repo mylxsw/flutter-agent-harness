@@ -10,9 +10,16 @@ abstract class Continuations {
   void store(String attempt, List<int> bytes);
   List<int>? load(String attempt, int size);
 
+  bool _protected(Object? value) => switch (value) {
+    String text => redact!(text) != text,
+    List items => items.any(_protected),
+    Map fields => fields.keys.any(_protected) || fields.values.any(_protected),
+    _ => false,
+  };
+
   Json save(String attempt, String adapter, Object data) {
     final encoded = jsonEncode(data);
-    if (redact != null && redact!(encoded) != encoded)
+    if (redact != null && (_protected(data) || redact!(encoded) != encoded))
       return {'adapter': adapter, 'dropped': 'credential'};
     final bytes = utf8.encode(encoded);
     if (bytes.length > 1024 * 1024)

@@ -13,6 +13,7 @@ import 'package:flutter_agent_harness/runtime.dart'
     show PolicyGate, ToolFailure, newId;
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
+import '../example/portable.dart' show ExampleStore;
 
 void main() {
   late Directory root, store, workspace;
@@ -338,119 +339,216 @@ void main() {
     },
   );
 
-  for (final kind in ['tokenBudget', 'costBudget']) {
-    test(
-      'reopened session accounts for delegated $kind claims and settlements once',
-      () async {
-        const prices = {'inputPerMillion': 1, 'outputPerMillion': 1};
-        final sessions = SessionStore(store);
-        final directory = sessions.create(workspace);
-        DurableSession open() =>
-            DurableSession(directory, store: sessions, engine: engine);
-        var durable = open();
-        await durable.setBudget(
-          newId(),
-          kind == 'tokenBudget' ? 300 : null,
-          kind == 'costBudget' ? 300 : null,
-          prices,
-        );
-
-        final started = Completer<void>(), finish = Completer<void>();
-        final child = _Counted(200, (_, _, cancel) async* {
-          started.complete();
-          await Future.any([finish.future, cancel.signal]);
-          yield UsageReported({'inputTokens': 190, 'outputTokens': 10});
-          yield TextDelta('done');
-          yield AttemptCompleted('endTurn', 'stop');
-        });
-        TaskEnvironment environment(
-          Set<String> tools,
-          PolicyGate? gate,
-          DateTime? deadline,
-        ) => TaskEnvironment(
-          workspace: workspace.resolveSymbolicLinksSync(),
-          model: () => child,
-          permissionMode: 'default',
-          tools: const {'read_file'},
-          outputReserve: 10,
-        );
-        Future<TurnOutcome> send(ModelClient client) => durable.submit(
-          newId(),
-          'run',
-          null,
-          (_) async => false,
-          client: client,
-          outputReserve: 10,
-          prices: prices,
-          taskEnvironment: environment,
-          strictLimits: true,
-        );
-        try {
-          final first = await send(
-            _Counted(40, (history, _, _) async* {
-              yield UsageReported({'inputTokens': 10, 'outputTokens': 10});
-              if (history.last['role'] != 'tool') {
-                yield call('task_dispatch', {
-                  'target': 'subagent:reviewer',
-                  'title': 'detached',
-                  'prompt': 'review',
-                  'workspaceMode': 'inherit_readonly',
-                });
-              } else {
-                yield TextDelta('dispatched');
-                yield AttemptCompleted('endTurn', 'stop');
-              }
-            }),
-          );
-          expect(first.status, 'completed');
-          await started.future.timeout(const Duration(seconds: 5));
-          await durable.close();
-          durable = open();
-          void checkUsage(int expected) {
-            final used = Orchestrator.sessionUsage(
-              runtime.tasks.directory,
-              Session.history(directory),
-            );
-            expect(used, (tokens: expected, costMicros: expected));
+  for (final hosted in [false, true])
+    for (final kind in ['tokenBudget', 'costBudget']) {
+      test(
+        'reopened session accounts for delegated $kind hosted=$hosted claims and settlements once',
+        () async {
+          final db = ExampleStore();
+          Future<HarnessEngine> reopen() async => hosted
+              ? HarnessEngine.stored(db, namespace: 'budget')
+              : HarnessEngine(taskDirectory: store);
+          if (hosted) {
+            await engine.close();
+            engine = await reopen();
+            runtime = engine.orchestrator!;
           }
+          const prices = {'inputPerMillion': 1, 'outputPerMillion': 1};
+          final sessions = SessionStore(store);
+          final directory = sessions.create(workspace);
+          DurableSession open() =>
+              DurableSession(directory, store: sessions, engine: engine);
+          var durable = open();
+          await durable.setBudget(
+            newId(),
+            kind == 'tokenBudget' ? 300 : null,
+            kind == 'costBudget' ? 300 : null,
+            prices,
+          );
 
-          checkUsage(250);
-          var attempted = false;
-          final second = _Counted(80, (_, _, _) async* {
-            attempted = true;
-            yield TextDelta('unexpected');
+          final started = Completer<void>(), finish = Completer<void>();
+          final child = _Counted(200, (_, _, cancel) async* {
+            started.complete();
+            await Future.any([finish.future, cancel.signal]);
+            yield UsageReported({'inputTokens': 190, 'outputTokens': 10});
+            yield TextDelta('done');
             yield AttemptCompleted('endTurn', 'stop');
           });
-          final blocked = await send(second);
-          expect(blocked.status, 'incomplete');
-          expect(durable.transcript.finishes[blocked.turnId]?['limit'], kind);
-          expect(attempted, isFalse);
-          finish.complete();
-          final owner = p.basename(directory.path);
-          final id = runtime.listSession(owner).single['taskId'] as String;
-          await runtime
-              .wait(owner, {
-                'taskIds': [id],
-              }, Cancellation())
-              .timeout(const Duration(seconds: 5));
-          checkUsage(240);
+          TaskEnvironment environment(
+            Set<String> tools,
+            PolicyGate? gate,
+            DateTime? deadline,
+          ) => TaskEnvironment(
+            workspace: workspace.resolveSymbolicLinksSync(),
+            model: () => child,
+            permissionMode: 'default',
+            tools: const {'read_file'},
+            outputReserve: 10,
+          );
+          Future<TurnOutcome> send(ModelClient client, {bool enabled = true}) =>
+              durable.submit(
+                newId(),
+                'run',
+                null,
+                (_) async => false,
+                client: client,
+                outputReserve: 10,
+                prices: prices,
+                taskEnvironment: enabled ? environment : null,
+                strictLimits: true,
+              );
+          try {
+            final first = await send(
+              _Counted(40, (history, _, _) async* {
+                yield UsageReported({'inputTokens': 10, 'outputTokens': 10});
+                if (history.last['role'] != 'tool') {
+                  yield call('task_dispatch', {
+                    'target': 'subagent:reviewer',
+                    'title': 'detached',
+                    'prompt': 'review',
+                    'workspaceMode': 'inherit_readonly',
+                  });
+                } else {
+                  yield TextDelta('dispatched');
+                  yield AttemptCompleted('endTurn', 'stop');
+                }
+              }),
+            );
+            expect(first.status, 'completed');
+            await started.future.timeout(const Duration(seconds: 5));
+            await durable.close();
+            durable = open();
+            void checkUsage(int expected) {
+              final used = Orchestrator.sessionUsage(
+                hosted ? null : runtime.tasks.directory,
+                Session.history(directory),
+                budgets: hosted ? runtime.tasks.budgets : null,
+              );
+              expect(used, (tokens: expected, costMicros: expected));
+            }
 
-          await durable.close();
-          await engine.close();
-          engine = HarnessEngine(taskDirectory: store);
-          runtime = engine.orchestrator!;
-          durable = open();
-          checkUsage(240);
-          final reopened = await send(second);
-          expect(reopened.status, 'incomplete');
-          expect(durable.transcript.finishes[reopened.turnId]?['limit'], kind);
-          expect(attempted, isFalse);
-        } finally {
-          if (!finish.isCompleted) finish.complete();
-          await durable.close();
+            checkUsage(250);
+            var attempted = false;
+            final second = _Counted(80, (_, _, _) async* {
+              attempted = true;
+              yield TextDelta('unexpected');
+              yield AttemptCompleted('endTurn', 'stop');
+            });
+            final blocked = await send(second, enabled: !hosted);
+            expect(blocked.status, 'incomplete');
+            expect(durable.transcript.finishes[blocked.turnId]?['limit'], kind);
+            expect(attempted, isFalse);
+            finish.complete();
+            final owner = p.basename(directory.path);
+            final id = runtime.listSession(owner).single['taskId'] as String;
+            await runtime
+                .wait(owner, {
+                  'taskIds': [id],
+                }, Cancellation())
+                .timeout(const Duration(seconds: 5));
+            checkUsage(240);
+
+            await durable.close();
+            await engine.close();
+            engine = await reopen();
+            runtime = engine.orchestrator!;
+            durable = open();
+            checkUsage(240);
+            final reopened = await send(second, enabled: !hosted);
+            expect(reopened.status, 'incomplete');
+            expect(
+              durable.transcript.finishes[reopened.turnId]?['limit'],
+              kind,
+            );
+            expect(attempted, isFalse);
+          } finally {
+            if (!finish.isCompleted) finish.complete();
+            await durable.close();
+          }
+        },
+      );
+    }
+
+  for (final change in ['child', 'parent', 'base', 'expiry', 'concurrent']) {
+    test('merge revalidates after committing review intent: $change', () async {
+      String git(List<String> args) {
+        final result = Process.runSync('/usr/bin/git', [
+          '-c',
+          'user.name=Fixture',
+          '-c',
+          'user.email=test@localhost',
+          ...args,
+        ], workingDirectory: workspace.path);
+        expect(result.exitCode, 0, reason: result.stderr.toString());
+        return (result.stdout as String).trim();
+      }
+
+      git(['init', '-q']);
+      git(['commit', '--allow-empty', '-qm', 'base']);
+      await engine.close();
+      final db = ExampleStore();
+      final manager = WorktreeManager(store);
+      engine = await HarnessEngine.stored(
+        db,
+        namespace: 'jobs',
+        worktrees: manager,
+      );
+      runtime = engine.orchestrator!;
+      final owner = scope(
+        () => _Model((_, _, _) async* {
+          yield TextDelta('done');
+          yield AttemptCompleted('endTurn', 'stop');
+        }),
+      );
+      final task = await runtime.dispatchAsync(
+        owner,
+        request('merge', extra: {'workspaceMode': 'worktree'}),
+      );
+      final review = (await settled(task))['artifacts'];
+      final entered = Completer<void>(), release = Completer<void>();
+      db.beforeCommit = (batch) async {
+        if (!entered.isCompleted &&
+            batch.rows.any((row) => row['task']?['mergeIntent'] != null)) {
+          entered.complete();
+          await release.future;
         }
-      },
-    );
+      };
+      Future<String> merge() =>
+          runtime.mergeAsync(session, task.id, review['tree']);
+      final first = merge();
+      await entered.future.timeout(const Duration(seconds: 5));
+      final child = Directory(p.join(manager.directory.path, task.id));
+      final unreviewed = File(
+        p.join(change == 'child' ? child.path : workspace.path, 'unsaved'),
+      );
+      switch (change) {
+        case 'parent' || 'child':
+          unreviewed.writeAsStringSync('do not delete');
+        case 'expiry':
+          runtime.tasks.update(task.id, {
+            'artifactsExpireAt': DateTime.utc(2001).toIso8601String(),
+          });
+        case 'base':
+          git(['commit', '--allow-empty', '-qm', 'advance']);
+      }
+      final before = git(['rev-parse', 'HEAD']);
+      final second = change == 'concurrent' ? merge() : null;
+      release.complete();
+      if (second != null) {
+        expect(await first, review['reviewCommit']);
+        expect(await second, review['reviewCommit']);
+        expect(git(['rev-parse', 'HEAD']), review['reviewCommit']);
+        expect(child.existsSync(), isFalse);
+      } else {
+        await expectLater(first, throwsA(isA<ToolFailure>()));
+        expect(git(['rev-parse', 'HEAD']), before);
+        expect(child.existsSync(), isTrue);
+        if (change == 'child') {
+          runtime.sweep(DateTime.now().add(const Duration(days: 2)));
+          expect(unreviewed.readAsStringSync(), 'do not delete');
+        }
+      }
+    });
   }
 
   test(
