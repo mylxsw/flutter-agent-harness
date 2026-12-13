@@ -31,6 +31,13 @@ Json _attemptModel(PolicyOptions? options) => {
     if (options?.model[field] case final String value) field: value,
 };
 
+class GrantRecoveryRequired implements Exception {
+  const GrantRecoveryRequired();
+  @override
+  String toString() =>
+      'Supply the original workspace rule store to recover this approval';
+}
+
 class UnknownEffect implements Exception {
   final String session, call;
   UnknownEffect(this.session, this.call);
@@ -754,26 +761,33 @@ class DurableSession {
     final workspace = writer.rows.first['workspace'] ?? writer.sessionId;
     final stored = options?.storedRules;
     late List<Json> rows;
-    if (stored != null) {
-      if (workspace != stored.workspaceId)
-        throw StateError('Conflicting rule scope');
-      rows = await stored.history();
-    } else {
-      final home =
-          options?.policyHome ??
-          (store == null
-              ? null
-              : Directory(p.join(store!.directory.path, 'policy')));
-      if (_directory == null || home == null) return;
-      rows = RuleStore(home, workspace).history();
-    }
-    final receipts = {for (final row in rows) row['requestId']: row};
+    final home =
+        options?.policyHome ??
+        (store == null
+            ? null
+            : Directory(p.join(store!.directory.path, 'policy')));
+    final file = _directory == null || home == null
+        ? null
+        : RuleStore(home, workspace);
+    if (stored != null && stored.workspaceId != workspace)
+      throw const GrantRecoveryRequired();
+    final source = stored != null ? await stored.identity() : file?.identity;
+    if (source == null ||
+        pending.values.any((intent) => intent['ruleSource'] != source))
+      throw const GrantRecoveryRequired();
+    rows = stored != null
+        ? await stored.history()
+        : file!.history(receipts: true);
+    // Validate all bindings before modifying any recovery state.
+    final receipts = {
+      for (final entry in pending.entries)
+        entry.key: RuleStore.verifyGrant(rows, entry.value),
+    };
+    final pause = Transcript.fold(writer.rows).pause;
     for (final entry in pending.entries) {
       final intent = entry.value;
-      final receipt = receipts[entry.key];
-      final committed =
-          receipt?['type'] == 'ruleAdded' ||
-          receipt?['operation'] == 'ruleAdded';
+      final ruleId = receipts[entry.key];
+      final committed = ruleId != null;
       writer.record({
         'type': committed ? 'approvalDecided' : 'workspaceGrantAborted',
         for (final field in [
@@ -787,10 +801,25 @@ class DurableSession {
         if (committed) ...{
           'approved': true,
           'grant': 'workspace',
-          'ruleId': receipt!['ruleId'],
+          'ruleId': ruleId,
         },
         'recovered': true,
       });
+      if (committed &&
+          pause?['reason'] == 'awaitingApproval' &&
+          pause?['runId'] == intent['runId'] &&
+          (pause?['checkpoint']?['next']?['toolCallIds'] as List?)?.contains(
+                intent['toolCallId'],
+              ) ==
+              true) {
+        // Discard the obsolete pause. Normal interrupted-turn recovery below
+        // preserves any other calls still awaiting a human decision.
+        writer.record({
+          'type': 'runResumed',
+          'runId': intent['runId'],
+          'recovered': true,
+        });
+      }
     }
   }
 

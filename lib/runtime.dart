@@ -207,6 +207,11 @@ class HostFailure implements Exception {
   String toString() => 'Host unavailable ($source)';
 }
 
+abstract interface class WorkspaceGrantPolicy {
+  Future<Json> grantBinding(String name, Json decision, Json call);
+  Future<void> refreshRules();
+}
+
 abstract interface class PolicyGate {
   Json decision(String name, Tool tool, Json args);
   List<String> offers(Json decision);
@@ -1097,11 +1102,19 @@ class Run {
                       : {'feedback': reason};
                 }
                 final operation =
-                    allowed && gate != null && answer.grant == 'workspace'
+                    allowed &&
+                        gate is WorkspaceGrantPolicy &&
+                        answer.grant == 'workspace'
                     ? newId()
                     : null;
                 if (operation != null) {
+                  final binding = await (gate as WorkspaceGrantPolicy)
+                      .grantBinding(name, proposal!, {
+                        ...call,
+                        'sessionId': log.sessionId,
+                      });
                   emit('workspaceGrantRequested', {
+                    ...binding,
                     ...call,
                     ...approvalContext,
                     'approved': true,
@@ -1261,6 +1274,30 @@ class Run {
                       ? toolCheckpoint
                       : null,
                 );
+                // The previous authorization may predate a slow journal
+                // append. Resolve the same resource after the final wait.
+                Future<void> refreshAuthority() async {
+                  if (gate is WorkspaceGrantPolicy) {
+                    await (gate as WorkspaceGrantPolicy).refreshRules();
+                  } else if (gate is RefreshablePolicy) {
+                    await (gate as RefreshablePolicy).refresh(name, arguments);
+                  } else {
+                    await gate?.beforeExecution(call);
+                  }
+                }
+
+                void verifyAuthority() {
+                  final latest = decidePhase('dispatch')!;
+                  final stale = _stale(proposal!, latest, saved, human: ask);
+                  if (stale != null)
+                    throw PolicyDenied({
+                      'reason': 'stale',
+                      'cause': stale,
+                      'executed': false,
+                    });
+                  resource = latest['resource'];
+                }
+
                 if (tool.prepare case final prepare?) {
                   if (name == 'task_dispatch' && arguments['wait'] == true) {
                     emit('taskDispatchRequested', {
@@ -1272,7 +1309,13 @@ class Run {
                   } catch (e, stack) {
                     throw _JournalFailure(e, stack);
                   }
-                  if (pending != null) await commit();
+                  if (pending != null) {
+                    await commit();
+                    if (gate != null && !cancellation.cancelled && !expired()) {
+                      await refreshAuthority();
+                      verifyAuthority();
+                    }
+                  }
                   if (cancellation.cancelled) throw ToolFailure('cancelled');
                   if (expired()) return await pauseCalls('deadline');
                   prepare(arguments, context());
@@ -1293,7 +1336,13 @@ class Run {
                     'isolation': resource?['isolation'] ?? 'none',
                   if (resource?['kind'] == 'capability') 'capability': resource,
                 });
-                if (pending != null) await commit();
+                if (pending != null) {
+                  await commit();
+                  if (gate != null && !cancellation.cancelled && !expired()) {
+                    await refreshAuthority();
+                    verifyAuthority();
+                  }
+                }
                 if (cancellation.cancelled) throw ToolFailure('cancelled');
                 if (expired() || (remainingTimeout() ?? 1) <= 0) {
                   // Close the attempt, keeping the logical provider call pending.

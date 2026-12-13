@@ -2,7 +2,8 @@
 library;
 
 export 'engine.dart';
-export 'durable.dart' show DurableSession, TurnOutcome, UnknownEffect;
+export 'durable.dart'
+    show DurableSession, TurnOutcome, UnknownEffect, GrantRecoveryRequired;
 export 'runtime.dart'
     show
         BufferedEventLog,

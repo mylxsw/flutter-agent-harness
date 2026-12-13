@@ -44,7 +44,11 @@ class PolicyOptions {
 }
 
 class HarnessPolicy
-    implements PolicyGate, ConnectedToolRegistry, RefreshablePolicy {
+    implements
+        PolicyGate,
+        ConnectedToolRegistry,
+        RefreshablePolicy,
+        WorkspaceGrantPolicy {
   Future<Map<String, Tool>> Function()? refreshConnectedTools;
   @override
   Future<Map<String, Tool>> connectedTools() async {
@@ -83,6 +87,7 @@ class HarnessPolicy
     }
   }
 
+  @override
   Future<void> refreshRules() async {
     if (options.storedRules case final stored?) {
       if (stored.workspaceId != workspaceId || rules != null)
@@ -338,20 +343,31 @@ class HarnessPolicy
       if (rules != null || options.storedRules != null) 'workspace',
     ],
   ];
+  Json _grant(String name, Json decision, Json call) => {
+    'role': role,
+    'effect': 'allow',
+    'tool': name,
+    'toolMajor': tools[name]!.metaFor(name).major,
+    'scope': ruleScope(decision['resource']),
+    'toolCallId': call['toolCallId'],
+    'source': 'approval',
+    'sessionId': call['sessionId'],
+  };
+
+  @override
+  Future<Json> grantBinding(String name, Json decision, Json call) async => {
+    'grantFingerprint': RuleStore.grantFingerprint(
+      _grant(name, decision, call),
+    ),
+    'ruleSource':
+        rules?.identity ?? await options.storedRules!.identity(create: true),
+  };
+
   @override
   FutureOr<Json> persist(String answer, String name, Json decision, Json call) {
     if (answer == 'once') return {};
     if (!offers(decision).contains(answer)) throw ToolFailure('invalidScope');
-    final rule = {
-      'role': role,
-      'effect': 'allow',
-      'tool': name,
-      'toolMajor': tools[name]!.metaFor(name).major,
-      'scope': ruleScope(decision['resource']),
-      'toolCallId': call['toolCallId'],
-      'source': 'approval',
-      'sessionId': call['sessionId'],
-    };
+    final rule = _grant(name, decision, call);
     if (answer == 'workspace' && options.storedRules != null) {
       return options.storedRules!
           .add(rule, call['operationId'] ?? newId())

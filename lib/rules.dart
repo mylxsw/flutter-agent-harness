@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
+import 'src/graph_files.dart' show lockGraphDirectory, closeGraphLock;
 import 'storage.dart';
 import 'policy.dart';
 import 'src/digest.dart';
@@ -45,14 +46,21 @@ class RuleStore {
     );
   }
 
-  List<Json> history() {
+  String get identity => digest({'file': file.path, 'workspace': root});
+  File get _receipts => File('${file.path}.receipts');
+
+  List<Json> history({bool receipts = false}) {
     if (_rows != null) return List.unmodifiable(_rows);
     final identity = File(p.join(file.parent.path, 'workspace.json'));
     if (identity.existsSync() &&
         jsonDecode(identity.readAsStringSync())['workspace'] != root)
       throw FormatException('Corrupt rule store workspace');
-    if (!file.existsSync()) return [];
-    final bytes = file.readAsBytesSync();
+    return [..._read(file), if (receipts) ..._read(_receipts)];
+  }
+
+  List<Json> _read(File source) {
+    if (!source.existsSync()) return [];
+    final bytes = source.readAsBytesSync();
     final lines =
         utf8.decode(bytes.sublist(0, bytes.lastIndexOf(10) + 1)).split('\n')
           ..removeLast();
@@ -139,8 +147,12 @@ class RuleStore {
       return row;
     }
     file.parent.createSync(recursive: true);
-    final lock = File('${file.path}.lock').openSync(mode: FileMode.append);
+    final fence = Platform.isMacOS || Platform.isLinux
+        ? lockGraphDirectory(file.parent.path, blocking: true)
+        : null;
+    RandomAccessFile? lock;
     try {
+      lock = File('${file.path}.lock').openSync(mode: FileMode.append);
       lock.lockSync(FileLock.blockingExclusive);
       final record = build();
       final identity = File(p.join(file.parent.path, 'workspace.json'));
@@ -153,11 +165,14 @@ class RuleStore {
         tmp.renameSync(identity.path);
       }
       if (record['duplicate'] == true) return record;
-      final seq = history().length + 1;
+      // Rollback readers only understand additions and revocations. Keep
+      // duplicate receipts in a separate stream under the same writer lock.
+      final target = record['type'] == 'ruleDuplicate' ? _receipts : file;
+      final seq = _read(target).length + 1;
       final row = {'sequence': seq, ...record};
-      final handle = file.openSync(mode: FileMode.append);
+      final handle = target.openSync(mode: FileMode.append);
       try {
-        final bytes = file.readAsBytesSync();
+        final bytes = target.readAsBytesSync();
         final end = bytes.lastIndexOf(10) + 1;
         if (end != bytes.length) {
           handle.truncateSync(end);
@@ -170,7 +185,11 @@ class RuleStore {
       }
       return row;
     } finally {
-      lock.closeSync();
+      try {
+        lock?.closeSync();
+      } finally {
+        if (fence != null) closeGraphLock(fence);
+      }
     }
   }
 
@@ -263,6 +282,50 @@ class RuleStore {
         field: input[field],
   });
 
+  static String grantFingerprint(Json rule) => digest({
+    'rule': _fingerprint('ruleAdded', rule),
+    for (final field in ['source', 'sessionId', 'toolCallId'])
+      field: rule[field],
+  });
+
+  static String? verifyGrant(List<Json> rows, Json intent) {
+    final receipt = rows
+        .where((r) => r['requestId'] == intent['operationId'])
+        .singleOrNull;
+    if (receipt == null) {
+      if (rows.any((r) => r['requestId'] == intent['operationId']))
+        throw const FormatException('Ambiguous authorization receipt');
+      return null;
+    }
+    final original =
+        receipt['type'] == 'ruleDuplicate' &&
+            receipt['operation'] == 'ruleAdded'
+        ? rows
+              .where(
+                (r) =>
+                    r['ruleId'] == receipt['ruleId'] &&
+                    r['type'] == 'ruleAdded',
+              )
+              .singleOrNull
+        : receipt;
+    if (original == null ||
+        original['type'] != 'ruleAdded' ||
+        original['effect'] != 'allow' ||
+        original['tool'] != intent['name'] ||
+        receipt['source'] != 'approval' ||
+        receipt['sessionId'] != intent['sessionId'] ||
+        receipt['toolCallId'] != intent['toolCallId'] ||
+        receipt['fingerprint'] != _fingerprint('ruleAdded', original) ||
+        grantFingerprint({
+              ...original,
+              for (final field in ['source', 'sessionId', 'toolCallId'])
+                field: receipt[field],
+            }) !=
+            intent['grantFingerprint'])
+      throw const FormatException('Authorization receipt mismatch');
+    return original['ruleId'] as String;
+  }
+
   // A duplicate has its own permanent receipt, even if the original rule
   // is revoked before the caller retries. Legacy rows double as receipts.
   Json _request(
@@ -274,7 +337,7 @@ class RuleStore {
     final fingerprint = _fingerprint(operation, input);
     Json? duplicate;
     final row = _update(() {
-      final rows = history();
+      final rows = history(receipts: true);
       final prior = rows.where((r) => r['requestId'] == request).firstOrNull;
       if (prior != null) {
         final original = prior['type'] == 'ruleDuplicate'
@@ -296,6 +359,9 @@ class RuleStore {
       return {
         'type': 'ruleDuplicate',
         'ruleId': record['ruleId'],
+        if (operation == 'ruleAdded')
+          for (final field in ['sessionId', 'toolCallId', 'source'])
+            if (input.containsKey(field)) field: input[field],
         'operation': operation,
         'fingerprint': fingerprint,
         'requestId': request,
@@ -326,6 +392,25 @@ class Rules {
   final String workspaceId;
   final Workspace? workspace;
   JournalKey get key => (collection: 'rules', id: workspaceId);
+
+  /// A durable, random identity distinguishes two databases hosting the
+  /// same workspace. Recovery never creates or mutates this identity.
+  Future<String?> identity({bool create = false}) async {
+    try {
+      return await store.transact<String?>(
+        (collection: 'ruleSources', id: workspaceId),
+        (current) {
+          final id = current?['id'] as String? ?? (create ? newId() : null);
+          return (
+            result: id,
+            replacement: current == null && id != null ? {'id': id} : null,
+          );
+        },
+      );
+    } catch (e) {
+      throw HostFailure('rule identity', e);
+    }
+  }
 
   RuleStore snapshot(Json? value) {
     final rows = <Json>[];
