@@ -155,6 +155,14 @@ Run the following from the repository root with Dart on your PATH and package de
 ```sh
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
+# Use the SDK executable for sandboxed commands. A Flutter launcher may
+# otherwise try to update its installation cache from inside the sandbox.
+cat >"$d/sdk.dart" <<'DART'
+import 'dart:io';
+void main() => stdout.write(File(Platform.resolvedExecutable).parent.path);
+DART
+sdk_bin=$(dart "$d/sdk.dart")
+export PATH="$sdk_bin:$PATH"
 cp -R test/fixtures/phase3 "$d/work"
 dart compile exe example/harness.dart -o "$d/harness" >/dev/null
 h() { "$d/harness" "$@"; }
