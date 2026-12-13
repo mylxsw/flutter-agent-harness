@@ -155,6 +155,17 @@ abstract class SessionJournal
               jsonEncode(original[field]) != jsonEncode(saved[field]))
             invalid();
         }
+        // A malformed provider call is never equivalent to empty arguments.
+        // Preserve the protocol error even if its diagnostic is redacted.
+        if (original['argumentsError'] case final Json error) {
+          if (saved['argumentsError']?['code'] != error['code']) {
+            saved['argumentsError'] = {
+              'code': error['code'] == 'invalidJson'
+                  ? 'invalidJson'
+                  : 'notAnObject',
+            };
+          }
+        }
         // History may display protected evidence. It can never be used as
         // the arguments of an executable checkpoint after the substitution.
         if (original.containsKey('arguments') != saved.containsKey('arguments'))

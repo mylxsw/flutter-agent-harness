@@ -54,6 +54,28 @@ void main() {
     }
   });
 
+  test('prefilter checks every batch before passing candidate paths', () {
+    final temp = Directory.systemTemp.createTempSync('filter-');
+    addTearDown(() => temp.deleteSync(recursive: true));
+    final old = Directory(p.join(root.path, 'many'))..createSync();
+    final other = Directory(p.join(temp.path, 'other'))..createSync();
+    for (final dir in [old, other]) {
+      for (var i = 0; i < 135; i++)
+        File('${dir.path}/$i').writeAsStringSync('Hit');
+    }
+    final flag = File(p.join(temp.path, 'invoked'));
+    final filter = File(p.join(temp.path, 'filter'))
+      ..writeAsStringSync(
+        '#!/bin/sh\nset -e\necho go >> "${flag.path}"\nif [ ! -L "${old.path}" ]; then mv "${old.path}" "${old.path}.old"; ln -s "${other.path}" "${old.path}"; fi\n',
+      );
+    Process.runSync('chmod', ['700', filter.path]);
+    final workspace = Workspace(root, ripgrep: filter.path);
+    expect(
+      () => workspace.search({'path': 'many', 'query': 'Hit'}),
+      throwsA(isA<ToolFailure>()),
+    );
+    expect(flag.readAsLinesSync(), hasLength(1));
+  }, skip: Platform.isWindows);
   for (final replaceRoot in [true, false]) {
     test('prefilter cannot redirect a search root=$replaceRoot', () {
       final temp = Directory.systemTemp.createTempSync('redirect-');

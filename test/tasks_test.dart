@@ -905,6 +905,7 @@ void main() {
   for (final change in [
     'child',
     'staged',
+    'redirect',
     'mixed',
     'parent',
     'base',
@@ -966,6 +967,9 @@ void main() {
       );
       final tracked = File(p.join(child.path, 'a.txt'));
       switch (change) {
+        case 'redirect':
+          final moved = workspace.renameSync(p.join(root.path, 'previous'));
+          Link(workspace.path).createSync(moved.path);
         case 'staged' || 'mixed':
           tracked.writeAsStringSync('only staged');
           git(['-C', child.path, 'add', 'a.txt']);
@@ -993,6 +997,10 @@ void main() {
         await expectLater(first, throwsA(isA<ToolFailure>()));
         expect(git(['rev-parse', 'HEAD']), before);
         expect(child.existsSync(), isTrue);
+        if (change == 'redirect') {
+          runtime.sweep(DateTime.now().add(const Duration(days: 2)));
+          expect(child.existsSync(), true);
+        }
         if (change == 'staged' || change == 'mixed') {
           runtime.sweep(DateTime.now().add(const Duration(days: 2)));
           expect(git(['-C', child.path, 'show', ':a.txt']), 'only staged');

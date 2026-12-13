@@ -110,6 +110,99 @@ void main() {
     );
   });
 
+  test('parent dispatch intent keeps the admitted file root', () async {
+    final engine = await HarnessEngine.stored(db, namespace: 'children');
+    addTearDown(engine.close);
+    final id = await sessions.create();
+    final session = DurableSession.stored(
+      sessions.session(id),
+      suppliedWorkspace: work,
+    );
+    addTearDown(session.close);
+    final original = work.resolveSymbolicLinksSync();
+    var calls = 0;
+    db.beforeCommit = (batch) async {
+      if (batch.rows.any((e) => e['type'] == 'taskDispatchRequested')) {
+        work.renameSync('${root.path}/previous');
+        Link(work.path).createSync(other.path);
+      }
+    };
+    await session.submit(
+      'one',
+      'go',
+      (history, _) async => history.last['role'] == 'tool'
+          ? Reply.answer('done')
+          : Reply.call('task_dispatch', {
+              'title': 'read',
+              'target': 'subagent:reviewer',
+              'prompt': 'check',
+              'workspaceMode': 'inherit_readonly',
+              'wait': true,
+            }),
+      (_) async => true,
+      orchestrator: engine.orchestrator,
+      taskEnvironment: (_, _, _) => TaskEnvironment(
+        workspace: original,
+        model: () {
+          calls++;
+          return _Search(read: true);
+        },
+        tools: {'read_file'},
+        permissionMode: 'default',
+      ),
+    );
+    expect(Link(work.path).existsSync(), true);
+    expect(engine.orchestrator!.tasks.records, isEmpty);
+    expect(calls, 0);
+  });
+  for (final stored in [true, false]) {
+    test(
+      'invalid arguments survive pause and a switch to a callback stored=$stored',
+      () async {
+        final store = SessionStore(Directory('${root.path}/store'));
+        final session = stored
+            ? DurableSession.stored(sessions.session(await sessions.create()))
+            : DurableSession(store.create(work));
+        addTearDown(session.close);
+        int calls = 0;
+        final tools = {
+          'ping': Tool((_) => {}),
+          'work': Tool((_) {
+            calls++;
+            return {};
+          }),
+        };
+        final paused = await session.submit(
+          'one',
+          'go',
+          (_, _) async => Reply.calls([
+            RequestedTool('ping', {}),
+            RequestedTool('work', {}, argumentsError: {'code': 'invalidJson'}),
+          ]),
+          (_) async => true,
+          tools: tools,
+          stallRepeat: 1,
+        );
+        expect(paused.status, 'paused');
+        final next = await session.submit(
+          'two',
+          '',
+          (_, _) async => Reply.answer('ok'),
+          (_) async => true,
+          tools: tools,
+          resume: true,
+        );
+        expect(next.status, 'paused');
+        expect(calls, 0);
+        expect(
+          (await session.read()).events.lastWhere(
+            (e) => e['type'] == 'toolFinished',
+          )['result']['reason'],
+          'invalidArguments',
+        );
+      },
+    );
+  }
   test('child checks the admitted directory after running commit', () async {
     final engine = await HarnessEngine.stored(db, namespace: 'test');
     addTearDown(engine.close);

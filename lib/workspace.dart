@@ -464,6 +464,7 @@ class Workspace {
         final result = await Isolate.run(
           () => searchFiles(root, scope, args, executable),
         );
+        verifyWorkspaceRoot(root);
         return _searchPage({...args, 'path': scope}, result);
       },
       workspaceRoot: root,
@@ -501,6 +502,7 @@ class Workspace {
             root = this.root,
             include = args['include'] as String?;
         final rows = await Isolate.run(() => globFiles(root, scope, include));
+        verifyWorkspaceRoot(root);
         return _globPage({...args, 'path': scope}, rows);
       },
       workspaceRoot: root,

@@ -20,6 +20,7 @@ import 'tasks.dart';
 import 'storage.dart';
 import 'transcript.dart';
 import 'workspace.dart';
+import 'src/workspace/search.dart' show verifyWorkspaceRoot;
 import 'watcher.dart';
 import 'worktree.dart';
 
@@ -130,7 +131,8 @@ final class TaskScope {
     required this.runId,
     required this.environment,
     required this.budget,
-  }) : rootRunId = runId,
+  }) : _fileRoot = _capture(environment.workspace),
+       rootRunId = runId,
        depth = 0,
        parentTaskId = null;
 
@@ -142,7 +144,15 @@ final class TaskScope {
     this.budget,
     this.depth,
     this.parentTaskId,
-  );
+  ) : _fileRoot = _capture(environment.workspace);
+
+  // Capture before the parent starts waiting on its own journal. A remote
+  // namespace does not require a directory.
+  final String? _fileRoot;
+  static String? _capture(String path) =>
+      p.isAbsolute(path) && Directory(path).existsSync()
+      ? Directory(path).resolveSymbolicLinksSync()
+      : null;
 
   final String sessionId, runId, rootRunId;
   final TaskEnvironment environment;
@@ -641,19 +651,24 @@ final class Orchestrator {
     }
   }
 
+  String _worktreeRoot(Json data) {
+    final root = (data['fileRoot'] ?? data['workspace']) as String;
+    verifyWorkspaceRoot(root);
+    if (Directory(data['workspace']).resolveSymbolicLinksSync() != root)
+      throw ToolFailure('workspaceChanged');
+    return root;
+  }
+
   void _removeWorktree(TaskRecord task) {
     final data = task.toJson();
     if (data['workspaceMode'] != 'worktree' || data['worktreePending'] != true)
       return;
     try {
+      final root = _worktreeRoot(data);
       if (data['artifacts'] case final Json artifacts) {
         if (!worktrees.unchangedSinceReview(task.id, artifacts)) return;
       }
-      worktrees.remove(
-        data['workspace'] as String,
-        task.id,
-        reviewed: data['artifacts'] is Json,
-      );
+      worktrees.remove(root, task.id, reviewed: data['artifacts'] is Json);
       tasks.update(task.id, {
         'worktreePending': false,
         'cleanupPending': false,
@@ -771,6 +786,10 @@ final class Orchestrator {
             env.workspace.isNotEmpty
         ? Directory(env.workspace).resolveSymbolicLinksSync()
         : null;
+    if (fileRoot != null &&
+        scope._fileRoot != null &&
+        fileRoot != scope._fileRoot)
+      throw ToolFailure('workspaceChanged');
     scope.budget._admit(scope.depth + 1, restored);
     try {
       final task = tasks.enqueue(
@@ -1078,7 +1097,7 @@ final class Orchestrator {
         }
         verifyRoot();
         lease = worktrees.acquire(
-          task.toJson()['workspace'] as String,
+          _worktreeRoot(recorded),
           id,
           beforeCreate: () {
             if (tasks.buffer == null)
@@ -1119,6 +1138,8 @@ final class Orchestrator {
       if (outcome == TaskState.succeeded &&
           lease != null &&
           live.stopping == null) {
+        _worktreeRoot(recorded);
+        verifyWorkspaceRoot(executionRoot);
         final artifacts = worktrees.prepareReview(lease);
         result = {
           ...result,
@@ -1779,10 +1800,12 @@ final class Orchestrator {
     if (commit == null || data['mergedCommit'] != null)
       return data['mergedCommit'] as String?;
     try {
-      if (worktrees.containsCommit(data['workspace'] as String, commit)) {
+      if (worktrees.containsCommit(_worktreeRoot(data), commit)) {
         tasks.update(task.id, {'mergedCommit': commit});
         return commit;
       }
+    } on ToolFailure {
+      return null;
     } on ProcessException {
       // The original workspace may be offline during recovery.
     }
@@ -1833,7 +1856,7 @@ final class Orchestrator {
         !DateTime.now().isBefore(DateTime.parse(data['artifactsExpireAt']))) {
       throw ToolFailure('taskNotMergeable');
     }
-    final root = data['workspace'] as String;
+    final root = _worktreeRoot(data);
     final commit = worktrees.verifyReview(root, id, artifacts, reviewedTree);
     if (data['mergeIntent'] != commit)
       tasks.update(id, {'mergeIntent': commit});
@@ -1851,7 +1874,7 @@ final class Orchestrator {
         if (latest.state != TaskState.succeeded ||
             current['worktreePending'] != true ||
             current['mergeIntent'] != commit ||
-            current['workspace'] != root ||
+            _worktreeRoot(current) != root ||
             !DateTime.now().isBefore(
               DateTime.parse(current['artifactsExpireAt']),
             ) ||

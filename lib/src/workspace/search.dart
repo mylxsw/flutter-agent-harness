@@ -334,6 +334,12 @@ Set<String>? _ripgrepCandidates(
   try {
     for (var start = 0; start < paths.length; start += batchSize) {
       verifyWorkspaceRoot(root);
+      final batch = paths.skip(start).take(batchSize);
+      for (final path in batch) {
+        final file = File(p.join(root, path));
+        if (file.resolveSymbolicLinksSync() != file.path)
+          throw ToolFailure('workspaceChanged');
+      }
       final result = Process.runSync(executable, [
         '--json',
         '--no-config',
@@ -345,7 +351,7 @@ Set<String>? _ripgrepCandidates(
         '--regexp',
         query,
         '--',
-        for (final path in paths.skip(start).take(batchSize)) './$path',
+        for (final path in batch) './$path',
       ], workingDirectory: root);
       if (result.exitCode != 0 && result.exitCode != 1) return null;
       for (final line in const LineSplitter().convert(
@@ -364,6 +370,8 @@ Set<String>? _ripgrepCandidates(
       }
     }
     return candidates;
+  } on FileSystemException {
+    return null;
   } on ProcessException {
     return null;
   } on FormatException {

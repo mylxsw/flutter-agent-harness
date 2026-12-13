@@ -894,15 +894,15 @@ class Run {
             if (call['argumentsRedacted'] == true) {
               throw ToolFailure('protectedArgumentsUnavailable');
             }
+            final error = call['argumentsError'];
+            if (error != null)
+              throw ToolFailure('invalidArguments', {
+                'detail': error['code'] == 'invalidJson'
+                    ? 'Arguments are not valid JSON'
+                    : 'Arguments must be a JSON object',
+                if (error['raw'] case final String raw) 'rawArguments': raw,
+              });
             if (client != null) {
-              final error = call['argumentsError'];
-              if (error != null)
-                throw ToolFailure('invalidArguments', {
-                  'detail': error['code'] == 'invalidJson'
-                      ? 'Arguments are not valid JSON'
-                      : 'Arguments must be a JSON object',
-                  if (error['raw'] case final String raw) 'rawArguments': raw,
-                });
               final errors = schemaErrors(tool.schema, arguments);
               if (errors.isNotEmpty)
                 throw ToolFailure('invalidArguments', {'errors': errors});

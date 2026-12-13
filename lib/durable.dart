@@ -25,6 +25,7 @@ import 'session.dart';
 import 'transcript.dart';
 import 'src/graph_files.dart' show lockGraphDirectory, closeGraphLock;
 import 'workspace.dart';
+import 'src/workspace/search.dart' show verifyWorkspaceRoot;
 export 'transcript.dart' show GrantRecoveryRequired;
 
 Json _attemptModel(PolicyOptions? options) => {
@@ -2279,6 +2280,8 @@ class DurableSession {
         owner: writer.sessionId,
         parentHistory: rows,
       );
+      if (taskEnvironment != null && workspace != null)
+        verifyWorkspaceRoot(workspace.root);
       final scope = taskRuntime == null || taskEnvironment == null
           ? null
           : TaskScope(
