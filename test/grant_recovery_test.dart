@@ -219,6 +219,130 @@ void main(List<String> args) {
     db.beforeCommit = null;
   }
 
+  for (final siblings in [false, true]) {
+    test(
+      'manual denial survives file restart at a deadline, siblings=$siblings',
+      () async {
+        final store = SessionStore(Directory('${root.path}/sessions'));
+        final dir = store.create(Directory(files.root));
+        final target = DurableSession(dir, store: store);
+        final writer = await target.repository.open();
+        const call = {
+          'toolCallId': 'one',
+          'name': 'write_file',
+          'arguments': {'path': 'a.txt', 'content': 'never'},
+        };
+        final pending = [
+          call,
+          if (siblings)
+            {
+              'toolCallId': 'two',
+              'name': 'write_file',
+              'arguments': {'path': 'b.txt', 'content': 'allowed'},
+            },
+        ];
+        try {
+          writer.record({
+            'type': 'runStarted',
+            'message': 'old',
+            'runId': 'run',
+          });
+          for (final type in [
+            'toolProposed',
+            'approvalRequested',
+            'workspaceGrantRequested',
+          ]) {
+            writer.record({
+              ...call,
+              'type': type,
+              'runId': 'run',
+              if (type == 'workspaceGrantRequested') 'operationId': 'old',
+            });
+          }
+          writer.record({
+            'type': 'runPaused',
+            'reason': 'deadline',
+            'runId': 'run',
+            'checkpoint': {
+              'next': {
+                'kind': 'toolCalls',
+                'calls': pending,
+                'toolCallIds': pending.map((c) => c['toolCallId']).toList(),
+              },
+            },
+          });
+        } finally {
+          await writer.close();
+        }
+        final policy = PolicyOptions(permissionMode: 'acceptEdits');
+        expect(
+          await target.rejectLegacyGrant(
+            'old',
+            policy: policy,
+            reviewedRuleId: null,
+          ),
+          true,
+        );
+        await target.close();
+        final file = File('${dir.path}/events.jsonl');
+        final lines = file.readAsLinesSync();
+        for (var n = lines.length - 2; n <= lines.length; n++) {
+          file.writeAsStringSync('${lines.take(n).join('\n')}\n', flush: true);
+          final reopened = DurableSession(dir, store: store);
+          try {
+            await reopened.recover();
+            expect(await reopened.recover(), false);
+            expect(
+              await reopened.rejectLegacyGrant(
+                'old',
+                policy: policy,
+                reviewedRuleId: null,
+              ),
+              false,
+            );
+            final state = reopened.transcript;
+            expect(state.calls['one']?['result']?['status'], 'denied');
+            if (siblings) {
+              expect(state.pause?['checkpoint']['next']['toolCallIds'], [
+                'two',
+              ]);
+              if (n == lines.length) {
+                await reopened.submit(
+                  'resume',
+                  '',
+                  (_, _) async => Reply.answer('done'),
+                  (_) async => true,
+                  resume: true,
+                  policy: policy,
+                  deadline: DateTime.now().add(const Duration(minutes: 1)),
+                );
+                expect(
+                  File('${files.root}/b.txt').readAsStringSync(),
+                  'allowed',
+                );
+              }
+            } else {
+              expect(state.pause, isNull);
+              await expectLater(
+                reopened.submit(
+                  'resume',
+                  '',
+                  (_, _) async => Reply.answer('done'),
+                  (_) async => true,
+                  resume: true,
+                  policy: policy,
+                ),
+                throwsStateError,
+              );
+            }
+            expect(File('${files.root}/a.txt').existsSync(), false);
+          } finally {
+            await reopened.close();
+          }
+        }
+      },
+    );
+  }
   test('intermediate unbound approval requires reviewed rejection', () async {
     await interrupted();
     final intent = (await session.read()).events.singleWhere(

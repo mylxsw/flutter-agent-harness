@@ -217,6 +217,9 @@ abstract interface class PolicyGate {
   List<String> offers(Json decision);
   FutureOr<Json> persist(String answer, String name, Json decision, Json call);
   Json snapshot();
+
+  /// Refresh authority before a possible effect. This can run repeatedly
+  /// for one call, including after a journal commit. Keep it idempotent.
   Future<void> beforeExecution(Json call);
   String get role;
 }

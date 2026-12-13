@@ -839,12 +839,23 @@ class DurableSession {
   // Derive this repair from the committed suffix even with no pending grant.
   void _clearObsoleteApprovalPause(SessionJournal writer) {
     final decisions = <(String, String)>{};
+    final rejected = <(String, String)>{};
+    final finished = <(String, String)>{};
     for (final row in writer.rows.reversed) {
       switch (row['type']) {
         case 'approvalDecided'
             when row['operationId'] is String && row['recovered'] == true:
-          decisions.add((row['runId'], row['toolCallId']));
+          final key = (row['runId'] as String, row['toolCallId'] as String);
+          decisions.add(key);
+          if (row['approved'] == false &&
+              row['reason'] == 'legacyGrantRejected')
+            rejected.add(key);
+        case 'toolFinished':
+          finished.add((row['runId'], row['toolCallId']));
         case 'runPaused':
+          if (rejected.isNotEmpty &&
+              _removeRejectedCalls(writer, row, rejected, finished))
+            return;
           final ids = row['checkpoint']?['next']?['toolCallIds'] as List?;
           if (row['reason'] == 'awaitingApproval' &&
               ids != null &&
@@ -860,6 +871,58 @@ class DurableSession {
           return;
       }
     }
+  }
+
+  // Repair from the last pause without opening a gap between removing a
+  // rejected call and saving its siblings. A replacement pause supersedes
+  // the old one and retains its constraints and task metadata.
+  bool _removeRejectedCalls(
+    SessionJournal writer,
+    Json pause,
+    Set<(String, String)> rejected,
+    Set<(String, String)> finished,
+  ) {
+    final next = pause['checkpoint']['next'] as Json;
+    final field = next['kind'] == 'question' ? 'remainingCalls' : 'calls';
+    final calls = (next[field] as List?)?.cast<Json>() ?? const <Json>[];
+    final remaining = <Json>[];
+    final run = pause['runId'] as String;
+    for (final call in calls) {
+      final key = (run, call['toolCallId'] as String);
+      if (!rejected.contains(key)) {
+        remaining.add(call);
+      } else if (finished.add(key)) {
+        writer.record({
+          ...call,
+          'runId': run,
+          'type': 'toolFinished',
+          'result': {
+            'status': 'denied',
+            'reason': 'legacyGrantRejected',
+            'executed': false,
+          },
+          'recovered': true,
+        });
+      }
+    }
+    if (remaining.length == calls.length) return false;
+    if (remaining.isEmpty && next['kind'] != 'question') {
+      writer.record({'type': 'runResumed', 'runId': run, 'recovered': true});
+    } else {
+      writer.record({
+        ...pause,
+        'recovered': true,
+        'checkpoint': {
+          ...pause['checkpoint'] as Json,
+          'next': {
+            ...next,
+            field: remaining,
+            'toolCallIds': [for (final call in remaining) call['toolCallId']],
+          },
+        },
+      });
+    }
+    return true;
   }
 
   // Reconcile an acknowledgement lost after a workspace grant committed.
