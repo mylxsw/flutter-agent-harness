@@ -20,6 +20,7 @@ import 'tasks.dart';
 import 'storage.dart';
 import 'transcript.dart';
 import 'workspace.dart';
+import 'src/task_wait.dart';
 import 'src/workspace/search.dart' show verifyWorkspaceRoot;
 import 'watcher.dart';
 import 'worktree.dart';
@@ -396,16 +397,36 @@ final class Orchestrator {
         cuts[id] = {};
       }
     }
+    final origins = <String, String>{};
     if (cuts.isNotEmpty) {
+      // A wait observes a task, it does not reassign its charges. Remember
+      // prior receipts too: older waits contain IDs but no dispatch binding.
+      final seen = <String>{};
       for (final row in rows) {
-        final visible = cuts[row['runId']];
-        if (visible == null) continue;
-        if (row['type'] == 'budgetReserved') visible.add(row['reservationId']);
-        if (row['type'] == 'toolFinished' && row['name'] == 'task_dispatch') {
-          if (row['result']?['taskId'] case final String task)
-            visible.add('task:$task');
+        final run = row['runId'];
+        if (row['type'] == 'runStarted' && run is String) seen.add(run);
+        final visible = cuts[run];
+        if (visible != null && row['type'] == 'budgetReserved') {
+          visible.add(row['reservationId']);
         }
-        if (row['taskWait']?['taskIds'] case final List ids) {
+        final wait = row['taskWait'];
+        final receipt =
+            row['type'] == 'toolFinished' && row['name'] == 'task_dispatch'
+            ? row['result']
+            : wait?['dispatch'];
+        if (receipt is Json && receipt['taskId'] is String) {
+          final task = receipt['taskId'] as String;
+          final root = receipt['rootRunId'];
+          if (root is String &&
+              root == receipt['runId'] &&
+              receipt['parentTaskId'] == null &&
+              seen.contains(root)) {
+            final prior = origins.putIfAbsent('task:$task', () => root);
+            if (prior != root) throw StateError('Mismatched task origin');
+          }
+          visible?.add('task:$task');
+        }
+        if (wait?['taskIds'] case final List ids when visible != null) {
           for (final task in ids) visible.add('task:$task');
         }
       }
@@ -427,7 +448,9 @@ final class Orchestrator {
       // later. Only charge child trees actually admitted before the cut.
       // Untagged historical trees cannot separate siblings. Once a child
       // was admitted, retain unattributed charges rather than grant credit.
-      final legacyChildren = visible.any((key) => key.startsWith('task:'));
+      final legacyChildren = visible.any(
+        (key) => key.startsWith('task:') && (origins[key] ?? id) == id,
+      );
       for (final entry in entries) {
         final attempt = entry['reservationId'];
         if (attempt is! String) continue;
@@ -1360,6 +1383,14 @@ final class Orchestrator {
       );
       toolCheckpoint = state['taskWait'] as Json;
       checkpoint = (state['checkpoint']['next']['calls'] as List).cast<Json>();
+      final pending = checkpoint.firstOrNull;
+      if (pending == null ||
+          pending['toolCallId'] != toolCheckpoint['toolCallId'] ||
+          pending['name'] == 'task_wait' &&
+              (toolCheckpoint.containsKey('dispatch') ||
+                  !sameTaskWait(toolCheckpoint, pending['arguments']))) {
+        throw ToolFailure('taskResumeMismatch');
+      }
       // Recover each waiting child from the original bound dispatch, never
       // enqueue from replay. Each child restores its own descendants in turn.
       final children = _selected(parent.sessionId, toolCheckpoint, id);
@@ -1753,13 +1784,8 @@ final class Orchestrator {
   }
 
   List<TaskRecord> _selected(String owner, Json spec, [String? parent]) {
+    if (!validTaskWait(spec)) throw ToolFailure('invalidTaskWait');
     final ids = (spec['taskIds'] as List).cast<String>();
-    if (ids.isEmpty ||
-        ids.length > 64 ||
-        ids.toSet().length != ids.length ||
-        !const {'all', 'any'}.contains(spec['mode'] ?? 'all')) {
-      throw ToolFailure('invalidTaskWait');
-    }
     return [for (final id in ids) _published(owner, id, parent)];
   }
 
@@ -2019,8 +2045,11 @@ final class Orchestrator {
     List<TaskRecord> selected(Json spec) =>
         _selected(scope.sessionId, spec, scope.parentTaskId);
     void suspend(Json args, ToolContext context) {
-      final records = selected(args);
       final saved = context.checkpoint;
+      if (saved != null && !sameTaskWait(saved, args)) {
+        throw ToolFailure('taskResumeMismatch');
+      }
+      final records = selected(args);
       final spec =
           saved ??
           {

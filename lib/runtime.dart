@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 import 'dart:convert';
+import 'src/task_wait.dart';
 import 'src/evidence_scope.dart';
 import 'src/digest.dart' show digest;
 import 'capability.dart';
@@ -999,8 +1000,11 @@ class Run {
                 final modified = _freeze(decision.arguments) as Json;
                 final original = arguments;
                 if (waiting != null &&
-                    name == 'task_dispatch' &&
-                    digest(modified) != digest(original)) {
+                    switch (name) {
+                      'task_wait' => !sameTaskWait(waiting, modified),
+                      'task_dispatch' => digest(modified) != digest(original),
+                      _ => false,
+                    }) {
                   throw PolicyDenied({
                     'reason': 'taskResumeMismatch',
                     'executed': false,

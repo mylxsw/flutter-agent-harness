@@ -153,11 +153,19 @@ changes it on resume receives a denial. If an older journal lacks enough
 evidence to identify the task, reopen the original ledger and check the
 task before cancelling the wait. Retrying cannot start a replacement.
 
+For `task_wait`, the first pause fixes the ordered task IDs and the wait
+mode. Omitting the mode means `all`. A hook that changes the selection
+or mode on resume gets `taskResumeMismatch` and no task results. An older
+inconsistent checkpoint can resume only if the same invocation has an
+earlier matching wait with the same wake cursors.
+
 A branch inherits parent reservations through the selected message and
 the costs of child trees already admitted at that point. Keep the original
 task ledger available. Older tree journals lack per-reservation ownership.
-Before the first child, only the copied parent reservations count. Once a
-child is included, ambiguous historical charges still count against the cap.
+Reusing a task from another turn leaves its charges with that original
+turn. Before the first local child, only the copied parent reservations
+count. Once a local child is included or its origin cannot be established,
+ambiguous historical charges still count against the cap.
 
 To reattach a stored read-only child paused on its descendants, dispatch the
 original request with the original idempotency key, owner, run, workspace

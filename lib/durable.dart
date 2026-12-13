@@ -25,6 +25,7 @@ import 'rules.dart';
 import 'command.dart';
 import 'session.dart';
 import 'transcript.dart';
+import 'src/task_wait.dart';
 import 'src/graph_files.dart' show lockGraphDirectory, closeGraphLock;
 import 'workspace.dart';
 import 'src/workspace/search.dart' show verifyWorkspaceRoot;
@@ -849,6 +850,31 @@ class DurableSession {
       row['verdict'] == 'allow';
 
   static Json _waitingCall(List<Json> rows, String run, Json call, Json wait) {
+    // Older resumes could save a modified task_wait beside the original
+    // selection. Only restore a previously consistent checkpoint of this
+    // invocation with the very same wait (including its wake cursors).
+    if (call['name'] == 'task_wait' &&
+        !sameTaskWait(wait, call['arguments']) &&
+        call['argumentsRedacted'] != true &&
+        call['argumentsError'] == null) {
+      for (final row in rows.reversed) {
+        if (row['runId'] != run ||
+            row['type'] != 'runPaused' ||
+            row['taskWait']?['toolCallId'] != call['toolCallId'] ||
+            digest(row['taskWait']) != digest(wait))
+          continue;
+        final prior =
+            (row['checkpoint']?['next']?['calls'] as List?)?.firstOrNull;
+        if (prior is Json &&
+            prior['name'] == 'task_wait' &&
+            prior['toolCallId'] == call['toolCallId'] &&
+            prior['argumentsRedacted'] != true &&
+            prior['argumentsError'] == null &&
+            sameTaskWait(wait, prior['arguments'])) {
+          return {...call, 'arguments': prior['arguments']};
+        }
+      }
+    }
     if (call['name'] != 'task_dispatch' || wait['dispatch'] != null)
       return call;
     for (final row in rows.reversed) {
@@ -880,11 +906,15 @@ class DurableSession {
     Never unavailable() => throw StateError(
       'Reopen the task engine and enable task tools to resume',
     );
-    final ids = (wait['taskIds'] as List).cast<String>();
-    if (ids.isEmpty ||
+    if (!validTaskWait(wait) ||
         call['argumentsRedacted'] == true ||
-        call['argumentsError'] != null)
+        call['argumentsError'] != null ||
+        (call['name'] == 'task_wait' &&
+            (wait.containsKey('dispatch') ||
+                !sameTaskWait(wait, call['arguments'])))) {
       unavailable();
+    }
+    final ids = (wait['taskIds'] as List).cast<String>();
     final results = <Json>[];
     for (final id in ids) {
       if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(id)) unavailable();
@@ -915,12 +945,7 @@ class DurableSession {
       }
       results.add(receipt.toJson());
     }
-    if (call['name'] == 'task_wait') {
-      if (wait.containsKey('dispatch')) unavailable();
-      if (jsonEncode(call['arguments']['taskIds']) != jsonEncode(ids))
-        unavailable();
-      return {'tasks': results};
-    }
+    if (call['name'] == 'task_wait') return {'tasks': results};
     if (call['name'] != 'task_dispatch' || ids.length != 1) unavailable();
     return results.single;
   }
@@ -2183,8 +2208,11 @@ class DurableSession {
         taskWait = pause['taskWait'] as Json?;
         // A later approval recovery or older deadline checkpoint can omit
         // the wait. Never treat that same invocation as a fresh admission.
-        if (taskWait == null &&
-            checkpointCalls.firstOrNull?['name'] == 'task_dispatch') {
+        final waitingTool = const {
+          'task_dispatch',
+          'task_wait',
+        }.contains(checkpointCalls.firstOrNull?['name']);
+        if (taskWait == null && waitingTool) {
           final call = checkpointCalls.first['toolCallId'];
           taskWait = state.events.reversed
               .where(
@@ -2197,7 +2225,7 @@ class DurableSession {
         }
         if (taskWait == null &&
             pause['reason'] == 'awaitingTasks' &&
-            checkpointCalls.firstOrNull?['name'] == 'task_dispatch') {
+            waitingTool) {
           throw StateError('Missing task wait receipt');
         }
         if (taskWait case final Json wait) {
