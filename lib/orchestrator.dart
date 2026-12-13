@@ -742,6 +742,8 @@ final class Orchestrator {
         ? requested
         : env.permissionMode;
     if (env.permissionMode == 'plan') throw ToolFailure('taskReadOnlyParent');
+    if (env.redact(permissionMode) != permissionMode)
+      throw ToolFailure('protectedTaskControl');
     final watchDeadline = request.deadlineMs == null
         ? null
         : DateTime.now().add(Duration(milliseconds: request.deadlineMs!));
@@ -1330,6 +1332,7 @@ final class Orchestrator {
             ledger: childLedger,
             steering: live.steering,
             redactCredentialEvidence: env.redact,
+            redactScalar: env.redactScalar,
             resumed: resumed,
             saveContinuation: log.continuations.save,
             history: log.modelHistory(checkpoint, provider.adapter),
@@ -1393,6 +1396,7 @@ final class Orchestrator {
                     'arguments': redactTaskData(
                       row['arguments'] as Json,
                       env.redact,
+                      scalar: env.redactScalar,
                     ),
                     if (row['diff'] is String) 'diff': env.redact(row['diff']),
                   };
@@ -1404,7 +1408,11 @@ final class Orchestrator {
                   _transition(id, TaskState.running, {'approval': null});
                   announce({...row, 'arguments': const <String, dynamic>{}});
                 case 'questionAsked':
-                  final question = redactTaskData(row, env.redact);
+                  final question = redactTaskData(
+                    row,
+                    env.redact,
+                    scalar: env.redactScalar,
+                  );
                   _transition(id, TaskState.waitingInput, {'input': question});
                   announce({
                     ...question,

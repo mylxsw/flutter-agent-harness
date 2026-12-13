@@ -72,15 +72,21 @@ Json redactMcpEvidence(
 
 /// Mask a detached event, keeping routing IDs, status fields and checkpoint
 /// structure intact. A redacted checkpoint cannot supply executable arguments.
-void maskToolEvidence(Json event, Set<String> secrets) {
-  String mask(String text) => maskKnownCredentials(text, secrets);
+void maskToolEvidence(
+  Json event,
+  Set<String> secrets, {
+  String Function(String)? redact,
+  required bool Function(Object?) knownScalar,
+}) {
+  String mask(String text) =>
+      maskKnownCredentials(redact?.call(text) ?? text, secrets);
   Object? payload(Object? value) => switch (value) {
     String text => mask(text),
     List items => items.map(payload).toList(),
     Json fields => {
       for (final e in fields.entries) mask(e.key): payload(e.value),
     },
-    _ when matchesCredentialScalar(value, secrets) => redactedCredential,
+    _ when knownScalar(value) => redactedCredential,
     _ => value,
   };
 

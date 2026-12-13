@@ -105,6 +105,7 @@ abstract class SessionJournal
             'completed',
             'failed',
             'incomplete',
+            'denied',
             'cancelled',
             'interrupted',
             'branched',

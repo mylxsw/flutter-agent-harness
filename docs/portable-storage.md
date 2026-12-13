@@ -46,7 +46,9 @@ has its own sequence. Accept blob-only batches with zero rows. Release the
 lease on close. Keep model continuations private.
 
 Await `submit`, `queueAsync`, `steerAsync` and `cancelAsync` for durable receipts.
-Streaming text is provisional. A tool may already have run if its result
+While a workspace grant is committing, live input that introduces a new
+protected value receives `SessionBusy`. Retry after the decision. Input
+accepted earlier is checked before the rule write. Streaming text is provisional. A tool may already have run if its result
 commit fails. Reopen and inspect unresolved effects before attempting any
 retry. Reuse the original request ID with the same input. A custom policy
 must tolerate repeated `beforeExecution` checks, including after a commit wait.

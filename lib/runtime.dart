@@ -103,6 +103,9 @@ class Cancellation {
 }
 
 class Steering {
+  // During the rule transaction, a new protected input cannot change
+  // what is safe to persist. Existing receipts can still be replayed.
+  bool committingGrant = false;
   String? inputId;
   Cancellation? attempt;
   void interrupt(String id) {
@@ -358,6 +361,7 @@ class Run {
   final Set<String>? evidenceCredentials;
   final String Function(String, void Function(String))? redactInputEvidence;
   final String Function(String)? redactCredentialEvidence;
+  final bool Function(Object?)? redactScalar;
   final List<Json> history;
   final String? requestId;
   final void Function(Json)? beforeEffect, afterEffect;
@@ -470,6 +474,7 @@ class Run {
     this.redactInputEvidence,
     this.evidenceCredentials,
     this.redactCredentialEvidence,
+    this.redactScalar,
     this.parentRunId,
     this.approvalContext = const {},
     this.observe,
@@ -549,6 +554,10 @@ class Run {
     bool known(String value) =>
         evidenceSecrets.any(value.contains) ||
         (redactCredentialEvidence?.call(value) ?? value) != value;
+    bool knownScalar(Object? value) =>
+        matchesCredentialScalar(value, evidenceSecrets) ||
+        redactScalar?.call(value) == true ||
+        (value is num || value is bool) && known('$value');
     void rememberSecret(String secret) {
       evidenceSecrets.add(secret);
       protectedTurn = true;
@@ -589,7 +598,7 @@ class Run {
       final sanitized = redactMcpEvidence(
         event,
         known: known,
-        knownScalar: (value) => matchesCredentialScalar(value, evidenceSecrets),
+        knownScalar: knownScalar,
         found: rememberSecret,
       );
       final proseSecrets = displaySecrets();
@@ -620,7 +629,16 @@ class Run {
           redact: redactCredentialEvidence,
         );
       }
-      if (proseSecrets.isNotEmpty) maskToolEvidence(sanitized, proseSecrets);
+      if (proseSecrets.isNotEmpty ||
+          redactScalar != null ||
+          redactCredentialEvidence != null) {
+        maskToolEvidence(
+          sanitized,
+          proseSecrets,
+          redact: redactCredentialEvidence,
+          knownScalar: knownScalar,
+        );
+      }
       return sanitized;
     }
 
@@ -657,18 +675,9 @@ class Run {
         throw _JournalFailure(e, stack);
       }
       if (observe == null) return;
-      final notification =
-          (evidenceSecrets.isNotEmpty ||
-              type == 'runStarted' ||
-              type == 'modelResponded' ||
-              type == 'runFinished' ||
-              event.containsKey('responseModel') ||
-              isMcpInvocation(event['name']) ||
-              event.containsKey('feedback') ||
-              event['result'] is Json &&
-                  (event['result'] as Json).containsKey('feedback')
-          ? safe
-          : event);
+      // Observers and approvers can edit their copy without changing
+      // execution, the persisted event, or each other's view.
+      final notification = jsonDecode(jsonEncode(safe)) as Json;
       if (log case final CommitNotifications committed) {
         committed.afterCommit(() => observe!(notification));
       } else if (pending == null) {
@@ -1004,7 +1013,7 @@ class Run {
                 (e) => sensitive(e.key) || sensitive(e.value),
               ),
               List items => items.any(sensitive),
-              _ => matchesCredentialScalar(value, evidenceSecrets),
+              _ => knownScalar(value),
             };
             bool protectedScope() =>
                 proposal != null &&
@@ -1088,13 +1097,14 @@ class Run {
                   ...proposal!,
                 },
               };
-              Future<ApprovalDecision> answerLocally(Json proposal) =>
-                  decideWithReason?.call(proposal) ??
-                  (decide?.call(proposal) ??
-                          (approve?.call(proposal) ?? Future.value(false)).then(
-                            (yes) => yes ? 'once' : 'deny',
-                          ))
-                      .then(ApprovalDecision.new);
+              Future<ApprovalDecision> answerLocally(Json request) {
+                final proposal = jsonDecode(jsonEncode(request)) as Json;
+                return decideWithReason?.call(proposal) ??
+                    (decide?.call(proposal) ??
+                            (approve?.call(proposal) ?? Future.value(false))
+                                .then((yes) => yes ? 'once' : 'deny'))
+                        .then(ApprovalDecision.new);
+              }
 
               ApprovalRequest? ticket;
               final ApprovalDecision answer;
@@ -1224,6 +1234,7 @@ class Run {
                 }
                 if (allowed && gate != null) {
                   try {
+                    if (operation != null) steering?.committingGrant = true;
                     saved = await gate.persist(answer.grant, name, proposal!, {
                       ...call,
                       'sessionId': log.sessionId,
@@ -1235,6 +1246,8 @@ class Run {
                     rethrow;
                   } catch (e) {
                     throw HostFailure('grant', e);
+                  } finally {
+                    if (operation != null) steering?.committingGrant = false;
                   }
                 }
                 emit('approvalDecided', {

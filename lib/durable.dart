@@ -1689,18 +1689,26 @@ class DurableSession {
       journal: writer,
       liveText: _protectedInputs,
       redactText: (text) {
-        final mcp = gate?.tools['mcp_invoke'];
-        _inputCredentials.addAll(mcp?.credentialValues?.call() ?? const []);
+        final discovered = <String>{
+          ...?gate?.tools['mcp_invoke']?.credentialValues?.call(),
+        };
         final evidence =
-            redactInputEvidence?.call(text, _inputCredentials.add) ?? text;
+            redactInputEvidence?.call(text, discovered.add) ?? text;
         final redacted = redactJournal?.call(evidence) ?? evidence;
-        if (isCredentialText(redacted)) {
-          _inputCredentials
+        final protected = isCredentialText(redacted);
+        if (protected) {
+          discovered
             ..add(redacted)
             ..addAll(credentialValuesInText(redacted));
-          return redactedCredential;
         }
-        return maskKnownCredentials(redacted, _inputCredentials);
+        if (steering.committingGrant &&
+            discovered.any((value) => !_inputCredentials.contains(value))) {
+          throw SessionBusy();
+        }
+        _inputCredentials.addAll(discovered);
+        return protected
+            ? redactedCredential
+            : maskKnownCredentials(redacted, _inputCredentials);
       },
       onStatus: onEvent,
       onReceive: (e) {
@@ -2313,7 +2321,8 @@ class DurableSession {
         pauseOnUnansweredQuestion: pauseOnUnansweredQuestion,
         strictLimits: strictLimits,
         redactInputEvidence: redactInputEvidence,
-        redactCredentialEvidence: redactJournal,
+        redactCredentialEvidence: scope?.environment.redact ?? redactJournal,
+        redactScalar: scope?.environment.redactScalar,
         steering: steering,
         questionTimeout: questionTimeout,
         inputReceipt: inputReceipt,

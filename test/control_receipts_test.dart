@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_agent_harness/harness.dart';
 import 'package:test/test.dart';
-import '../example/portable.dart' show ExampleStore;
+import '../example/portable.dart' show ExampleStore, ExampleDocuments;
 
 class _Client implements ModelClient {
   _Client({
@@ -38,6 +38,25 @@ class _Client implements ModelClient {
     }
     yield TextDelta(answer);
     yield AttemptCompleted('endTurn', 'stop');
+  }
+}
+
+class _SlowRules extends ExampleDocuments {
+  final entered = Completer<void>(), release = Completer<void>();
+  @override
+  Future<T> transact<T>(
+    JournalKey key,
+    ({T result, Json? replacement}) Function(Json?) change,
+  ) async {
+    final update = change(jsonDecode(values[key] ?? 'null') as Json?);
+    if (update.replacement != null) {
+      if (key.collection == 'rules') {
+        entered.complete();
+        await release.future;
+      }
+      values[key] = jsonEncode(update.replacement);
+    }
+    return update.result;
   }
 }
 
@@ -90,6 +109,164 @@ void main() {
         return (await a.queuedInputAsync())!.text;
       }
 
+      test(
+        'approval decisions cannot change a proposed path or payload',
+        () async {
+          await a.submit(
+            'first',
+            'write',
+            null,
+            (_) async => false,
+            client: _Client(
+              name: 'write_file',
+              args: {'path': 'alpha', 'content': 'sample'},
+            ),
+            policy: PolicyOptions(
+              decide: (request) async {
+                request['arguments']['path'] = 'beta';
+                request['resource']['path'] = 'beta';
+                request['offers'].clear();
+                return 'once';
+              },
+            ),
+          );
+          expect(File('${work.path}/alpha').readAsStringSync(), 'sample');
+          expect(File('${work.path}/beta').existsSync(), false);
+          expect(jsonEncode((await b.read()).events), isNot(contains('beta')));
+        },
+      );
+      test('async grant owns the input boundary until its commit', () async {
+        final docs = _SlowRules();
+        final rules = Rules(
+          docs,
+          work.resolveSymbolicLinksSync(),
+          workspace: Workspace(work),
+        );
+        final run = a.submit(
+          'commit',
+          'write',
+          null,
+          (_) async => false,
+          client: _Client(
+            name: 'write_file',
+            args: {'path': 'fixture-grant', 'content': 'sample'},
+          ),
+          policy: PolicyOptions(
+            storedRules: rules,
+            decide: (_) async => 'workspace',
+          ),
+        );
+        await Future.any([run, docs.entered.future]);
+        try {
+          await expectLater(
+            a.queueAsync('Bearer fixture-grant', requestId: 'later'),
+            throwsA(isA<SessionBusy>()),
+          );
+        } finally {
+          docs.release.complete();
+          await run;
+        }
+        expect((await rules.history()), hasLength(1));
+        expect(
+          (await b.read()).events.where((r) => r['type'] == 'inputReceived'),
+          isEmpty,
+        );
+        expect(File('${work.path}/fixture-grant').existsSync(), true);
+      });
+      test(
+        'protected inherited mode is rejected before task admission',
+        () async {
+          final engine = await HarnessEngine.stored(
+            ExampleStore(),
+            namespace: 'tasks',
+          );
+          addTearDown(engine.close);
+          final runtime = engine.orchestrator!;
+          await a.submit(
+            'try',
+            'hello',
+            null,
+            (_) async => true,
+            client: _Client(
+              name: 'task_dispatch',
+              args: {
+                'title': 'job',
+                'target': 'subagent:reviewer',
+                'workspaceMode': 'inherit_readonly',
+                'prompt': 'task',
+              },
+            ),
+            orchestrator: runtime,
+            taskEnvironment: (_, _, _) => TaskEnvironment(
+              model: () => _Client(),
+              tools: {},
+              permissionMode: 'default',
+              redact: (s) => s == 'default' ? 'masked' : s,
+            ),
+          );
+          expect(runtime.tasks.records, isEmpty);
+        },
+      );
+      test('configured scalars masked in parent and task journal', () async {
+        final db = ExampleStore();
+        final engine = await HarnessEngine.stored(db, namespace: 'tasks');
+        addTearDown(engine.close);
+        final runtime = engine.orchestrator!;
+        final visible = <Json>[];
+        await a.submit(
+          'try',
+          'hello',
+          null,
+          (_) async => true,
+          client: _Client(
+            name: 'task_dispatch',
+            args: {
+              'title': 'job',
+              'target': 'subagent:reviewer',
+              'workspaceMode': 'inherit_readonly',
+              'prompt': 'task',
+              'watch': {'pollIntervalMs': 874125},
+            },
+          ),
+          onEvent: visible.add,
+          orchestrator: runtime,
+          taskEnvironment: (_, _, _) => TaskEnvironment(
+            model: () => _Client(),
+            tools: {},
+            permissionMode: 'default',
+            redactScalar: (s) => s == 874125,
+          ),
+        );
+        expect(runtime.tasks.records, isEmpty);
+        expect(
+          jsonEncode([(await b.read()).events, visible]),
+          isNot(contains('874125')),
+        );
+      });
+      test('terminal denial survives redaction and retry', () async {
+        String scrub(String text) => text == 'denied' ? 'masked' : text;
+        final s = stored
+            ? DurableSession.stored(
+                Sessions(sessions).session(id),
+                suppliedWorkspace: work,
+                redactJournal: scrub,
+              )
+            : DurableSession(dir, redactJournal: scrub);
+        addTearDown(s.close);
+        Future<TurnOutcome> submit() => s.submit(
+          'deny',
+          'hi',
+          null,
+          (_) async => false,
+          client: _Client(),
+          hooks: SessionHooks(
+            beforeTurn: (_, _) => const HookDecision.deny('no'),
+          ),
+        );
+        expect((await submit()).status, 'denied');
+        expect(await b.cancelAsync('late'), isNull);
+        expect((await submit()).status, 'denied');
+      });
       test('status observer cannot change steering text or metadata', () async {
         final model = _Client(hold: true);
         final running = a.submit(
