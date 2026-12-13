@@ -40,3 +40,4 @@ export 'workspace.dart' show Workspace;
 export 'hooks.dart';
 export 'watcher.dart';
 export 'external_agent.dart';
+export 'schedule.dart';

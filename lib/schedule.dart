@@ -4,7 +4,8 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import 'adapters/storage.dart';
-import 'runtime.dart' show Json, newId;
+import 'runtime.dart' show Json, newId, HostFailure;
+import 'storage.dart';
 import 'src/graph_files.dart';
 
 typedef _ScheduleRunner =
@@ -19,7 +20,8 @@ final class ScheduleManager {
     required _ScheduleRunner run,
     String? Function(String id, int occurrence)? recoverSession,
     required void Function(Object, StackTrace) onError,
-  }) : _directory = privateDirectory(directory),
+  }) : _files = privateDirectory(directory),
+       _journal = null,
        _run = run,
        _onError = onError {
     _lock = lockGraphDirectory(_directory.path);
@@ -30,29 +32,7 @@ final class ScheduleManager {
         if (saved['schemaVersion'] != 1) {
           throw const FormatException('Unsupported schedule store');
         }
-        final rows = <String, Json>{};
-        var recovered = false;
-        for (final row in (saved['schedules'] as List).cast<Json>()) {
-          final interrupted = row['lastStatus'] == 'running';
-          rows[row['id'] as String] = interrupted
-              ? {
-                  ...row,
-                  'lastStatus': 'interrupted',
-                  'lastSessionId':
-                      row['lastSessionId'] ??
-                      recoverSession?.call(
-                        row['id'] as String,
-                        row['runs'] as int,
-                      ),
-                }
-              : row;
-          recovered |= interrupted;
-        }
-        if (recovered) {
-          _save(rows);
-        } else {
-          _rows = rows;
-        }
+        _restore((saved['schedules'] as List).cast<Json>(), recoverSession);
       }
       _arm();
     } catch (_) {
@@ -61,7 +41,92 @@ final class ScheduleManager {
     }
   }
 
-  final Directory _directory;
+  ScheduleManager._stored(this._journal, this._run, this._onError)
+    : _files = null;
+
+  /// Each claim commits before the callback. A committed claim left running
+  /// on restart becomes interrupted and is never executed a second time.
+  static Future<ScheduleManager> open(
+    JournalStore store, {
+    required String namespace,
+    required _ScheduleRunner run,
+    String? Function(String id, int occurrence)? recoverSession,
+    required void Function(Object, StackTrace) onError,
+  }) async {
+    final journal = await JournalBuffer.acquire(store, (
+      collection: 'schedules',
+      id: namespace,
+    ));
+    try {
+      final manager = ScheduleManager._stored(journal, run, onError);
+      final latest = <String, Json>{};
+      for (final entry in journal.rows) {
+        final id = entry['id'] as String;
+        if (entry['schemaVersion'] != 1 ||
+            entry['deleted'] != true && entry['record']?['id'] != id)
+          throw const FormatException('Invalid schedule record');
+        if (entry['deleted'] == true) {
+          latest.remove(id);
+        } else {
+          latest[id] = entry['record'];
+        }
+      }
+      manager._rows = latest;
+      manager._restore(latest.values, recoverSession);
+      await manager._flush();
+      manager._arm();
+      return manager;
+    } catch (error, stack) {
+      try {
+        await journal.close();
+      } finally {
+        Error.throwWithStackTrace(error, stack);
+      }
+    }
+  }
+
+  void _restore(
+    Iterable<Json> saved,
+    String? Function(String, int)? recoverSession,
+  ) {
+    final rows = <String, Json>{};
+    var recovered = false;
+    for (final row in saved) {
+      final interrupted = row['lastStatus'] == 'running';
+      rows[row['id'] as String] = interrupted
+          ? {
+              ...row,
+              'lastStatus': 'interrupted',
+              'lastSessionId':
+                  row['lastSessionId'] ??
+                  recoverSession?.call(row['id'] as String, row['runs'] as int),
+            }
+          : row;
+      recovered |= interrupted;
+    }
+    if (recovered) {
+      _save(rows);
+    } else {
+      _published = _rows = rows;
+    }
+  }
+
+  final Directory? _files;
+  Directory get _directory => _files!;
+  final JournalBuffer? _journal;
+  bool _closed = false, _failed = false;
+  bool get _open => !_closed && !_failed;
+  Map<String, Json> _published = {};
+  Future<void> _flush() async {
+    try {
+      await _journal?.flush();
+    } catch (error) {
+      _failed = true;
+      _timer?.cancel();
+      throw HostFailure('schedules', error);
+    }
+  }
+
   final _ScheduleRunner _run;
   final void Function(Object, StackTrace) _onError;
   File get _file => File(p.join(_directory.path, 'index.json'));
@@ -74,9 +139,52 @@ final class ScheduleManager {
 
   bool get hasPendingWork => _running.isNotEmpty || _timer?.isActive == true;
 
-  List<Json> list() => _rows.values.map(_public).toList();
+  List<Json> list() => _published.values.map(_public).toList();
+
+  Future<Json> addAsync({
+    required String prompt,
+    required String workspace,
+    required int everySeconds,
+    required int maxRuns,
+    String? config,
+    String? model,
+    String? profile,
+  }) async {
+    final result = _add(
+      prompt: prompt,
+      workspace: workspace,
+      everySeconds: everySeconds,
+      maxRuns: maxRuns,
+      config: config,
+      model: model,
+      profile: profile,
+    );
+    await _flush();
+    return result;
+  }
 
   Json add({
+    required String prompt,
+    required String workspace,
+    required int everySeconds,
+    required int maxRuns,
+    String? config,
+    String? model,
+    String? profile,
+  }) {
+    if (_journal != null) throw StateError('Use addAsync for stored schedules');
+    return _add(
+      prompt: prompt,
+      workspace: workspace,
+      everySeconds: everySeconds,
+      maxRuns: maxRuns,
+      config: config,
+      model: model,
+      profile: profile,
+    );
+  }
+
+  Json _add({
     required String prompt,
     required String workspace,
     required int everySeconds,
@@ -116,7 +224,19 @@ final class ScheduleManager {
     return _public(row);
   }
 
+  Future<Json> pauseAsync(String id) async {
+    final result = _pause(id);
+    await _flush();
+    return result;
+  }
+
   Json pause(String id) {
+    if (_journal != null)
+      throw StateError('Use pauseAsync for stored schedules');
+    return _pause(id);
+  }
+
+  Json _pause(String id) {
     _requireOpen();
     final row = _rows[id];
     if (row == null) throw const FormatException('Unknown schedule');
@@ -126,7 +246,19 @@ final class ScheduleManager {
     return _public(paused);
   }
 
+  Future<bool> deleteAsync(String id) async {
+    final result = _delete(id);
+    await _flush();
+    return result;
+  }
+
   bool delete(String id) {
+    if (_journal != null)
+      throw StateError('Use deleteAsync for stored schedules');
+    return _delete(id);
+  }
+
+  bool _delete(String id) {
     _requireOpen();
     if (!_rows.containsKey(id)) return false;
     _save({..._rows}..remove(id));
@@ -137,10 +269,27 @@ final class ScheduleManager {
   Json _public(Json row) => {...row}..remove('job');
 
   void _save(Map<String, Json> rows) {
-    writeExternalJson(_file, {
-      'schemaVersion': 1,
-      'schedules': rows.values.toList(),
-    });
+    if (_journal == null) {
+      writeExternalJson(_file, {
+        'schemaVersion': 1,
+        'schedules': rows.values.toList(),
+      });
+      _published = rows;
+    } else {
+      for (final entry in rows.entries) {
+        if (!identical(_rows[entry.key], entry.value)) {
+          _journal.add({
+            'schemaVersion': 1,
+            'id': entry.key,
+            'record': entry.value,
+          });
+        }
+      }
+      for (final id in _rows.keys.where((id) => !rows.containsKey(id))) {
+        _journal.add({'schemaVersion': 1, 'id': id, 'deleted': true});
+      }
+      _journal.afterCommit(() => _published = rows);
+    }
     _rows = rows;
   }
 
@@ -155,7 +304,7 @@ final class ScheduleManager {
   void _arm({Duration minimum = Duration.zero}) {
     _timer?.cancel();
     _timer = null;
-    if (_lock == null) return;
+    if (!_open) return;
     DateTime? first;
     for (final row in _rows.values) {
       if (_running.containsKey(row['id'])) continue;
@@ -209,12 +358,25 @@ final class ScheduleManager {
 
   Future<void> _execute(String id, Json job) async {
     try {
+      if (_journal != null) {
+        await _flush();
+        final row = _rows[id];
+        if (!_open || row == null || row['runs'] != job['occurrence']) return;
+        if (row['paused'] == true) {
+          _save({
+            ..._rows,
+            id: {...row, 'lastStatus': 'interrupted'},
+          });
+          await _flush();
+          return;
+        }
+      }
       int? code;
       String? sessionId;
       try {
         code = await _run(job, (startedSessionId) {
           final current = _rows[id];
-          if (_lock == null ||
+          if (!_open ||
               current == null ||
               current['runs'] != job['occurrence'] ||
               current['lastStatus'] != 'running') {
@@ -226,6 +388,7 @@ final class ScheduleManager {
               ..._rows,
               id: {...current, 'lastSessionId': sessionId},
             });
+            if (_journal != null) unawaited(_flush().catchError(_onError));
           } on FileSystemException catch (error, stack) {
             // The journal already identifies this run. Retry the projection
             // with the exit result, or reconcile it from that journal on open.
@@ -246,7 +409,7 @@ final class ScheduleManager {
 
   Future<void> _publishResult(String id, int? code, String? sessionId) async {
     var reported = false;
-    while (_lock != null && _rows[id] != null) {
+    while (_open && _rows[id] != null) {
       final current = _rows[id]!;
       try {
         _save({
@@ -258,6 +421,7 @@ final class ScheduleManager {
             'lastSessionId': sessionId ?? current['lastSessionId'],
           },
         });
+        if (_journal != null) await _flush();
         return;
       } on FileSystemException catch (error, stack) {
         if (!reported) _onError(error, stack);
@@ -283,7 +447,7 @@ final class ScheduleManager {
   }
 
   void _requireOpen() {
-    if (_lock == null) throw StateError('Schedule store is closed');
+    if (!_open) throw StateError('Schedule store is closed');
   }
 
   /// Cancels future fires and drains callbacks. The host owns interruption of
@@ -291,7 +455,8 @@ final class ScheduleManager {
   Future<void> close() => _closing ??= _close();
 
   Future<void> _close() async {
-    final lock = _lock!;
+    final lock = _lock;
+    _closed = true;
     _lock = null;
     _timer?.cancel();
     _timer = null;
@@ -299,7 +464,12 @@ final class ScheduleManager {
     try {
       await Future.wait(_running.values.toList());
     } finally {
-      closeGraphLock(lock);
+      if (lock != null) closeGraphLock(lock);
+      try {
+        await _journal?.close();
+      } catch (error) {
+        throw HostFailure('schedules', error);
+      }
     }
   }
 }
