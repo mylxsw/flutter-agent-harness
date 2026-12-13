@@ -187,17 +187,21 @@ final class TaskWatcher {
   final JournalBuffer? _journal;
   final _published = <String, Json>{};
   bool get stored => _journal != null;
-  bool _closed = false, _failed = false;
-  bool get _open => !_closed && !_failed;
+  bool _closed = false;
+  HostFailure? _failure;
+
+  /// A failed writer cannot observe further progress until reopened.
+  HostFailure? get failure => _failure;
+  bool get _open => !_closed && _failure == null;
   Future<void>? _closing;
 
   Future<void> flush() async {
     try {
       await _journal?.flush();
     } catch (error, stack) {
-      final failure = HostFailure('watches', error);
-      if (!_failed && !_closed) _wakes.addError(failure, stack);
-      _failed = true;
+      final first = _failure == null;
+      final failure = _failure ??= HostFailure('watches', error);
+      if (first && !_closed) _wakes.addError(failure, stack);
       Error.throwWithStackTrace(failure, stack);
     }
   }
@@ -429,7 +433,7 @@ final class TaskWatcher {
     final watch = _records[id];
     return watch?.row['cancelPending'] == true
         ? _cancelAdapter(watch!)
-        : Future.value();
+        : flush();
   }
 
   Future<void> _stop(_Watch watch, TaskState state) {
@@ -690,12 +694,20 @@ final class TaskWatcher {
             ),
           );
     var sequence = watch.row['wakeSequence'] as int;
-    final safe = _redact == null
-        ? observation.toJson()
-        : {
-            ...observation.toJson(),
-            'data': redactTaskData(observation.data, _redact),
-          };
+    // Detach mutable adapter data before either the durable or live path
+    // captures it. Later adapter mutations must not change a wake.
+    final safe =
+        jsonDecode(
+              jsonEncode(
+                _redact == null
+                    ? observation.toJson()
+                    : {
+                        ...observation.toJson(),
+                        'data': redactTaskData(observation.data, _redact),
+                      },
+              ),
+            )
+            as Json;
     final wakes = [
       for (final reason in reasons)
         {
@@ -780,6 +792,7 @@ final class TaskWatcher {
   }
 
   void _requireStarted() {
+    if (_failure case final failure?) throw failure;
     if (!_open || !_started) throw StateError('Watcher is not running');
   }
 

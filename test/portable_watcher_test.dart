@@ -4,6 +4,7 @@ import 'package:test/test.dart';
 import '../example/portable.dart' show ExampleStore;
 
 class _Agent extends ExternalAgentAdapter {
+  final data = <String, dynamic>{'answer': 'ok'};
   int calls = 0, polls = 0, lookups = 0, cancels = 0;
   @override
   ExternalAgentCapabilities get capabilities =>
@@ -23,10 +24,7 @@ class _Agent extends ExternalAgentAdapter {
   @override
   Future<ExternalObservation> poll(ExternalReceipt receipt) async {
     polls++;
-    return const ExternalObservation(
-      TaskState.succeeded,
-      data: {'answer': 'ok'},
-    );
+    return ExternalObservation(TaskState.succeeded, data: data);
   }
 
   @override
@@ -52,6 +50,163 @@ void main() {
     prompt: 'check',
     workspace: 'tenant',
   );
+  TaskScope owner(TreeBudget budget, [String workspace = 'tenant']) =>
+      TaskScope(
+        sessionId: 'session',
+        runId: 'c' * 32,
+        budget: budget,
+        environment: TaskEnvironment(
+          workspace: workspace,
+          model: () => throw StateError('no model'),
+          permissionMode: 'default',
+          tools: {},
+          resumeContext: {},
+        ),
+      );
+  TaskRequest request(String key) => TaskRequest({
+    'target': target,
+    'title': 'check',
+    'prompt': 'check',
+    'workspaceMode': 'remote',
+  }, defaultKey: key);
+
+  for (final stage in ['receipt', 'terminal', 'success']) {
+    test('wait and concurrent cancel honor watch commit $stage', () async {
+      final watcher = await open()
+        ..start();
+      final engine = await HarnessEngine.stored(
+        ExampleStore(),
+        namespace: 'tasks',
+        externalWatches: watcher,
+      );
+      final runtime = engine.orchestrator!;
+      final entered = Completer<void>(), release = Completer<void>();
+      final failure = StateError('not committed');
+      final failed = throwsA(
+        isA<HostFailure>().having((e) => e.cause, 'cause', same(failure)),
+      );
+      db.beforeCommit = (batch) async {
+        final row = batch.rows.last['record'];
+        if (row['receipt'] == null ||
+            stage != 'receipt' && row['pollCount'] == 0)
+          return;
+        entered.complete();
+        await release.future;
+        if (stage != 'success') throw failure;
+      };
+      final task = await runtime.dispatchAsync(
+        owner(TreeBudget()),
+        request('job'),
+      );
+      final spec = {
+        'taskIds': [task.id],
+      };
+      final waiting = expectLater(
+        runtime
+            .wait('session', spec, Cancellation())
+            .timeout(const Duration(seconds: 3)),
+        stage == 'success' ? completes : failed,
+      );
+      await entered.future.timeout(const Duration(seconds: 3));
+      var returned = false;
+      Future<void>? cancel;
+      if (stage != 'receipt') {
+        cancel = expectLater(
+          runtime
+              .cancel('session', task.id)
+              .whenComplete(() => returned = true),
+          stage == 'success'
+              ? completion(containsPair('state', 'succeeded'))
+              : failed,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(returned, isFalse);
+        expect(runtime.hasLiveTasks('session'), isTrue);
+        expect(watcher.pendingWakeups, isEmpty);
+      }
+      release.complete();
+      await waiting;
+      await cancel;
+      expect(agent.cancels, 0);
+      if (stage != 'success') {
+        expect(runtime.hasLiveTasks('session'), isTrue);
+        await expectLater(
+          runtime.wait('session', spec, Cancellation()),
+          failed,
+        );
+      } else {
+        expect(runtime.hasLiveTasks('session'), isFalse);
+      }
+      await engine.close();
+      await expectLater(
+        watcher.close(),
+        stage == 'success' ? completes : failed,
+      );
+      expect(db.owners, isEmpty);
+    });
+  }
+
+  test('observation is detached before commit and matches replay', () async {
+    final watcher = await open()
+      ..start();
+    final entered = Completer<void>(), release = Completer<void>();
+    db.beforeCommit = (batch) async {
+      if (batch.rows.last['record']['pollCount'] != 1) return;
+      entered.complete();
+      await release.future;
+    };
+    final nested = ['original'];
+    agent.data['nested'] = nested;
+    final delivered = watcher.wakeups.first;
+    final id = await launch(watcher);
+    await entered.future;
+    nested[0] = 'edited';
+    agent.data['answer'] = 'changed';
+    release.complete();
+    final event = await delivered;
+    expect(event.observation.data, {
+      'answer': 'ok',
+      'nested': ['original'],
+    });
+    expect(watcher.status(id)!['observation'], event.observation.toJson());
+    await watcher.close();
+    final again = await open();
+    expect(
+      again.pendingWakeups.single.observation.toJson(),
+      event.observation.toJson(),
+    );
+    await again.close();
+  });
+
+  test(
+    'rejected async admission releases its slot and permits another job',
+    () async {
+      final watcher = await open()
+        ..start();
+      final engine = await HarnessEngine.stored(
+        ExampleStore(),
+        namespace: 'tasks',
+        externalWatches: watcher,
+      );
+      final runtime = engine.orchestrator!;
+      final budget = TreeBudget(maxConcurrency: 1);
+      await expectLater(
+        runtime.dispatchAsync(owner(budget, ''), request('bad')),
+        throwsArgumentError,
+      );
+      expect(runtime.listSession('session').single['state'], 'failed');
+      expect(runtime.hasLiveTasks('session'), isFalse);
+      expect(agent.calls, 0);
+      final wake = watcher.wakeups.first;
+      final valid = await runtime.dispatchAsync(owner(budget), request('good'));
+      await runtime.applyExternalWakeAsync(await wake);
+      expect(runtime.statusFor('session', valid.id)['state'], 'succeeded');
+      expect(agent.calls, 1);
+      await engine.close();
+      await watcher.close();
+    },
+  );
+
   test(
     'external task, durable wake, restart before and after acknowledgement',
     () async {

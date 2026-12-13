@@ -560,8 +560,7 @@ final class Orchestrator {
   Future<TaskRecord> dispatchAsync(TaskScope scope, TaskRequest request) async {
     _checkFailure();
     final task = _dispatch(scope, request);
-    await tasks.flush();
-    await _admissions[task.id];
+    await (_admissions[task.id] ?? tasks.flush());
     _checkFailure();
     return task;
   }
@@ -711,20 +710,16 @@ final class Orchestrator {
           ? null
           : Duration(milliseconds: request.stallAfterMs!),
     );
-    FutureOr<void> admit() {
+    final watcher = externalWatches!;
+    void rejected() {
+      _transition(id, TaskState.failed, {
+        'reason': 'externalWatchAdmissionFailed',
+        'watch': {...task.toJson()['watch'] as Json, 'active': false},
+      });
+    }
+
+    if (tasks.buffer == null && !watcher.stored) {
       try {
-        final watcher = externalWatches!;
-        if (watcher.stored)
-          return watcher
-              .dispatchAsync(
-                target: request.target,
-                parent: id,
-                idempotencyKey: id,
-                prompt: request.prompt,
-                workspace: scope.environment.workspace,
-                options: options,
-              )
-              .then<void>((_) {});
         watcher.dispatch(
           target: request.target,
           parent: id,
@@ -734,38 +729,52 @@ final class Orchestrator {
           options: options,
         );
       } catch (_) {
-        // If the watch exists, recovery owns the committed intent.
-        if (externalWatches!.status(watchId) == null) {
-          _transition(id, TaskState.failed, {
-            'reason': 'externalWatchAdmissionFailed',
-            'watch': {...task.toJson()['watch'] as Json, 'active': false},
-          });
+        if (watcher.status(watchId) == null) {
+          rejected();
           rethrow;
         }
       }
-    }
-
-    if (tasks.buffer == null && !externalWatches!.stored) {
-      admit();
     } else {
       final admission = _admissions[id] = tasks.flush().then((_) async {
-        await admit();
-        await tasks.flush();
+        try {
+          await watcher.dispatchAsync(
+            target: request.target,
+            parent: id,
+            idempotencyKey: id,
+            prompt: request.prompt,
+            workspace: scope.environment.workspace,
+            options: options,
+          );
+        } on HostFailure {
+          // The store may have committed the intent. Reconcile on reopen.
+          rethrow;
+        } catch (_) {
+          if (watcher.status(watchId) != null) return;
+          rejected();
+          tasks.afterCommit(() => _releaseExternal(id, task.rootRunId));
+          await tasks.flush();
+          rethrow;
+        }
       });
+      // dispatchAsync awaits the admission. Ledger errors already notify
+      // all waiters, a rejected external job must not poison other jobs.
+      void forget() {
+        _admissions.remove(id);
+      }
+
       unawaited(
-        admission
-            .then<void>(
-              (_) {},
-              onError: (Object e, StackTrace st) {
-                _failure = (e, st);
-                _notify();
-              },
-            )
-            .whenComplete(() => _admissions.remove(id)),
+        admission.then<void>((_) => forget(), onError: (Object _) => forget()),
       );
     }
     _externalBudgets[id] = scope.budget;
     return tasks.lookup(id)!;
+  }
+
+  void _releaseExternal(String id, String rootRunId) {
+    if (_externalBudgets.remove(id) case final budget?) {
+      budget._active--;
+      _discardIdleBudget(rootRunId);
+    }
   }
 
   /// Fold an at-least-once watch delivery into the task ledger before
@@ -819,12 +828,7 @@ final class Orchestrator {
       _transition(task.id, state, data);
     }
     if (state.terminal) {
-      tasks.afterCommit(() {
-        if (_externalBudgets.remove(task.id) case final budget?) {
-          budget._active--;
-          _discardIdleBudget(task.rootRunId);
-        }
-      });
+      tasks.afterCommit(() => _releaseExternal(task.id, task.rootRunId));
     }
     return task.owner;
   }
@@ -1450,7 +1454,8 @@ final class Orchestrator {
           .where((wake) => wake.taskId == watchId)
           .lastOrNull;
       if (wake != null) await applyExternalWakeAsync(wake);
-      return tasks.lookup(id)!.toJson();
+      await tasks.flush();
+      return _published(owner, id, parent).toJson();
     }
     final live = _live[id];
     if (live == null && _canReattach(task)) {
@@ -1565,9 +1570,22 @@ final class Orchestrator {
       }
       await tasks.flush();
     }
-    if (_ready(_selected(owner, spec), spec) || cancel.cancelled)
-      return tasks.flush();
+    _checkFailure();
+    final selected = _selected(owner, spec);
+    if (_ready(selected, spec) || cancel.cancelled) return tasks.flush();
+    final watcher =
+        selected.any((t) => !t.state.terminal && t.externalWatchId != null)
+        ? externalWatches
+        : null;
+    if (watcher?.failure case final failure?) throw failure;
     final pending = Completer<void>();
+    final errors = watcher?.wakeups.listen(
+      null,
+      onError: (Object e, StackTrace st) {
+        if (!pending.isCompleted && watcher.failure != null)
+          pending.completeError(e, st);
+      },
+    );
     void wake() {
       if (!pending.isCompleted &&
           (_failure != null ||
@@ -1586,6 +1604,7 @@ final class Orchestrator {
     } finally {
       remove();
       _listeners.remove(wake);
+      await errors?.cancel();
     }
   }
 
