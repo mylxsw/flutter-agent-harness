@@ -50,7 +50,7 @@ final class ScheduleManager {
     JournalStore store, {
     required String namespace,
     required _ScheduleRunner run,
-    String? Function(String id, int occurrence)? recoverSession,
+    FutureOr<String?> Function(String id, int occurrence)? recoverSession,
     required void Function(Object, StackTrace) onError,
   }) async {
     final journal = await JournalBuffer.acquire(store, (
@@ -72,7 +72,19 @@ final class ScheduleManager {
         }
       }
       manager._rows = latest;
-      manager._restore(latest.values, recoverSession);
+      final sessions = <String, String?>{};
+      if (recoverSession != null) {
+        for (final entry in latest.entries) {
+          final row = entry.value;
+          if (row['lastStatus'] == 'running' && row['lastSessionId'] == null) {
+            sessions[entry.key] = await recoverSession(
+              entry.key,
+              row['runs'] as int,
+            );
+          }
+        }
+      }
+      manager._restore(latest.values, (id, _) => sessions[id]);
       await manager._flush();
       manager._arm();
       return manager;
@@ -117,14 +129,22 @@ final class ScheduleManager {
   bool _closed = false, _failed = false;
   bool get _open => !_closed && !_failed;
   Map<String, Json> _published = {};
-  Future<void> _flush() async {
-    try {
-      await _journal?.flush();
-    } catch (error) {
-      _failed = true;
-      _timer?.cancel();
-      throw HostFailure('schedules', error);
-    }
+  // A later mutation can join the same drain. Only wait for the rows of
+  // this operation, so a failed later claim cannot undo a successful add.
+  Future<void> _flush() {
+    if (_journal == null) return Future.value();
+    final committed = Completer<void>();
+    _journal.afterCommit(committed.complete);
+    unawaited(
+      _journal.flush().catchError((Object error, StackTrace stack) {
+        _failed = true;
+        _timer?.cancel();
+        if (!committed.isCompleted) {
+          committed.completeError(HostFailure('schedules', error), stack);
+        }
+      }),
+    );
+    return committed.future;
   }
 
   final _ScheduleRunner _run;
@@ -160,6 +180,7 @@ final class ScheduleManager {
       profile: profile,
     );
     await _flush();
+    _arm();
     return result;
   }
 
@@ -220,7 +241,7 @@ final class ScheduleManager {
       },
     };
     _save({..._rows, id: row});
-    _arm();
+    if (_journal == null) _arm();
     return _public(row);
   }
 
@@ -307,7 +328,8 @@ final class ScheduleManager {
     if (!_open) return;
     DateTime? first;
     for (final row in _rows.values) {
-      if (_running.containsKey(row['id'])) continue;
+      if (!_published.containsKey(row['id']) || _running.containsKey(row['id']))
+        continue;
       final due = _due(row);
       if (due != null && (first == null || due.isBefore(first))) first = due;
     }
@@ -322,7 +344,9 @@ final class ScheduleManager {
     try {
       for (final row in _rows.values.toList()) {
         final id = row['id'] as String;
-        if (_running.containsKey(id) || _due(row)?.isAfter(now) != false) {
+        if (!_published.containsKey(id) ||
+            _running.containsKey(id) ||
+            _due(row)?.isAfter(now) != false) {
           continue;
         }
         final count = (row['runs'] as int) + 1;
@@ -340,13 +364,14 @@ final class ScheduleManager {
             'lastSessionId': null,
           },
         });
-        _running[id] = Future.microtask(
-          () => _execute(id, {
-            ...row['job'] as Json,
-            'scheduleId': id,
-            'occurrence': count,
-          }),
-        );
+        final job = <String, dynamic>{
+          ...row['job'] as Json,
+          'scheduleId': id,
+          'occurrence': count,
+        };
+        _running[id] = _journal == null
+            ? Future.microtask(() => _execute(id, job))
+            : _execute(id, job);
       }
     } catch (error, stack) {
       minimum = const Duration(seconds: 1);
@@ -358,19 +383,9 @@ final class ScheduleManager {
 
   Future<void> _execute(String id, Json job) async {
     try {
-      if (_journal != null) {
-        await _flush();
-        final row = _rows[id];
-        if (!_open || row == null || row['runs'] != job['occurrence']) return;
-        if (row['paused'] == true) {
-          _save({
-            ..._rows,
-            id: {...row, 'lastStatus': 'interrupted'},
-          });
-          await _flush();
-          return;
-        }
-      }
+      // The claim owns this occurrence. Later pause/delete operations
+      // only control future claims, never this callback or its job snapshot.
+      if (_journal != null) await _flush();
       int? code;
       String? sessionId;
       try {

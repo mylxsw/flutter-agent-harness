@@ -28,8 +28,16 @@ class Sessions {
   const Sessions(this.store);
   final JournalStore store;
 
-  Future<String> create({String? workspace}) => _publish([
-    {'type': 'sessionCreated', if (workspace != null) 'workspace': workspace},
+  Future<String> create({
+    String? workspace,
+    ({String id, int occurrence})? schedule,
+  }) => _publish([
+    {
+      'type': 'sessionCreated',
+      if (workspace != null) 'workspace': workspace,
+      if (schedule != null)
+        'schedule': {'id': schedule.id, 'occurrence': schedule.occurrence},
+    },
   ], const {});
 
   Future<String> branch(String id, int sequence) async {
