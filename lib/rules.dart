@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 import 'runtime.dart';
 import 'storage.dart';
 import 'policy.dart';
+import 'src/digest.dart';
 import 'workspace.dart';
 import 'command.dart';
 
@@ -55,11 +56,13 @@ class RuleStore {
     final lines =
         utf8.decode(bytes.sublist(0, bytes.lastIndexOf(10) + 1)).split('\n')
           ..removeLast();
-    return [for (var i = 0; i < lines.length; i++) _record(lines[i], i + 1)];
+    return [
+      for (var i = 0; i < lines.length; i++)
+        _record(jsonDecode(lines[i]), i + 1),
+    ];
   }
 
-  Json _record(String line, int sequence) {
-    final row = jsonDecode(line);
+  Json _record(Object? row, int sequence) {
     Never corrupt() =>
         throw FormatException('Corrupt rule store at sequence $sequence');
     if (row is! Json ||
@@ -67,6 +70,12 @@ class RuleStore {
         row['requestId'] is! String ||
         row['ruleId'] is! String)
       corrupt();
+    if (row['type'] == 'ruleDuplicate') {
+      if (row['fingerprint'] is! String ||
+          !['ruleAdded', 'ruleRevoked'].contains(row['operation']))
+        corrupt();
+      return row;
+    }
     if (row['type'] == 'ruleRevoked') return row;
     if (row['type'] != 'ruleAdded' ||
         row['workspace'] != root ||
@@ -126,7 +135,7 @@ class RuleStore {
       final record = build();
       if (record['duplicate'] == true) return record;
       final row = {'sequence': rows.length + 1, ...record};
-      rows.add(_record(jsonEncode(row), rows.length + 1));
+      rows.add(_record(row, rows.length + 1));
       return row;
     }
     file.parent.createSync(recursive: true);
@@ -219,25 +228,10 @@ class RuleStore {
             (name == 'run_command') != (scope['kind'] == 'command') ||
             (name == 'run_shell') != (scope['kind'] == 'shell')))
       throw FormatException('Unbounded allow rule');
-    return _update(() {
-      final previous = history()
-          .where((r) => r['requestId'] == request)
-          .firstOrNull;
-      if (previous != null) {
-        if (previous['type'] != 'ruleAdded' ||
-            previous['effect'] != effect ||
-            previous['tool'] != name ||
-            jsonEncode(previous['scope']) != jsonEncode(scope))
-          throw FormatException('Request id reused for different input');
-        return {...previous, 'duplicate': true};
-      }
-      for (final r in list()) {
-        if (r['requestId'] == request ||
-            (r['effect'] == rule['effect'] &&
-                r['role'] == rule['role'] &&
-                r['tool'] == rule['tool'] &&
-                jsonEncode(r['scope']) == jsonEncode(rule['scope'])))
-          return {...r, 'duplicate': true};
+    return _request('ruleAdded', rule, request, (rows) {
+      for (final r in fold(rows)) {
+        if (_fingerprint('ruleAdded', r) == _fingerprint('ruleAdded', rule))
+          return r;
       }
       return {
         'type': 'ruleAdded',
@@ -260,12 +254,65 @@ class RuleStore {
     });
   }
 
-  Json revoke(String id, String request) => _update(() {
-    final r = history().where((r) => r['ruleId'] == id).lastOrNull;
-    if (r == null) throw FormatException('Unknown rule');
-    if (r['type'] == 'ruleRevoked') return {...r, 'duplicate': true};
-    return {'type': 'ruleRevoked', 'ruleId': id, 'requestId': request};
+  static String _fingerprint(String operation, Json input) => digest({
+    'operation': operation,
+    if (operation == 'ruleRevoked')
+      'target': input['ruleId']
+    else
+      for (final field in ['role', 'toolMajor', 'effect', 'tool', 'scope'])
+        field: input[field],
   });
+
+  // A duplicate has its own permanent receipt, even if the original rule
+  // is revoked before the caller retries. Legacy rows double as receipts.
+  Json _request(
+    String operation,
+    Json input,
+    String request,
+    Json Function(List<Json>) build,
+  ) {
+    final fingerprint = _fingerprint(operation, input);
+    Json? duplicate;
+    final row = _update(() {
+      final rows = history();
+      final prior = rows.where((r) => r['requestId'] == request).firstOrNull;
+      if (prior != null) {
+        final original = prior['type'] == 'ruleDuplicate'
+            ? rows.firstWhere(
+                (r) =>
+                    r['type'] == prior['operation'] &&
+                    r['ruleId'] == prior['ruleId'],
+              )
+            : prior;
+        if (original['type'] != operation ||
+            _fingerprint(operation, original) != fingerprint)
+          throw FormatException('Request id reused for different input');
+        return {...original, 'duplicate': true};
+      }
+      final record = build(rows);
+      if (record['requestId'] == request)
+        return {...record, 'fingerprint': fingerprint};
+      duplicate = record;
+      return {
+        'type': 'ruleDuplicate',
+        'ruleId': record['ruleId'],
+        'operation': operation,
+        'fingerprint': fingerprint,
+        'requestId': request,
+      };
+    });
+    return duplicate == null ? row : {...duplicate!, 'duplicate': true};
+  }
+
+  Json revoke(String id, String request) =>
+      _request('ruleRevoked', {'ruleId': id}, request, (rows) {
+        final matches = rows.where(
+          (r) => r['ruleId'] == id && r['type'] != 'ruleDuplicate',
+        );
+        if (matches.isEmpty) throw FormatException('Unknown rule');
+        if (matches.last['type'] == 'ruleRevoked') return matches.last;
+        return {'type': 'ruleRevoked', 'ruleId': id, 'requestId': request};
+      });
 }
 
 /// Atomic per-workspace rule updates using the same validation, deduplication
@@ -278,17 +325,26 @@ class Rules {
   final DocumentStore store;
   final String workspaceId;
   final Workspace? workspace;
-  Future<T> _use<T>(T Function(RuleStore) action) =>
-      store.transact<T>((collection: 'rules', id: workspaceId), (value) {
-        final rows = <Json>[];
-        final rules = RuleStore._snapshot(workspaceId, rows, workspace);
-        if (value != null) {
-          if (value['workspace'] != workspaceId)
-            throw FormatException('Workspace mismatch');
-          for (final item in value['rows'] as List) {
-            rows.add(rules._record(jsonEncode(item), rows.length + 1));
-          }
-        }
+  JournalKey get key => (collection: 'rules', id: workspaceId);
+
+  RuleStore snapshot(Json? value) {
+    final rows = <Json>[];
+    final rules = RuleStore._snapshot(workspaceId, rows, workspace);
+    if (value != null) {
+      if (value['workspace'] != workspaceId)
+        throw FormatException('Workspace mismatch');
+      for (final item in value['rows'] as List) {
+        rows.add(rules._record(item, rows.length + 1));
+      }
+    }
+    return rules;
+  }
+
+  Future<T> _use<T>(T Function(RuleStore) action) async {
+    try {
+      return await store.transact<T>(key, (value) {
+        final rules = snapshot(value);
+        final rows = rules._rows!;
         final before = rows.length;
         final result = action(rules);
         return (
@@ -298,6 +354,13 @@ class Rules {
               : {'workspace': workspaceId, 'rows': rows},
         );
       });
+    } on FormatException {
+      rethrow;
+    } catch (e) {
+      throw HostFailure('rules', e);
+    }
+  }
+
   Future<List<Json>> history() => _use((rules) => rules.history());
   Future<List<Json>> list({bool all = false}) =>
       _use((rules) => rules.list(all: all));

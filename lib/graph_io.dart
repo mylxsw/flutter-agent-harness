@@ -59,7 +59,9 @@ class GraphMemory {
        _hostPolicy = null,
        workspace = workspace.resolveSymbolicLinksSync(),
        location = store.location,
-       writableRoles = Set.unmodifiable(writableRoles);
+       writableRoles = Set.unmodifiable(writableRoles) {
+    if (store.documents != null) throw ArgumentError('Expected file memory');
+  }
 
   GraphMemory.stored(
     this.store,
@@ -85,6 +87,7 @@ class GraphMemory {
     return {
       'workspace': workspace,
       'location': location,
+      if (_hostPolicy != null) 'backend': 'documents',
       'writableRoles': writableRoles.toList()..sort(),
     };
   }
@@ -130,7 +133,10 @@ class GraphStore {
     this.workerBinding,
   }) : _directory = directory,
        storage = null,
-       _workers = Map.unmodifiable(workers);
+       _workers = Map.unmodifiable(workers) {
+    if (memory != null && memory!._filePolicy == null)
+      throw ArgumentError('Expected file memory');
+  }
 
   GraphStore.stored(
     JournalStore store,

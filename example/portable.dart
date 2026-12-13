@@ -81,7 +81,17 @@ Future<void> main() async {
   await reopened.close();
 }
 
-class ExampleDocuments implements DocumentStore {
+class ExampleDocuments implements GuardedDocumentStore {
+  @override
+  Future<T> transactGuarded<T>(
+    JournalKey key,
+    JournalKey guard,
+    ({T result, Json? replacement}) Function(Json?, Json?) change,
+  ) => transact<T>(
+    key,
+    (current) => change(current, jsonDecode(values[guard] ?? 'null') as Json?),
+  );
+
   final values = <JournalKey, String>{};
   @override
   Future<T> transact<T>(

@@ -58,26 +58,41 @@ String _privateRoot(MemoryHost host) {
 Future<T> _transaction<T>(
   MemoryHost host,
   T Function(_Snapshot) use, {
-  void Function()? authorize,
+  required void Function() authorize,
+  required PolicyGate policy,
 }) async {
   try {
     if (host._documents case final store?) {
-      return await store.transact<T>(
-        (collection: 'memory', id: host._partition),
-        (current) {
-          authorize?.call();
-          final state = _Snapshot.decode(current, host._partition);
-          final result = use(state);
-          if (state.changed &&
-              !state.fits(utf8.encode(jsonEncode(state.data)).length))
-            throw ToolFailure('memoryCapacity');
-          return (
-            result: result,
-            replacement: state.changed ? state.data : null,
-          );
-        },
-      );
+      final key = (collection: 'memory', id: host._partition);
+      ({T result, Json? replacement}) apply(Json? current) {
+        final state = _Snapshot.decode(current, host._partition);
+        final result = use(state);
+        if (state.changed &&
+            !state.fits(utf8.encode(jsonEncode(state.data)).length))
+          throw ToolFailure('memoryCapacity');
+        return (result: result, replacement: state.changed ? state.data : null);
+      }
+
+      if (policy is HarnessPolicy && policy.options.storedRules != null) {
+        final rules = policy.options.storedRules!;
+        if (store is! GuardedDocumentStore || !identical(store, rules.store)) {
+          throw ToolFailure('atomicMemoryAuthorizationRequired');
+        }
+        return await store.transactGuarded<T>(key, rules.key, (
+          current,
+          locked,
+        ) {
+          policy.checkLockedRules(locked, authorize);
+          return apply(current);
+        });
+      }
+      return await store.transact<T>(key, (current) {
+        authorize();
+        return apply(current);
+      });
     }
+    if (policy is HarnessPolicy && policy.options.storedRules != null)
+      throw ToolFailure('atomicMemoryAuthorizationRequired');
     final partition = Directory(p.join(_privateRoot(host), host._partition));
     if (_type(partition.path) == FileSystemEntityType.notFound) {
       partition.createSync();
@@ -95,7 +110,7 @@ Future<T> _transaction<T>(
       }
     }
     try {
-      authorize?.call();
+      authorize();
       final snapshot = File(p.join(partition.path, 'snapshot.json'));
       final staging = File(p.join(partition.path, 'pending.json'));
       // An interrupted pre-rename write never becomes visible.
@@ -132,6 +147,9 @@ Future<T> _transaction<T>(
     throw ToolFailure('invalidMemorySnapshot');
   } on TypeError {
     throw ToolFailure('invalidMemorySnapshot');
+  } catch (e) {
+    if (host._documents == null) rethrow;
+    throw HostFailure('memory', e);
   }
 }
 

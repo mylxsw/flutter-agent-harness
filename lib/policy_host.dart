@@ -1,7 +1,5 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
-import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'capability.dart';
 import 'command.dart';
@@ -11,16 +9,8 @@ import 'runtime.dart';
 import 'sandbox.dart';
 import 'workspace.dart';
 
-String digest(Json value) {
-  dynamic sorted(dynamic v) {
-    if (v is List) return v.map(sorted).toList();
-    if (v is Map)
-      return {for (final k in (v.keys.toList()..sort())) k: sorted(v[k])};
-    return v;
-  }
-
-  return sha256.convert(utf8.encode(jsonEncode(sorted(value)))).toString();
-}
+import 'src/digest.dart';
+export 'src/digest.dart';
 
 class PolicyOptions {
   final CommandOutputFilter? filterOutput;
@@ -93,6 +83,23 @@ class HarnessPolicy
     }
     for (final load in _refreshers) {
       await load(name, arguments);
+    }
+  }
+
+  /// Initialize a hosted policy before synchronous snapshot/decision access.
+  Future<HarnessPolicy> initialize() async {
+    await refresh('', const {});
+    return this;
+  }
+
+  // This scope is synchronous. Never expose a transaction's rules across awaits.
+  void checkLockedRules(Json? value, void Function() authorize) {
+    final previous = _loaded;
+    try {
+      _loaded = options.storedRules!.snapshot(value).history();
+      authorize();
+    } finally {
+      _loaded = previous;
     }
   }
 
@@ -342,11 +349,13 @@ class HarnessPolicy
     };
     if (answer == 'workspace' && options.storedRules != null) {
       return options.storedRules!
-          .add(rule, newId())
+          .add(rule, call['operationId'] ?? newId())
           .then((row) => <String, dynamic>{'ruleId': row['ruleId']});
     }
     if (answer == 'workspace')
-      return {'ruleId': rules!.add(rule, newId())['ruleId']};
+      return {
+        'ruleId': rules!.add(rule, call['operationId'] ?? newId())['ruleId'],
+      };
     final grant = {'type': 'grantRecorded', 'grantId': newId(), ...rule};
     record(grant);
     grants.add(grant);

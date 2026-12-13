@@ -198,6 +198,15 @@ abstract interface class RefreshablePolicy {
   Future<void> refresh(String name, Json arguments);
 }
 
+/// An adapter failed. Keep backend diagnostics out of model-visible results.
+class HostFailure implements Exception {
+  HostFailure(this.source, this.cause);
+  final String source;
+  final Object cause;
+  @override
+  String toString() => 'Host unavailable ($source)';
+}
+
 abstract interface class PolicyGate {
   Json decision(String name, Tool tool, Json args);
   List<String> offers(Json decision);
@@ -1080,11 +1089,42 @@ class Run {
                       ? {'reason': 'userDeniedWithoutReason'}
                       : {'feedback': reason};
                 }
-                if (allowed && gate != null)
-                  saved = await gate.persist(answer.grant, name, proposal!, {
+                final operation =
+                    allowed && gate != null && answer.grant == 'workspace'
+                    ? newId()
+                    : null;
+                if (operation != null) {
+                  emit('workspaceGrantRequested', {
                     ...call,
-                    'sessionId': log.sessionId,
+                    ...approvalContext,
+                    'approved': true,
+                    'grant': 'workspace',
+                    'operationId': operation,
                   });
+                  try {
+                    auditLog?.syncCheckpointAudit();
+                  } catch (e, stack) {
+                    throw _JournalFailure(e, stack);
+                  }
+                  if (pending != null) await commit();
+                  if (cancellation.cancelled) throw ToolFailure('cancelled');
+                  if (expired()) return await pauseCalls('deadline');
+                }
+                if (allowed && gate != null) {
+                  try {
+                    saved = await gate.persist(answer.grant, name, proposal!, {
+                      ...call,
+                      'sessionId': log.sessionId,
+                      if (operation != null) 'operationId': operation,
+                    });
+                  } on ToolFailure {
+                    rethrow;
+                  } on HostFailure {
+                    rethrow;
+                  } catch (e) {
+                    throw HostFailure('grant', e);
+                  }
+                }
                 emit('approvalDecided', {
                   ...call,
                   ...approvalContext,
@@ -1093,8 +1133,10 @@ class Run {
                   'approved': allowed,
                   if (gate != null && allowed) 'grant': answer.grant,
                   ...denial,
+                  if (operation != null) 'operationId': operation,
                   ...saved,
                 });
+                if (operation != null && pending != null) await commit();
               }
             } else if (diff != null && gate != null) {
               emit('effectPreviewed', {
@@ -1261,6 +1303,8 @@ class Run {
                 if (tool.diff != null) afterEffect?.call(call);
               }
             }
+          } on HostFailure {
+            rethrow;
           } on _JournalFailure {
             rethrow;
           } on ToolSuspension catch (e) {
@@ -1512,6 +1556,7 @@ class Run {
           });
         ledger?.release(attemptId, reason);
         if (reason == 'superseded') {
+          if (pendingInputs == null) return pause('superseded');
           turn--;
           continue;
         }

@@ -11,6 +11,7 @@ export 'runtime.dart'
         SideEffect,
         PolicyGate,
         ToolSuspension,
+        HostFailure,
         ToolFailure;
 export 'storage.dart' hide JournalBuffer;
 export 'session_repository.dart'

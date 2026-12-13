@@ -236,6 +236,7 @@ class MemoryHost {
             this,
             (state) => state.apply(this, entry.key, args, context.operation),
             authorize: context.revalidate,
+            policy: context.policy,
           );
         },
         resolveCapability: (_) => _target,
@@ -309,7 +310,7 @@ class MemoryHost {
 
     return tool.start!(
       args,
-      _MemoryCall(this, operation, () {
+      _MemoryCall(this, operation, policy, () {
         _checkAuthority(policy, name);
         if (digest(_decision(policy, name, tool, args)) != digest(execution)) {
           throw ToolFailure('staleMemoryApproval');
@@ -368,14 +369,18 @@ class MemoryHost {
     }
 
     if (!_active()) throw ToolFailure('memoryDenied');
-    authorize();
+    final hosted =
+        policy is HarnessPolicy && policy.options.storedRules != null;
+    if (!hosted) authorize();
     return MemoryMaintenance._(() async {
+      if (hosted) await policy.initialize();
       authorize();
       await policy.beforeExecution({'name': name, 'resource': resource});
       await _transaction<void>(
         this,
         (state) => state.invalidateDerivatives(),
         authorize: authorize,
+        policy: policy,
       );
     });
   }
@@ -386,7 +391,8 @@ class _MemoryCall extends ToolContext {
   final String operation;
   final void Function() revalidate;
 
-  _MemoryCall(this.host, this.operation, this.revalidate)
+  final PolicyGate policy;
+  _MemoryCall(this.host, this.operation, this.policy, this.revalidate)
     : super(Cancellation(), (_, _) {}, host.resource);
 }
 

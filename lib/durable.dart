@@ -19,6 +19,7 @@ import 'budget.dart';
 import 'context.dart';
 import 'session_repository.dart';
 import 'policy_host.dart';
+import 'rules.dart';
 import 'command.dart';
 import 'session.dart';
 import 'transcript.dart';
@@ -732,6 +733,65 @@ class DurableSession {
     });
   }
 
+  // Reconcile an acknowledgement lost after a workspace grant committed.
+  // Never re-issue a grant on recovery, even if it has since been revoked.
+  Future<void> _reconcileGrants(
+    SessionJournal writer,
+    PolicyOptions? options,
+  ) async {
+    final pending = <String, Json>{};
+    for (final row in writer.rows) {
+      if (row['operationId'] case final String id) {
+        if (row['type'] == 'workspaceGrantRequested') pending[id] = row;
+        if (row['type'] == 'approvalDecided' ||
+            row['type'] == 'workspaceGrantAborted')
+          pending.remove(id);
+      }
+    }
+    if (pending.isEmpty) return;
+    final workspace = writer.rows.first['workspace'] ?? writer.sessionId;
+    final stored = options?.storedRules;
+    late List<Json> rows;
+    if (stored != null) {
+      if (workspace != stored.workspaceId)
+        throw StateError('Conflicting rule scope');
+      rows = await stored.history();
+    } else {
+      final home =
+          options?.policyHome ??
+          (store == null
+              ? null
+              : Directory(p.join(store!.directory.path, 'policy')));
+      if (_directory == null || home == null) return;
+      rows = RuleStore(home, workspace).history();
+    }
+    final receipts = {for (final row in rows) row['requestId']: row};
+    for (final entry in pending.entries) {
+      final intent = entry.value;
+      final receipt = receipts[entry.key];
+      final committed =
+          receipt?['type'] == 'ruleAdded' ||
+          receipt?['operation'] == 'ruleAdded';
+      writer.record({
+        'type': committed ? 'approvalDecided' : 'workspaceGrantAborted',
+        for (final field in [
+          'operationId',
+          'runId',
+          'toolCallId',
+          'name',
+          'arguments',
+        ])
+          if (intent.containsKey(field)) field: intent[field],
+        if (committed) ...{
+          'approved': true,
+          'grant': 'workspace',
+          'ruleId': receipt!['ruleId'],
+        },
+        'recovered': true,
+      });
+    }
+  }
+
   /// Records recovery for turns a crash left open, as the next submit
   /// would. A turn stopped at an unanswered approval becomes a pause with
   /// reason `awaitingApproval`; resuming it proposes the call again and
@@ -742,6 +802,7 @@ class DurableSession {
   Future<bool> recover({
     void Function(Json)? onInputStatus,
     bool externalResumeOnly = false,
+    PolicyOptions? policy,
   }) async {
     await _idleJobFlush;
     if (_directory != null && SessionWriter.active(directory)) return false;
@@ -753,6 +814,8 @@ class DurableSession {
     }
     try {
       _flushJobEvents(writer);
+      final before = writer.length;
+      await _reconcileGrants(writer, policy);
       final state = Transcript.fold(writer.rows);
       final resume = state.interruptedExternalResume;
       if (externalResumeOnly && resume == null) return false;
@@ -776,7 +839,6 @@ class DurableSession {
         onStatus: onInputStatus,
         liveText: _protectedInputs,
       );
-      final before = writer.length;
       inbox.discardUnavailableFollowUps(writer);
       for (final interrupted in state.interrupted) {
         inbox.discardForTurn(writer, interrupted['runId'], 'interrupted');
@@ -1046,6 +1108,7 @@ class DurableSession {
 
     try {
       _flushJobEvents(writer);
+      await _reconcileGrants(writer, policy);
       var state = Transcript.fold(writer.rows);
       final prior =
           duplicateResume(state, false) ??

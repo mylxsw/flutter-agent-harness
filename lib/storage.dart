@@ -109,3 +109,14 @@ abstract interface class DocumentStore {
     ({T result, Json? replacement}) Function(Json? current) change,
   );
 }
+
+/// Read the guard and update the target in a single serializable transaction.
+/// Both keys must remain stable until commit, including absent documents.
+/// Required when hosted memory is protected by hosted workspace rules.
+abstract interface class GuardedDocumentStore implements DocumentStore {
+  Future<T> transactGuarded<T>(
+    JournalKey key,
+    JournalKey guard,
+    ({T result, Json? replacement}) Function(Json? current, Json? guard) change,
+  );
+}
