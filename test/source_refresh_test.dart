@@ -37,6 +37,23 @@ class _Conditional extends Skills implements ConditionalSkillSource {
   }
 }
 
+class _BlockedRules extends ExampleDocuments {
+  final entered = Completer<void>(), release = Completer<void>();
+  bool block = false;
+  @override
+  Future<T> transact<T>(
+    JournalKey key,
+    ({T result, Json? replacement}) Function(Json?) change,
+  ) async {
+    if (block && key.collection == 'rules') {
+      block = false;
+      entered.complete();
+      await release.future;
+    }
+    return super.transact(key, change);
+  }
+}
+
 void main() {
   late DurableSession session;
   late Rules rules;
@@ -142,10 +159,69 @@ void main() {
     });
   }
   test(
-    'live HTTP MCP survives new gate and tracks additions and removals before requests',
+    'out of order configuration reads across two sessions cannot restore a pin',
     () async {
+      final paused = _Paused(), docs = _BlockedRules();
+      rules = Rules(docs, 'test');
+      settings['trustedSkills'] = {
+        'help': sha256.convert(paused.bytes).toString(),
+      };
+      final oldRead = Completer<void>(), release = Completer<void>();
+      bool delay = false;
+      final caps = await LocalCapabilities.load(() async {
+        final snapshot = jsonDecode(jsonEncode(settings)) as Json;
+        if (delay) {
+          delay = false;
+          oldRead.complete();
+          await release.future;
+        }
+        return snapshot;
+      }, skills: paused);
+      addTearDown(caps.close);
+      final sessions = Sessions(ExampleStore());
+      final other = DurableSession.stored(
+        sessions.session(await sessions.create(workspace: 'test')),
+      );
+      addTearDown(other.close);
+      final first = run(
+        caps,
+        (h, _) async => h.last['role'] == 'tool'
+            ? Reply.answer('done')
+            : Reply.call('skill_activate', {'id': 'skills:help'}),
+      );
+      await paused.entered.future;
+      delay = true;
+      final second = other.submit(
+        'other',
+        'other',
+        (_, _) async => Reply.answer('ok'),
+        (_) async => false,
+        policy: PolicyOptions(capabilities: caps.tools),
+      );
+      await oldRead.future;
+      settings.clear();
+      docs.block = true;
+      paused.release.complete();
+      await docs.entered.future;
+      release.complete();
+      await second;
+      docs.release.complete();
+      await first;
+      final result = (await session.read()).events.singleWhere(
+        (r) => r['type'] == 'toolFinished',
+      )['result'];
+      expect(result['trust'], isNull);
+      expect(result['instructions'], isNull);
+    },
+  );
+
+  for (final mode in ['hosted', 'sync', 'staticDeny', 'asyncDeny']) {
+    test('live HTTP MCP inventory and final authorization $mode', () async {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => server.close(force: true));
+      final denying = mode.endsWith('Deny');
+      final entered = Completer<void>(), release = Completer<void>();
+      var block = false;
       final methods = <String>[];
       server.listen((req) async {
         final res = req.response;
@@ -157,6 +233,14 @@ void main() {
         final msg = jsonDecode(await utf8.decoder.bind(req).join());
         final method = msg['method'];
         methods.add(method);
+        if (denying && methods.where((m) => m == 'tools/list').length == 2) {
+          if (mode == 'staticDeny') {
+            entered.complete();
+            await release.future;
+          } else {
+            block = true;
+          }
+        }
         if (method == 'notifications/initialized') {
           res.statusCode = 202;
           await res.close();
@@ -188,7 +272,27 @@ void main() {
         );
         await res.close();
       });
-      final caps = await capabilities();
+      if (denying)
+        settings['mcp'] = {
+          'local': {'url': 'http://127.0.0.1:${server.port}/mcp'},
+        };
+      final caps = switch (mode) {
+        'sync' => LocalCapabilities(
+          {},
+          environment: {},
+          currentConfiguration: () => jsonDecode(jsonEncode(settings)),
+        ),
+        'staticDeny' => LocalCapabilities(settings, environment: {}),
+        _ => await LocalCapabilities.load(() async {
+          if (block) {
+            block = false;
+            entered.complete();
+            await release.future;
+          }
+          return jsonDecode(jsonEncode(settings)) as Json;
+        }),
+      };
+      addTearDown(caps.close);
       var step = 0;
       final inventories = <Set<String>>[];
       Future<Reply> invoke(
@@ -214,8 +318,38 @@ void main() {
         }
       }
 
+      if (denying) {
+        var index = 0;
+        final submitted = run(
+          caps,
+          (_, _) async => switch (index++) {
+            0 => Reply.call('mcp_discover', {'id': 'mcp:local'}),
+            1 => Reply.call('mcp__local__echo', {}),
+            _ => Reply.answer('done'),
+          },
+        );
+        await entered.future;
+        await rules.add({
+          'tool': 'mcp_invoke',
+          'effect': 'deny',
+          'scope': {'kind': 'any'},
+        }, 'deny');
+        release.complete();
+        await submitted;
+        expect(methods.where((m) => m == 'tools/list'), hasLength(2));
+        expect(methods, isNot(contains('tools/call')));
+        return;
+      }
       await run(caps, invoke);
       await run(caps, invoke);
+      final discovery = (await session.read()).events.lastWhere(
+        (e) => e['type'] == 'toolFinished',
+      )['result'];
+      expect(discovery['mcp'], isEmpty);
+      expect(
+        (discovery['host'] as List).map((r) => r['id']),
+        isNot(contains('mcp__local__echo')),
+      );
       expect(inventories, hasLength(6));
       expect(inventories.first, isNot(contains('mcp_discover')));
       expect(inventories[1], containsAll(['mcp_discover', 'mcp_invoke']));
@@ -226,8 +360,8 @@ void main() {
       expect(methods.where((m) => m == 'initialize'), hasLength(1));
       expect(methods, containsAllInOrder(['tools/list', 'tools/call']));
       expect(methods.where((m) => m == 'tools/call'), hasLength(1));
-    },
-  );
+    });
+  }
   test('stdio is unavailable without a host command runner', () async {
     settings['mcp'] = {
       'local': {'command': 'fixture'},

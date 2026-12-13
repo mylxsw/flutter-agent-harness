@@ -115,15 +115,12 @@ final class LocalCapabilities {
     Map<String, String> environment = const {},
     String Function(String)? redact,
   }) async {
-    Json current = await readHostSource('capabilities', source);
     return LocalCapabilities(
-      current,
+      await readHostSource('capabilities', source),
       environment: environment,
       redact: redact,
       skillSource: skills,
-      currentConfiguration: () => current,
-      reload: () async =>
-          current = await readHostSource('capabilities', source),
+      reload: source,
     );
   }
 
@@ -150,7 +147,11 @@ final class LocalCapabilities {
     ConfigurationSource? reload,
   }) : _reload = reload;
 
+  final _observedCredentials = <String>{};
+  bool get _dynamic => _reload != null || currentConfiguration != null;
+
   Iterable<String> get credentialEnvironment sync* {
+    yield* _observedCredentials;
     final snapshots = [configuration];
     try {
       final current = currentConfiguration?.call();
@@ -187,49 +188,67 @@ final class LocalCapabilities {
     final catalogs = _workspaceCatalogs.putIfAbsent(gate.workspaceId, () => {});
     String poolKey(String source) => '${gate.workspaceId}\x00$source';
     final skills = skillSource ?? _FileSkills(this, gate);
-    SkillDocument? selected;
-    String? selectedId;
+    // A provider and its transport pool may be shared. The selected content
+    // and configuration snapshot belong to this gate, never to another turn.
+    Json current = configuration;
+    Json settings() => currentConfiguration?.call() ?? current;
+    Future<Json> reload() async {
+      if (_reload == null) return settings();
+      final snapshot = await readHostSource('capabilities', _reload);
+      for (final source in _sources(
+        'mcp',
+        snapshot,
+      ).values.where(validMcpSource).cast<Json>()) {
+        _observedCredentials.addAll(_credentialKeys(source));
+      }
+      current = snapshot;
+      return snapshot;
+    }
+
+    final selected = <String, (SkillDocument, Json)>{};
+    Future<(SkillDocument, Json)> loadSkill(String id) async {
+      if (!_validSkillId(id)) throw ToolFailure('unknownCapability');
+      if (!gate.canDiscover(_activate, CapabilityResource(id, '1')))
+        throw ToolFailure('skillDenied');
+      final prior = selected[id]?.$1;
+      final SkillDocument item;
+      if (skills is ConditionalSkillSource && prior != null) {
+        item =
+            await readHostSource(
+              'skill',
+              () => skills.loadIfChanged(
+                id,
+                prior.version,
+                sha256.convert(prior.bytes).toString(),
+              ),
+            ) ??
+            prior;
+      } else {
+        if (!(await catalog(gate)).any((item) => item['id'] == id))
+          throw ToolFailure('skillDenied');
+        item = await readHostSource('skill', () => skills.load(id));
+      }
+      final pins = await reload();
+      await gate.refreshRules();
+      if (!gate.canDiscover(_activate, CapabilityResource(id, '1')))
+        throw ToolFailure('skillDenied');
+      return (item, pins);
+    }
+
     if (skillSource != null || _reload != null) {
       gate.onRefresh((name, args) async {
         if (name == _activate && skillSource != null) {
           final id = args['id'];
-          if (id is! String || !_validSkillId(id))
-            throw ToolFailure('unknownCapability');
-          if (!gate.canDiscover(_activate, CapabilityResource(id, '1')))
-            throw ToolFailure('skillDenied');
-          final prior = selected;
-          if (skills is ConditionalSkillSource &&
-              selectedId == id &&
-              prior != null) {
-            selected =
-                await readHostSource(
-                  'skill',
-                  () => skills.loadIfChanged(
-                    id,
-                    prior.version,
-                    sha256.convert(prior.bytes).toString(),
-                  ),
-                ) ??
-                prior;
-          } else {
-            if (!(await catalog(gate)).any((item) => item['id'] == id))
-              throw ToolFailure('skillDenied');
-            selected = await readHostSource('skill', () => skills.load(id));
-          }
-          selectedId = id;
-          // A source may block while an operator revokes a pin or denies access.
-          await _reload?.call();
-          await gate.refreshRules();
-          if (!gate.canDiscover(_activate, CapabilityResource(id, '1')))
-            throw ToolFailure('skillDenied');
+          if (id is! String) throw ToolFailure('unknownCapability');
+          selected[id] = await loadSkill(id);
         } else if (name == _discover ||
             name == _activate ||
             name.startsWith('mcp')) {
-          await _reload?.call();
+          await reload();
         }
       });
     }
-    Json servers() => _sources('mcp');
+    Json servers() => _sources('mcp', settings());
     final configuredSkills =
         skillSource != null ||
         _sources('skills').isNotEmpty ||
@@ -251,16 +270,12 @@ final class LocalCapabilities {
       _invoke,
     };
 
-    SkillDocument document(String id) {
-      if (skills is _FileSkills) return skills.load(id);
-      if (selected == null || selectedId != id)
-        throw ToolFailure('skillUnavailable');
-      return selected!;
-    }
-
     CapabilityResource resolveSkill(Json args) {
       final id = args['id'] as String;
-      return _activation(gate, id, document(id));
+      if (skills is _FileSkills)
+        return _activation(gate, id, skills.load(id), settings());
+      final value = selected[id] ?? (throw ToolFailure('skillUnavailable'));
+      return _activation(gate, id, value.$1, value.$2);
     }
 
     CapabilityResource mcpTarget(
@@ -343,9 +358,14 @@ final class LocalCapabilities {
       }
       final secrets = launch.secrets;
       Future<void> recheck() async {
-        if (_reload != null) await gate.refresh(_invoke, args);
+        final config = await reload();
+        // The permission read must follow the last asynchronous configuration
+        // read, including when the source itself is entirely static.
+        await gate.refreshRules();
+        final latest = _sources('mcp', currentConfiguration?.call() ?? config);
         if (permissionModeRevision != gate.tighteningRevision ||
-            _launch(gate, servers()[source]).revision != launch.revision ||
+            context.cancellation.cancelled ||
+            _launch(gate, latest[source]).revision != launch.revision ||
             !gate.canDiscover(
               _inspect,
               CapabilityResource(
@@ -525,7 +545,7 @@ final class LocalCapabilities {
         : {};
 
     gate.refreshConnectedTools = () async {
-      await _reload?.call();
+      if (_reload != null) await reload();
       await gate.refreshRules();
       final sources = servers();
       catalogs.removeWhere((key, entry) {
@@ -566,7 +586,7 @@ final class LocalCapabilities {
           if (e.reason != 'mcpCatalogChanged') catalogs.remove(source);
         }
       }
-      return {if (_reload != null) ...mcpTools(), ...aliases()};
+      return {if (_dynamic) ...mcpTools(), ...aliases()};
     };
     return {
       if (gate.options.storedRules == null) ...aliases(),
@@ -583,11 +603,16 @@ final class LocalCapabilities {
             context,
             gate,
           );
+          final headers = await catalog(gate);
+          if (_reload != null) await reload();
+          await gate.refreshRules();
+          final active = aliases();
           return {
             'status': 'ok',
             'host': [
               for (final entry in context.toolInventory)
-                if (!{
+                if (!(entry['id'] as String).startsWith('mcp__') &&
+                    !{
                       _activate,
                       _discover,
                       _inspect,
@@ -602,8 +627,14 @@ final class LocalCapabilities {
                       ),
                     ))
                   entry,
+              for (final entry in active.entries)
+                {
+                  'id': entry.key,
+                  'effect': entry.value.metaFor(entry.key).sideEffect.name,
+                  'inputSchema': entry.value.modelSchema,
+                },
             ],
-            'skills': await catalog(gate),
+            'skills': headers,
             'mcp': [
               for (final entry in servers().entries)
                 if (gate.canDiscover(
@@ -632,10 +663,10 @@ final class LocalCapabilities {
           resolveSkill,
           (args, context) async {
             final id = args['id'] as String;
-            if (skillSource != null || _reload != null)
-              await gate.refresh(_activate, args);
-            final item = document(id);
-            final target = _activation(gate, id, item);
+            final (item, config) = skills is _FileSkills
+                ? (skills.load(id), settings())
+                : await loadSkill(id);
+            final target = _activation(gate, id, item, config);
             _bound(target, context, gate);
             final skill = _parseSkill(
               id,
@@ -691,11 +722,11 @@ final class LocalCapabilities {
     HarnessPolicy gate,
     String id,
     SkillDocument item,
+    Json snapshot,
   ) {
     if (item.bytes.length > _skillLimit) throw ToolFailure('skillTooLarge');
     final hash = sha256.convert(item.bytes).toString();
-    final pins =
-        (currentConfiguration?.call() ?? configuration)['trustedSkills'];
+    final pins = snapshot['trustedSkills'];
     final path = item.path;
     if (path == null) {
       if (item.version.isEmpty) throw ToolFailure('malformedSkill');
@@ -763,7 +794,7 @@ final class LocalCapabilities {
       credentialValues: name == _invoke ? () => secrets : null,
       start: start,
     );
-    if (_reload == null || !{_invoke, _inspect}.contains(name)) return tool;
+    if (!_dynamic || !{_invoke, _inspect}.contains(name)) return tool;
     return ConnectedTool(
       tool.execute,
       schema: tool.schema,
