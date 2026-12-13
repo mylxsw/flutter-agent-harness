@@ -14,7 +14,9 @@
       "test/provider_retry_test.dart",
       "test/interrupt_steer_test.dart",
       "test/session_live_test.dart",
-      "test/wire_openai_quota_test.dart"
+      "test/wire_openai_quota_test.dart",
+      "test/source_refresh_test.dart",
+      "test/checkpoint_group_test.dart"
     ]
   },
   "anthropic": {
@@ -26,7 +28,9 @@
       "test/wire_anthropic_test.dart",
       "test/wire_anthropic_blocks_test.dart",
       "test/wire_anthropic_count_test.dart",
-      "test/wire_anthropic_error_test.dart"
+      "test/wire_anthropic_error_test.dart",
+      "test/terminal_commit_test.dart",
+      "test/checkpoint_group_test.dart"
     ]
   },
   "gemini": {
@@ -36,7 +40,9 @@
       "test/wire_gemini_images_test.dart",
       "test/wire_gemini_plain_test.dart",
       "test/wire_gemini_test.dart",
-      "test/wire_gemini_signature_test.dart"
+      "test/wire_gemini_signature_test.dart",
+      "test/portable_tasks_test.dart",
+      "test/checkpoint_group_test.dart"
     ]
   }
 }

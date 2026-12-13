@@ -40,8 +40,19 @@ export 'local_capabilities.dart'
         SkillSource,
         SkillDocument,
         SkillDirectory;
+export 'http_transport.dart' show WireClient, Transport, HttpStatusError;
 export 'model.dart'
-    show ModelDelta, TextDelta, CallFragment, AttemptCompleted, UsageReported;
+    show
+        TokenCounter,
+        ModelInstructions,
+        StreamingMode,
+        ModelError,
+        ResponseModelReported,
+        ModelDelta,
+        TextDelta,
+        CallFragment,
+        AttemptCompleted,
+        UsageReported;
 export 'workspace.dart' show Workspace;
 export 'hooks.dart';
 export 'watcher.dart';

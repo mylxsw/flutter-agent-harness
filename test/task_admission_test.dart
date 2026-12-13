@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_agent_harness/harness.dart';
-import 'package:flutter_agent_harness/model.dart' show TokenCounter, ModelError;
 import 'package:test/test.dart';
 import '../example/portable.dart' show ExampleStore;
 
