@@ -32,10 +32,13 @@ Json _attemptModel(PolicyOptions? options) => {
 };
 
 class GrantRecoveryRequired implements Exception {
-  const GrantRecoveryRequired();
+  const GrantRecoveryRequired({this.unboundOperation});
+  final String? unboundOperation;
   @override
-  String toString() =>
-      'Supply the original workspace rule store to recover this approval';
+  String toString() => unboundOperation == null
+      ? 'Supply the original workspace rule store to recover this approval'
+      : 'Unbound workspace approval. Review and revoke the old rule before '
+            'calling rejectLegacyGrant for $unboundOperation';
 }
 
 class UnknownEffect implements Exception {
@@ -742,12 +745,7 @@ class DurableSession {
     });
   }
 
-  // Reconcile an acknowledgement lost after a workspace grant committed.
-  // Never re-issue a grant on recovery, even if it has since been revoked.
-  Future<void> _reconcileGrants(
-    SessionJournal writer,
-    PolicyOptions? options,
-  ) async {
+  Map<String, Json> _pendingGrants(SessionJournal writer) {
     final pending = <String, Json>{};
     for (final row in writer.rows) {
       if (row['operationId'] case final String id) {
@@ -757,10 +755,16 @@ class DurableSession {
           pending.remove(id);
       }
     }
-    if (pending.isEmpty) return;
+    return pending;
+  }
+
+  Future<List<Json>> _grantHistory(
+    SessionJournal writer,
+    PolicyOptions? options, {
+    String? expectedSource,
+  }) async {
     final workspace = writer.rows.first['workspace'] ?? writer.sessionId;
     final stored = options?.storedRules;
-    late List<Json> rows;
     final home =
         options?.policyHome ??
         (store == null
@@ -771,19 +775,119 @@ class DurableSession {
         : RuleStore(home, workspace);
     if (stored != null && stored.workspaceId != workspace)
       throw const GrantRecoveryRequired();
-    final source = stored != null ? await stored.identity() : file?.identity;
-    if (source == null ||
-        pending.values.any((intent) => intent['ruleSource'] != source))
-      throw const GrantRecoveryRequired();
-    rows = stored != null
+    if (stored == null && file == null) throw const GrantRecoveryRequired();
+    if (expectedSource != null) {
+      final source = stored != null ? await stored.identity() : file!.identity;
+      if (source != expectedSource) throw const GrantRecoveryRequired();
+    }
+    return stored != null
         ? await stored.history()
         : file!.history(receipts: true);
+  }
+
+  /// Reject an unbound approval written by an intermediate development build.
+  /// The operator must supply the original policy and the reviewed rule ID
+  /// (null only after confirming no receipt exists). Never grants or executes.
+  Future<bool> rejectLegacyGrant(
+    String operationId, {
+    required PolicyOptions policy,
+    required String? reviewedRuleId,
+  }) async {
+    final writer = await _open();
+    try {
+      final intent = _pendingGrants(writer)[operationId];
+      if (intent == null) {
+        _clearObsoleteApprovalPause(writer);
+        return false;
+      }
+      if (intent.containsKey('ruleSource') ||
+          intent.containsKey('grantFingerprint')) {
+        throw StateError('Use recover for a bound approval');
+      }
+      final rows = await _grantHistory(writer, policy);
+      final receipts = rows.where((row) => row['requestId'] == operationId);
+      if (receipts.length > 1 ||
+          receipts.firstOrNull?['ruleId'] != reviewedRuleId) {
+        throw const FormatException('Review the original rule receipt');
+      }
+      if (reviewedRuleId != null &&
+          !rows.any(
+            (row) =>
+                row['ruleId'] == reviewedRuleId && row['type'] == 'ruleRevoked',
+          )) {
+        throw StateError(
+          'Revoke the reviewed rule before rejecting this approval',
+        );
+      }
+      writer.record({
+        'type': 'approvalDecided',
+        for (final key in ['operationId', 'toolCallId', 'runId', 'name'])
+          key: intent[key],
+        'approved': false,
+        'recovered': true,
+        'reason': 'legacyGrantRejected',
+        if (reviewedRuleId != null) 'revokedRuleId': reviewedRuleId,
+      });
+      _clearObsoleteApprovalPause(writer);
+      return true;
+    } finally {
+      await writer.close();
+    }
+  }
+
+  // A file writer can crash between the decision and the runResumed row.
+  // Derive this repair from the committed suffix even with no pending grant.
+  void _clearObsoleteApprovalPause(SessionJournal writer) {
+    final decisions = <(String, String)>{};
+    for (final row in writer.rows.reversed) {
+      switch (row['type']) {
+        case 'approvalDecided'
+            when row['operationId'] is String && row['recovered'] == true:
+          decisions.add((row['runId'], row['toolCallId']));
+        case 'runPaused':
+          final ids = row['checkpoint']?['next']?['toolCallIds'] as List?;
+          if (row['reason'] == 'awaitingApproval' &&
+              ids != null &&
+              ids.any((id) => decisions.contains((row['runId'], id)))) {
+            writer.record({
+              'type': 'runResumed',
+              'runId': row['runId'],
+              'recovered': true,
+            });
+          }
+          return;
+        case 'runResumed' || 'runStarted' || 'runFinished':
+          return;
+      }
+    }
+  }
+
+  // Reconcile an acknowledgement lost after a workspace grant committed.
+  // Never re-issue a grant on recovery, even if it has since been revoked.
+  Future<void> _reconcileGrants(
+    SessionJournal writer,
+    PolicyOptions? options,
+  ) async {
+    final pending = _pendingGrants(writer);
+    if (pending.isEmpty) {
+      _clearObsoleteApprovalPause(writer);
+      return;
+    }
+    final source = pending.values.first['ruleSource'];
+    for (final entry in pending.entries) {
+      final intent = entry.value;
+      if (intent['ruleSource'] is! String ||
+          intent['grantFingerprint'] is! String) {
+        throw GrantRecoveryRequired(unboundOperation: entry.key);
+      }
+      if (intent['ruleSource'] != source) throw const GrantRecoveryRequired();
+    }
+    final rows = await _grantHistory(writer, options, expectedSource: source);
     // Validate all bindings before modifying any recovery state.
     final receipts = {
       for (final entry in pending.entries)
         entry.key: RuleStore.verifyGrant(rows, entry.value),
     };
-    final pause = Transcript.fold(writer.rows).pause;
     for (final entry in pending.entries) {
       final intent = entry.value;
       final ruleId = receipts[entry.key];
@@ -805,22 +909,8 @@ class DurableSession {
         },
         'recovered': true,
       });
-      if (committed &&
-          pause?['reason'] == 'awaitingApproval' &&
-          pause?['runId'] == intent['runId'] &&
-          (pause?['checkpoint']?['next']?['toolCallIds'] as List?)?.contains(
-                intent['toolCallId'],
-              ) ==
-              true) {
-        // Discard the obsolete pause. Normal interrupted-turn recovery below
-        // preserves any other calls still awaiting a human decision.
-        writer.record({
-          'type': 'runResumed',
-          'runId': intent['runId'],
-          'recovered': true,
-        });
-      }
     }
+    _clearObsoleteApprovalPause(writer);
   }
 
   /// Records recovery for turns a crash left open, as the next submit

@@ -1316,12 +1316,10 @@ class Run {
                   } catch (e, stack) {
                     throw _JournalFailure(e, stack);
                   }
-                  if (pending != null) {
-                    await commit();
-                    if (gate != null && !cancellation.cancelled && !expired()) {
-                      await refreshAuthority();
-                      verifyAuthority();
-                    }
+                  if (pending != null) await commit();
+                  if (gate != null && !cancellation.cancelled && !expired()) {
+                    await refreshAuthority();
+                    verifyAuthority();
                   }
                   if (cancellation.cancelled) throw ToolFailure('cancelled');
                   if (expired()) return await pauseCalls('deadline');
@@ -1343,12 +1341,10 @@ class Run {
                     'isolation': resource?['isolation'] ?? 'none',
                   if (resource?['kind'] == 'capability') 'capability': resource,
                 });
-                if (pending != null) {
-                  await commit();
-                  if (gate != null && !cancellation.cancelled && !expired()) {
-                    await refreshAuthority();
-                    verifyAuthority();
-                  }
+                if (pending != null) await commit();
+                if (gate != null && !cancellation.cancelled && !expired()) {
+                  await refreshAuthority();
+                  verifyAuthority();
                 }
                 if (cancellation.cancelled) throw ToolFailure('cancelled');
                 if (expired() || (remainingTimeout() ?? 1) <= 0) {

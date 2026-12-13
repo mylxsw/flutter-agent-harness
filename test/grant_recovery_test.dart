@@ -53,16 +53,20 @@ void main() {
     );
     addTearDown(session.close);
   });
-  Future<TurnOutcome> submit(DurableSession target, PolicyOptions policy) =>
-      target.submit(
-        newId(),
-        'create',
-        (history, _) async => history.last['role'] == 'tool'
-            ? Reply.answer('done')
-            : Reply.call('write_file', {'path': 'a.txt', 'content': 'value'}),
-        (_) async => true,
-        policy: policy,
-      );
+  Future<TurnOutcome> submit(
+    DurableSession target,
+    PolicyOptions policy, {
+    void Function(Json)? observe,
+  }) => target.submit(
+    newId(),
+    'create',
+    (history, _) async => history.last['role'] == 'tool'
+        ? Reply.answer('done')
+        : Reply.call('write_file', {'path': 'a.txt', 'content': 'value'}),
+    (_) async => true,
+    policy: policy,
+    onEvent: observe,
+  );
   for (final mode in ['deny', 'revoke']) {
     test('final authority rejects $mode while toolStarted commits', () async {
       final grant = await rules.add(allow, 'approved');
@@ -96,6 +100,113 @@ void main() {
       expect(File('${files.root}/a.txt').existsSync(), false);
     });
   }
+
+  for (final mode in ['deny', 'revoke', 'process']) {
+    test('synchronous file observer invalidates authority via $mode', () async {
+      final store = SessionStore(Directory('${root.path}/sessions'));
+      final target = DurableSession(
+        store.create(Directory(files.root)),
+        store: store,
+      );
+      addTearDown(target.close);
+      final fileRules = RuleStore(home, files.root);
+      final grant = fileRules.add(allow, 'before');
+      var reached = 0;
+      await submit(
+        target,
+        PolicyOptions(policyHome: home),
+        observe: (row) {
+          if (row['type'] != 'toolStarted') return;
+          reached++;
+          if (mode == 'deny') {
+            fileRules.add({
+              'effect': 'deny',
+              'scope': {'kind': 'any'},
+            }, 'denied');
+          } else if (mode == 'revoke') {
+            fileRules.revoke(grant['ruleId'], 'undo');
+          } else {
+            final script = File('${root.path}/undo.dart')
+              ..writeAsStringSync('''
+import 'dart:io';
+import 'package:flutter_agent_harness/harness.dart';
+void main(List<String> args) {
+  RuleStore(Directory(args[0]),args[1]).revoke(args[2],'undo');
+}
+''');
+            final result = Process.runSync(Platform.resolvedExecutable, [
+              '--packages=${Directory.current.path}/.dart_tool/package_config.json',
+              script.path,
+              home.path,
+              files.root,
+              grant['ruleId'] as String,
+            ]);
+            expect(result.exitCode, 0, reason: result.stderr.toString());
+          }
+        },
+      );
+      expect(reached, 1);
+      expect(
+        target.transcript.events.singleWhere(
+          (e) => e['type'] == 'toolFinished',
+        )['result'],
+        containsPair('executed', false),
+      );
+      expect(target.transcript.unresolved, isEmpty);
+      expect(File('${files.root}/a.txt').existsSync(), false);
+    });
+  }
+
+  test('file recovery converges after truncating each repair row', () async {
+    final store = SessionStore(Directory('${root.path}/sessions'));
+    final dir = store.create(Directory(files.root));
+    final target = DurableSession(dir, store: store);
+    addTearDown(target.close);
+    await submit(target, PolicyOptions(decide: (_) async => 'workspace'));
+    final file = File('${dir.path}/events.jsonl');
+    void truncate(Iterable<String> lines) =>
+        file.writeAsStringSync('${lines.join('\n')}\n', flush: true);
+    truncate(
+      file.readAsLinesSync().takeWhile(
+        (line) => jsonDecode(line)['type'] != 'approvalDecided',
+      ),
+    );
+    final writer = await target.repository.open();
+    try {
+      for (final row in Transcript.fold(writer.rows).recoveryRecords()) {
+        writer.record(row);
+      }
+    } finally {
+      await writer.close();
+    }
+    expect(target.transcript.pause?['reason'], 'awaitingApproval');
+    final prefix = file.readAsLinesSync().length;
+    await target.recover();
+    final repaired = file.readAsLinesSync();
+    expect(repaired.skip(prefix).map((line) => jsonDecode(line)['type']), [
+      'approvalDecided',
+      'runResumed',
+      'toolFinished',
+      'runFinished',
+    ]);
+    for (var i = prefix; i <= repaired.length; i++) {
+      truncate(repaired.take(i));
+      final reopened = DurableSession(dir, store: store);
+      try {
+        await reopened.recover();
+        expect(await reopened.recover(), false);
+        expect(reopened.transcript.pause, isNull);
+        expect(reopened.transcript.interrupted, isEmpty);
+        expect(file.readAsLinesSync().length, repaired.length);
+        expect(
+          reopened.transcript.events.where((e) => e['type'] == 'toolStarted'),
+          isEmpty,
+        );
+      } finally {
+        await reopened.close();
+      }
+    }
+  });
   Future<void> interrupted({bool duplicate = false}) async {
     db.beforeCommit = (batch) async {
       if (duplicate &&
@@ -108,6 +219,53 @@ void main() {
     db.beforeCommit = null;
   }
 
+  test('intermediate unbound approval requires reviewed rejection', () async {
+    await interrupted();
+    final intent = (await session.read()).events.singleWhere(
+      (r) => r['type'] == 'workspaceGrantRequested',
+    );
+    final op = intent['operationId'] as String;
+    final original = (await rules.list()).single['ruleId'] as String;
+    final key = db.data.keys.single;
+    final snapshot = db.data[key]!;
+    db.data[key] = JournalData([
+      for (final row in snapshot.rows)
+        if (row['type'] == 'workspaceGrantRequested')
+          ({...row}
+            ..remove('ruleSource')
+            ..remove('grantFingerprint'))
+        else
+          row,
+    ], blobs: snapshot.blobs);
+    await expectLater(
+      session.recover(policy: options),
+      throwsA(
+        isA<GrantRecoveryRequired>().having(
+          (e) => e.unboundOperation,
+          'operation',
+          op,
+        ),
+      ),
+    );
+    Future<bool> reject(String? id) =>
+        session.rejectLegacyGrant(op, policy: options, reviewedRuleId: id);
+    await expectLater(reject(null), throwsFormatException);
+    await expectLater(reject(original), throwsStateError);
+    await rules.revoke(original, 'reviewed');
+    expect(await reject(original), true);
+    expect(await reject(original), false);
+    await session.recover(policy: options);
+    final state = await session.read();
+    expect(
+      state.events.singleWhere(
+        (e) => e['type'] == 'approvalDecided',
+      )['approved'],
+      false,
+    );
+    expect(state.events.where((e) => e['type'] == 'toolStarted'), isEmpty);
+    expect(state.pause, isNull);
+    expect(await rules.list(), isEmpty);
+  });
   for (final duplicate in [false, true]) {
     test(
       'missing and wrong source do not change state, duplicate=$duplicate',

@@ -439,7 +439,15 @@ final class _Daemon {
 
   Future<void> _recoverExternal(String owner, Directory journal) async {
     try {
-      await DurableSession(journal).recover(externalResumeOnly: true);
+      final session = DurableSession(
+        journal,
+        store: SessionStore(Directory(store)),
+      );
+      try {
+        await session.recover(externalResumeOnly: true);
+      } finally {
+        await session.close();
+      }
       final state = Transcript.fold(Session.history(journal));
       final intervention = state.externalResumeIntervention;
       if (intervention != null) {
