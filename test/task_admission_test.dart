@@ -87,6 +87,30 @@ class _Partial extends _Client {
   }
 }
 
+class _Fragment extends _Client {
+  _Fragment(this.outcome, this.stop) : super(count: 20);
+  final String outcome;
+  final Cancellation stop;
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    calls++;
+    yield UsageReported({'inputTokens': 20});
+    yield CallFragment(0, jsonEncode({'text': 'x' * 150}), name: 'echo');
+    if (outcome == 'abort') {
+      stop.cancel();
+      await cancel.signal;
+    } else if (outcome == 'retry') {
+      throw const ModelError('transient', retryAfter: Duration.zero);
+    } else {
+      yield AttemptCompleted('toolUse', 'tool_use');
+    }
+  }
+}
+
 void main() {
   for (final stored in [true, false]) {
     late Directory root, work;
@@ -138,6 +162,256 @@ void main() {
             ? DurableSession.stored(Sessions(db).session(owner), engine: engine)
             : DurableSession(path, store: files, engine: engine);
       }
+
+      for (final outcome in ['success', 'abort', 'retry']) {
+        test('meter tool output without provider count $outcome', () async {
+          const rates = {'inputPerMillion': 1, 'outputPerMillion': 3};
+          await session.setBudget('cap', null, 100, rates);
+          final token = Cancellation();
+          final client = _Fragment(outcome, token);
+          var invoked = 0;
+          await session.submit(
+            'one',
+            'go',
+            null,
+            (_) async => true,
+            client: client,
+            prices: rates,
+            strictLimits: true,
+            outputReserve: 10,
+            cancel: token,
+            tools: {
+              'echo': Tool((args) {
+                invoked++;
+                return {};
+              }),
+            },
+          );
+          final rows = (await session.read()).events;
+          final actual = rows.firstWhere(
+            (e) => e['type'] == 'budgetSettled',
+          )['actual'];
+          expect(actual['tokens'], greaterThan(70));
+          expect(actual['costMicros'], 20 + 3 * (actual['tokens'] - 20));
+          expect(client.calls, 1);
+          expect(invoked, 0);
+        });
+      }
+
+      if (stored)
+        test('a committed release wins over a parent crash estimate', () async {
+          await session.setBudget('cap', 100, 100, prices);
+          final token = Cancellation();
+          final client = _Client();
+          db.beforeCommit = (batch) async {
+            if (batch.rows.any((e) => e['type'] == 'budgetReleased'))
+              throw StateError('lost release');
+          };
+          await expectLater(
+            session.submit(
+              'one',
+              'go',
+              null,
+              (_) async => true,
+              client: client,
+              prices: prices,
+              cancel: token,
+              outputReserve: 10,
+              taskEnvironment: (_, _, _) => env(() => _Client()),
+              onEvent: (e) {
+                if (e['type'] == 'modelRequested') token.cancel();
+              },
+            ),
+            throwsStateError,
+          );
+          expect(client.calls, 0);
+          db.beforeCommit = null;
+          await reopen();
+          await session.recover();
+          final usage = Orchestrator.sessionUsage(
+            null,
+            (await session.read()).events,
+            budgets: engine.orchestrator!.tasks.budgets,
+          );
+          expect(usage, (tokens: 0, costMicros: 0));
+          final next = await session.submit(
+            'next',
+            'go',
+            null,
+            (_) async => true,
+            client: _Client(count: 80),
+            prices: prices,
+            outputReserve: 10,
+          );
+          expect(next.status, 'completed');
+        });
+
+      test('waiting child adopts the new owner before the turn hook', () async {
+        await session.setBudget('cap', 5000, null, null);
+        final count = Completer<void>(), go = Completer<void>();
+        final child = _Client(
+          block: () async {
+            count.complete();
+            await go.future;
+          },
+        );
+        await session.submit(
+          'one',
+          'go',
+          null,
+          (_) async => true,
+          client: _Client(jobs: 1),
+          outputReserve: 10,
+          taskEnvironment: (_, _, _) => env(() => child),
+        );
+        await count.future;
+        final tasks = engine.orchestrator!;
+        final writer = await session.repository.open();
+        go.complete();
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        expect(child.calls, 1);
+        await writer.close();
+        var complete = false;
+        await session.submit(
+          'next',
+          'hi',
+          null,
+          (_) async => true,
+          client: _Client(),
+          outputReserve: 10,
+          hooks: SessionHooks(
+            beforeTurn: (_, _) async {
+              await tasks
+                  .wait(owner, {
+                    'taskIds': [tasks.tasks.records.single.id],
+                  }, Cancellation())
+                  .timeout(const Duration(seconds: 2));
+              complete = true;
+              return const HookDecision.allow();
+            },
+          ),
+        );
+        expect(complete, isTrue);
+        expect(child.calls, 2);
+      });
+
+      test(
+        'metered child starts before any parent reservation on replay',
+        () async {
+          final r = await session.submit(
+            'one',
+            'go',
+            (_, _) async => Reply.calls([
+              for (final i in [0, 1])
+                RequestedTool('task_dispatch', {...job(i), 'wait': true}),
+            ]),
+            (_) async => true,
+            taskEnvironment: (_, _, _) => env(() => _Client()),
+          );
+          expect(r.status, 'paused');
+          Future<void> waitAll() async {
+            final t = engine.orchestrator!;
+            await t.wait(owner, {
+              'taskIds': [for (final c in t.tasks.records) c.id],
+              'mode': 'all',
+            }, Cancellation());
+          }
+
+          await waitAll();
+          await reopen();
+          await session.setBudget('cap', 100, null, null);
+          final model = _Client();
+          final next = await session.submit(
+            'second',
+            '',
+            null,
+            (_) async => true,
+            resume: true,
+            client: model,
+            outputReserve: 10,
+            taskEnvironment: (_, _, _) => env(() => _Client(actual: 80)),
+          );
+          expect(next.status, 'paused');
+          await waitAll();
+          expect(engine.orchestrator!.tasks.records, hasLength(2));
+          expect(model.calls, 0);
+          await engine.close();
+          final solo = stored
+              ? DurableSession.stored(Sessions(db).session(owner))
+              : DurableSession(path, store: SessionStore(path.parent));
+          addTearDown(solo.close);
+          final pending = solo.submit(
+            'last',
+            '',
+            null,
+            (_) async => true,
+            client: model,
+            resume: true,
+            outputReserve: 10,
+          );
+          if (stored) {
+            await expectLater(pending, throwsStateError);
+          } else {
+            expect((await pending).status, 'paused');
+          }
+          expect(model.calls, 0);
+        },
+      );
+
+      test(
+        'active unmetered task cannot silently inherit a metered parent',
+        () async {
+          final count = Completer<void>(), go = Completer<void>();
+          final child = _Client(
+            block: () async {
+              count.complete();
+              await go.future;
+            },
+          );
+          var n = 0;
+          final r = await session.submit(
+            'one',
+            'go',
+            (_, _) async => Reply.calls([
+              RequestedTool('task_dispatch', job(0)),
+              RequestedTool('task_dispatch', {...job(1), 'wait': true}),
+            ]),
+            (_) async => true,
+            taskEnvironment: (_, _, _) =>
+                env(() => n++ == 0 ? child : _Client()),
+          );
+          expect(r.status, 'paused');
+          final tasks = engine.orchestrator!;
+          await count.future;
+          final ids = tasks.tasks.records.map((e) => e.id).toList();
+          await tasks.wait(owner, {
+            'taskIds': [ids.last],
+          }, Cancellation());
+          await session.setBudget('cap', 1000, null, null);
+          final model = _Client(jobs: 1);
+          Future<TurnOutcome> resume() => session.submit(
+            'second',
+            '',
+            null,
+            (_) async => true,
+            resume: true,
+            client: model,
+            outputReserve: 10,
+            taskEnvironment: (_, _, _) => env(() => _Client()),
+          );
+          try {
+            await expectLater(resume(), throwsStateError);
+            expect(model.calls, 0);
+          } finally {
+            go.complete();
+          }
+          await tasks.wait(owner, {
+            'taskIds': [ids.first],
+          }, Cancellation());
+          expect((await resume()).status, 'completed');
+          expect(tasks.tasks.records, hasLength(3));
+        },
+      );
 
       for (final stop in [true, false]) {
         test(

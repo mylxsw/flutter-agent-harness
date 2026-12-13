@@ -381,6 +381,7 @@ class Run {
   final Json? inputReceipt;
   final String? fileRoot;
   final bool? taskMetered;
+  final void Function(String key)? beforeTaskDispatch;
 
   /// Finalize pending input records before writing the terminal event.
   final FutureOr<void> Function(String)? finalizeInputs;
@@ -447,6 +448,7 @@ class Run {
     this.inputReceipt,
     this.fileRoot,
     this.taskMetered,
+    this.beforeTaskDispatch,
     this.finalizeInputs,
     this.onFinished,
     this.checkpointCalls = const [],
@@ -1377,6 +1379,11 @@ class Run {
                 }
 
                 if (tool.prepare case final prepare?) {
+                  if (name == 'task_dispatch') {
+                    beforeTaskDispatch?.call(
+                      arguments['idempotencyKey'] ?? call['toolCallId'],
+                    );
+                  }
                   if (name == 'task_dispatch' && arguments['wait'] == true) {
                     emit('taskDispatchRequested', {
                       'toolCallId': call['toolCallId'],
@@ -1676,18 +1683,23 @@ class Run {
         }
         return pause('contextOverflow');
       }
-      final guard = ledger?.shared?.guardReservation;
       bool reserve() => ledger!.reserve(
         attemptId,
         inputEstimate + outputReserve,
         output: outputReserve,
       );
-      final admitted = ledger == null
-          ? true
-          : guard == null
-          ? reserve()
-          : guard(reserve, () => cancellation.cancelled || expired());
-      if (!(admitted is bool ? admitted : await admitted)) {
+      bool stopped() => cancellation.cancelled || expired();
+      bool? admitted = ledger == null ? true : null;
+      while (admitted == null && !stopped()) {
+        // A newer turn may have taken over the session while this child
+        // waited. Do not wait on its lease if it can now admit us directly.
+        final guard = ledger?.shared?.guardReservation;
+        final result = guard == null ? reserve() : guard(reserve, stopped);
+        admitted = result is Future<bool?> ? await result : result;
+        if (admitted == null)
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      if (admitted != true) {
         if (cancellation.cancelled) return finish('cancelled');
         if (expired()) return pause('deadline');
         if (strictLimits) {
@@ -1758,7 +1770,7 @@ class Run {
         if (estimateMissing && assembler.usage.isEmpty)
           'usage': {
             'inputTokens': inputEstimate,
-            'outputTokens': tokens(assembler.text.toString()),
+            'outputTokens': tokens(assembler.receivedOutput),
             'source': 'estimated',
             'partial': true,
           },

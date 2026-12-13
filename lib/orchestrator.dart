@@ -324,7 +324,11 @@ final class Orchestrator {
   ) sync* {
     for (final row in rows) {
       final receipt = receipts[row['reservationId']];
-      if (receipt?['type'] == 'budgetSettled' &&
+      if (receipt?['type'] == 'budgetReleased' &&
+          row['type'] == 'budgetSettled' &&
+          row['recovered'] == true) {
+        yield receipt!;
+      } else if (receipt?['type'] == 'budgetSettled' &&
           row['type'] == 'budgetSettled' &&
           row['recovered'] == true) {
         yield {...row, 'actual': receipt!['actual']};
@@ -421,6 +425,15 @@ final class Orchestrator {
   }) {
     if (!_rootId.hasMatch(runId)) {
       throw ArgumentError('Invalid root run ID');
+    }
+    final existing = _trees[runId];
+    if (existing != null &&
+        existing.ledger == null &&
+        root != null &&
+        existing._active > 0) {
+      throw StateError(
+        'Wait for unmetered children to finish before switching to a metered client',
+      );
     }
     _rootUses.add(runId);
     final tree = _trees.putIfAbsent(runId, () {

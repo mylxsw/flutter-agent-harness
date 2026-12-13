@@ -157,6 +157,20 @@ class ResponseAssembler {
 
   final text = StringBuffer();
   final _calls = <int, _Call>{};
+
+  // Include partial and malformed calls. Estimation cannot depend on a
+  // successfully parsed reply or omit tool-only output on interruption.
+  String get receivedOutput {
+    if (_calls.isEmpty) return text.toString();
+    final output = StringBuffer(text);
+    for (final call in _calls.values) {
+      output
+        ..write(call.name)
+        ..write(call.arguments);
+    }
+    return output.toString();
+  }
+
   final usage = <String, dynamic>{};
   String? responseModel;
   AttemptCompleted? terminal;

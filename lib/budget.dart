@@ -38,8 +38,11 @@ int estimate(List<Json> history, Map<String, Json> schemas) =>
     estimateParts(history, schemas).values.fold(0, (sum, n) => sum + n);
 
 typedef BudgetCeiling = ({int? tokens, int? costMicros});
+
+/// Null means the lease was busy and no reservation was attempted.
+/// Resolve the current guard again before retrying.
 typedef ReservationGuard =
-    FutureOr<bool> Function(bool Function() reserve, bool Function() stopped);
+    FutureOr<bool?> Function(bool Function() reserve, bool Function() stopped);
 typedef BudgetUsage = ({int tokens, int costMicros});
 
 class BudgetLedger {
@@ -166,8 +169,7 @@ class BudgetLedger {
   void settleAttempt(String id, ResponseAssembler attempt, int inputEstimate) {
     final input = attempt.usage['inputTokens'] as int? ?? inputEstimate;
     final output =
-        attempt.usage['outputTokens'] as int? ??
-        tokens(attempt.text.toString());
+        attempt.usage['outputTokens'] as int? ?? tokens(attempt.receivedOutput);
     settle(id, input + output, output: output);
   }
 

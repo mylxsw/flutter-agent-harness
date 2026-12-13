@@ -711,6 +711,9 @@ class DurableSession {
             metered[id] ??= enabled;
           }
           treeEnabled[id] = row['taskMetered'] == true;
+        case 'taskTreeBound':
+          required.add(id);
+          metered[id] = true;
         case 'budgetReserved':
           metered[id] = true;
           if (row['taskTree'] == true || treeEnabled[id] == true) {
@@ -2033,7 +2036,12 @@ class DurableSession {
       // Disabling task tools for this turn must not erase prior child costs.
       final restoreTree = resume && (tokenBudget != null || costLimit != null);
       final accounting =
-          taskEnvironment != null || sessionLimit != null || restoreTree
+          taskEnvironment != null ||
+              sessionLimit != null ||
+              restoreTree ||
+              (orchestrator?.hasLiveTasks(writer.sessionId) ??
+                  engine?.hasLiveTasks(writer.sessionId) ??
+                  false)
           ? orchestrator ?? engine?.orchestrator
           : null;
       final taskRuntime = taskEnvironment == null ? null : accounting;
@@ -2079,7 +2087,11 @@ class DurableSession {
             ? readTaskRows(file, repair: false).toList()
             : null;
         if (entries == null ||
-            !entries.any((row) => row['type'] == 'budgetReserved')) {
+            !entries.any(
+              (row) =>
+                  row['type'] == 'budgetReserved' ||
+                  row['type'] == 'taskTreeOpened',
+            )) {
           throw StateError('Missing task reservations');
         }
         if (standaloneTree && id == turn) standaloneEntries = entries;
@@ -2099,21 +2111,17 @@ class DurableSession {
 
       // Only detached children need another read. Use the session lease so
       // an independent cap update cannot race the reservation decision.
-      Future<bool> detached(
+      Future<bool?> detached(
         bool Function() reserve,
         bool Function() stopped,
       ) async {
-        SessionJournal current;
-        while (true) {
-          if (stopped()) return false;
-          try {
-            current = await repository.open();
-            break;
-          } on SessionBusy {
-            // Never retry a charge or a failed commit. Only acquisition
-            // competes with another instance changing the session cap.
-            await Future<void>.delayed(const Duration(milliseconds: 20));
-          }
+        if (stopped()) return false;
+        final SessionJournal current;
+        try {
+          current = await repository.open();
+        } on SessionBusy {
+          // Only acquisition is retryable. Never repeat a charge or close.
+          return null;
         }
         try {
           final snapshot = current.rows;
@@ -2139,7 +2147,7 @@ class DurableSession {
 
       // The repository serializes detached admissions across instances.
       // Each child can stop waiting independently of its siblings.
-      FutureOr<bool> guardReservation(
+      FutureOr<bool?> guardReservation(
         bool Function() reserve,
         bool Function() stopped,
       ) {
@@ -2160,7 +2168,15 @@ class DurableSession {
                 rows
                     .where((e) => e['type'] == 'budgetExtended')
                     .fold<int>(0, (n, e) => n + (e['costMicros'] as int? ?? 0));
+      var treeBound =
+          !resume ||
+          rows.any(
+            (e) =>
+                e['type'] == 'taskTreeBound' ||
+                e['type'] == 'budgetReserved' && e['taskTree'] == true,
+          );
       void record(String type, Json data) {
+        if (type == 'budgetReserved' && budgetRuntime != null) treeBound = true;
         final e = writer.record({
           'type': type,
           'runId': turn,
@@ -2284,6 +2300,27 @@ class DurableSession {
         questionTimeout: questionTimeout,
         inputReceipt: inputReceipt,
         taskMetered: scope == null ? null : tree?.ledger != null,
+        // An unmetered checkpoint may contain a fresh dispatch before
+        // the first parent model request. Commit both sides of the binding
+        // at the normal prepare barrier. A completed replay needs neither.
+        beforeTaskDispatch: scope == null || tree?.ledger == null
+            ? null
+            : (key) {
+                if (treeBound ||
+                    taskRuntime!.tasks
+                            .findKey(writer.sessionId, null, key)
+                            ?.state
+                            .terminal ==
+                        true)
+                  return;
+                try {
+                  tree!.ledger!.emit('taskTreeOpened', {});
+                  record('taskTreeBound', {});
+                  treeBound = true;
+                } catch (e) {
+                  throw HostFailure('task budget', e);
+                }
+              },
         fileRoot: _directory == null && state.fileRoot == null
             ? workspace?.root
             : null,
