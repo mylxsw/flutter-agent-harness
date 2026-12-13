@@ -67,6 +67,27 @@ final class TaskEnvironment {
   final DateTime? deadline;
   final Iterable<String> privatePaths;
   final Json? resumeContext;
+
+  /// Apply session protection to task evidence without editing the prompt
+  /// or changing the host's environment shared by other sessions.
+  TaskEnvironment protectEvidence(String Function(String) protect) =>
+      TaskEnvironment(
+        workspace: workspace,
+        model: model,
+        permissionMode: permissionMode,
+        tools: tools,
+        policy: policy,
+        event: event,
+        approve: approve,
+        externalApprovals: externalApprovals,
+        approvalTtl: approvalTtl,
+        maxTurns: maxTurns,
+        outputReserve: outputReserve,
+        redact: (value) => protect(redact(value)),
+        deadline: deadline,
+        privatePaths: privatePaths,
+        resumeContext: resumeContext,
+      );
 }
 
 String _unchanged(String text) => text;

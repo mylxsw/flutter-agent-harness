@@ -276,7 +276,17 @@ class DurableSession {
     if (_directory != null) {
       return InputInbox(directory).send(input, requiresLiveReceiver: protected);
     }
-    final writer = await _open();
+    final SessionJournal writer;
+    try {
+      writer = await _open();
+    } on SessionBusy {
+      // Another receiver may already be consuming the committed receipt.
+      final prior = InputInbox(
+        null,
+      ).received(await repository.history(), input);
+      if (prior != null) return prior;
+      rethrow;
+    }
     try {
       final inbox = InputInbox(
         null,
@@ -1338,8 +1348,12 @@ class DurableSession {
     try {
       final transcript = Transcript.fold(writer.rows);
       final pause = transcript.pause;
-      if (pause == null) return null;
+      final prior = _cancelledTurn(transcript.events, request);
+      if (pause == null || (prior != null && prior != pause['runId'])) {
+        return prior;
+      }
       final intent = _pausedCancellation(transcript.events, pause);
+      if (prior != null && intent == null) return prior;
       if (intent == null) {
         writer.record({
           'type': 'cancelRequested',
@@ -1916,6 +1930,8 @@ class DurableSession {
           }
           // Admission may await another ledger before runStarted exists.
           if (input['requestId'] == request) {
+            final prior = inbox.received(writer.rows, input);
+            if (prior != null) return prior;
             throw const FormatException(
               'Request id belongs to the starting turn',
             );
@@ -2130,18 +2146,24 @@ class DurableSession {
           : TaskScope(
               sessionId: writer.sessionId,
               runId: turn,
-              environment: taskEnvironment(
-                baseTools.entries
-                    .where(
-                      (entry) =>
-                          entry.value.metaFor(entry.key).visibility ==
-                          ToolVisibility.model,
-                    )
-                    .map((entry) => entry.key)
-                    .toSet(),
-                gate,
-                deadline,
-              ),
+              environment:
+                  taskEnvironment(
+                    baseTools.entries
+                        .where(
+                          (entry) =>
+                              entry.value.metaFor(entry.key).visibility ==
+                              ToolVisibility.model,
+                        )
+                        .map((entry) => entry.key)
+                        .toSet(),
+                    gate,
+                    deadline,
+                  ).protectEvidence(
+                    (value) => maskKnownCredentials(
+                      redactJournal?.call(value) ?? value,
+                      _inputCredentials,
+                    ),
+                  ),
               budget: tree!,
             );
       final continuations = writer.continuations;

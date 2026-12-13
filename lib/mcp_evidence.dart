@@ -80,6 +80,7 @@ void maskToolEvidence(Json event, Set<String> secrets) {
     Json fields => {
       for (final e in fields.entries) mask(e.key): payload(e.value),
     },
+    _ when matchesCredentialScalar(value, secrets) => redactedCredential,
     _ => value,
   };
 
@@ -101,6 +102,13 @@ void maskToolEvidence(Json event, Set<String> secrets) {
               'hookModifiedArguments' ||
               'argumentsError' ||
               'resource' ||
+              'offeredScope' ||
+              'scope' ||
+              'target' ||
+              'launchPreview' ||
+              'deciding' ||
+              'matches' ||
+              'reasons' ||
               'detail' ||
               'command' ||
               'remainingEditPaths' ||
