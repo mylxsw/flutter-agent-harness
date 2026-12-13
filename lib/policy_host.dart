@@ -154,7 +154,10 @@ class HarnessPolicy
        check = null,
        record = record ?? ((_) => throw StateError('No session journal')),
        tools = {if (files != null) ...files.tools(writable: true)} {
-    if (files != null && files.root != workspaceId)
+    if (files != null &&
+        (p.isAbsolute(workspaceId) && files.root != workspaceId ||
+            options.storedRules?.workspace != null &&
+                options.storedRules!.workspace!.root != files.root))
       throw ArgumentError('Workspace mismatch');
     _registerCapabilities(this);
   }

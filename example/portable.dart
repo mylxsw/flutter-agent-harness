@@ -7,7 +7,12 @@ class ExampleStore implements JournalStore, WorkspaceEffectIndex {
   Future<({String sessionId, String toolCallId})?> unresolvedInWorkspace(
     String workspace, {
     required String excluding,
-  }) async {
+  }) async => _conflict(workspace, excluding);
+
+  ({String sessionId, String toolCallId})? _conflict(
+    String workspace,
+    String excluding,
+  ) {
     // One in-memory scan. A persistent host can maintain a transactionally
     // updated workspace index instead of loading each session.
     for (final entry in data.entries) {
@@ -50,7 +55,7 @@ class ExampleStore implements JournalStore, WorkspaceEffectIndex {
   }
 }
 
-class _Lease implements JournalLease {
+class _Lease implements WorkspaceEffectLease {
   _Lease(this.store, this.key);
   final ExampleStore store;
   final JournalKey key;
@@ -58,8 +63,27 @@ class _Lease implements JournalLease {
   late final JournalData snapshot;
 
   @override
-  Future<void> append(int expectedLength, JournalData batch) async {
+  Future<void> append(int expectedLength, JournalData batch) =>
+      _commit(expectedLength, batch, null);
+  @override
+  Future<void> appendClaimed(
+    String workspace,
+    int expectedLength,
+    JournalData batch,
+  ) => _commit(expectedLength, batch, workspace);
+
+  Future<void> _commit(
+    int expectedLength,
+    JournalData batch,
+    String? workspace,
+  ) async {
     await store.beforeCommit?.call(batch);
+    // No await between checking the index and publishing the claim.
+    if (workspace != null) {
+      final conflict = store._conflict(workspace, key.id);
+      if (conflict != null)
+        throw UnknownEffect(conflict.sessionId, conflict.toolCallId);
+    }
     final current = store.data[key] ?? const JournalData([]);
     if (store.owners[key] != this || current.rows.length != expectedLength) {
       throw StateError('Stale writer');

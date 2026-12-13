@@ -20,7 +20,8 @@ export 'session_repository.dart'
         Sessions,
         FileSessionRepository,
         SessionRepository,
-        WorkspaceEffectIndex;
+        WorkspaceEffectIndex,
+        WorkspaceEffectLease;
 export 'continuations.dart' show Continuations;
 export 'session.dart' show SessionStore, SessionJournal;
 export 'transcript.dart' show Transcript;

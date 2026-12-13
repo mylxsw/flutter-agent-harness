@@ -3,6 +3,7 @@ import 'continuations.dart';
 import 'runtime.dart';
 import 'session.dart';
 import 'storage.dart';
+import 'transcript.dart' show isEffect;
 
 /// Per-session access. [open] owns the writer until its awaited close.
 abstract interface class SessionRepository {
@@ -17,6 +18,42 @@ abstract interface class WorkspaceEffectIndex {
     String workspace, {
     required String excluding,
   });
+}
+
+/// Opt in on session leases that protect concurrent workspace writers.
+/// Atomically check sibling claims and append the complete batch. The
+/// toolStarted row is the claim. Retain it until the corresponding outcome
+/// commits, including when a writer loses its lease.
+abstract interface class WorkspaceEffectLease implements JournalLease {
+  Future<void> appendClaimed(
+    String workspace,
+    int expectedLength,
+    JournalData batch,
+  );
+}
+
+class _WorkspaceLease implements JournalLease {
+  _WorkspaceLease(this.delegate, this.snapshot, this.workspace);
+  final JournalLease delegate;
+  @override
+  final JournalData snapshot;
+  final String workspace;
+
+  @override
+  Future<void> append(int expectedLength, JournalData batch) {
+    if (batch.rows.any((e) => e['type'] == 'toolStarted' && isEffect(e))) {
+      if (delegate case final WorkspaceEffectLease claims) {
+        return claims.appendClaimed(workspace, expectedLength, batch);
+      }
+      throw StateError(
+        'Workspace index requires atomic effect claims for writes',
+      );
+    }
+    return delegate.append(expectedLength, batch);
+  }
+
+  @override
+  Future<void> release() => delegate.release();
 }
 
 class FileSessionRepository implements SessionRepository {
@@ -126,8 +163,18 @@ class _Repository implements SessionRepository, WorkspaceEffectIndex {
   Future<SessionJournal> open({String Function(String)? redact}) async {
     final lease = await store.acquire(_key(id));
     try {
-      verify(lease.snapshot.rows);
-      return StoredJournal(id, JournalBuffer(lease), redact);
+      final snapshot = lease.snapshot;
+      final workspace = verify(snapshot.rows).first['workspace'];
+      final guarded =
+          workspace is String &&
+          (store is WorkspaceEffectIndex || lease is WorkspaceEffectLease);
+      return StoredJournal(
+        id,
+        JournalBuffer(
+          guarded ? _WorkspaceLease(lease, snapshot, workspace) : lease,
+        ),
+        redact,
+      );
     } catch (_) {
       await lease.release();
       rethrow;

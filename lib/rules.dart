@@ -385,7 +385,9 @@ class RuleStore {
 /// and revocation semantics as the CLI journal.
 class Rules {
   Rules(this.store, this.workspaceId, {this.workspace}) {
-    if (workspace != null && workspace!.root != workspaceId)
+    if (workspace != null &&
+        p.isAbsolute(workspaceId) &&
+        workspace!.root != workspaceId)
       throw ArgumentError('Workspace mismatch');
   }
   final DocumentStore store;

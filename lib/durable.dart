@@ -351,10 +351,31 @@ class DurableSession {
   }
 
   Transcript get transcript => Transcript.fold(Session.history(directory));
+  String? _fileRoot(Transcript state) {
+    final workspace = state.workspace;
+    if (workspace != null && p.isAbsolute(workspace)) return workspace;
+    return state.events
+            .where((e) => e['type'] == 'workspaceBound')
+            .firstOrNull?['fileRoot']
+        as String?;
+  }
+
   Workspace files(Transcript state) {
     final path = state.workspace,
         supplied = suppliedWorkspace?.resolveSymbolicLinksSync();
     if (_directory == null && supplied != null) {
+      final binding = _fileRoot(state);
+      if (binding != null && supplied != binding ||
+          binding == null &&
+              state.events.any(
+                (e) =>
+                    e['type'] == 'toolStarted' &&
+                    (isWrite(e) || e['name'] == 'read_file'),
+              )) {
+        throw const FormatException(
+          'Workspace differs from recorded file root',
+        );
+      }
       return Workspace(Directory(supplied))..restoreObservations(state.events);
     }
     if (path != null && supplied != null && path != supplied)
@@ -414,6 +435,33 @@ class DurableSession {
       if (p.equals(dir.resolveSymbolicLinksSync(), sessionPath)) continue;
       final sibling = Transcript.fold(Session.history(dir));
       if (sibling.workspace == workspace.root) check(sibling.unresolved);
+    }
+  }
+
+  // The lock is held only for sibling validation and the synchronous,
+  // flushed start record. Never hold it across a tool or host callback.
+  void _claimFileEffect(
+    Transcript state,
+    Workspace workspace,
+    void Function() append,
+  ) {
+    final root = store!.directory;
+    int? lock;
+    RandomAccessFile? handle;
+    try {
+      if (Platform.isMacOS || Platform.isLinux) {
+        lock = lockGraphDirectory(root.path);
+      } else {
+        handle = File(
+          p.join(root.path, 'effects.lock'),
+        ).openSync(mode: FileMode.append);
+        handle.lockSync(FileLock.exclusive);
+      }
+      guard(state, workspace);
+      append();
+    } finally {
+      if (lock != null) closeGraphLock(lock);
+      handle?.closeSync();
     }
   }
 
@@ -1528,6 +1576,11 @@ class DurableSession {
           : null;
       if (workspace != null) {
         guard(state, workspace);
+        if (writer is SessionWriter && store != null) {
+          final fileWriter = writer;
+          fileWriter.claimEffect = (append) =>
+              _claimFileEffect(state, workspace, append);
+        }
       } else if (unresolvedEffects(state).firstOrNull case final row?) {
         throw UnknownEffect(row['sessionId'], row['toolCallId']);
       }
@@ -1539,6 +1592,9 @@ class DurableSession {
         );
         if (conflict != null)
           throw UnknownEffect(conflict.sessionId, conflict.toolCallId);
+      }
+      if (_directory == null && workspace != null && _fileRoot(state) == null) {
+        writer.record({'type': 'workspaceBound', 'fileRoot': workspace.root});
       }
       // Close what a crash left open first: a turn stuck at an approval
       // becomes a pause, which a new message must not run past.
@@ -2112,6 +2168,11 @@ class DurableSession {
       final workspace = _directory != null || suppliedWorkspace != null
           ? files(state)
           : null;
+      if (workspace == null && isWrite(call) && _fileRoot(state) != null) {
+        throw StateError(
+          'Supply the recorded workspace to reconcile file writes',
+        );
+      }
       final command = isCommandTool(call['name']);
       final spawn = state.spawnFor(callId);
       final external = call['capability'] != null;

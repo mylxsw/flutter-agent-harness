@@ -242,9 +242,17 @@ class SessionWriter extends SessionJournal {
   }
 
   bool _auditPending = false;
+  void Function(void Function() append)? claimEffect;
 
   @override
-  void append(Json event) => _append(event, sync: true);
+  void append(Json event) {
+    final claim = claimEffect;
+    if (claim != null && event['type'] == 'toolStarted' && isEffect(event)) {
+      claim(() => _append(event, sync: true));
+    } else {
+      _append(event, sync: true);
+    }
+  }
 
   @override
   void appendCheckpointAudit(Json event) => _append(event, sync: false);
