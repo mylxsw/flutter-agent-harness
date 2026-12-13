@@ -38,7 +38,8 @@ int estimate(List<Json> history, Map<String, Json> schemas) =>
     estimateParts(history, schemas).values.fold(0, (sum, n) => sum + n);
 
 typedef BudgetCeiling = ({int? tokens, int? costMicros});
-typedef ReservationGuard = FutureOr<bool> Function(bool Function() reserve);
+typedef ReservationGuard =
+    FutureOr<bool> Function(bool Function() reserve, bool Function() stopped);
 typedef BudgetUsage = ({int tokens, int costMicros});
 
 class BudgetLedger {
@@ -159,6 +160,15 @@ class BudgetLedger {
     _reserved[id] = claim;
     _heldCosts[id] = projected;
     return true;
+  }
+
+  /// Usage frames are cumulative and can omit one side of the charge.
+  void settleAttempt(String id, ResponseAssembler attempt, int inputEstimate) {
+    final input = attempt.usage['inputTokens'] as int? ?? inputEstimate;
+    final output =
+        attempt.usage['outputTokens'] as int? ??
+        tokens(attempt.text.toString());
+    settle(id, input + output, output: output);
   }
 
   void settle(String id, int actual, {int output = 0, int? costMicros}) {

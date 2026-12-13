@@ -719,14 +719,29 @@ class DurableSession {
   static Set<String> _meteredTrees(Iterable<Json> history) {
     final required = <String>{};
     final metered = <String, bool>{};
+    final mirrored = <String>{};
+    final treeEnabled = <String, bool>{};
     for (final row in history) {
       final id = row['runId'];
       if (id is! String) continue;
       switch (row['type']) {
         case 'runStarted' || 'runResumed':
-          if (row['taskMetered'] case final bool enabled) metered[id] = enabled;
+          // A resume can replay a dispatch from an unmetered segment.
+          // Its new client has incurred no usage until it reserves.
+          if (row['taskMetered'] case final bool enabled) {
+            metered[id] ??= enabled;
+          }
+          treeEnabled[id] = row['taskMetered'] == true;
         case 'budgetReserved':
           metered[id] = true;
+          if (row['taskTree'] == true || treeEnabled[id] == true) {
+            mirrored.add(row['reservationId']);
+          }
+        case 'budgetSettled':
+          if (row['recovered'] == true &&
+              mirrored.contains(row['reservationId'])) {
+            required.add(id);
+          }
         case 'modelRequested':
           // Legacy Model callbacks used a request without a provider or
           // attempt ID. ModelClient supplied both. Unknown histories fail closed.
@@ -2083,8 +2098,22 @@ class DurableSession {
 
       // Only detached children need another read. Use the session lease so
       // an independent cap update cannot race the reservation decision.
-      Future<bool> detached(bool Function() reserve) async {
-        final current = await repository.open();
+      Future<bool> detached(
+        bool Function() reserve,
+        bool Function() stopped,
+      ) async {
+        SessionJournal current;
+        while (true) {
+          if (stopped()) return false;
+          try {
+            current = await repository.open();
+            break;
+          } on SessionBusy {
+            // Never retry a charge or a failed commit. Only acquisition
+            // competes with another instance changing the session cap.
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+        }
         try {
           final snapshot = current.rows;
           caps = snapshot
@@ -2101,20 +2130,20 @@ class DurableSession {
                 (e) => e['type'] == 'runStarted' || e['reservationId'] != null,
               ),
             );
-          return reserve();
+          return !stopped() && reserve();
         } finally {
           await current.close();
         }
       }
 
-      // Every live tree for this owner shares this guard. Serialize only
-      // short detached leases. An error must not poison the next admission.
-      var tail = Future<void>.value();
-      FutureOr<bool> guardReservation(bool Function() reserve) {
-        if (ownsBudgetView) return reserve();
-        final next = tail.then((_) => detached(reserve));
-        tail = next.then<void>((_) {}, onError: (Object _) {});
-        return next;
+      // The repository serializes detached admissions across instances.
+      // Each child can stop waiting independently of its siblings.
+      FutureOr<bool> guardReservation(
+        bool Function() reserve,
+        bool Function() stopped,
+      ) {
+        if (ownsBudgetView) return !stopped() && reserve();
+        return detached(reserve, stopped);
       }
 
       accounting?.updateSessionBudget(
@@ -2131,7 +2160,13 @@ class DurableSession {
                     .where((e) => e['type'] == 'budgetExtended')
                     .fold<int>(0, (n, e) => n + (e['costMicros'] as int? ?? 0));
       void record(String type, Json data) {
-        final e = writer.record({'type': type, 'runId': turn, ...data});
+        final e = writer.record({
+          'type': type,
+          'runId': turn,
+          ...data,
+          if (type == 'budgetReserved' && budgetRuntime != null)
+            'taskTree': true,
+        });
         final charge =
             type == 'budgetReserved' ||
                 type == 'budgetReleased' ||

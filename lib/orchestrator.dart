@@ -310,6 +310,35 @@ final class Orchestrator {
     return result.map((key, value) => MapEntry(key, redact(value as String)));
   };
 
+  // A recovery estimate closes an interrupted reservation. A committed
+  // tree receipt for that attempt carries the actual provider charge.
+  static Iterable<Json> _parentCharges(
+    Iterable<Json> rows,
+    Map<String, Json> receipts,
+  ) sync* {
+    for (final row in rows) {
+      final receipt = receipts[row['reservationId']];
+      if (receipt?['type'] == 'budgetSettled' &&
+          row['type'] == 'budgetSettled' &&
+          row['recovered'] == true) {
+        yield {...row, 'actual': receipt!['actual']};
+      } else if (receipt?['type'] == 'budgetSettled' &&
+          row['type'] == 'budgetReserved') {
+        // A higher actual consumes capacity immediately. A lower actual
+        // cannot release the reservation before the session commit.
+        final actual = receipt!['actual'] as Json;
+        yield {
+          ...row,
+          for (final field in ['tokens', 'costMicros'])
+            if (actual[field] is int)
+              field: max(row[field] as int? ?? 0, actual[field] as int),
+        };
+      } else {
+        yield row;
+      }
+    }
+  }
+
   /// Root and tree journals mirror parent attempts. A reservation is charged
   /// once, at actual usage when settled, or at its claim while outstanding.
   static BudgetUsage sessionUsage(
@@ -346,11 +375,8 @@ final class Orchestrator {
         if (file.existsSync()) readTaskRows(file, repair: false).forEach(fold);
       }
     }
-    for (final row in rows) {
-      // The parent journal owns its reservations too. A mirrored tree
-      // settlement cannot free capacity ahead of the session commit.
-      fold(row);
-    }
+    final receipts = Map.of(attempts);
+    _parentCharges(rows, receipts).forEach(fold);
 
     var tokens = 0, cost = 0;
     for (final row in attempts.values) {
@@ -441,7 +467,10 @@ final class Orchestrator {
             if (row['carryForward'] != true &&
                 !ids.contains(row['reservationId']))
               row,
-          ...parent,
+          ..._parentCharges(parent, {
+            for (final row in rows)
+              if (row['reservationId'] case final String id) id: row,
+          }),
         ];
       }
       final ledger = BudgetLedger(

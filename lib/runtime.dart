@@ -1657,8 +1657,10 @@ class Run {
           ? true
           : guard == null
           ? reserve()
-          : guard(reserve);
+          : guard(reserve, () => cancellation.cancelled || expired());
       if (!(admitted is bool ? admitted : await admitted)) {
+        if (cancellation.cancelled) return finish('cancelled');
+        if (expired()) return pause('deadline');
         if (strictLimits) {
           final reason = ledger!.shortfall;
           return finish('incomplete', {'reason': reason, 'limit': reason});
@@ -1830,7 +1832,7 @@ class Run {
               if (steering?.inputId != null) 'inputId': steering!.inputId,
               ...interruptedEvidence(),
             });
-          ledger?.settle(attemptId, inputEstimate);
+          ledger?.settleAttempt(attemptId, assembler, inputEstimate);
           if (ledger != null && (pending != null || commitDependencies != null))
             await commit();
           if (!cancellation.cancelled && steering?.inputId != null) {
@@ -1848,10 +1850,7 @@ class Run {
         rethrow;
       } catch (e) {
         flush();
-        ledger?.settle(
-          attemptId,
-          inputEstimate + tokens(assembler.text.toString()),
-        );
+        ledger?.settleAttempt(attemptId, assembler, inputEstimate);
         if (ledger != null && (pending != null || commitDependencies != null))
           await commit();
         if (native == null) return finish('failed', {'reason': e.toString()});
@@ -1931,12 +1930,7 @@ class Run {
         timeout?.cancel();
         completed.complete();
       }
-      ledger?.settle(
-        attemptId,
-        (assembler.usage['inputTokens'] as int? ?? inputEstimate) +
-            (assembler.usage['outputTokens'] as int? ?? tokens(reply.text)),
-        output: assembler.usage['outputTokens'] as int? ?? tokens(reply.text),
-      );
+      ledger?.settleAttempt(attemptId, assembler, inputEstimate);
       attempt = 1;
       forceReduce = false;
       recovery = null;

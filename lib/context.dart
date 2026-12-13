@@ -636,15 +636,7 @@ class ContextPlanner {
             method = 'mechanical';
             summary = mechanicalSummary();
           } finally {
-            final output =
-                assembler.usage['outputTokens'] as int? ??
-                tokens(assembler.text.toString());
-            ledger?.settle(
-              attempt,
-              (assembler.usage['inputTokens'] as int? ?? inputEstimate) +
-                  output,
-              output: output,
-            );
+            ledger?.settleAttempt(attempt, assembler, inputEstimate);
             if (ledger != null && this.commit != null) await this.commit!();
           }
         }
