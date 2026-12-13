@@ -243,19 +243,7 @@ class GraphStore {
       };
     }
 
-    if (storage != null) {
-      final buffer = JournalBuffer(
-        await storage!.acquire((collection: 'graphs', id: id)),
-      );
-      try {
-        if (buffer.rows.isNotEmpty)
-          throw const FormatException('Graph journal already exists');
-        final row = header(_Blobs.stored(buffer));
-        StoredJournal(generation, buffer, null).record(row);
-      } finally {
-        await buffer.close();
-      }
-    } else {
+    if (storage == null) {
       _initialize(
         _run(id),
         generation,
@@ -267,6 +255,12 @@ class GraphStore {
       id,
       (execution) => execution.resume(),
       pauseAfterReceipt: pauseAfterReceipt,
+      initialize: (buffer) {
+        if (buffer.rows.isNotEmpty)
+          throw const FormatException('Graph journal already exists');
+        final row = header(_Blobs.stored(buffer));
+        StoredJournal(generation, buffer, null).record(row);
+      },
     );
   }
 
@@ -311,6 +305,7 @@ class GraphStore {
   Future<Json> _locked(
     String id,
     Future<Json> Function(_Execution) action, {
+    void Function(JournalBuffer)? initialize,
     String? pauseAfterReceipt,
   }) async {
     graphId(id);
@@ -323,6 +318,10 @@ class GraphStore {
         streams = _GraphStreams(
           JournalBuffer(await backend.acquire((collection: 'graphs', id: id))),
         );
+        if (initialize != null) {
+          initialize(streams.buffer);
+          await streams.buffer.flush();
+        }
         writer = streams.root();
       } else {
         dir = _run(id);
@@ -377,6 +376,7 @@ class GraphStore {
         execution.state.apply(row);
       }
       execution.verifyPublished();
+      if (streams != null) execution.verifyWorkers();
       return await action(execution);
     } finally {
       try {
@@ -437,7 +437,18 @@ class _GraphStreams {
   final histories = <String, List<Json>>{};
   StoredJournal root() {
     if (buffer.rows.isEmpty) throw const FormatException('Unknown graph run');
+    final root = buffer.rows.first['sessionId'];
+    final admitted = <String>{};
     for (final row in buffer.rows) {
+      if (row['sessionId'] == root) {
+        if (row['type'] == 'admit') {
+          if (row['worker'] == root)
+            throw const FormatException('Coordinator cannot be a worker');
+          admitted.add(row['worker'] as String);
+        }
+      } else if (!admitted.contains(row['sessionId'])) {
+        throw const FormatException('Worker stream without prior admission');
+      }
       final rows = histories.putIfAbsent(row['sessionId'] as String, () => []);
       if (row['sequence'] != rows.length + 1)
         throw const FormatException('Corrupt graph sequence');
@@ -591,6 +602,26 @@ class _Execution {
     for (final ref in plan.aggregate)
       {'task': ref.task, 'port': ref.port, 'value': _artifact(ref)},
   ]);
+
+  void verifyWorkers() {
+    for (final entry in state.admissions.entries) {
+      final task = plan.tasks[entry.key]!;
+      final rows = _history(task, entry.value);
+      if (rows.isEmpty) {
+        // A crash between admission and initial worker creation is recoverable.
+        if (state.commits.containsKey(entry.key) ||
+            state.conflicts.containsKey(entry.key) ||
+            entry.value.attempt > 1) {
+          throw const FormatException('Missing worker history');
+        }
+        continue;
+      }
+      if (rows.skip(1).any((row) => row['type'] == 'sessionCreated'))
+        throw const FormatException('Duplicate worker header');
+      if (task.role.effect != null)
+        _effectProgress(task, rows, graphJson(_context(task)));
+    }
+  }
 
   void verifyPublished() {
     for (final digest in snapshot.values) {
