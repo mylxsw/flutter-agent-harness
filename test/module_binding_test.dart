@@ -66,6 +66,23 @@ class _Delayed extends ExampleDocuments {
   }
 }
 
+class _Returning extends ExampleDocuments {
+  final entered = Completer<void>(), release = Completer<void>();
+  late bool Function() locked;
+  @override
+  Future<T> transact<T>(
+    JournalKey key,
+    ({T result, Json? replacement}) Function(Json?) change,
+  ) async {
+    final result = await super.transact(key, change);
+    if (key.collection == 'rules' && locked() && !entered.isCompleted) {
+      entered.complete();
+      await release.future;
+    }
+    return result;
+  }
+}
+
 void main() {
   late Directory root, work, home;
   late String scope;
@@ -122,6 +139,147 @@ void main() {
     );
     expect(work.listSync(), isEmpty);
   });
+  test('first binding and old memory transaction cannot overlap', () async {
+    final docs = _Waiting();
+    final id = await sessions.create();
+    final host = await MemoryStore.stored(
+      docs,
+      namespace: 'app',
+    ).bind(sessions, id);
+    final gate = HarnessPolicy.hosted(PolicyOptions(), id);
+    Future<Json> write() => host.invoke(
+      'memory_remember',
+      {'text': 'blue'},
+      policy: gate,
+      operation: newId(),
+      approve: (_) async => true,
+    );
+    final pending = write();
+    await docs.entered.future;
+    final other = DurableSession.stored(
+      sessions.session(id),
+      suppliedWorkspace: work,
+    );
+    addTearDown(other.close);
+    Future<TurnOutcome> bind() => other.submit(
+      'bind',
+      'ok',
+      (_, _) async => Reply.answer('done'),
+      (_) async => true,
+    );
+    try {
+      await expectLater(bind(), throwsA(isA<SessionBusy>()));
+    } finally {
+      docs.go.complete();
+      await pending;
+    }
+    expect((await bind()).status, 'completed');
+    await expectLater(write(), throwsA(isA<ToolFailure>()));
+    expect(db.owners, isEmpty);
+  });
+  test('direct file graph requires a real directory', () async {
+    Process.runSync('chmod', ['700', work.path]);
+    MemoryHost open(Object directory) => MemoryStore(work).graph(
+      directory,
+      run: newId(),
+      task: 'test',
+      session: newId(),
+      attempt: 1,
+      role: 'coding',
+      roleRevision: '1',
+      writable: true,
+      admitted: {},
+      active: () => true,
+    );
+    expect(() => open(work.path), throwsArgumentError);
+    await expectLater(
+      open(work).invoke(
+        'memory_remember',
+        {'text': 'blue'},
+        policy: HarnessPolicy.hosted(PolicyOptions(), scope),
+        operation: newId(),
+        approve: (_) async => true,
+      ),
+      throwsA(
+        isA<ToolFailure>().having(
+          (e) => e.reason,
+          'reason',
+          'invalidMemoryLocation',
+        ),
+      ),
+    );
+    expect(work.listSync(), isEmpty);
+  });
+  for (final operation in ['remember', 'recall', 'maintenance']) {
+    test(
+      'file memory $operation finishes under authority before delayed response',
+      () async {
+        final docs = _Returning();
+        final rules = Rules(docs, scope);
+        final gate = HarnessPolicy.hosted(
+          PolicyOptions(storedRules: rules),
+          scope,
+        );
+        final dir = Directory('${root.path}/private');
+        final memory = await MemoryStore(
+          dir,
+        ).bind(sessions, await sessions.create(workspace: scope));
+        docs.locked = () => false;
+        Future<Json> write() => memory.invoke(
+          'memory_remember',
+          {'text': 'blue'},
+          policy: gate,
+          operation: newId(),
+          approve: (_) async => true,
+        );
+        if (operation != 'remember') await write();
+        docs.locked = () =>
+            dir.existsSync() &&
+            dir.listSync().whereType<Directory>().isNotEmpty;
+        // Only delay the last, locked read. Earlier refreshes run before
+        // beforeExecution returns and before the memory lock is acquired.
+        var reads = 0;
+        final hasPartition = docs.locked;
+        docs.locked = () => ++reads >= 3 && hasPartition();
+        Future<void> issue() async {
+          if (operation == 'remember') await write();
+          if (operation == 'recall')
+            expect(
+              (await memory.invoke(
+                'memory_recall',
+                {'query': 'blue'},
+                policy: gate,
+                operation: newId(),
+              ))['matches'],
+              hasLength(1),
+            );
+          if (operation == 'maintenance')
+            await memory.maintenance(policy: gate).compact();
+        }
+
+        final pending = issue();
+        await Future.any([docs.entered.future, pending]);
+        try {
+          expect(docs.entered.isCompleted, true);
+          await rules.add({
+            'effect': 'deny',
+            'scope': {'kind': 'any'},
+          }, 'deny');
+          expect(
+            dir
+                .listSync(recursive: true)
+                .whereType<File>()
+                .where((f) => f.path.endsWith('snapshot.json')),
+            hasLength(1),
+          );
+        } finally {
+          docs.release.complete();
+          await pending;
+        }
+        await expectLater(issue(), throwsA(isA<ToolFailure>()));
+      },
+    );
+  }
   for (final fileRules in [true, false]) {
     for (final fail in [true, false]) {
       test(

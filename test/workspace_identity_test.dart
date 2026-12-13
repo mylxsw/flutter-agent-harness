@@ -286,78 +286,115 @@ void main() {
       );
     }
   }
-  test(
-    'mixed policy history resolves the grant by its own invocation',
-    () async {
-      final id = await sessions.create();
-      final key = (collection: 'sessions', id: id);
-      final repo = sessions.session(id);
-      final s = DurableSession.stored(repo, suppliedWorkspace: work);
-      addTearDown(s.close);
-      final files = Workspace(work);
-      final docs = ExampleDocuments();
-      final rules = Rules(docs, files.root, workspace: files);
-      final policy = PolicyOptions(
-        storedRules: rules,
-        decide: (_) async => 'workspace',
-      );
-      failAt('approvalDecided');
-      await expectLater(write(s, policy: policy), throwsStateError);
-      db.beforeCommit = null;
-      final rows = db.data[key]!.rows.toList();
-      for (final e in rows) {
-        if (e['type'] == 'workspaceGrantRequested') e.remove('grantWorkspace');
-      }
-      final unrelated = {
-        'type': 'policyEvaluated',
-        'sessionId': id,
-        'workspace': id,
-        'runId': 'old',
-        'toolCallId': 'other',
-        'schemaVersion': 1,
-      };
-      rows.insert(1, unrelated);
-      rows.add({...unrelated, 'runId': rows.last['runId']});
-      for (final (i, e) in rows.indexed) {
-        e['sequence'] = i + 1;
-      }
-      db.data[key] = JournalData(rows);
-      final old = PolicyOptions(storedRules: Rules(docs, id, workspace: files));
-      await expectLater(
-        s.recover(policy: old),
-        throwsA(isA<GrantRecoveryRequired>()),
-      );
-      await s.recover(policy: policy);
-      await s.recover(policy: policy);
-      expect(
-        (await s.read()).events.singleWhere(
-          (e) => e['type'] == 'approvalDecided',
-        )['ruleId'],
-        (await rules.history()).single['ruleId'],
-      );
-      await s.inspectContext(10000, 100, policy);
-      await s.submit(
-        'after',
-        'hi',
-        (_, _) async => Reply.answer('ok'),
-        (_) async => true,
-        policy: policy,
-      );
-      final branch = await sessions.branch(
-        id,
-        (await s.read()).events.lastWhere(
-          (e) => e['type'] == 'modelResponded',
-        )['sequence'],
-      );
-      final child = DurableSession.stored(
-        sessions.session(branch),
-        suppliedWorkspace: work,
-      );
-      addTearDown(child.close);
-      await child.inspectContext(10000, 100, policy);
-      expect(File('${work.path}/note').existsSync(), isFalse);
-    },
-  );
+  for (final committed in [true, false])
+    test(
+      'mixed policy history resolves the grant by its own invocation committed=$committed',
+      () async {
+        final id = await sessions.create();
+        final key = (collection: 'sessions', id: id);
+        final repo = sessions.session(id);
+        final s = DurableSession.stored(repo, suppliedWorkspace: work);
+        addTearDown(s.close);
+        final files = Workspace(work);
+        final docs = ExampleDocuments();
+        final rules = Rules(docs, files.root, workspace: files);
+        final policy = PolicyOptions(
+          storedRules: rules,
+          decide: (_) async => 'workspace',
+        );
+        if (committed) {
+          failAt('approvalDecided');
+        } else {
+          db.beforeCommit = (batch) async {
+            if (batch.rows.any((e) => e['type'] == 'workspaceGrantRequested')) {
+              // The rule source exists, but the process never added the rule.
+              final data = db.data[key]!;
+              db.data[key] = JournalData([
+                ...data.rows,
+                ...batch.rows,
+              ], blobs: data.blobs);
+              throw StateError('lost intent response');
+            }
+          };
+        }
+        await expectLater(write(s, policy: policy), throwsStateError);
+        db.beforeCommit = null;
+        final rows = db.data[key]!.rows.toList();
+        for (final e in rows) {
+          if (e['type'] == 'workspaceGrantRequested')
+            e.remove('grantWorkspace');
+        }
+        final unrelated = {
+          'type': 'policyEvaluated',
+          'sessionId': id,
+          'workspace': id,
+          'runId': 'old',
+          'toolCallId': 'other',
+          'schemaVersion': 1,
+        };
+        rows.insert(1, unrelated);
+        rows.add({...unrelated, 'runId': rows.last['runId']});
+        for (final (i, e) in rows.indexed) {
+          e['sequence'] = i + 1;
+        }
+        db.data[key] = JournalData(rows);
+        final old = PolicyOptions(
+          storedRules: Rules(docs, id, workspace: files),
+        );
+        await expectLater(
+          s.recover(policy: old),
+          throwsA(isA<GrantRecoveryRequired>()),
+        );
+        await s.recover(policy: policy);
+        await s.recover(policy: policy);
+        if (committed) {
+          expect(
+            (await s.read()).events.singleWhere(
+              (e) => e['type'] == 'approvalDecided',
+            )['ruleId'],
+            (await rules.history()).single['ruleId'],
+          );
+        } else {
+          expect(await rules.history(), isEmpty);
+          expect(
+            (await s.read()).events.singleWhere(
+              (e) => e['type'] == 'workspaceGrantAborted',
+            )['grantWorkspace'],
+            files.root,
+          );
+        }
+        expect(
+          (await MemoryStore.stored(
+            ExampleDocuments(),
+            namespace: 'app',
+          ).bind(sessions, id)).workspace,
+          files.root,
+        );
+        await s.inspectContext(10000, 100, policy);
+        if (!committed) await s.cancelPaused('decline');
+        final next = await s.submit(
+          'after',
+          'hi',
+          (_, _) async => Reply.answer('ok'),
+          (_) async => true,
+          policy: policy,
+        );
+        expect(next.status, 'completed');
+        final branch = await sessions.branch(
+          id,
+          (await s.read()).events.lastWhere(
+            (e) => e['type'] == 'modelResponded',
+          )['sequence'],
+        );
+        final child = DurableSession.stored(
+          sessions.session(branch),
+          suppliedWorkspace: work,
+        );
+        addTearDown(child.close);
+        await child.inspectContext(10000, 100, policy);
+        expect(File('${work.path}/note').existsSync(), isFalse);
+      },
+    );
   test(
     'moved file workspace cannot follow another root for inspection or writes',
     () async {

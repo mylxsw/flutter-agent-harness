@@ -62,11 +62,12 @@ Future<T> _transaction<T>(
   required void Function() authorize,
   required PolicyGate policy,
 }) async {
+  // Only an unbound handle needs the session lease. Keep it until the
+  // memory commit or rollback, excluding a competing first directory bind.
+  final owner = await host._unbound?.open();
   try {
-    // A pre-binding handle cannot keep its old authority once the host
-    // attaches a programming directory. Rebind it to the current policy.
-    if (host._unbound case final repository?) {
-      final state = Transcript.fold(await repository.history());
+    if (owner != null) {
+      final state = Transcript.fold(owner.rows);
       if (state.fileRoot != null || state.policyWorkspace() != host.workspace)
         throw ToolFailure('memoryDenied');
     }
@@ -131,37 +132,50 @@ Future<T> _transaction<T>(
       }
     }
     try {
-      // Establish the permission snapshot after waiting for the file lock.
-      // No asynchronous work separates this check from the atomic rename.
-      if (policy is HarnessPolicy && policy.options.storedRules != null) {
-        await policy.refreshRules();
-      }
-      authorize();
-      final snapshot = File(p.join(partition.path, 'snapshot.json'));
-      final staging = File(p.join(partition.path, 'pending.json'));
-      // An interrupted pre-rename write never becomes visible.
-      final pendingType = _type(staging.path);
-      if (pendingType == FileSystemEntityType.file) {
-        staging.deleteSync();
-      } else if (pendingType != FileSystemEntityType.notFound) {
-        throw ToolFailure('memoryStorageUnavailable');
-      }
-      final state = _Snapshot.load(snapshot, host._partition);
-      final result = use(state);
-      if (state.changed) {
-        final bytes = utf8.encode(jsonEncode(state.data));
-        if (!state.fits(bytes.length)) throw ToolFailure('memoryCapacity');
-        try {
-          staging.writeAsBytesSync(bytes, flush: true);
-          staging.renameSync(snapshot.path);
-          syncLockedDirectory(lock);
-          syncStorageDirectory(partition.parent.path);
-          syncStorageDirectory(partition.parent.parent.path);
-        } finally {
-          if (staging.existsSync()) staging.deleteSync();
+      T commit() {
+        final snapshot = File(p.join(partition.path, 'snapshot.json'));
+        final staging = File(p.join(partition.path, 'pending.json'));
+        // An interrupted pre-rename write never becomes visible.
+        final pendingType = _type(staging.path);
+        if (pendingType == FileSystemEntityType.file) {
+          staging.deleteSync();
+        } else if (pendingType != FileSystemEntityType.notFound) {
+          throw ToolFailure('memoryStorageUnavailable');
         }
+        final state = _Snapshot.load(snapshot, host._partition);
+        final result = use(state);
+        if (state.changed) {
+          final bytes = utf8.encode(jsonEncode(state.data));
+          if (!state.fits(bytes.length)) throw ToolFailure('memoryCapacity');
+          try {
+            staging.writeAsBytesSync(bytes, flush: true);
+            staging.renameSync(snapshot.path);
+            syncLockedDirectory(lock!);
+            syncStorageDirectory(partition.parent.path);
+            syncStorageDirectory(partition.parent.parent.path);
+          } finally {
+            if (staging.existsSync()) staging.deleteSync();
+          }
+        }
+        return result;
       }
-      return result;
+
+      if (policy is HarnessPolicy && policy.options.storedRules != null) {
+        // A response can be delayed after releasing the rules key. Perform
+        // the synchronous read/rename inside its ownership window instead.
+        final rules = policy.options.storedRules!;
+        return await rules.store.transact<T>(rules.key, (current) {
+          policy.checkLockedRules(current, authorize);
+          return (result: commit(), replacement: null);
+        });
+      }
+      final release = policy is HarnessPolicy ? policy.rules?.pin() : null;
+      try {
+        authorize();
+        return commit();
+      } finally {
+        release?.call();
+      }
     } finally {
       closeGraphLock(lock);
     }
@@ -176,6 +190,8 @@ Future<T> _transaction<T>(
   } catch (e) {
     if (host._documents == null) rethrow;
     throw HostFailure('memory', e);
+  } finally {
+    if (owner != null) await owner.close();
   }
 }
 

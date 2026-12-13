@@ -116,7 +116,10 @@ class Transcript {
       if (row['type'] == 'sessionBranched')
         return recorded ?? root ?? sessionId;
       if (grant == null &&
-          row['type'] == 'approvalDecided' &&
+          const {
+            'approvalDecided',
+            'workspaceGrantAborted',
+          }.contains(row['type']) &&
           row['grantWorkspace'] != null)
         return scopeOf(row['grantWorkspace'])!;
       if (row['type'] != 'policyEvaluated') continue;

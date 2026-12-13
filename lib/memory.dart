@@ -125,6 +125,8 @@ class MemoryStore {
     required Map<String, (GraphArtifact, String)> admitted,
     required bool Function() active,
   }) {
+    if (documents == null && workspace is! Directory)
+      throw ArgumentError('File memory requires a workspace directory');
     if (!_memoryId.hasMatch(run) ||
         !_memoryId.hasMatch(session) ||
         attempt < 1) {

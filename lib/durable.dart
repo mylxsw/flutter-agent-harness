@@ -1330,10 +1330,10 @@ class DurableSession {
           'arguments',
         ])
           if (intent.containsKey(field)) field: intent[field],
+        'grantWorkspace': history.policyWorkspace(grant: intent),
         if (committed) ...{
           'approved': true,
           'grant': 'workspace',
-          'grantWorkspace': history.policyWorkspace(grant: intent),
           'ruleId': ruleId,
         },
         'recovered': true,

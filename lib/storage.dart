@@ -119,7 +119,10 @@ class JournalBuffer {
 
 /// Replace a document atomically under a per-key lock or version check.
 /// The synchronous callback receives an isolated copy and runs only after
-/// acquiring ownership. Null replacement means no write. Exceptions abort.
+/// acquiring ownership. Keep that ownership until the callback returns.
+/// Null replacement means no write. Exceptions abort. For rule reads paired
+/// with file memory, the callback performs the synchronous file transaction.
+/// Invoke it once with current rules, never speculatively on a stale snapshot.
 abstract interface class DocumentStore {
   Future<T> transact<T>(
     JournalKey key,
