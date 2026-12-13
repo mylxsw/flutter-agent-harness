@@ -540,7 +540,9 @@ final class Orchestrator {
   }
 
   TaskRecord dispatch(TaskScope scope, TaskRequest request) {
-    if (tasks.buffer != null)
+    if (tasks.buffer != null ||
+        externalWatches?.stored == true &&
+            externalWatches!.supports(request.target))
       throw StateError('Use dispatchAsync for stored tasks');
     return _dispatch(scope, request);
   }
@@ -674,22 +676,35 @@ final class Orchestrator {
       'watch': {...task.toJson()['watch'] as Json, 'active': true},
     });
     final ms = request.pollIntervalMs ?? 2000;
-    void admit() {
+    final options = WatchOptions(
+      interval: Duration(milliseconds: ms),
+      maxInterval: Duration(milliseconds: ms > 30000 ? ms : 30000),
+      deadline: deadline,
+      stallAfter: request.stallAfterMs == null
+          ? null
+          : Duration(milliseconds: request.stallAfterMs!),
+    );
+    FutureOr<void> admit() {
       try {
-        externalWatches!.dispatch(
+        final watcher = externalWatches!;
+        if (watcher.stored)
+          return watcher
+              .dispatchAsync(
+                target: request.target,
+                parent: id,
+                idempotencyKey: id,
+                prompt: request.prompt,
+                workspace: scope.environment.workspace,
+                options: options,
+              )
+              .then<void>((_) {});
+        watcher.dispatch(
           target: request.target,
           parent: id,
           idempotencyKey: id,
           prompt: request.prompt,
           workspace: scope.environment.workspace,
-          options: WatchOptions(
-            interval: Duration(milliseconds: ms),
-            maxInterval: Duration(milliseconds: ms > 30000 ? ms : 30000),
-            deadline: deadline,
-            stallAfter: request.stallAfterMs == null
-                ? null
-                : Duration(milliseconds: request.stallAfterMs!),
-          ),
+          options: options,
         );
       } catch (_) {
         // If the watch exists, recovery owns the committed intent.
@@ -703,11 +718,11 @@ final class Orchestrator {
       }
     }
 
-    if (tasks.buffer == null) {
+    if (tasks.buffer == null && !externalWatches!.stored) {
       admit();
     } else {
       final admission = _admissions[id] = tasks.flush().then((_) async {
-        admit();
+        await admit();
         await tasks.flush();
       });
       unawaited(

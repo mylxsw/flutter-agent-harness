@@ -38,3 +38,5 @@ export 'model.dart'
     show ModelDelta, TextDelta, CallFragment, AttemptCompleted, UsageReported;
 export 'workspace.dart' show Workspace;
 export 'hooks.dart';
+export 'watcher.dart';
+export 'external_agent.dart';
