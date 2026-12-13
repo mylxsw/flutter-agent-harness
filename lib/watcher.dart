@@ -207,6 +207,10 @@ final class TaskWatcher {
   final String Function(String)? _redact;
   final _records = <String, _Watch>{};
   final _active = <String, _Watch>{};
+  final _clears = StreamController<String>.broadcast();
+
+  /// Parent IDs whose committed intervention cleared without a new wake.
+  Stream<String> get interventionCleared => _clears.stream;
   final _wakes = StreamController<TaskWake>.broadcast();
   int? _lock;
   bool _started = false;
@@ -719,6 +723,13 @@ final class TaskWatcher {
     if (observation.state.terminal) row.remove('retryDispatch');
     _commit(watch, row);
     if (observation.state.terminal) _unregister(watch);
+    if (previous.state.intervention &&
+        !observation.state.intervention &&
+        !observation.state.terminal) {
+      _afterCommit(() {
+        if (_open) _clears.add(row['parent'] as String);
+      });
+    }
     if (wakes.isNotEmpty)
       _afterCommit(() {
         if (!_open) return;
@@ -794,6 +805,7 @@ final class TaskWatcher {
     }
     _lock = null;
     if (lock != null) closeGraphLock(lock);
+    unawaited(_clears.close());
     unawaited(_wakes.close());
     try {
       await _journal?.close();

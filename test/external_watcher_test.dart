@@ -69,8 +69,8 @@ void main() {
   setUp(
     () => root = Directory.systemTemp.createTempSync('external-watch-test'),
   );
-  tearDown(() {
-    watcher.close();
+  tearDown(() async {
+    await watcher.close();
     root.deleteSync(recursive: true);
   });
 
@@ -90,9 +90,8 @@ void main() {
         options: settings ?? options(),
       );
 
-  test(
-    'waiting callers see a failed wake commit and no premature readiness',
-    () async {
+  for (final failCommit in [true, false])
+    test('wake publication remains consistent, failure=$failCommit', () async {
       const target = 'mcp:fixture';
       watcher = TaskWatcher(root, {target: _Adapter()})..start();
       final db = ExampleStore();
@@ -135,14 +134,14 @@ void main() {
         if (batch.rows.any((e) => e['state'] == 'succeeded')) {
           entered.complete();
           await release.future;
-          throw error;
+          if (failCommit) throw error;
         }
       };
       final waiting = expectLater(
         runtime
             .wait(owner.sessionId, spec, Cancellation())
             .timeout(const Duration(seconds: 4)),
-        failed,
+        failCommit ? failed : completes,
       );
       final id = task.externalWatchId!;
       final applying = expectLater(
@@ -153,18 +152,23 @@ void main() {
           reason: TaskWakeReason.terminal,
           observation: const ExternalObservation(TaskState.succeeded),
         )),
-        failed,
+        failCommit ? failed : completes,
       );
       await entered.future;
       expect(runtime.readyToResume(owner.sessionId, spec), isFalse);
       expect(runtime.statusFor(owner.sessionId, task.id)['state'], 'running');
+      expect(runtime.hasLiveTasks(owner.sessionId), isTrue);
       release.complete();
       await Future.wait([waiting, applying]);
-      expect(runtime.readyToResume(owner.sessionId, spec), isFalse);
-      await expectLater(runtime.close(), failed);
+      expect(runtime.hasLiveTasks(owner.sessionId), failCommit);
+      expect(runtime.readyToResume(owner.sessionId, spec), !failCommit);
+      expect(
+        runtime.statusFor(owner.sessionId, task.id)['state'],
+        failCommit ? 'running' : 'succeeded',
+      );
+      await expectLater(runtime.close(), failCommit ? failed : completes);
       expect(db.owners, isEmpty);
-    },
-  );
+    });
   test(
     'restored external jobs share the root concurrency limit with new jobs',
     () async {
@@ -343,86 +347,118 @@ void main() {
     },
   );
 
-  test(
-    'HTTP intervention clearance updates parent status without a wake',
-    () async {
-      var state = 'waiting_input';
-      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      addTearDown(() => server.close(force: true));
-      server.listen((request) async {
-        await request.drain<void>();
-        if (request.method == 'POST') state = 'running';
-        if (request.method == 'GET') {
-          request.response.write(jsonEncode({'state': state}));
-        }
-        await request.response.close();
-      });
-      watcher = TaskWatcher(Directory('${root.path}/watch'), {
-        'mcp:fixture': HttpAgentAdapter(
-          endpoint: Uri.parse('http://127.0.0.1:${server.port}/jobs'),
-          messages: true,
-        ),
-      });
-      final engine = HarnessEngine(
-        taskDirectory: Directory('${root.path}/engine'),
-        externalWatches: watcher,
-      );
-      addTearDown(engine.close);
-      final orchestrator = engine.orchestrator!;
-      final reasons = <TaskWakeReason>[];
-      final sub = watcher.wakeups.listen((wake) {
-        reasons.add(wake.reason);
-        orchestrator.applyExternalWake(wake);
-        watcher.acknowledge(wake.id);
-      });
-      addTearDown(sub.cancel);
-      watcher.start();
-      final task = orchestrator.dispatch(
-        TaskScope(
-          sessionId: 'owner',
-          runId: 'parent',
-          budget: TreeBudget(),
-          environment: TaskEnvironment(
-            workspace: root.path,
-            model: () => throw StateError('Unexpected model call'),
-            permissionMode: 'default',
-            tools: {},
-            resumeContext: {},
+  for (final stored in [false, true])
+    test(
+      'HTTP intervention clearance updates parent status without a wake, stored=$stored',
+      () async {
+        var state = 'waiting_input';
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        server.listen((request) async {
+          await request.drain<void>();
+          if (request.method == 'POST') state = 'running';
+          if (request.method == 'GET') {
+            request.response.write(jsonEncode({'state': state}));
+          }
+          await request.response.close();
+        });
+        final adapters = {
+          'mcp:fixture': HttpAgentAdapter(
+            endpoint: Uri.parse('http://127.0.0.1:${server.port}/jobs'),
+            messages: true,
           ),
-        ),
-        TaskRequest({
-          'target': 'mcp:fixture',
-          'title': 'fixture',
-          'prompt': 'fixture',
-          'workspaceMode': 'remote',
-          'watch': {'pollIntervalMs': 25},
-        }, defaultKey: 'key'),
-      );
-      final watchId = task.toJson()['externalWatchId'] as String;
-      final wait = {
-        'taskIds': [task.id],
-      };
-      await until(
-        () =>
-            orchestrator.statusFor('owner', task.id)['state'] ==
-            'waiting_input',
-      );
-      expect(orchestrator.readyToResume('owner', wait), true);
-      await orchestrator.messageExternal('owner', task.id, {
-        'text': 'continue',
-      });
-      await until(
-        () => watcher.status(watchId)!['observation']['state'] == 'running',
-      );
-      expect(orchestrator.statusFor('owner', task.id)['state'], 'running');
-      expect(orchestrator.tasks.lookup(task.id)!.state, TaskState.running);
-      expect(orchestrator.readyToResume('owner', wait), false);
-      expect(reasons, [TaskWakeReason.intervention]);
-      state = 'succeeded';
-      await until(() => orchestrator.readyToResume('owner', wait));
-      expect(reasons, [TaskWakeReason.intervention, TaskWakeReason.terminal]);
-    },
-  );
+        };
+        watcher = stored
+            ? await TaskWatcher.open(
+                ExampleStore(),
+                namespace: 'watch',
+                adapters: adapters,
+              )
+            : TaskWatcher(Directory('${root.path}/watch'), adapters);
+        final engine = stored
+            ? await HarnessEngine.stored(
+                ExampleStore(),
+                namespace: 'engine',
+                externalWatches: watcher,
+              )
+            : HarnessEngine(
+                taskDirectory: Directory('${root.path}/engine'),
+                externalWatches: watcher,
+              );
+        addTearDown(engine.close);
+        final orchestrator = engine.orchestrator!;
+        final reasons = <TaskWakeReason>[];
+        final sub = watcher.wakeups.listen((wake) async {
+          reasons.add(wake.reason);
+          await orchestrator.applyExternalWakeAsync(wake);
+          await watcher.acknowledgeAsync(wake.id);
+        });
+        addTearDown(sub.cancel);
+        watcher.start();
+        final task = await orchestrator.dispatchAsync(
+          TaskScope(
+            sessionId: 'owner',
+            runId: 'parent',
+            budget: TreeBudget(),
+            environment: TaskEnvironment(
+              workspace: root.path,
+              model: () => throw StateError('Unexpected model call'),
+              permissionMode: 'default',
+              tools: {},
+              resumeContext: {},
+            ),
+          ),
+          TaskRequest({
+            'target': 'mcp:fixture',
+            'title': 'fixture',
+            'prompt': 'fixture',
+            'workspaceMode': 'remote',
+            'watch': {'pollIntervalMs': 25},
+          }, defaultKey: 'key'),
+        );
+        final watchId = task.toJson()['externalWatchId'] as String;
+        final wait = {
+          'taskIds': [task.id],
+        };
+        await until(
+          () =>
+              orchestrator.statusFor('owner', task.id)['state'] ==
+              'waiting_input',
+        );
+        expect(orchestrator.readyToResume('owner', wait), true);
+        await orchestrator.messageExternal('owner', task.id, {
+          'text': 'continue',
+        });
+        await until(
+          () => watcher.status(watchId)!['observation']['state'] == 'running',
+        );
+        expect(orchestrator.readyToResume('owner', wait), false);
+        await until(
+          () => orchestrator.statusFor('owner', task.id)['state'] == 'running',
+        );
+        expect(
+          (await orchestrator.refreshExternal('owner', task.id))['state'],
+          'running',
+        );
+        final spec = {
+          ...wait,
+          'afterSequence': {task.id: 0},
+        };
+        var done = false;
+        final waiting = orchestrator
+            .wait('owner', spec, Cancellation())
+            .then((_) => done = true);
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        expect(done, isFalse);
+        expect(orchestrator.tasks.lookup(task.id)!.state, TaskState.running);
+        expect(orchestrator.readyToResume('owner', wait), false);
+        expect(reasons, [TaskWakeReason.intervention]);
+        state = 'succeeded';
+        await until(() => orchestrator.readyToResume('owner', wait));
+        await waiting;
+        expect(reasons, [TaskWakeReason.intervention, TaskWakeReason.terminal]);
+      },
+    );
 
   test(
     'timeout unregisters immediately while the only poll is still pending',

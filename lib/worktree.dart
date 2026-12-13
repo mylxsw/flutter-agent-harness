@@ -51,6 +51,7 @@ final class WorktreeManager {
     environment: {
       'PATH': '/usr/bin:/bin',
       'GIT_TERMINAL_PROMPT': '0',
+      'GIT_OPTIONAL_LOCKS': '0',
       'GIT_CONFIG_NOSYSTEM': '1',
       'GIT_CONFIG_GLOBAL': '/dev/null',
       ...environment,
@@ -179,7 +180,7 @@ final class WorktreeManager {
     return {...artifacts, 'reviewCommit': commit};
   }
 
-  /// A host explicitly supplies the reviewed tree hash. Compare a fresh capture
+  /// A host explicitly supplies the reviewed tree hash. Verify without staging
   /// and fast-forward a clean workspace only while its HEAD still matches.
   String verifyReview(
     String root,
@@ -205,7 +206,11 @@ final class WorktreeManager {
       throw ToolFailure('taskMergePreconditionFailed');
     }
     final commit = artifacts['reviewCommit'] as String;
-    if (_capture(lease)['tree'] != reviewedTree ||
+    // Capturing a review stages changes. Verification must never touch the
+    // real index, including when staged content differs from the worktree.
+    if (FileSystemEntity.typeSync(lease.directory, followLinks: false) !=
+            FileSystemEntityType.directory ||
+        !unchangedSinceReview(id, artifacts) ||
         _git(root, ['rev-parse', lease.branchRef]).trim() != commit ||
         _git(root, ['rev-parse', '$commit^{tree}']).trim() != reviewedTree ||
         _git(root, ['rev-parse', '$commit^']).trim() != base) {
@@ -230,6 +235,16 @@ final class WorktreeManager {
       return true;
     return _git(path, ['rev-parse', 'HEAD']).trim() ==
             artifacts['reviewCommit'] &&
+        _git(path, ['symbolic-ref', 'HEAD']).trim() ==
+            'refs/heads/${_branch(id)}' &&
+        _run(path, [
+              'diff',
+              '--cached',
+              '--quiet',
+              artifacts['reviewCommit'] as String,
+              '--',
+            ]).exitCode ==
+            0 &&
         _git(path, [
           'status',
           '--porcelain',
@@ -238,7 +253,7 @@ final class WorktreeManager {
         ]).isEmpty;
   }
 
-  void remove(String root, String id) {
+  void remove(String root, String id, {bool reviewed = false}) {
     _checkId(id);
     final worktrees = _git(root, [
       'worktree',
@@ -247,9 +262,16 @@ final class WorktreeManager {
       '-z',
     ]).split('\x00');
     if (worktrees.contains('worktree ${_path(id)}')) {
-      _git(root, ['worktree', 'remove', '--force', '--', _path(id)]);
-    } else if (FileSystemEntity.typeSync(_path(id), followLinks: false) ==
-        FileSystemEntityType.directory) {
+      _git(root, [
+        'worktree',
+        'remove',
+        if (!reviewed) '--force',
+        '--',
+        _path(id),
+      ]);
+    } else if (!reviewed &&
+        FileSystemEntity.typeSync(_path(id), followLinks: false) ==
+            FileSystemEntityType.directory) {
       Directory(_path(id)).deleteSync(recursive: true);
     }
     if (_run(root, [

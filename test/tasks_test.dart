@@ -10,7 +10,7 @@ import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/workspace.dart';
 import 'package:flutter_agent_harness/model.dart';
 import 'package:flutter_agent_harness/runtime.dart'
-    show PolicyGate, ToolFailure, newId;
+    show PolicyGate, ToolFailure, HostFailure, newId;
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 import '../example/portable.dart' show ExampleStore;
@@ -339,6 +339,127 @@ void main() {
     },
   );
 
+  for (final kind in ['tokenBudget', 'costBudget', 'pendingSettlement']) {
+    test(
+      'disabled task tools retain tree usage and await settlement for $kind',
+      () async {
+        await engine.close();
+        final db = ExampleStore();
+        engine = await HarnessEngine.stored(db, namespace: 'tree');
+        runtime = engine.orchestrator!;
+        final sessions = SessionStore(store);
+        final dir = sessions.create(workspace);
+        final durable = DurableSession(dir, store: sessions, engine: engine);
+        addTearDown(durable.close);
+        final pending = kind == 'pendingSettlement';
+        const prices = {'inputPerMillion': 1, 'outputPerMillion': 1};
+        if (pending) await durable.setBudget(newId(), 300, null, null);
+        final release = Completer<void>(),
+            entered = Completer<void>(),
+            commit = Completer<void>();
+        final child = _Counted(200, (_, _, _) async* {
+          if (pending) await release.future;
+          yield UsageReported({
+            'inputTokens': pending ? 10 : 190,
+            'outputTokens': 10,
+          });
+          yield TextDelta('done');
+          yield AttemptCompleted('endTurn', 'stop');
+        });
+        final initial = await durable.submit(
+          newId(),
+          'go',
+          null,
+          (_) async => true,
+          outputReserve: 10,
+          tokenBudget: kind == 'tokenBudget' ? 300 : null,
+          costLimit: kind == 'costBudget' ? 300 : null,
+          prices: prices,
+          taskEnvironment: (_, _, _) => TaskEnvironment(
+            workspace: workspace.resolveSymbolicLinksSync(),
+            model: () => child,
+            permissionMode: 'default',
+            tools: {},
+            outputReserve: 10,
+          ),
+          client: _Counted(40, (history, _, _) async* {
+            yield UsageReported({'inputTokens': 10, 'outputTokens': 10});
+            if (history.last['role'] != 'tool') {
+              yield call('task_dispatch', {
+                'target': 'subagent:reviewer',
+                'title': 'check',
+                'prompt': 'check',
+                'workspaceMode': 'inherit_readonly',
+                'wait': !pending,
+              });
+            } else {
+              yield TextDelta('done');
+              yield AttemptCompleted('endTurn', 'stop');
+            }
+          }),
+        );
+        final owner = p.basename(dir.path);
+        if (pending) {
+          expect(initial.status, 'completed');
+          db.beforeCommit = (batch) async {
+            if (batch.rows.any((e) => e['type'] == 'budgetSettled')) {
+              entered.complete();
+              await commit.future;
+              throw StateError('settlement failed');
+            }
+          };
+          release.complete();
+          await entered.future.timeout(const Duration(seconds: 4));
+          expect(
+            Orchestrator.sessionUsage(
+              null,
+              Session.history(dir),
+              budgets: runtime.tasks.budgets,
+            ).tokens,
+            250,
+          );
+        } else {
+          expect(initial.status, 'paused');
+          await runtime.wait(
+            owner,
+            durable.transcript.pause!['taskWait'],
+            Cancellation(),
+          );
+        }
+        var attempts = 0;
+        final next = durable.submit(
+          newId(),
+          pending ? 'next' : '',
+          null,
+          (_) async => true,
+          resume: !pending,
+          strictLimits: true,
+          outputReserve: 10,
+          prices: prices,
+          client: _Counted(80, (_, _, _) async* {
+            attempts++;
+            yield TextDelta('unexpected');
+            yield AttemptCompleted('endTurn', 'stop');
+          }),
+        );
+        if (pending) {
+          final checked = expectLater(next, throwsA(isA<HostFailure>()));
+          await Future<void>.delayed(const Duration(milliseconds: 30));
+          expect(attempts, 0);
+          commit.complete();
+          await checked;
+          await expectLater(engine.close(), throwsA(isA<HostFailure>()));
+          engine = HarnessEngine();
+        } else {
+          final outcome = await next;
+          expect(outcome.status, 'incomplete');
+          expect(durable.transcript.finishes[outcome.turnId]?['limit'], kind);
+        }
+        expect(attempts, 0);
+      },
+    );
+  }
+
   for (final hosted in [false, true])
     for (final kind in ['tokenBudget', 'costBudget']) {
       test(
@@ -469,7 +590,15 @@ void main() {
       );
     }
 
-  for (final change in ['child', 'parent', 'base', 'expiry', 'concurrent']) {
+  for (final change in [
+    'child',
+    'staged',
+    'mixed',
+    'parent',
+    'base',
+    'expiry',
+    'concurrent',
+  ]) {
     test('merge revalidates after committing review intent: $change', () async {
       String git(List<String> args) {
         final result = Process.runSync('/usr/bin/git', [
@@ -484,6 +613,8 @@ void main() {
       }
 
       git(['init', '-q']);
+      File(p.join(workspace.path, 'a.txt')).writeAsStringSync('reviewed');
+      git(['add', 'a.txt']);
       git(['commit', '--allow-empty', '-qm', 'base']);
       await engine.close();
       final db = ExampleStore();
@@ -521,7 +652,14 @@ void main() {
       final unreviewed = File(
         p.join(change == 'child' ? child.path : workspace.path, 'unsaved'),
       );
+      final tracked = File(p.join(child.path, 'a.txt'));
       switch (change) {
+        case 'staged' || 'mixed':
+          tracked.writeAsStringSync('only staged');
+          git(['-C', child.path, 'add', 'a.txt']);
+          tracked.writeAsStringSync(
+            change == 'staged' ? 'reviewed' : 'separate edit',
+          );
         case 'parent' || 'child':
           unreviewed.writeAsStringSync('do not delete');
         case 'expiry':
@@ -543,6 +681,14 @@ void main() {
         await expectLater(first, throwsA(isA<ToolFailure>()));
         expect(git(['rev-parse', 'HEAD']), before);
         expect(child.existsSync(), isTrue);
+        if (change == 'staged' || change == 'mixed') {
+          runtime.sweep(DateTime.now().add(const Duration(days: 2)));
+          expect(git(['-C', child.path, 'show', ':a.txt']), 'only staged');
+          expect(
+            tracked.readAsStringSync(),
+            change == 'staged' ? 'reviewed' : 'separate edit',
+          );
+        }
         if (change == 'child') {
           runtime.sweep(DateTime.now().add(const Duration(days: 2)));
           expect(unreviewed.readAsStringSync(), 'do not delete');

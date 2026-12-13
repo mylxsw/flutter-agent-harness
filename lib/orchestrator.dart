@@ -206,6 +206,16 @@ final class Orchestrator {
       };
       runtime._recover();
       await journal.flush();
+      runtime._clears = externalWatches?.interventionCleared.listen((id) async {
+        final task = runtime.tasks.lookup(id);
+        if (task == null || runtime._closing != null) return;
+        try {
+          await runtime.refreshExternal(task.owner, id);
+        } catch (error, stack) {
+          runtime._failure ??= (error, stack);
+          runtime._notify();
+        }
+      });
       return runtime;
     } catch (_) {
       await journal.close();
@@ -219,6 +229,7 @@ final class Orchestrator {
   final _trees = <String, TreeBudget>{};
   final _rootUses = <String>{};
   final _listeners = <void Function()>{};
+  StreamSubscription<String>? _clears;
   Future<void>? _closing;
 
   static GraphStore staticWorkflow(
@@ -442,6 +453,21 @@ final class Orchestrator {
         last?['checkpoint']?['format'] == 1;
   }
 
+  bool _restorableChain(TaskRecord task) {
+    final seen = <String>{};
+    while (_canReattach(task) && seen.add(task.id)) {
+      final parent = task.parentTaskId;
+      if (parent == null) return true;
+      final next = tasks.lookup(parent);
+      if (next == null ||
+          next.owner != task.owner ||
+          next.rootRunId != task.rootRunId)
+        return false;
+      task = next;
+    }
+    return false;
+  }
+
   void _recover() {
     for (final task in tasks.records) {
       if (task.toJson()['externalWatchId'] case final String watchId) {
@@ -455,7 +481,7 @@ final class Orchestrator {
         }
         continue;
       }
-      if (_canReattach(task)) continue;
+      if (_restorableChain(task)) continue;
       if (task.state == TaskState.queued || task.state.intervention) {
         tasks.transition(task.id, TaskState.cancelled, {
           'reason': 'engineInterrupted',
@@ -482,16 +508,13 @@ final class Orchestrator {
 
   bool hasLiveTasks(String owner) =>
       _live.keys.any((id) => tasks.lookup(id)?.owner == owner) ||
-      tasks.records.any(
-        (task) =>
-            task.owner == owner &&
-            !task.state.terminal &&
-            task.toJson()['externalWatchId'] != null,
+      tasks.published.any(
+        (task) => task.owner == owner && !task.state.terminal,
       );
 
   Iterable<String> get externalOwners => {
-    for (final task in tasks.records)
-      if (task.toJson()['externalWatchId'] != null) task.owner,
+    for (final task in tasks.published)
+      if (task.externalWatchId != null) task.owner,
   };
 
   void sweep([DateTime? timestamp]) {
@@ -518,7 +541,11 @@ final class Orchestrator {
       if (data['artifacts'] case final Json artifacts) {
         if (!worktrees.unchangedSinceReview(task.id, artifacts)) return;
       }
-      worktrees.remove(data['workspace'] as String, task.id);
+      worktrees.remove(
+        data['workspace'] as String,
+        task.id,
+        reviewed: data['artifacts'] is Json,
+      );
       tasks.update(task.id, {
         'worktreePending': false,
         'cleanupPending': false,
@@ -745,6 +772,7 @@ final class Orchestrator {
   /// acknowledging it. Returns the owning session on both delivery and replay.
   Future<String> applyExternalWakeAsync(TaskWake wake) async {
     final owner = _applyExternalWake(wake);
+    _refreshExternalIntervention(tasks.lookup(wake.parent)!);
     await tasks.flush();
     return owner;
   }
@@ -961,12 +989,9 @@ final class Orchestrator {
     } finally {
       live.deadline?.cancel();
       try {
-        await Future.wait(
-          live.descendants.toList().map((child) async {
-            _stop(child, TaskState.cancelled);
-            await _live[child]?.finished.future;
-          }),
-        );
+        // A restored parent may stop before its child has reattached. Drain
+        // both in-memory and durable descendants before recording its end.
+        await _cancelChildren(task, live);
         final current = tasks.lookup(id)!;
         final stop = live.stopping;
         final terminal = stop ?? outcome;
@@ -1281,24 +1306,36 @@ final class Orchestrator {
   // The watch observation is committed before it is visible here. Only clear
   // an existing intervention; entering one and terminal results use the
   // durable wake path. A clear advances the state without notifying waiters.
+  Json? _clearedWatch(TaskRecord task) {
+    final id = task.externalWatchId;
+    if (!task.state.intervention || id == null) return null;
+    final watch = externalWatches?.status(id);
+    return const {
+          'queued',
+          'dispatching',
+          'running',
+        }.contains(watch?['observation']['state'])
+        ? watch
+        : null;
+  }
+
+  /// Synchronize an intervention clear without producing another wake.
+  Future<Json> refreshExternal(String owner, String id) async {
+    _checkFailure();
+    _owned(owner, id);
+    await tasks.flush();
+    return statusFor(owner, id);
+  }
+
   TaskRecord _refreshExternalIntervention(TaskRecord task) {
-    if (!task.state.intervention || externalWatches == null) return task;
-    final data = task.toJson();
-    final watchId = data['externalWatchId'] as String?;
-    if (watchId == null) return task;
-    final watch = externalWatches!.status(watchId);
+    final watch = _clearedWatch(task);
     if (watch == null) return task;
     final observation = watch['observation'] as Json;
-    if (!const {
-      'queued',
-      'dispatching',
-      'running',
-    }.contains(observation['state'])) {
-      return task;
-    }
     return tasks.transition(task.id, TaskState.running, {
       'external': observation,
       'externalReason': null,
+      'externalWakeSequence': null,
+      'interventionSequence': null,
       'pollCount': watch['pollCount'],
     });
   }
@@ -1390,6 +1427,20 @@ final class Orchestrator {
     }
   }
 
+  Future<void> _cancelChildren(TaskRecord task, _LiveTask? live) async {
+    final children = {
+      ...?live?.descendants,
+      for (final row in tasks.records)
+        if (row.owner == task.owner &&
+            row.parentTaskId == task.id &&
+            !row.state.terminal)
+          row.id,
+    };
+    await Future.wait(
+      children.map((id) => cancel(task.owner, id, parent: task.id)),
+    );
+  }
+
   Future<Json> cancel(String owner, String id, {String? parent}) async {
     final task = _owned(owner, id, parent);
     if (task.toJson()['externalWatchId'] case final String watchId) {
@@ -1403,15 +1454,13 @@ final class Orchestrator {
     }
     final live = _live[id];
     if (live == null && _canReattach(task)) {
-      _transition(id, TaskState.cancelled);
-      for (final child in tasks.records.where(
-        (t) => t.parentTaskId == id && !t.state.terminal,
-      )) {
-        await cancel(owner, child.id, parent: id);
+      await _cancelChildren(task, null);
+      if (_live[id] == null && _canReattach(tasks.lookup(id)!)) {
+        _transition(id, TaskState.cancelled);
       }
     }
     _stop(id, TaskState.cancelled);
-    await live?.finished.future;
+    await _live[id]?.finished.future;
     await tasks.flush();
     return _owned(owner, id, parent).toJson();
   }
@@ -1478,7 +1527,7 @@ final class Orchestrator {
     bool ready(TaskRecord task) {
       if (task.state.terminal) return true;
       if (_live[task.id]?.stopping != null) return false;
-      if (task.state.intervention) return true;
+      if (task.state.intervention) return _clearedWatch(task) == null;
       final sequence = spec['afterSequence']?[task.id] as int?;
       if (sequence == null) return false;
       final data = task.toJson();
@@ -1510,6 +1559,12 @@ final class Orchestrator {
 
   Future<void> wait(String owner, Json spec, Cancellation cancel) async {
     _checkFailure();
+    if (tasks.buffer != null && externalWatches != null) {
+      for (final task in _selected(owner, spec)) {
+        if (task.state.intervention) _owned(owner, task.id);
+      }
+      await tasks.flush();
+    }
     if (_ready(_selected(owner, spec), spec) || cancel.cancelled)
       return tasks.flush();
     final pending = Completer<void>();
@@ -1631,6 +1686,7 @@ final class Orchestrator {
   }
 
   Future<void> close() => _closing ??= Future(() async {
+    await _clears?.cancel();
     final entries = _live.entries.toList();
     for (final entry in entries) {
       _stop(entry.key, TaskState.cancelled);
@@ -1918,13 +1974,11 @@ final class _StoredTaskLog extends _TaskLog
     for (final call in [...checkpoint, ..._events.reversed]) {
       if (call['name'] != 'task_dispatch' || call['arguments'] is! Json)
         continue;
-      final request = TaskRequest(
-        call['arguments'],
-        defaultKey: call['toolCallId'],
-      );
-      if (digest({'key': request.idempotencyKey}) == data['idempotencyKey'] &&
-          request.fingerprint == data['requestDigest'])
-        return request;
+      final key = call['arguments']['idempotencyKey'] ?? call['toolCallId'];
+      if (key is! String || digest({'key': key}) != data['idempotencyKey'])
+        continue;
+      final request = TaskRequest(call['arguments'], defaultKey: key);
+      if (request.fingerprint == data['requestDigest']) return request;
     }
     throw ToolFailure('taskResumeMismatch');
   }

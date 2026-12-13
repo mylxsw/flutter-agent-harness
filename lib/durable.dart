@@ -1611,12 +1611,17 @@ class DurableSession {
           )
           .lastOrNull;
       // Disabling task tools for this turn must not erase prior child costs.
-      final accounting = taskEnvironment != null || sessionLimit != null
+      final restoreTree = resume && (tokenBudget != null || costLimit != null);
+      final accounting =
+          taskEnvironment != null || sessionLimit != null || restoreTree
           ? orchestrator ?? engine?.orchestrator
           : null;
-      final taskRuntime = budgetRuntime = taskEnvironment == null
+      final taskRuntime = taskEnvironment == null ? null : accounting;
+      final dependencies = accounting?.tasks.buffer == null
           ? null
-          : accounting;
+          : accounting!.tasks.flush;
+      if (dependencies != null) await dependencies();
+      budgetRuntime = restoreTree ? accounting : taskRuntime;
       final taskDirectory = accounting?.tasks.buffer != null
           ? null
           : accounting?.tasks.directory ??
@@ -1700,6 +1705,7 @@ class DurableSession {
         disabled,
         client == null ? null : () => writer.rows,
       );
+      final tree = budgetRuntime?.budget(turn, ledger);
       final scope = taskRuntime == null || taskEnvironment == null
           ? null
           : TaskScope(
@@ -1717,13 +1723,10 @@ class DurableSession {
                 gate,
                 deadline,
               ),
-              budget: taskRuntime.budget(turn, ledger),
+              budget: tree!,
             );
       final continuations = writer.continuations;
       final taskWait = pause?['taskWait'] as Json?;
-      final dependencies = taskRuntime?.tasks.buffer == null
-          ? null
-          : taskRuntime!.tasks.flush;
       Future<void> commitContext() async {
         if (dependencies != null) await dependencies();
         if (writer case final BufferedEventLog journal) await journal.flush();

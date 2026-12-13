@@ -340,112 +340,168 @@ void main() {
     },
   );
 
-  for (final cancel in [false, true]) {
-    test(
-      'three-level committed wait reattaches its children cancel=$cancel',
-      () async {
-        final sent = <String>[];
-        final resuming = Completer<void>();
-        var reopened = false;
-        TaskScope tree() => TaskScope(
-          sessionId: owner,
-          runId: run,
-          budget: TreeBudget(maxDepth: 3),
-          environment: TaskEnvironment(
-            permissionMode: 'default',
-            tools: taskToolNames,
-            model: () => GeminiClient(
-              'fixture',
-              '',
-              (_, _, body, _, token) async* {
-                final prompt =
-                    body['contents'].first['parts'].first['text'] as String;
-                sent.add(prompt);
-                final next = prompt == request.prompt
-                    ? 'B'
-                    : prompt == 'B'
-                    ? 'C'
-                    : null;
-                if (reopened && cancel && prompt == 'B') {
-                  resuming.complete();
-                  await token.signal;
-                  return;
-                }
-                final first = next != null && body['contents'].length == 1;
-                yield {
-                  'candidates': [
-                    {
-                      'content': {
-                        'parts': first
-                            ? [
-                                {
-                                  'thoughtSignature': 'signature-$prompt',
-                                  'functionCall': {
-                                    'name': 'task_dispatch',
-                                    'args': {...args, 'prompt': next},
+  for (final mode in ['complete', 'cancel', 'immediate', 'malformed']) {
+    final cancel = mode == 'cancel' || mode == 'immediate';
+    final malformed = mode == 'malformed';
+    test('three-level committed wait reattaches its children $mode', () async {
+      final sent = <String>[];
+      final resuming = Completer<void>();
+      var reopened = false;
+      final parked = Completer<void>();
+      db.beforeCommit = (batch) async {
+        if (malformed &&
+            !parked.isCompleted &&
+            batch.rows.any(
+              (r) =>
+                  r['type'] == 'runPaused' &&
+                  r['childTask'] != null &&
+                  db.data.values.single.rows.any(
+                    (e) =>
+                        e['task']?['taskId'] == r['childTask'] &&
+                        e['task']['parentTaskId'] == null,
+                  ),
+            ))
+          parked.complete();
+      };
+      TaskScope tree() => TaskScope(
+        sessionId: owner,
+        runId: run,
+        budget: TreeBudget(maxDepth: 3),
+        environment: TaskEnvironment(
+          permissionMode: 'default',
+          tools: taskToolNames,
+          model: () => GeminiClient(
+            'fixture',
+            '',
+            (_, _, body, _, token) async* {
+              final prompt =
+                  body['contents'].first['parts'].first['text'] as String;
+              sent.add(prompt);
+              final next = prompt == request.prompt
+                  ? 'B'
+                  : prompt == 'B'
+                  ? 'C'
+                  : null;
+              if (reopened && cancel && prompt == 'B') {
+                resuming.complete();
+                await token.signal;
+                return;
+              }
+              if (malformed && prompt == 'C') await parked.future;
+              final first = next != null && body['contents'].length == 1;
+              final waiting =
+                  malformed &&
+                  prompt == request.prompt &&
+                  body['contents'].length == 3;
+              yield {
+                'candidates': [
+                  {
+                    'content': {
+                      'parts': first
+                          ? [
+                              {
+                                'thoughtSignature': 'signature-$prompt',
+                                'functionCall': {
+                                  'name': 'task_dispatch',
+                                  'args': {
+                                    ...args,
+                                    'prompt': next,
+                                    if (malformed && prompt == request.prompt)
+                                      'wait': false,
                                   },
                                 },
-                              ]
-                            : [
-                                {'text': 'done'},
-                              ],
-                      },
-                      'finishReason': 'STOP',
+                              },
+                            ]
+                          : waiting
+                          ? [
+                              {
+                                'functionCall': {
+                                  'name': 'task_wait',
+                                  'args': {
+                                    'taskIds': [
+                                      body['contents']
+                                          .last['parts']
+                                          .first['functionResponse']['response']['taskId'],
+                                    ],
+                                  },
+                                },
+                              },
+                              {
+                                'functionCall': {
+                                  'name': 'task_dispatch',
+                                  'args': <String, dynamic>{},
+                                },
+                              },
+                            ]
+                          : [
+                              {'text': 'done'},
+                            ],
                     },
-                  ],
-                };
-              },
-              false,
-              128,
-            ),
+                    'finishReason': 'STOP',
+                  },
+                ],
+              };
+            },
+            false,
+            128,
           ),
-        );
-        Future<Orchestrator> open() => Orchestrator.open(
-          db,
-          namespace: 'tree',
-          approvals: ApprovalCoordinator(),
-          maxDepth: 3,
-        );
-        final initial = await open();
-        final root = tree();
-        final task = await initial.dispatchAsync(root, request);
-        await settle(initial, task);
-        final child = initial
-            .list(root)
-            .singleWhere((e) => e['parentTaskId'] == task.id)['taskId'];
-        await initial.close();
-        final key = db.data.keys.single;
-        final data = db.data[key]!;
-        final stop = data.rows.indexWhere(
-          (e) => e['type'] == 'runResumed' && e['childTask'] == child,
-        );
-        expect(stop, isPositive);
-        db.data[key] = JournalData(
-          data.rows.take(stop).toList(),
-          blobs: data.blobs,
-        );
-        reopened = true;
-        final runtime = await open();
-        addTearDown(runtime.close);
-        final again = tree();
-        final resumed = await runtime.dispatchAsync(again, request);
-        if (cancel) {
+        ),
+      );
+      Future<Orchestrator> open() => Orchestrator.open(
+        db,
+        namespace: 'tree',
+        approvals: ApprovalCoordinator(),
+        maxDepth: 3,
+      );
+      final initial = await open();
+      final root = tree();
+      final task = await initial.dispatchAsync(root, request);
+      await settle(initial, task);
+      final child = initial
+          .list(root)
+          .singleWhere((e) => e['parentTaskId'] == task.id)['taskId'];
+      await initial.close();
+      final key = db.data.keys.single;
+      final data = db.data[key]!;
+      final stop = data.rows.indexWhere(
+        (e) => e['type'] == 'runResumed' && e['childTask'] == child,
+      );
+      expect(stop, isPositive);
+      db.data[key] = JournalData(
+        data.rows.take(stop).toList(),
+        blobs: data.blobs,
+      );
+      reopened = true;
+      final runtime = await open();
+      addTearDown(runtime.close);
+      final again = tree();
+      final dispatch = runtime.dispatchAsync(again, request);
+      if (mode == 'immediate') await runtime.cancel(owner, task.id);
+      final resumed = await dispatch;
+      if (cancel) {
+        if (mode != 'immediate') {
           await resuming.future.timeout(const Duration(seconds: 4));
           await runtime.cancel(owner, resumed.id);
-          expect(runtime.statusFor(owner, child)['state'], 'cancelled');
-          expect(runtime.statusFor(owner, resumed.id)['state'], 'cancelled');
-        } else {
-          await settle(runtime, resumed);
-          expect(sent.skip(5), ['B', request.prompt]);
         }
-        expect(sent.where((p) => p == 'C'), hasLength(1));
-        expect(runtime.list(again), hasLength(3));
-        expect(
-          db.data[key]!.rows.where((e) => e['state'] == 'queued'),
-          hasLength(3),
-        );
-      },
-    );
+        expect(runtime.statusFor(owner, child)['state'], 'cancelled');
+        expect(runtime.statusFor(owner, resumed.id)['state'], 'cancelled');
+      } else {
+        await settle(runtime, resumed);
+        expect(sent.skip(malformed ? 6 : 5), ['B', request.prompt]);
+      }
+      expect(sent.where((p) => p == 'C'), hasLength(1));
+      if (mode == 'immediate') {
+        await runtime.close();
+        final check = await open();
+        expect(check.statusFor(owner, child)['state'], 'cancelled');
+        await check.close();
+      }
+      expect(runtime.list(again), hasLength(3));
+      expect(
+        db.data[key]!.rows.where((e) => e['state'] == 'queued'),
+        hasLength(3),
+      );
+    });
   }
 
   for (final failed in [false, true]) {

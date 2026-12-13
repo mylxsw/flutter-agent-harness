@@ -228,7 +228,14 @@ final class TaskStore {
   void recordBudget(String run, Json row) {
     final entry = {'budgetRun': run, ...row};
     buffer!.add(entry);
-    budgets.putIfAbsent(run, () => []).add(entry);
+    final rows = budgets.putIfAbsent(run, () => []);
+    // Pending claims already consume capacity. Never release a claim or
+    // reduce its cost until the settlement is committed.
+    if (entry['type'] == 'budgetReserved' || entry['carryForward'] == true) {
+      rows.add(entry);
+    } else {
+      afterCommit(() => rows.add(entry));
+    }
   }
 
   int? _lock;
