@@ -779,6 +779,237 @@ void main() {
       final waiting = {...job(0), 'wait': true};
       final reused = {...job(0), 'idempotencyKey': 'reuse', 'wait': false};
       final other = {...job(1), 'idempotencyKey': 'other', 'wait': true};
+      void installHistory(List<Json> rows) {
+        if (stored) {
+          db.data[(
+            collection: 'sessions',
+            id: rows.first['sessionId'] as String,
+          )] = JournalData(
+            rows,
+          );
+        } else {
+          File(
+            '${path.path}/events.jsonl',
+          ).writeAsStringSync(rows.map((r) => '${jsonEncode(r)}\n').join());
+        }
+      }
+
+      test(
+        '5c32c6e cancelled wait needs a matching terminal receipt',
+        () async {
+          // Real pre-fix history, captured after the second budget pause.
+          // Only the fixture workspace and file session envelope differ.
+          final source = File(
+            'test/fixtures/tasks-5c32c6e.jsonl',
+          ).readAsLinesSync();
+          final model = _Client();
+          Future<TurnOutcome> retry([String? corrupt]) async {
+            final rows = source
+                .map((line) => jsonDecode(line) as Json)
+                .toList();
+            if (!stored)
+              rows.first['workspace'] = work.resolveSymbolicLinksSync();
+            final actualOwner = rows.first['sessionId'] as String;
+            if (corrupt != null) {
+              final receipt = rows.lastWhere(
+                (r) => r['type'] == 'toolFinished',
+              )['result'];
+              receipt[corrupt] = corrupt == 'state' ? 'running' : 'unrelated';
+            }
+            installHistory(rows);
+            final legacy = stored
+                ? DurableSession.stored(
+                    Sessions(db).session(actualOwner),
+                    engine: engine,
+                  )
+                : DurableSession(
+                    path,
+                    store: SessionStore(path.parent),
+                    engine: engine,
+                  );
+            try {
+              await legacy.setBudget('raise', 300, null, null);
+              return await legacy.submit(
+                'final',
+                '',
+                null,
+                (_) async => true,
+                client: model,
+                resume: true,
+                outputReserve: 10,
+                taskEnvironment: (_, _, _) =>
+                    env(() => throw StateError('unexpected dispatch')),
+              );
+            } finally {
+              await legacy.close();
+            }
+          }
+
+          for (final field in [
+            'sessionId',
+            'rootRunId',
+            'runId',
+            'parentTaskId',
+            'taskId',
+            'idempotencyKey',
+            'requestDigest',
+            'state',
+          ]) {
+            await expectLater(
+              retry(field),
+              throwsA(
+                isA<StateError>().having(
+                  (e) => e.message,
+                  'message',
+                  'Missing task reservations',
+                ),
+              ),
+            );
+          }
+          expect(model.calls, 0);
+          expect((await retry()).status, 'completed');
+          expect(model.calls, 1);
+          expect(engine.orchestrator!.tasks.records, isEmpty);
+        },
+      );
+
+      for (final scenario in [
+        'completed',
+        'running',
+        'conflict',
+        'interrupted',
+      ]) {
+        test('reuse after cancelling a wait: $scenario', () async {
+          final entered = Completer<void>(), release = Completer<void>();
+          final child = _Client(
+            block: () async {
+              entered.complete();
+              await release.future;
+            },
+          );
+          var starts = 0;
+          TaskEnvironment environment() =>
+              env(() => starts++ == 0 ? child : _Client());
+          Future<void> drain() async {
+            final tasks = engine.orchestrator!;
+            await tasks.wait(owner, {
+              'taskIds': [for (final task in tasks.tasks.records) task.id],
+            }, Cancellation());
+          }
+
+          final first = await session.submit(
+            'one',
+            'start',
+            (_, _) async =>
+                Reply.call('task_dispatch', {...reused, 'wait': true}),
+            (_) async => true,
+            taskEnvironment: (_, _, _) => environment(),
+          );
+          expect(first.status, 'paused');
+          await entered.future;
+          final original = engine.orchestrator!.tasks.records.single.id;
+          if (scenario == 'running') await session.cancelPaused('stop');
+          release.complete();
+          await drain();
+          expect(
+            engine.orchestrator!.tasks.committed(original)!.state,
+            TaskState.succeeded,
+          );
+          if (scenario != 'running') await session.cancelPaused('stop');
+          final conflict = scenario == 'conflict';
+          final second = await session.submit(
+            'two',
+            'continue',
+            (_, _) async => Reply.calls([
+              RequestedTool('task_dispatch', other),
+              RequestedTool('task_dispatch', {
+                ...reused,
+                if (conflict) 'prompt': 'different',
+              }),
+            ]),
+            (_) async => true,
+            taskEnvironment: (_, _, _) => environment(),
+          );
+          expect(second.status, 'paused');
+          await drain();
+          await reopen();
+          final model = _Client();
+          Future<TurnOutcome> resume(String id) => session.submit(
+            id,
+            '',
+            null,
+            (_) async => true,
+            client: model,
+            resume: true,
+            outputReserve: 10,
+            taskEnvironment: (_, _, _) => environment(),
+          );
+          await session.setBudget('low', 1, null, null);
+          expect((await resume('again')).status, 'paused');
+          expect(model.calls, 0);
+          final rows = (await session.read()).events;
+          final result = rows.lastWhere(
+            (e) => e['type'] == 'toolFinished',
+          )['result'];
+          if (conflict) {
+            expect(result['reason'], 'taskIdempotencyConflict');
+          } else {
+            expect(result['taskId'], original);
+            expect(result['output'], 'done');
+          }
+          final observed = rows.lastWhere(
+            (e) => e['type'] == 'taskTerminalObserved',
+          );
+          expect(observed['taskReceipt']['taskId'], original);
+          expect(observed['taskReceipt'], isNot(contains('output')));
+          expect(rows.where((e) => e['type'] == 'taskTreeBound'), isEmpty);
+          final start = rows.lastIndexWhere((e) => e['type'] == 'toolStarted');
+          expect(rows.indexOf(observed), lessThan(start));
+          if (scenario == 'interrupted') {
+            // Crash after announcing the reuse, before the result. Recovery
+            // supplies an interrupted tool result with no task projection.
+            installHistory(rows.take(start + 1).toList());
+            await reopen();
+            await session.recover();
+            await session.setBudget('raise', 300, null, null);
+            final next = await session.submit(
+              'final',
+              'new',
+              null,
+              (_) async => true,
+              client: model,
+              outputReserve: 10,
+              taskEnvironment: (_, _, _) => environment(),
+            );
+            expect(next.status, 'completed');
+          } else {
+            if (scenario == 'completed') {
+              final corrupt = (jsonDecode(jsonEncode(rows)) as List)
+                  .cast<Json>();
+              corrupt.lastWhere(
+                (e) => e['type'] == 'toolFinished',
+              )['result']['taskId'] = 'wrong';
+              installHistory(corrupt);
+              await session.setBudget('raise', 300, null, null);
+              await expectLater(resume('final'), throwsStateError);
+              expect(model.calls, 0);
+              installHistory(rows);
+            }
+            await reopen();
+            await session.setBudget('raise', 300, null, null);
+            expect((await resume('final')).status, 'completed');
+          }
+          expect(model.calls, 1);
+          expect(starts, 2);
+          expect(engine.orchestrator!.tasks.records, hasLength(2));
+          expect(
+            (await session.read()).events.where(
+              (r) => r['type'] == 'budgetReserved',
+            ),
+            hasLength(1),
+          );
+        });
+      }
       test('metered receipt reused across turns and a client change', () async {
         await session.setBudget('initial', 300, 300, prices);
         final parent = _Client(jobs: 1, dispatch: reused);

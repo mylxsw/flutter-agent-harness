@@ -150,7 +150,7 @@ abstract class SessionJournal
               original[field] != saved[field])
             invalid();
         }
-        for (final field in ['toolCallIds', 'taskWait']) {
+        for (final field in ['toolCallIds', 'taskWait', 'taskReceipt']) {
           if (!identical(original[field], saved[field]) &&
               jsonEncode(original[field]) != jsonEncode(saved[field]))
             invalid();
