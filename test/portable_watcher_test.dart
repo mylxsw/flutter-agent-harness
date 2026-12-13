@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter_agent_harness/harness.dart';
 import 'package:test/test.dart';
 import '../example/portable.dart' show ExampleStore;
@@ -70,6 +71,116 @@ void main() {
     'workspaceMode': 'remote',
   }, defaultKey: key);
 
+  test(
+    'failed registration blocks same and new keys until reconciliation',
+    () async {
+      final watcher = await open()
+        ..start();
+      final ledger = ExampleStore();
+      Future<HarnessEngine> engine(TaskWatcher watches) => HarnessEngine.stored(
+        ledger,
+        namespace: 'ledger',
+        externalWatches: watches,
+      );
+      final runtime = await engine(watcher);
+      final jobs = runtime.orchestrator!;
+      final scope = owner(TreeBudget(maxConcurrency: 1));
+      final failure = StateError('registration');
+      db.beforeCommit = (_) async => throw failure;
+      final failed = throwsA(
+        isA<HostFailure>().having((e) => e.cause, 'cause', same(failure)),
+      );
+      for (final key in ['one', 'one', 'two']) {
+        await expectLater(jobs.dispatchAsync(scope, request(key)), failed);
+      }
+      expect(jobs.listSession('session'), hasLength(1));
+      expect(agent.calls, 0);
+      expect(db.data, isEmpty);
+      await runtime.close();
+      await expectLater(watcher.close(), failed);
+      db.beforeCommit = null;
+      final reopened = await open()
+        ..start();
+      final recovered = await engine(reopened);
+      final result = await recovered.orchestrator!.dispatchAsync(
+        owner(TreeBudget()),
+        request('one'),
+      );
+      expect(result.state, TaskState.failed);
+      expect(agent.calls, 0);
+      await recovered.close();
+      await reopened.close();
+    },
+  );
+
+  for (final stored in [true, false]) {
+    test(
+      'task projection detaches the wake at append stored=$stored',
+      () async {
+        final watcher = await open()
+          ..start();
+        final ledger = ExampleStore();
+        final directory = stored
+            ? null
+            : Directory.systemTemp.createTempSync('wake-projection-');
+        if (directory != null)
+          addTearDown(() => directory.deleteSync(recursive: true));
+        Future<HarnessEngine> engine() async => stored
+            ? await HarnessEngine.stored(
+                ledger,
+                namespace: 'events',
+                externalWatches: watcher,
+              )
+            : HarnessEngine(taskDirectory: directory, externalWatches: watcher);
+        final harness = await engine();
+        final jobs = harness.orchestrator!;
+        final delivered = watcher.wakeups.first;
+        final task = await jobs.dispatchAsync(
+          owner(TreeBudget()),
+          request('one'),
+        );
+        final source = await delivered;
+        final nested = ['pending'];
+        final data = <String, dynamic>{
+          'answer': 'stable',
+          'deep': {'value': nested},
+        };
+        final entered = Completer<void>(), release = Completer<void>();
+        ledger.beforeCommit = (batch) async {
+          if (batch.rows.last['state'] == 'succeeded') {
+            entered.complete();
+            await release.future;
+          }
+        };
+        final applying = jobs.applyExternalWakeAsync((
+          id: source.id,
+          taskId: source.taskId,
+          parent: source.parent,
+          reason: source.reason,
+          observation: ExternalObservation(TaskState.succeeded, data: data),
+        ));
+        if (stored) {
+          await entered.future;
+          nested[0] = 'changed during commit';
+          data['answer'] = 'edited';
+          release.complete();
+        }
+        await applying;
+        final original = jobs.statusFor('session', task.id);
+        nested[0] = 'changed after commit';
+        data['answer'] = 'later';
+        final current = jobs.statusFor('session', task.id);
+        await harness.close();
+        final check = await engine();
+        final replay = check.orchestrator!.statusFor('session', task.id);
+        await check.close();
+        await watcher.close();
+        expect(original, replay);
+        expect(current, replay);
+        expect(replay['external']['data']['deep']['value'], ['pending']);
+      },
+    );
+  }
   for (final stage in ['receipt', 'terminal', 'success']) {
     test('wait and concurrent cancel honor watch commit $stage', () async {
       final watcher = await open()

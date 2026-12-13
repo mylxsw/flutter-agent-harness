@@ -340,7 +340,7 @@ final class TaskStore {
       file.createSync(exclusive: true);
       restrictPrivateFile(file);
     }
-    final record = TaskRecord._(data, state, sequence);
+    final TaskRecord record;
     final event = <String, dynamic>{
       'schemaVersion': 1,
       'sequence': sequence,
@@ -350,12 +350,11 @@ final class TaskStore {
     };
     if (file == null) {
       buffer!.add(event);
+      record = TaskRecord.read(buffer!.rows.last);
     } else {
-      file.writeAsStringSync(
-        '${jsonEncode(event)}\n',
-        mode: FileMode.append,
-        flush: true,
-      );
+      final encoded = jsonEncode(event);
+      file.writeAsStringSync('$encoded\n', mode: FileMode.append, flush: true);
+      record = TaskRecord.read(jsonDecode(encoded) as Json);
     }
     _records[id] = record;
     afterCommit(() => _published[id] = record);

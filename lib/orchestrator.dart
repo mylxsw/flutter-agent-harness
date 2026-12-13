@@ -588,6 +588,12 @@ final class Orchestrator {
         (_worktrees == null || scope.environment.workspace.isEmpty))
       throw ToolFailure('worktreeUnavailable');
     if (_closing != null) throw ToolFailure('taskEngineClosing');
+    final watcher = externalWatches;
+    if (watcher != null && watcher.supports(request.target)) {
+      // A failed append could have persisted the registration. Never admit
+      // another job or return a speculative running task before reopen.
+      if (watcher.failure case final failure?) throw failure;
+    }
     sweep();
     parsePermissionMode(scope.environment.permissionMode);
     final previous = tasks.findKey(
