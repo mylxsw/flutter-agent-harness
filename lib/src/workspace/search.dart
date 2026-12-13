@@ -266,9 +266,14 @@ Json searchFiles(String root, String scope, Json args, String? executable) {
           executable,
         )
       : null;
+  verifyWorkspaceRoot(root);
   final matches = <Json>[], searched = <String>[], skipped = <String>[];
   for (final (path, file) in files) {
     try {
+      // Enumeration and the external prefilter can be separated from this
+      // read by an arbitrary delay. Reject redirected parents and leaves.
+      if (file.resolveSymbolicLinksSync() != file.path)
+        throw ToolFailure('workspaceChanged');
       // Bound the read independently of the file length observed by stat.
       final handle = file.openSync();
       final List<int> bytes;
@@ -328,6 +333,7 @@ Set<String>? _ripgrepCandidates(
   const batchSize = 128;
   try {
     for (var start = 0; start < paths.length; start += batchSize) {
+      verifyWorkspaceRoot(root);
       final result = Process.runSync(executable, [
         '--json',
         '--no-config',

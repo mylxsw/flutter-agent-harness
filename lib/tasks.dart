@@ -277,6 +277,7 @@ final class TaskStore {
     required String rootRunId,
     String? parentTaskId,
     required String workspace,
+    String? fileRoot,
     required String Function(String) redact,
     bool Function(Object?)? redactScalar,
     required DateTime? deadlineAt,
@@ -297,6 +298,7 @@ final class TaskStore {
     // permission mode or timer just to make the evidence safe to store.
     for (final value in [
       workspace,
+      fileRoot,
       request.workspaceMode.wire,
       request.requestedPermissionMode,
     ].nonNulls) {
@@ -319,6 +321,7 @@ final class TaskStore {
       'rootRunId': rootRunId,
       if (parentTaskId != null) 'parentTaskId': parentTaskId,
       'workspace': workspace,
+      if (fileRoot != null) 'fileRoot': fileRoot,
       'workspaceMode': request.workspaceMode.wire,
       'idempotencyKey': digest({'key': request.idempotencyKey}),
       'requestDigest': request.fingerprint,

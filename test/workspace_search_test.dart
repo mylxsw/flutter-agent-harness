@@ -54,6 +54,35 @@ void main() {
     }
   });
 
+  for (final replaceRoot in [true, false]) {
+    test('prefilter cannot redirect a search root=$replaceRoot', () {
+      final temp = Directory.systemTemp.createTempSync('redirect-');
+      addTearDown(() => temp.deleteSync(recursive: true));
+      final before = Directory(p.join(temp.path, 'before'))..createSync();
+      final after = Directory(p.join(temp.path, 'after'))..createSync();
+      for (final dir in [before, after])
+        File(p.join(dir.path, 'same.txt')).writeAsStringSync('Hit ${dir.path}');
+      final filter = File(p.join(temp.path, 'filter'));
+      final from = replaceRoot ? before.path : p.join(before.path, 'same.txt');
+      final to = replaceRoot ? after.path : p.join(after.path, 'same.txt');
+      filter.writeAsStringSync(
+        '#!/bin/sh\nset -e\nmv "$from" "$from.old"\nln -s "$to" "$from"\n',
+      );
+      Process.runSync('chmod', ['700', filter.path]);
+      final search = Workspace(before, ripgrep: filter.path);
+      expect(
+        () => search.search({'query': 'Hit'}),
+        throwsA(
+          isA<ToolFailure>().having(
+            (e) => e.reason,
+            'reason',
+            'workspaceChanged',
+          ),
+        ),
+      );
+      expect(Link(from).existsSync(), true);
+    }, skip: Platform.isWindows);
+  }
   for (final useRg in [true, false]) {
     final engine = useRg ? 'rg' : 'Dart fallback';
     test('$engine filters, scopes and pages workspace search', () async {

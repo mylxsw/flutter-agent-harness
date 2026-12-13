@@ -111,7 +111,7 @@ abstract class SessionJournal
           }.contains(event['status'])) {
         row['status'] = event['status'];
       }
-      for (final field in const {
+      const identity = {
         'type',
         'sequence',
         'schemaVersion',
@@ -130,16 +130,55 @@ abstract class SessionJournal
         'workspace',
         'localFile',
         'name',
+        'providerId',
+        'kind',
+        'questionId',
+        'argumentsRedacted',
+        'taskTree',
+        'taskMetered',
         'sideEffect',
         'ruleSource',
         'grantWorkspace',
         'grantFingerprint',
-      }) {
-        if (event.containsKey(field) != row.containsKey(field) ||
-            event[field] != row[field]) {
+      };
+      Never invalid() =>
           throw const FormatException('Journal identity cannot be redacted');
+      void check(Json original, Json saved) {
+        for (final field in identity) {
+          if (original.containsKey(field) != saved.containsKey(field) ||
+              original[field] != saved[field])
+            invalid();
+        }
+        for (final field in ['toolCallIds', 'taskWait']) {
+          if (!identical(original[field], saved[field]) &&
+              jsonEncode(original[field]) != jsonEncode(saved[field]))
+            invalid();
+        }
+        // History may display protected evidence. It can never be used as
+        // the arguments of an executable checkpoint after the substitution.
+        if (original.containsKey('arguments') != saved.containsKey('arguments'))
+          invalid();
+        if (original.containsKey('arguments') &&
+            jsonEncode(original['arguments']) !=
+                jsonEncode(saved['arguments'])) {
+          saved['argumentsRedacted'] = true;
+        }
+        for (final field in ['checkpoint', 'next', 'calls', 'remainingCalls']) {
+          final from = original[field], to = saved[field];
+          if (from is Json && to is Json) {
+            check(from, to);
+          } else if (from is List && to is List && from.length == to.length) {
+            for (var i = 0; i < from.length; i++) {
+              if (from[i] is! Json || to[i] is! Json) invalid();
+              check(from[i], to[i]);
+            }
+          } else if (from != to) {
+            invalid();
+          }
         }
       }
+
+      check(evidence, row);
     }
     if (event['requestInputSha256'] case final String identity
         when event['type'] == 'runStarted' &&

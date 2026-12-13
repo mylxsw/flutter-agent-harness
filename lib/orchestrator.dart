@@ -760,6 +760,14 @@ final class Orchestrator {
               !_externalBudgets.containsKey(task.id),
         )
         .length;
+    // Bind local execution before any asynchronous ledger write. Remote
+    // adapters and directory-free workers have no filesystem identity.
+    final fileRoot =
+        request.target.startsWith('subagent:') &&
+            request.workspaceMode != TaskWorkspaceMode.remote &&
+            env.workspace.isNotEmpty
+        ? Directory(env.workspace).resolveSymbolicLinksSync()
+        : null;
     scope.budget._admit(scope.depth + 1, restored);
     try {
       final task = tasks.enqueue(
@@ -769,6 +777,7 @@ final class Orchestrator {
         rootRunId: scope.rootRunId,
         parentTaskId: scope.parentTaskId,
         workspace: root,
+        fileRoot: fileRoot,
         redact: env.redact,
         redactScalar: env.redactScalar,
         deadlineAt: deadline,
@@ -1043,6 +1052,19 @@ final class Orchestrator {
         };
         return;
       }
+      final recorded = task.toJson();
+      final admittedRoot =
+          recorded['fileRoot'] as String? ?? recorded['workspace'] as String;
+      void verifyRoot() {
+        if (env.workspace.isNotEmpty &&
+            Directory(env.workspace).resolveSymbolicLinksSync() !=
+                admittedRoot) {
+          throw ToolFailure('workspaceChanged');
+        }
+      }
+
+      verifyRoot();
+      var executionRoot = admittedRoot;
       final provider = env.model();
       final childRun = resume ? task.toJson()['childRunId'] as String : newId();
       if (request.workspaceMode == TaskWorkspaceMode.worktree) {
@@ -1051,6 +1073,7 @@ final class Orchestrator {
           await tasks.flush();
           if (stopped()) return;
         }
+        verifyRoot();
         lease = worktrees.acquire(
           task.toJson()['workspace'] as String,
           id,
@@ -1059,6 +1082,7 @@ final class Orchestrator {
               tasks.update(id, {'worktreePending': true});
           },
         );
+        executionRoot = Directory(lease.directory).resolveSymbolicLinksSync();
       }
       if (!resume) _transition(id, TaskState.running, {'childRunId': childRun});
       if (tasks.buffer != null) await tasks.flush();
@@ -1071,7 +1095,15 @@ final class Orchestrator {
         }
         live.deadline = Timer(remaining, () => _stop(id, TaskState.timedOut));
       }
-      result = await _runChild(task, live, provider, lease, childRun);
+      verifyRoot();
+      result = await _runChild(
+        task,
+        live,
+        provider,
+        lease,
+        childRun,
+        executionRoot,
+      );
       // The child attempt timer can report the deadline before the task-wide
       // timer fires. Use the same stop path so an existing cancellation wins.
       if (result case {'status': 'paused', 'reason': 'deadline'}) {
@@ -1160,6 +1192,7 @@ final class Orchestrator {
     ModelClient provider,
     WorktreeLease? lease,
     String childRun,
+    String executionRoot,
   ) async {
     final id = task.id, parent = live.parent, env = parent.environment;
     void announce(Json row) => tasks.afterCommit(() => env.event?.call(row));
@@ -1182,6 +1215,9 @@ final class Orchestrator {
               ...env.privatePaths,
             ]),
           );
+    if (workspace != null && workspace.root != executionRoot) {
+      throw ToolFailure('workspaceChanged');
+    }
     final childEnv = TaskEnvironment(
       workspace: workspace?.root ?? env.workspace,
       model: env.model,

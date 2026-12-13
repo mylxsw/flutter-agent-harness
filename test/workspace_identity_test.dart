@@ -1,9 +1,12 @@
 import 'dart:io';
+import 'dart:async';
 import 'package:flutter_agent_harness/harness.dart';
 import 'package:test/test.dart';
 import '../example/portable.dart' show ExampleStore, ExampleDocuments;
 
 class _Search implements ModelClient {
+  _Search({this.read = false});
+  final bool read;
   @override
   String get adapter => 'search';
   @override
@@ -13,13 +16,15 @@ class _Search implements ModelClient {
     Cancellation cancel,
   ) async* {
     if (history.last['role'] == 'tool') {
-      yield TextDelta('done');
+      yield TextDelta(
+        read ? history.last['result']['content'] ?? 'unavailable' : 'done',
+      );
       yield AttemptCompleted('endTurn', 'stop');
     } else {
       yield CallFragment(
         0,
-        '{"query":"hello"}',
-        name: 'history_search',
+        read ? '{"path":"note"}' : '{"query":"hello"}',
+        name: read ? 'read_file' : 'history_search',
         id: 'search',
       );
       yield AttemptCompleted('toolUse', 'tool_use');
@@ -105,6 +110,55 @@ void main() {
     );
   });
 
+  test('child checks the admitted directory after running commit', () async {
+    final engine = await HarnessEngine.stored(db, namespace: 'test');
+    addTearDown(engine.close);
+    final runtime = engine.orchestrator!;
+    final owner = newId(), started = Completer<void>(), go = Completer<void>();
+    File('${other.path}/note').writeAsStringSync('other directory');
+    final scope = TaskScope(
+      sessionId: owner,
+      runId: newId(),
+      budget: TreeBudget(),
+      environment: TaskEnvironment(
+        model: () => _Search(read: true),
+        workspace: work.resolveSymbolicLinksSync(),
+        permissionMode: 'default',
+        tools: {'read_file'},
+      ),
+    );
+    db.beforeCommit = (batch) async {
+      if (batch.rows.any((r) => r['state'] == 'running') &&
+          !started.isCompleted) {
+        started.complete();
+        await go.future;
+      }
+    };
+    final pending = runtime.dispatchAsync(
+      scope,
+      TaskRequest({
+        'target': 'subagent:reviewer',
+        'workspaceMode': 'inherit_readonly',
+        'prompt': 'read',
+        'title': 'read',
+      }, defaultKey: 'one'),
+    );
+    await started.future.timeout(const Duration(seconds: 3));
+    work.renameSync('${root.path}/previous');
+    Link(work.path).createSync(other.path);
+    go.complete();
+    final task = await pending;
+    await runtime.wait(owner, {
+      'taskIds': [task.id],
+    }, Cancellation());
+    final result = runtime.statusFor(owner, task.id);
+    expect(result['output'], isNull);
+    expect(result['reason'], 'workspaceChanged');
+    expect(
+      db.data.values.single.rows.where((e) => e['type'] == 'modelRequested'),
+      isEmpty,
+    );
+  });
   for (final stored in [false, true]) {
     test(
       'root cannot redirect while approval or start commit waits stored=$stored',
@@ -149,6 +203,59 @@ void main() {
         );
       },
     );
+    for (final changeName in [true, false]) {
+      test('checkpoint identity name=$changeName stored=$stored', () async {
+        final store = SessionStore(Directory('${root.path}/sessions'));
+        String scrub(String s) =>
+            s == (changeName ? 'workA' : 'fixture-value') ? 'workB' : s;
+        final session = stored
+            ? DurableSession.stored(
+                sessions.session(await sessions.create()),
+                redactJournal: scrub,
+              )
+            : DurableSession(store.create(work), redactJournal: scrub);
+        addTearDown(session.close);
+        var calls = 0;
+        final tools = {
+          'ping': Tool((_) => {}),
+          for (final name in ['workA', 'workB'])
+            name: Tool((_) {
+              calls++;
+              return {};
+            }),
+        };
+        final first = session.submit(
+          'one',
+          'start',
+          (_, _) async => Reply.calls([
+            RequestedTool('ping', {}),
+            RequestedTool('workA', {'payload': 'fixture-value'}),
+          ]),
+          (_) async => true,
+          stallRepeat: 1,
+          tools: tools,
+        );
+        if (changeName) {
+          await expectLater(first, throwsFormatException);
+        } else {
+          expect((await first).status, 'paused');
+          final row = (await session.read()).pause!;
+          expect(
+            row['checkpoint']['next']['calls'].single['argumentsRedacted'],
+            true,
+          );
+          await session.submit(
+            'two',
+            '',
+            (_, _) async => Reply.answer('done'),
+            (_) async => true,
+            resume: true,
+            tools: tools,
+          );
+        }
+        expect(calls, 0);
+      });
+    }
     for (final marker in [
       'runStarted',
       'toolStarted',
