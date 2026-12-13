@@ -39,6 +39,14 @@ class InputInbox {
               e['requestId'] == input['requestId'],
         )
         .lastOrNull;
+    if (existing == null &&
+        events.any(
+          (e) =>
+              (e['type'] == 'runStarted' || e['type'] == 'runResumed') &&
+              e['requestId'] == input['requestId'],
+        )) {
+      throw const FormatException('Request id already belongs to a turn');
+    }
     if (existing != null) {
       for (final key in [
         'kind',
@@ -59,6 +67,26 @@ class InputInbox {
     return existing;
   }
 
+  /// Revalidate a queue snapshot under the same lease that starts the run.
+  void verifyPending(Json receipt, String text, {required bool resume}) {
+    if (resume ||
+        receipt['kind'] == 'context' ||
+        rows.any(
+          (row) =>
+              row['inputId'] == receipt['inputId'] &&
+              const {
+                'inputApplied',
+                'inputDiscarded',
+                'runStarted',
+              }.contains(row['type']),
+        )) {
+      throw StateError('Input is not pending');
+    }
+    if (liveText(receipt) != text) {
+      throw const FormatException('Request id reused with different input');
+    }
+  }
+
   Json record(SessionJournal writer, Json input, String? turn) {
     if (input['text'] is! String ||
         input['requestId'] is! String ||
@@ -71,9 +99,12 @@ class InputInbox {
     if (utf8.encode(text).length > 65536)
       throw FormatException('Input too large (limit 65536 bytes)');
     final id = newId();
-    final evidence = redactText?.call(text) ?? text;
-    final protected = evidence != text;
-    if (turn == null && (protected || isCredentialText(text))) {
+    final candidate = redactText?.call(text) ?? text;
+    final evidence = isCredentialText(candidate)
+        ? redactedCredential
+        : candidate;
+    final protected = evidence != text || isCredentialText(text);
+    if (turn == null && protected) {
       throw const FormatException(
         'Protected input requires an active session receiver',
       );

@@ -238,14 +238,25 @@ class Transcript {
     final last = interrupted.lastOrNull?['runId'];
     final resume = interruptedExternalResume;
     for (final run in interrupted) {
-      final external = resume != null && resume['runId'] == run['runId'];
+      final rows = events.where((e) => e['runId'] == run['runId']);
+      // A committed cancellation ends the active attempt even if the
+      // process died before an approval could turn into a checkpoint.
+      final cancel = rows
+          .toList()
+          .reversed
+          .takeWhile(
+            (e) => e['type'] != 'runResumed' && e['type'] != 'runStarted',
+          )
+          .where((e) => e['type'] == 'cancelRequested')
+          .lastOrNull;
+      final external =
+          cancel == null && resume != null && resume['runId'] == run['runId'];
       final intervention = external
           ? {'interventionRequired': true, 'requestId': resume['requestId']}
           : const <String, dynamic>{};
-      final awaiting = run['runId'] == last
+      final awaiting = cancel == null && run['runId'] == last
           ? awaitingApproval(run['runId'])
           : const <Json>[];
-      final rows = events.where((e) => e['runId'] == run['runId']);
       for (final start in rows) {
         String? end, key;
         Json extra = {};
@@ -316,11 +327,13 @@ class Transcript {
       for (final e in calls.values.where((e) => e['runId'] == run['runId'])) {
         if (['toolFinished', 'toolReconciled'].contains(e['type'])) continue;
         if (awaiting.any((a) => a['toolCallId'] == e['toolCallId'])) continue;
-        final status = switch (e['type']) {
-          'toolProposed' => 'notStarted',
-          'approvalDecided' when e['approved'] == false => 'denied',
-          _ => 'interrupted',
-        };
+        final status = cancel != null
+            ? 'cancelled'
+            : switch (e['type']) {
+                'toolProposed' => 'notStarted',
+                'approvalDecided' when e['approved'] == false => 'denied',
+                _ => 'interrupted',
+              };
         yield {
           ...e,
           'type': 'toolFinished',
@@ -353,7 +366,8 @@ class Transcript {
       yield {
         'runId': run['runId'],
         'type': 'runFinished',
-        'status': 'interrupted',
+        'status': cancel == null ? 'interrupted' : 'cancelled',
+        if (cancel != null) 'requestId': cancel['requestId'],
         if (external) 'reason': 'externalResumeInterrupted',
         ...intervention,
         'recovered': true,

@@ -222,7 +222,25 @@ class DurableSession {
       if (writer case final BufferedEventLog journal) await journal.flush();
       return turn;
     }
-    if (_directory != null) return cancel(request);
+    if (_directory != null) {
+      final target = cancel(request);
+      if (target == null) return null;
+      final watch = Stopwatch()..start();
+      while (true) {
+        final active = SessionWriter.active(directory);
+        final state = await read();
+        final accepted = _cancelledTurn(state.events, request);
+        if (accepted != null) return accepted;
+        if (!active ||
+            state.finishes.containsKey(target) ||
+            state.pause?['runId'] == target)
+          return null;
+        if (watch.elapsed > const Duration(seconds: 10)) {
+          throw TimeoutException('Cancellation receipt not confirmed');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+    }
     return _cancelledTurn(await repository.history(), request);
   }
 
@@ -1421,7 +1439,7 @@ class DurableSession {
         final evidence =
             redactInputEvidence?.call(text, _inputCredentials.add) ?? text;
         final redacted = redactJournal?.call(evidence) ?? evidence;
-        if (mcp != null && isCredentialText(redacted)) {
+        if (isCredentialText(redacted)) {
           _inputCredentials.add(redacted);
           return redactedCredential;
         }
@@ -1502,9 +1520,8 @@ class DurableSession {
           )
           .lastOrNull;
       inbox.discardUnavailableFollowUps(writer);
-      if (inputReceipt?['inputTextSha256'] != null &&
-          inbox.liveText(inputReceipt!) != task) {
-        throw const FormatException('Request id reused with different input');
+      if (inputReceipt != null) {
+        inbox.verifyPending(inputReceipt, task, resume: resume);
       }
       final workspace = _directory != null || suppliedWorkspace != null
           ? files(state)
