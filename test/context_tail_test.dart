@@ -466,11 +466,7 @@ void main() {
     'a forced compaction cuts before the newest exchange instead of skipping',
     () async {
       final events = <Json>[
-        {
-          'type': 'runStarted',
-          'sequence': 1,
-          'message': 'Start',
-        },
+        {'type': 'runStarted', 'sequence': 1, 'message': 'Start'},
       ];
       final history = <Json>[
         {'role': 'user', 'text': 'Start'},
