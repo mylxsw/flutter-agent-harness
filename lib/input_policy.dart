@@ -106,7 +106,7 @@ class InputPolicy {
   static void bind(
     Directory session,
     String workspace,
-    SessionWriter writer,
+    SessionJournal writer,
     InputPolicySource Function()? source, {
     bool hasCredentials = false,
   }) {

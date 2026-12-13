@@ -1,0 +1,82 @@
+import 'dart:convert';
+import 'package:flutter_agent_harness/harness.dart';
+
+/// A single-isolate example. Replace the maps with host transactions.
+class ExampleStore implements JournalStore {
+  final data = <JournalKey, JournalData>{};
+  final owners = <JournalKey, JournalLease>{};
+  int reads = 0;
+  Future<void> Function(JournalData)? beforeCommit;
+
+  @override
+  Future<JournalData> read(JournalKey key) async {
+    reads++;
+    final value = data[key] ?? const JournalData([]);
+    return JournalData(
+      (jsonDecode(jsonEncode(value.rows)) as List).cast<Json>(),
+      blobs: value.blobs.map((key, value) => MapEntry(key, List.of(value))),
+    );
+  }
+
+  @override
+  Future<JournalLease> acquire(JournalKey key) async {
+    if (owners.containsKey(key)) throw SessionBusy();
+    final lease = _Lease(this, key);
+    owners[key] = lease;
+    lease.snapshot = await read(key);
+    return lease;
+  }
+}
+
+class _Lease implements JournalLease {
+  _Lease(this.store, this.key);
+  final ExampleStore store;
+  final JournalKey key;
+  @override
+  late final JournalData snapshot;
+
+  @override
+  Future<void> append(int expectedLength, JournalData batch) async {
+    await store.beforeCommit?.call(batch);
+    final current = store.data[key] ?? const JournalData([]);
+    if (store.owners[key] != this || current.rows.length != expectedLength) {
+      throw StateError('Stale writer');
+    }
+    store.data[key] = JournalData(
+      [
+        ...current.rows,
+        ...(jsonDecode(jsonEncode(batch.rows)) as List).cast<Json>(),
+      ],
+      blobs: {
+        ...current.blobs,
+        for (final e in batch.blobs.entries) e.key: List.of(e.value),
+      },
+    );
+  }
+
+  @override
+  Future<void> release() async {
+    if (store.owners[key] == this) store.owners.remove(key);
+  }
+}
+
+Future<void> main() async {
+  final sessions = Sessions(ExampleStore());
+  final id = await sessions.create();
+  final session = DurableSession.stored(sessions.session(id));
+  final result = await session.submit(
+    'one',
+    'Check stock',
+    (history, _) async => history.last['role'] == 'tool'
+        ? Reply.answer('Stock: ${history.last["result"]["count"]}')
+        : Reply.call('inventory', {}),
+    (_) async => false,
+    tools: {
+      'inventory': Tool((_) => {'count': 3}),
+    },
+  );
+  await session.close();
+  final reopened = DurableSession.stored(sessions.session(id));
+  print('${result.answer} (${(await reopened.read()).events.length} events)');
+  await reopened.close();
+}

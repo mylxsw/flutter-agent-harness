@@ -1,0 +1,141 @@
+import 'dart:io';
+import 'continuations.dart';
+import 'runtime.dart';
+import 'session.dart';
+import 'storage.dart';
+
+/// Per-session access. [open] owns the writer until its awaited close.
+abstract interface class SessionRepository {
+  Future<List<Json>> history();
+  Future<SessionJournal> open({String Function(String)? redact});
+}
+
+class FileSessionRepository implements SessionRepository {
+  FileSessionRepository(this.directory);
+  final Directory directory;
+  @override
+  Future<List<Json>> history() async =>
+      (await Session.historyAsync(directory)).toList();
+  @override
+  Future<SessionWriter> open({String Function(String)? redact}) =>
+      SessionWriter.open(directory, redact: redact);
+}
+
+JournalKey _key(String id) => (collection: 'sessions', id: id);
+
+/// Portable session lifecycle. A branch is published in one atomic append.
+class Sessions {
+  const Sessions(this.store);
+  final JournalStore store;
+
+  Future<String> create({String? workspace}) => _publish([
+    {'type': 'sessionCreated', if (workspace != null) 'workspace': workspace},
+  ], const {});
+
+  Future<String> branch(String id, int sequence) async {
+    final source = await store.read(_key(id));
+    final rows = [
+      for (final row in source.rows.take(sequence.clamp(0, source.rows.length)))
+        {...row},
+    ];
+    prepareBranch(rows, id, sequence, rows.firstOrNull?['workspace']);
+    final blobs = <String, List<int>>{};
+    for (final row in rows) {
+      final attempt = row['attemptId'];
+      if (source.blobs[attempt] case final List<int> bytes
+          when row['continuation']?['format'] == 1) {
+        blobs[attempt] = bytes;
+      }
+    }
+    return _publish(rows, blobs);
+  }
+
+  Future<String> _publish(List<Json> rows, Map<String, List<int>> blobs) async {
+    final id = newId();
+    final lease = await store.acquire(_key(id));
+    try {
+      await lease.append(
+        0,
+        JournalData([
+          for (final (index, row) in rows.indexed)
+            {
+              'schemaVersion': 1,
+              ...row,
+              'sessionId': id,
+              'sequence': index + 1,
+            },
+        ], blobs: blobs),
+      );
+      return id;
+    } finally {
+      await lease.release();
+    }
+  }
+
+  SessionRepository session(String id) => _Repository(store, id);
+}
+
+class _Repository implements SessionRepository {
+  _Repository(this.store, this.id);
+  final JournalStore store;
+  final String id;
+
+  List<Json> verify(List<Json> rows) {
+    if (rows.firstOrNull?['type'] != 'sessionCreated')
+      throw StateError('Unknown session');
+    for (final (index, row) in rows.indexed) {
+      if (row['sessionId'] != id || row['sequence'] != index + 1)
+        throw FormatException('Corrupt journal at sequence ${index + 1}');
+    }
+    return rows;
+  }
+
+  @override
+  Future<List<Json>> history() async =>
+      verify((await store.read(_key(id))).rows);
+  @override
+  Future<SessionJournal> open({String Function(String)? redact}) async {
+    final lease = await store.acquire(_key(id));
+    try {
+      verify(lease.snapshot.rows);
+      return StoredJournal(id, JournalBuffer(lease), redact);
+    } catch (_) {
+      await lease.release();
+      rethrow;
+    }
+  }
+}
+
+class StoredJournal extends SessionJournal implements BufferedEventLog {
+  StoredJournal(this.sessionId, this.buffer, this.redact);
+  @override
+  final String sessionId;
+  @override
+  final String Function(String)? redact;
+  final JournalBuffer buffer;
+  @override
+  List<Json> get rows => buffer.rows;
+  @override
+  int get length => rows.length;
+  @override
+  late final continuations = _Continuations(buffer, redact);
+  @override
+  void append(Json event) => buffer.add(sanitize(event));
+  @override
+  void appendCheckpointAudit(Json event) => append(event);
+  @override
+  void syncCheckpointAudit() {} // Run awaits flush before prepare.
+  @override
+  Future<void> flush() => buffer.flush();
+  @override
+  Future<void> close() => buffer.close();
+}
+
+class _Continuations extends Continuations {
+  _Continuations(this.buffer, super.redact);
+  final JournalBuffer buffer;
+  @override
+  void store(String attempt, List<int> bytes) => buffer.put(attempt, bytes);
+  @override
+  List<int>? load(String attempt, int size) => buffer.blobs[attempt];
+}

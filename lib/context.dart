@@ -177,6 +177,7 @@ class ContextPlanner {
   final double compactionRatio;
   final List<Json> Function() rows;
   final Emit emit;
+  final Future<void> Function()? commit;
   final ModelClient? client;
   final Json modelIdentity;
   final BudgetLedger? ledger;
@@ -187,6 +188,7 @@ class ContextPlanner {
     this.emit,
     this.client, {
     this.ledger,
+    this.commit,
     this.modelIdentity = const {},
     this.compactionRatio = 0.8,
   });
@@ -562,6 +564,7 @@ class ContextPlanner {
             ...metadata,
             if (modelIdentity.isNotEmpty) 'model': modelIdentity,
           });
+          if (this.commit != null) await this.commit!();
           method = 'model';
           final assembler = ResponseAssembler(
             onAccounting: (data) => emit('modelUsageReported', {

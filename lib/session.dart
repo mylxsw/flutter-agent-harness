@@ -1,4 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
+import 'storage.dart';
+export 'storage.dart' show SessionBusy;
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'continuations.dart';
@@ -63,13 +66,58 @@ class Session implements EventLog {
   }
 }
 
-class SessionBusy implements Exception {
-  @override
-  String toString() => 'Session busy';
+abstract class SessionJournal implements CheckpointAuditLog {
+  List<Json> get rows;
+  Continuations get continuations;
+  FutureOr<void> close();
+  String Function(String)? get redact;
+  Json sanitize(Json event) {
+    Object? sanitized(Object? value) => switch (value) {
+      String text => redact!(text),
+      List items => items.map(sanitized).toList(),
+      Map fields => {
+        for (final entry in fields.entries)
+          redact!(entry.key as String): sanitized(entry.value),
+      },
+      _ => value,
+    };
+    final evidence = redactMcpEvidence(
+      event,
+      known: (value) => redact != null && redact!(value) != value,
+    );
+    final row = redact == null ? evidence : sanitized(evidence) as Json;
+    if (event['requestInputSha256'] case final String identity
+        when event['type'] == 'runStarted' &&
+            RegExp(r'^[0-9a-f]{64}$').hasMatch(identity)) {
+      row['requestInputSha256'] = identity;
+    }
+    if (event['inputTextSha256'] case final String identity
+        when (event['type'] == 'inputReceived' ||
+                event['type'] == 'inputApplied') &&
+            RegExp(r'^[0-9a-f]{64}$').hasMatch(identity)) {
+      row['inputTextSha256'] = identity;
+    }
+    return row;
+  }
+
+  Json record(Json data) {
+    final event = {
+      ...data,
+      'schemaVersion': 1,
+      'sessionId': sessionId,
+      'sequence': length + 1,
+    };
+    append(event);
+    return event;
+  }
 }
 
-class SessionWriter implements CheckpointAuditLog {
+class SessionWriter extends SessionJournal {
   static final _claimed = <String>{};
+  @override
+  final List<Json> rows;
+  @override
+  late final continuations = FileContinuations(Directory(key), redact: redact);
   final String key;
   final String Function(String)? redact;
   final RandomAccessFile lock, journal;
@@ -79,6 +127,7 @@ class SessionWriter implements CheckpointAuditLog {
   int length;
   SessionWriter._(
     this.key,
+    this.rows,
     this.redact,
     this.lock,
     this.journal,
@@ -137,6 +186,7 @@ class SessionWriter implements CheckpointAuditLog {
       onVerifiedHistory?.call(rows);
       return SessionWriter._(
         key,
+        rows,
         redact,
         lock,
         journal,
@@ -167,46 +217,12 @@ class SessionWriter implements CheckpointAuditLog {
   }
 
   void _append(Json event, {required bool sync}) {
-    Object? sanitized(Object? value) => switch (value) {
-      String text => redact!(text),
-      List items => items.map(sanitized).toList(),
-      Map fields => {
-        for (final entry in fields.entries)
-          redact!(entry.key as String): sanitized(entry.value),
-      },
-      _ => value,
-    };
-    final evidence = redactMcpEvidence(
-      event,
-      known: (value) => redact != null && redact!(value) != value,
-    );
-    final row = redact == null ? evidence : sanitized(evidence) as Json;
-    if (event['requestInputSha256'] case final String identity
-        when event['type'] == 'runStarted' &&
-            RegExp(r'^[0-9a-f]{64}$').hasMatch(identity)) {
-      row['requestInputSha256'] = identity;
-    }
-    if (event['inputTextSha256'] case final String identity
-        when (event['type'] == 'inputReceived' ||
-                event['type'] == 'inputApplied') &&
-            RegExp(r'^[0-9a-f]{64}$').hasMatch(identity)) {
-      row['inputTextSha256'] = identity;
-    }
+    final row = sanitize(event);
     journal.writeStringSync('${jsonEncode(row)}\n');
     _auditPending = true;
     if (sync) syncCheckpointAudit();
     length++;
-  }
-
-  Json record(Json data) {
-    final event = {
-      ...data,
-      'schemaVersion': 1,
-      'sessionId': sessionId,
-      'sequence': length + 1,
-    };
-    append(event);
-    return event;
+    rows.add(row);
   }
 
   void close() {
@@ -307,73 +323,7 @@ class SessionStore {
     final prefix = Session.history(
       source,
     ).take(sequence > 0 ? sequence : 0).toList();
-    final boundary = prefix.lastOrNull;
-    if (boundary == null ||
-        prefix.length != sequence ||
-        Session.messageAt(boundary) == null) {
-      throw const FormatException('Select a message in this session.');
-    }
-    for (final (index, row) in prefix.indexed) {
-      if (row['sequence'] != index + 1 || row['sessionId'] != sourceId) {
-        throw FormatException('Corrupt journal at sequence ${index + 1}');
-      }
-    }
-    final transcript = Transcript.fold(prefix);
-    if (transcript.workspace != path) {
-      throw const FormatException('Session belongs to another workspace.');
-    }
-    if (transcript.unresolved.isNotEmpty ||
-        transcript.jobs.values.any((row) => row['type'] == 'jobSpawned')) {
-      throw const FormatException('Select a message without an open effect.');
-    }
-
-    final run = transcript.unfinished.singleOrNull;
-    if (transcript.unfinished.isNotEmpty &&
-        (run == null || run['runId'] != boundary['runId'])) {
-      throw const FormatException(
-        'Select a message outside an unfinished turn.',
-      );
-    }
-    if (run != null) {
-      // Finish the copied turn without a checkpoint. A visible assistant
-      // preamble is a message here, but its proposed tools are past the cut.
-      prefix.add({
-        'type': 'runFinished',
-        'runId': run['runId'],
-        'status': 'branched',
-        if (boundary['type'] == 'modelResponded')
-          'answer': Session.messageAt(boundary),
-      });
-    }
-    // Only the original session is a result of the scheduled occurrence.
-    prefix.first.remove('schedule');
-    final consumed = {
-      for (final row in prefix)
-        if (const {
-          'runStarted',
-          'inputApplied',
-          'inputDiscarded',
-        }.contains(row['type']))
-          row['inputId'],
-    };
-    // A receipt can precede the cutoff even when its delivery comes after it.
-    // Keep the sequence slot for journal references without copying that input.
-    for (final (index, row) in prefix.indexed) {
-      if (row['type'] == 'inputReceived' &&
-          !consumed.contains(row['inputId'])) {
-        prefix[index] = {'type': 'branchInputOmitted'};
-      }
-    }
-    prefix.addAll([
-      for (final grant in sessionGrants(prefix))
-        {'type': 'grantRevoked', 'grantId': grant['grantId']},
-      {
-        'type': 'sessionBranched',
-        'sourceSessionId': sourceId,
-        'sourceSequence': sequence,
-      },
-    ]);
-
+    prepareBranch(prefix, sourceId, sequence, path);
     final root = _root();
     final id = newId();
     final staging = Directory(root).createTempSync('.branch-');
@@ -443,4 +393,75 @@ class SessionStore {
     }
     throw StateError('Unknown session');
   }
+}
+
+void prepareBranch(
+  List<Json> prefix,
+  String sourceId,
+  int sequence,
+  String? path,
+) {
+  final boundary = prefix.lastOrNull;
+  if (boundary == null ||
+      prefix.length != sequence ||
+      Session.messageAt(boundary) == null) {
+    throw const FormatException('Select a message in this session.');
+  }
+  for (final (index, row) in prefix.indexed) {
+    if (row['sequence'] != index + 1 || row['sessionId'] != sourceId) {
+      throw FormatException('Corrupt journal at sequence ${index + 1}');
+    }
+  }
+  final transcript = Transcript.fold(prefix);
+  if (transcript.workspace != path) {
+    throw const FormatException('Session belongs to another workspace.');
+  }
+  if (transcript.unresolved.isNotEmpty ||
+      transcript.jobs.values.any((row) => row['type'] == 'jobSpawned')) {
+    throw const FormatException('Select a message without an open effect.');
+  }
+
+  final run = transcript.unfinished.singleOrNull;
+  if (transcript.unfinished.isNotEmpty &&
+      (run == null || run['runId'] != boundary['runId'])) {
+    throw const FormatException('Select a message outside an unfinished turn.');
+  }
+  if (run != null) {
+    // Finish the copied turn without a checkpoint. A visible assistant
+    // preamble is a message here, but its proposed tools are past the cut.
+    prefix.add({
+      'type': 'runFinished',
+      'runId': run['runId'],
+      'status': 'branched',
+      if (boundary['type'] == 'modelResponded')
+        'answer': Session.messageAt(boundary),
+    });
+  }
+  // Only the original session is a result of the scheduled occurrence.
+  prefix.first.remove('schedule');
+  final consumed = {
+    for (final row in prefix)
+      if (const {
+        'runStarted',
+        'inputApplied',
+        'inputDiscarded',
+      }.contains(row['type']))
+        row['inputId'],
+  };
+  // A receipt can precede the cutoff even when its delivery comes after it.
+  // Keep the sequence slot for journal references without copying that input.
+  for (final (index, row) in prefix.indexed) {
+    if (row['type'] == 'inputReceived' && !consumed.contains(row['inputId'])) {
+      prefix[index] = {'type': 'branchInputOmitted'};
+    }
+  }
+  prefix.addAll([
+    for (final grant in sessionGrants(prefix))
+      {'type': 'grantRevoked', 'grantId': grant['grantId']},
+    {
+      'type': 'sessionBranched',
+      'sourceSessionId': sourceId,
+      'sourceSequence': sequence,
+    },
+  ]);
 }

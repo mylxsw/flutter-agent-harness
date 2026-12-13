@@ -4,15 +4,11 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
 
-class FileContinuations {
-  final Directory session;
+abstract class Continuations {
   final String Function(String)? redact;
-  FileContinuations(this.session, {this.redact});
-  File _file(String id) {
-    if (!RegExp(r'^[0-9a-f]{32}$').hasMatch(id))
-      throw FormatException('Invalid attempt id');
-    return File(p.join(session.path, 'continuations', '$id.json'));
-  }
+  Continuations(this.redact);
+  void store(String attempt, List<int> bytes);
+  List<int>? load(String attempt, int size);
 
   Json save(String attempt, String adapter, Object data) {
     final encoded = jsonEncode(data);
@@ -21,15 +17,7 @@ class FileContinuations {
     final bytes = utf8.encode(encoded);
     if (bytes.length > 1024 * 1024)
       return {'adapter': adapter, 'bytes': bytes.length, 'dropped': 'tooLarge'};
-    final file = _file(attempt);
-    file.parent.createSync(recursive: true);
-    final temp = File('${file.path}.${newId()}.tmp');
-    try {
-      temp.writeAsBytesSync(bytes, flush: true);
-      temp.renameSync(file.path);
-    } finally {
-      if (temp.existsSync()) temp.deleteSync();
-    }
+    store(attempt, bytes);
     return {
       'adapter': adapter,
       'format': 1,
@@ -42,13 +30,46 @@ class FileContinuations {
     final ref = event['continuation'];
     if (ref == null || ref['format'] != 1 || ref['adapter'] != adapter)
       return null;
-    final file = _file(event['attemptId']);
-    if (!file.existsSync() ||
-        file.lengthSync() != ref['bytes'] ||
-        file.lengthSync() > 1024 * 1024)
+    final bytes = load(event['attemptId'], ref['bytes']);
+    if (bytes == null ||
+        bytes.length != ref['bytes'] ||
+        bytes.length > 1024 * 1024)
       return null;
-    final bytes = file.readAsBytesSync();
     if (sha256.convert(bytes).toString() != ref['sha256']) return null;
     return {'adapter': adapter, 'data': jsonDecode(utf8.decode(bytes))};
+  }
+}
+
+class FileContinuations extends Continuations {
+  final Directory session;
+  FileContinuations(this.session, {String Function(String)? redact})
+    : super(redact);
+  File _file(String id) {
+    if (!RegExp(r'^[0-9a-f]{32}$').hasMatch(id))
+      throw FormatException('Invalid attempt id');
+    return File(p.join(session.path, 'continuations', '$id.json'));
+  }
+
+  @override
+  void store(String attempt, List<int> bytes) {
+    final file = _file(attempt);
+    file.parent.createSync(recursive: true);
+    final temp = File('${file.path}.${newId()}.tmp');
+    try {
+      temp.writeAsBytesSync(bytes, flush: true);
+      temp.renameSync(file.path);
+    } finally {
+      if (temp.existsSync()) temp.deleteSync();
+    }
+  }
+
+  @override
+  List<int>? load(String attempt, int size) {
+    final file = _file(attempt);
+    if (!file.existsSync() ||
+        file.lengthSync() != size ||
+        file.lengthSync() > 1024 * 1024)
+      return null;
+    return file.readAsBytesSync();
   }
 }

@@ -12,12 +12,15 @@ import 'session.dart';
 class InputInbox {
   static const terminalSteering = 'terminal-steering';
 
-  final Directory session;
+  final Directory? _session;
+  Directory get session => _session!;
+  final SessionJournal? journal;
   final void Function(Json)? onReceive, onStatus;
   final String Function(String)? redactText;
   final Map<String, String> _liveText;
   InputInbox(
-    this.session, {
+    this._session, {
+    this.journal,
     this.onReceive,
     this.onStatus,
     this.redactText,
@@ -26,7 +29,8 @@ class InputInbox {
 
   String _identity(String text) => sha256.convert(utf8.encode(text)).toString();
   Directory get directory => Directory(p.join(session.path, 'control'));
-  List<Json> get rows => Session.history(session).toList();
+  List<Json> get rows =>
+      journal?.rows.toList() ?? Session.history(session).toList();
   Json? received(List<Json> events, Json input) {
     final existing = events
         .where(
@@ -55,7 +59,7 @@ class InputInbox {
     return existing;
   }
 
-  Json record(SessionWriter writer, Json input, String? turn) {
+  Json record(SessionJournal writer, Json input, String? turn) {
     if (input['text'] is! String ||
         input['requestId'] is! String ||
         !const {'steer', 'queue', 'context'}.contains(input['kind'])) {
@@ -169,7 +173,7 @@ class InputInbox {
   Future<InputChannel> listen(void Function(Json) receive) =>
       InputChannel.open(_endpoint, receive);
 
-  List<Json> apply(SessionWriter writer, String turn) {
+  List<Json> apply(SessionJournal writer, String turn) {
     final history = rows;
     final applied = history
         .where((r) => ['inputApplied', 'inputDiscarded'].contains(r['type']))
@@ -207,7 +211,7 @@ class InputInbox {
   }
 
   void discardForTurn(
-    SessionWriter writer,
+    SessionJournal writer,
     String turn,
     String reason, {
     bool keepFollowUps = false,
@@ -245,7 +249,7 @@ class InputInbox {
     }
   }
 
-  Json _update(SessionWriter writer, Json data) {
+  Json _update(SessionJournal writer, Json data) {
     final row = writer.record(data);
     onStatus?.call(row);
     return row;
@@ -305,7 +309,7 @@ class InputInbox {
     );
   }
 
-  void discardUnavailableFollowUps(SessionWriter writer) {
+  void discardUnavailableFollowUps(SessionJournal writer) {
     for (final row in _pending.where(
       (e) =>
           (e['kind'] == 'queue' || e['kind'] == 'steer') &&

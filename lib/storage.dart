@@ -1,0 +1,87 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'runtime.dart';
+
+/// Opaque business identifiers. Values are never interpreted as paths.
+typedef JournalKey = ({String collection, String id});
+
+/// A consistent snapshot or atomic append, including associated binary data.
+/// Adapters must detach values from their backing store.
+class JournalData {
+  const JournalData(this.rows, {this.blobs = const {}});
+  final List<Json> rows;
+  final Map<String, List<int>> blobs;
+}
+
+/// Exclusive ownership from snapshot acquisition through release. Each append
+/// commits independently (never wrap the whole tool loop in a transaction).
+abstract interface class JournalLease {
+  JournalData get snapshot;
+  Future<void> append(int expectedLength, JournalData batch);
+  Future<void> release();
+}
+
+abstract interface class JournalStore {
+  /// Empty snapshot for a missing journal.
+  Future<JournalData> read(JournalKey key);
+
+  /// Acquire or throw SessionBusy. Fence stale owners on every commit.
+  Future<JournalLease> acquire(JournalKey key);
+}
+
+class SessionBusy implements Exception {
+  @override
+  String toString() => 'Session busy';
+}
+
+/// One writer, including synchronous callbacks from streaming models and jobs.
+/// Concurrent flushes join the same drain. A failed commit poisons this writer.
+class JournalBuffer {
+  JournalBuffer(this.lease)
+    : rows = [...lease.snapshot.rows],
+      blobs = {...lease.snapshot.blobs},
+      _committed = lease.snapshot.rows.length;
+  final JournalLease lease;
+  final List<Json> rows;
+  final Map<String, List<int>> blobs;
+  final _pending = <String, List<int>>{};
+  int _committed;
+  Future<void>? _draining, _closing;
+
+  void add(Json row) {
+    if (_closing != null) throw StateError('Closed journal');
+    rows.add(jsonDecode(jsonEncode(row)) as Json);
+  }
+
+  void put(String key, List<int> data) {
+    if (_closing != null) throw StateError('Closed journal');
+    blobs[key] = _pending[key] = List.unmodifiable(data);
+  }
+
+  Future<void> flush() => _draining ??= _drain();
+
+  Future<void> _drain() async {
+    // Defer even an empty drain so _draining is assigned before it is cleared.
+    await Future<void>.value();
+    while (_committed != rows.length || _pending.isNotEmpty) {
+      final batch = JournalData(
+        rows.sublist(_committed),
+        blobs: Map.of(_pending),
+      );
+      _pending.clear();
+      await lease.append(_committed, batch);
+      _committed += batch.rows.length;
+    }
+    _draining = null;
+  }
+
+  Future<void> close() => _closing ??= _close();
+  Future<void> _close() async {
+    try {
+      await flush();
+    } finally {
+      await lease.release();
+    }
+  }
+}

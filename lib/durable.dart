@@ -17,7 +17,7 @@ import 'input_policy.dart';
 import 'inputs.dart';
 import 'budget.dart';
 import 'context.dart';
-import 'continuations.dart';
+import 'session_repository.dart';
 import 'policy_host.dart';
 import 'command.dart';
 import 'session.dart';
@@ -53,29 +53,46 @@ class TurnOutcome {
 }
 
 class DurableSession {
-  final Directory directory;
+  final Directory? _directory;
+  Directory get directory =>
+      _directory ?? (throw StateError('File session required'));
+  final SessionRepository repository;
+  Future<Transcript> read() async =>
+      Transcript.fold(await repository.history());
+  Future<SessionJournal> _open() => repository.open(redact: redactJournal);
+
+  /// No file tools or workspace access unless explicitly supplied by the host.
+  DurableSession.stored(
+    this.repository, {
+    this.engine,
+    this.redactJournal,
+    this.suppliedWorkspace,
+  }) : _directory = null,
+       store = null,
+       offlineInputPolicy = null;
   final HarnessEngine? engine;
   final SessionStore? store;
   final Directory? suppliedWorkspace;
   final String Function(String)? redactJournal;
   final InputPolicySource Function()? offlineInputPolicy;
   DurableSession(
-    this.directory, {
+    Directory directory, {
     this.engine,
     this.store,
     this.suppliedWorkspace,
     this.redactJournal,
     this.offlineInputPolicy,
-  });
+  }) : _directory = directory,
+       repository = FileSessionRepository(directory);
   final _jobs = CommandJobs();
   final _pendingJobEvents = Queue<Json>();
   Future<void>? _idleJobFlush;
-  SessionWriter? _jobWriter;
+  SessionJournal? _jobWriter;
   Cancellation? _turnToken;
   Completer<void>? _turnEnded;
   Future<void>? _closing;
 
-  void _flushJobEvents(SessionWriter writer) {
+  void _flushJobEvents(SessionJournal writer) {
     while (_pendingJobEvents.isNotEmpty) {
       writer.record(_pendingJobEvents.first);
       _pendingJobEvents.removeFirst();
@@ -84,11 +101,11 @@ class DurableSession {
 
   Future<void> _persistIdleJobEvents() async {
     try {
-      final writer = await SessionWriter.open(directory, redact: redactJournal);
+      final writer = await _open();
       try {
         _flushJobEvents(writer);
       } finally {
-        writer.close();
+        await writer.close();
       }
     } on Exception {
       // A concurrent client or an I/O failure can prevent an idle append.
@@ -97,7 +114,7 @@ class DurableSession {
   }
 
   void _recordJobEvent(
-    SessionWriter originWriter,
+    SessionJournal originWriter,
     ToolContext context,
     String type,
     Json data,
@@ -151,14 +168,11 @@ class DurableSession {
     } finally {
       await _idleJobFlush;
       if (_pendingJobEvents.isNotEmpty) {
-        final writer = await SessionWriter.open(
-          directory,
-          redact: redactJournal,
-        );
+        final writer = await _open();
         try {
           _flushJobEvents(writer);
         } finally {
-          writer.close();
+          await writer.close();
         }
       }
     }
@@ -258,6 +272,7 @@ class DurableSession {
     }
 
     check(unresolvedEffects(state));
+    if (store == null) return;
     final sessionPath = directory.resolveSymbolicLinksSync();
     for (final dir in store?.list() ?? <Directory>[]) {
       if (p.equals(dir.resolveSymbolicLinksSync(), sessionPath)) continue;
@@ -297,28 +312,24 @@ class DurableSession {
     };
     File? pending;
     while (true) {
-      final rows = transcript.events;
+      final rows = (await read()).events;
       final existing = rows.where((r) => r['grantId'] == grant).lastOrNull;
       if (existing == null) throw FormatException('Unknown grant');
       if (existing['type'] == 'grantRevoked') return existing;
       try {
-        final writer = await SessionWriter.open(
-          directory,
-          redact: redactJournal,
-        );
+        final writer = await _open();
         try {
-          final last = transcript.events
-              .where((r) => r['grantId'] == grant)
-              .last;
+          final last = writer.rows.where((r) => r['grantId'] == grant).last;
           final result = last['type'] == 'grantRevoked'
               ? last
               : writer.record(event);
           if (pending?.existsSync() == true) pending!.deleteSync();
           return result;
         } finally {
-          writer.close();
+          await writer.close();
         }
       } on SessionBusy {
+        if (_directory == null) rethrow;
         if (pending == null) {
           controls.createSync();
           pending = File(p.join(controls.path, 'revoke-${newId()}'));
@@ -340,7 +351,7 @@ class DurableSession {
   ) async {
     if (tokens == null && cost == null)
       throw FormatException('Supply a session token or cost limit');
-    final writer = await SessionWriter.open(directory, redact: redactJournal);
+    final writer = await _open();
     try {
       final data = {
         'type': 'constraintsDeclared',
@@ -349,7 +360,7 @@ class DurableSession {
         if (tokens != null) 'tokenBudget': tokens,
         if (cost != null) ...{'costMicros': cost, 'prices': prices},
       };
-      final previous = transcript.events
+      final previous = writer.rows
           .where((e) => e['scope'] == 'session' && e['requestId'] == request)
           .lastOrNull;
       if (previous != null) {
@@ -361,7 +372,7 @@ class DurableSession {
       }
       return writer.record(data);
     } finally {
-      writer.close();
+      await writer.close();
     }
   }
 
@@ -374,28 +385,30 @@ class DurableSession {
     num? compactionRatio,
     ModelClient? summarizer,
   }) async {
-    final writer = compact && !dryRun
-        ? await SessionWriter.open(directory, redact: redactJournal)
-        : null;
+    final writer = compact && !dryRun ? await _open() : null;
     try {
-      final state = transcript;
+      final state = writer == null
+          ? await read()
+          : Transcript.fold(writer.rows);
       final planningEvents = [...state.events];
-      final gate = createPolicy(
-        options,
-        files(state),
-        store?.directory,
-        directory,
-        state.events,
-        (_) {},
-      );
+      final gate = _directory == null
+          ? null
+          : createPolicy(
+              options,
+              files(state),
+              store?.directory,
+              directory,
+              state.events,
+              (_) {},
+            );
       final schemas = {
         for (final e in {
-          ...gate.tools,
+          ...?gate?.tools,
           'ask_user': askUser,
           'history_search': historySearch(() => state.events),
         }.entries)
           if (e.value.metaFor(e.key).visibility == ToolVisibility.model &&
-              e.value.discoverableBy(gate.role))
+              e.value.discoverableBy(gate?.role))
             e.key: e.value.modelSchema,
       };
       Json? latest;
@@ -419,6 +432,9 @@ class DurableSession {
           writer?.record(event);
         },
         dryRun ? null : summarizer,
+        commit: writer is BufferedEventLog
+            ? (writer as BufferedEventLog).flush
+            : null,
         modelIdentity: _attemptModel(options),
         compactionRatio: compactionRatio?.toDouble() ?? 0.8,
       );
@@ -430,7 +446,7 @@ class DurableSession {
         inspect: true,
         protectEvidence: (document) => protectMcpCompaction(
           document,
-          gate.tools['mcp_invoke']?.credentialValues?.call() ?? const [],
+          gate?.tools['mcp_invoke']?.credentialValues?.call() ?? const [],
           redact: redactJournal,
         ),
       );
@@ -452,7 +468,7 @@ class DurableSession {
           inspect: !compact,
           protectEvidence: (document) => protectMcpCompaction(
             document,
-            gate.tools['mcp_invoke']?.credentialValues?.call() ?? const [],
+            gate?.tools['mcp_invoke']?.credentialValues?.call() ?? const [],
             redact: redactJournal,
           ),
         );
@@ -513,7 +529,7 @@ class DurableSession {
                 .lastOrNull?['compactionId'],
       };
     } finally {
-      writer?.close();
+      await writer?.close();
     }
   }
 
@@ -534,10 +550,11 @@ class DurableSession {
     String? text,
     bool decline = false,
   }) async {
-    SessionWriter writer;
+    SessionJournal writer;
     try {
-      writer = await SessionWriter.open(directory, redact: redactJournal);
+      writer = await _open();
     } on SessionBusy {
+      if (_directory == null) rethrow;
       final q = questions(
         transcript.events,
       ).where((e) => e['questionId'] == questionId).firstOrNull;
@@ -595,12 +612,12 @@ class DurableSession {
         decline: decline,
       );
     } finally {
-      writer.close();
+      await writer.close();
     }
   }
 
   Json _answer(
-    SessionWriter writer,
+    SessionJournal writer,
     String questionId,
     String request, {
     String? choice,
@@ -608,7 +625,7 @@ class DurableSession {
     bool decline = false,
     String client = 'cli',
   }) {
-    final rows = transcript.events;
+    final rows = writer.rows;
     final question = questions(
       rows,
     ).where((q) => q['questionId'] == questionId).single;
@@ -676,16 +693,16 @@ class DurableSession {
     bool externalResumeOnly = false,
   }) async {
     await _idleJobFlush;
-    if (SessionWriter.active(directory)) return false;
-    final SessionWriter writer;
+    if (_directory != null && SessionWriter.active(directory)) return false;
+    final SessionJournal writer;
     try {
-      writer = await SessionWriter.open(directory, redact: redactJournal);
+      writer = await _open();
     } on SessionBusy {
       return false;
     }
     try {
       _flushJobEvents(writer);
-      final state = transcript;
+      final state = Transcript.fold(writer.rows);
       final resume = state.interruptedExternalResume;
       if (externalResumeOnly && resume == null) return false;
       if (unresolvedEffects(state).isNotEmpty) {
@@ -703,7 +720,8 @@ class DurableSession {
         return true;
       }
       final inbox = InputInbox(
-        directory,
+        _directory,
+        journal: writer,
         onStatus: onInputStatus,
         liveText: _protectedInputs,
       );
@@ -715,7 +733,7 @@ class DurableSession {
       for (final event in state.recoveryRecords()) writer.record(event);
       return writer.length != before;
     } finally {
-      writer.close();
+      await writer.close();
     }
   }
 
@@ -723,8 +741,9 @@ class DurableSession {
     String request, {
     void Function(Json)? onInputStatus,
   }) async {
-    final writer = await SessionWriter.open(directory, redact: redactJournal);
+    final writer = await _open();
     try {
+      final transcript = Transcript.fold(writer.rows);
       final pause = transcript.pause;
       if (pause == null) return null;
       final turn = pause['runId'], next = pause['checkpoint']['next'];
@@ -760,7 +779,8 @@ class DurableSession {
         });
       }
       InputInbox(
-        directory,
+        _directory,
+        journal: writer,
         onStatus: onInputStatus,
       ).discardForTurn(writer, turn, 'cancelled');
       writer.record({
@@ -771,7 +791,7 @@ class DurableSession {
       });
       return turn;
     } finally {
-      writer.close();
+      await writer.close();
     }
   }
 
@@ -781,6 +801,8 @@ class DurableSession {
     Model? model,
     Future<bool> Function(Json) approve, {
     ModelClient? client,
+    Map<String, Tool> tools = const {},
+    PolicyGate? hostPolicy,
     bool resume = false,
     int? expectedPauseSequence,
     List<ImageContent> images = const [],
@@ -846,36 +868,14 @@ class DurableSession {
       );
     }
 
-    if (expectedPauseSequence == null) {
-      final initial = transcript;
-      final writerActive = SessionWriter.active(directory);
-      final previous =
-          duplicateResume(initial, writerActive) ??
-          duplicate(
-            initial,
-            request,
-            task,
-            images: images,
-            active: writerActive,
-          );
-      if (previous != null) return previous;
-    }
+    if (policy != null && _directory == null)
+      throw ArgumentError('Use hostPolicy for stored sessions');
     if (_idleJobFlush case final flush?) await flush;
-    // Automatic resumes check duplicates, workspace, and pause sequence
-    // against the verified snapshot under the writer lock.
-    if (expectedPauseSequence == null) files(transcript);
-    List<Json>? verifiedHistory;
-    late SessionWriter writer;
+    late SessionJournal writer;
     try {
-      writer = await SessionWriter.open(
-        directory,
-        redact: redactJournal,
-        onVerifiedHistory: expectedPauseSequence == null
-            ? null
-            : (rows) => verifiedHistory = rows,
-      );
+      writer = await _open();
     } on SessionBusy {
-      final state = transcript;
+      final state = await read();
       final result =
           duplicateResume(state, true) ??
           duplicate(state, request, task, active: true, images: images);
@@ -883,7 +883,7 @@ class DurableSession {
       rethrow;
     }
     if (_closing != null) {
-      writer.close();
+      await writer.close();
       throw StateError('Session is closed');
     }
     _jobWriter = writer;
@@ -917,7 +917,8 @@ class DurableSession {
 
     final steering = Steering();
     final inbox = InputInbox(
-      directory,
+      _directory,
+      journal: writer,
       liveText: _protectedInputs,
       redactText: (text) {
         final mcp = gate?.tools['mcp_invoke'];
@@ -938,7 +939,7 @@ class DurableSession {
       },
     );
     void poll() {
-      if (!controls.existsSync()) return;
+      if (_directory == null || !controls.existsSync()) return;
       for (final f in controls.listSync().whereType<File>()) {
         if (p.basename(f.path).startsWith('answer-')) {
           try {
@@ -994,10 +995,7 @@ class DurableSession {
 
     try {
       _flushJobEvents(writer);
-      var state = switch (verifiedHistory) {
-        final rows? when rows.length == writer.length => Transcript.fold(rows),
-        _ => transcript,
-      };
+      var state = Transcript.fold(writer.rows);
       final prior =
           duplicateResume(state, false) ??
           duplicate(state, request, task, active: false, images: images);
@@ -1012,8 +1010,14 @@ class DurableSession {
           inbox.liveText(inputReceipt!) != task) {
         throw const FormatException('Request id reused with different input');
       }
-      final workspace = files(state);
-      guard(state, workspace);
+      final workspace = _directory != null || suppliedWorkspace != null
+          ? files(state)
+          : null;
+      if (workspace != null) {
+        guard(state, workspace);
+      } else if (unresolvedEffects(state).firstOrNull case final row?) {
+        throw UnknownEffect(row['sessionId'], row['toolCallId']);
+      }
       // Close what a crash left open first: a turn stuck at an approval
       // becomes a pause, which a new message must not run past.
       if (state.interrupted.isNotEmpty) {
@@ -1021,7 +1025,7 @@ class DurableSession {
           inbox.discardForTurn(writer, interrupted['runId'], 'interrupted');
         }
         for (final event in state.recoveryRecords()) writer.record(event);
-        state = transcript;
+        state = Transcript.fold(writer.rows);
       }
       final pause = state.pause;
       List<Json> checkpointCalls = [];
@@ -1133,16 +1137,21 @@ class DurableSession {
             'requestId': request,
           });
       }
-      if (state.events.length != writer.length) state = transcript;
+      if (state.events.length != writer.length)
+        state = Transcript.fold(writer.rows);
       active = true;
       token.signal.then((_) {
         if (active && seen.isEmpty) recordCancel(newId());
       });
-      timer = Timer.periodic(const Duration(milliseconds: 100), (_) => poll());
+      if (_directory != null)
+        timer = Timer.periodic(
+          const Duration(milliseconds: 100),
+          (_) => poll(),
+        );
       if (policy != null) {
         gate = createPolicy(
           policy,
-          workspace,
+          workspace!,
           store?.directory,
           directory,
           state.events,
@@ -1168,16 +1177,17 @@ class DurableSession {
         );
       }
       gate?.rules?.history();
-      InputPolicy.bind(
-        directory,
-        workspace.root,
-        writer,
-        offlineInputPolicy,
-        hasCredentials:
-            redactJournal != null ||
-            gate?.tools.values.any((tool) => tool.credentialValues != null) ==
-                true,
-      );
+      if (_directory != null)
+        InputPolicy.bind(
+          directory,
+          workspace!.root,
+          writer,
+          offlineInputPolicy,
+          hasCredentials:
+              redactJournal != null ||
+              gate?.tools.values.any((tool) => tool.credentialValues != null) ==
+                  true,
+        );
       if (client != null) {
         _liveInput = (input) {
           if (!active || token.cancelled) {
@@ -1185,15 +1195,18 @@ class DurableSession {
           }
           return inbox.record(writer, input, turn);
         };
-        inputChannel = await inbox.listen((input) {
-          if (_liveInput == null ||
-              !active ||
-              token.cancelled ||
-              input['target'] != null && input['target'] != turn) {
-            throw const FormatException('Input addressed to an inactive turn');
-          }
-          inbox.record(writer, input, turn);
-        });
+        if (_directory != null)
+          inputChannel = await inbox.listen((input) {
+            if (_liveInput == null ||
+                !active ||
+                token.cancelled ||
+                input['target'] != null && input['target'] != turn) {
+              throw const FormatException(
+                'Input addressed to an inactive turn',
+              );
+            }
+            inbox.record(writer, input, turn);
+          });
       }
       final rows = state.events.where((e) => e['runId'] == turn);
       final extensions = rows
@@ -1226,7 +1239,7 @@ class DurableSession {
       BudgetCeiling sessionRemaining() {
         // A session cap can only be installed by taking the session writer.
         if (sessionLimit == null) return (tokens: null, costMicros: null);
-        final history = Session.history(directory).toList();
+        final history = writer.rows;
         final caps = history
             .where(
               (row) =>
@@ -1279,11 +1292,13 @@ class DurableSession {
             );
       final baseTools = {
         ...?gate?.tools,
-        if (gate == null) ...workspace.tools(writable: true),
+        if (gate == null && workspace != null)
+          ...workspace.tools(writable: true),
+        ...tools,
         if (client != null) ...{
           if (!disabled.contains('ask_user')) 'ask_user': askUser,
           if (!disabled.contains('history_search'))
-            'history_search': historySearch(() => transcript.events),
+            'history_search': historySearch(() => writer.rows),
         },
       };
       final scope = taskRuntime == null || taskEnvironment == null
@@ -1305,7 +1320,7 @@ class DurableSession {
               ),
               budget: taskRuntime.budget(turn, ledger),
             );
-      final continuations = FileContinuations(directory, redact: redactJournal);
+      final continuations = writer.continuations;
       final taskWait = pause?['taskWait'] as Json?;
       final run = Run(
         hooks: hooks,
@@ -1357,7 +1372,7 @@ class DurableSession {
                   ]);
                   poll();
                   final current = questions(
-                    transcript.events,
+                    writer.rows,
                   ).singleWhere((row) => row['questionId'] == q['questionId']);
                   if (current['answer'] != null)
                     return current['answer'] as Json;
@@ -1393,10 +1408,13 @@ class DurableSession {
             : ContextPlanner(
                 contextWindow ?? 128000,
                 outputReserve ?? 8192,
-                () => transcript.events,
+                () => writer.rows,
                 record,
                 client,
                 ledger: ledger,
+                commit: writer is BufferedEventLog
+                    ? (writer as BufferedEventLog).flush
+                    : null,
                 modelIdentity: _attemptModel(policy),
                 compactionRatio: compactionRatio?.toDouble() ?? 0.8,
               ),
@@ -1411,7 +1429,7 @@ class DurableSession {
         ledger: ledger,
         outputReserve: outputReserve ?? 8192,
         clock: wallClock,
-        policy: gate,
+        policy: hostPolicy ?? gate,
         decide: policy?.decide,
         decideWithReason: policy?.decideWithReason,
         log: writer,
@@ -1441,7 +1459,7 @@ class DurableSession {
       final status =
           await (engine?.execute(run, task, runId: turn, images: images) ??
               run.execute(task, runId: turn, images: images));
-      final end = transcript;
+      final end = Transcript.fold(writer.rows);
       return TurnOutcome(
         turn,
         status,
@@ -1454,7 +1472,7 @@ class DurableSession {
       timer?.cancel();
       try {
         if (inputChannel != null) await closeInputs();
-        if (controls.existsSync()) {
+        if (_directory != null && controls.existsSync()) {
           for (final f in controls.listSync()) {
             if (p.basename(f.path).startsWith('cancel-$turn-')) f.deleteSync();
           }
@@ -1462,11 +1480,11 @@ class DurableSession {
       } finally {
         _jobWriter = null;
         _turnToken = null;
-        _turnEnded = null;
-        turnEnded.complete();
         try {
-          writer.close();
+          await writer.close();
         } finally {
+          _turnEnded = null;
+          turnEnded.complete();
           budgetRuntime?.releaseBudget(turn);
           if (standaloneBudgetLock case final lock?) closeGraphLock(lock);
         }
@@ -1499,20 +1517,22 @@ class DurableSession {
     String request, {
     bool terminate = false,
   }) async {
-    final writer = await SessionWriter.open(directory, redact: redactJournal);
+    final writer = await _open();
     try {
-      final state = transcript;
+      final state = Transcript.fold(writer.rows);
       final call = state.calls[callId];
       if (call?['type'] == 'toolReconciled') return call!;
       if (call == null || !unresolvedEffects(state).contains(call))
         throw StateError('No unresolved write with that ID');
-      final workspace = files(state);
+      final workspace = _directory != null || suppliedWorkspace != null
+          ? files(state)
+          : null;
       final command = isCommandTool(call['name']);
       final spawn = state.spawnFor(callId);
       final external = call['capability'] != null;
       final evidence = command
           ? commandObservation(spawn)
-          : external
+          : external || workspace == null || !isWrite(call)
           ? {'outcome': 'unknown'}
           : observation(call, workspace);
       if (external && terminate) {
@@ -1549,13 +1569,13 @@ class DurableSession {
         },
       };
       final recorded = writer.record(result);
-      final updated = transcript;
+      final updated = Transcript.fold(writer.rows);
       if (unresolvedEffects(updated).isEmpty) {
         for (final e in updated.recoveryRecords()) writer.record(e);
       }
       return recorded;
     } finally {
-      writer.close();
+      await writer.close();
     }
   }
 }

@@ -278,6 +278,12 @@ abstract interface class CheckpointAuditLog implements EventLog {
   void syncCheckpointAudit();
 }
 
+/// Synchronous producers reserve sequence numbers immediately. Run waits for
+/// persistence before crossing a model, approval, prepare or execution boundary.
+abstract interface class BufferedEventLog implements EventLog {
+  Future<void> flush();
+}
+
 class MemoryLog implements EventLog {
   @override
   final String sessionId = newId();
@@ -424,6 +430,45 @@ class Run {
     bool externalApprovals = false,
     Duration approvalTtl = const Duration(minutes: 15),
   }) async {
+    final pending = log is BufferedEventLog ? log as BufferedEventLog : null;
+    final notifications = <Json>[];
+    Future<void> commit() async {
+      await pending!.flush();
+      final ready = notifications.toList();
+      notifications.clear();
+      for (final event in ready) {
+        observe?.call(event);
+      }
+    }
+
+    try {
+      return await _execute(
+        message,
+        runId,
+        images,
+        approvals,
+        externalApprovals,
+        approvalTtl,
+        pending,
+        notifications,
+        commit,
+      );
+    } finally {
+      if (pending != null) await commit();
+    }
+  }
+
+  Future<String> _execute(
+    String message,
+    String? runId,
+    List<ImageContent> images,
+    ApprovalCoordinator? approvals,
+    bool externalApprovals,
+    Duration approvalTtl,
+    BufferedEventLog? pending,
+    List<Json> notifications,
+    Future<void> Function() commit,
+  ) async {
     final blocks = [for (final image in images) image.toJson()];
     runId ??= newId();
     final evidenceSecrets = evidenceCredentials ?? <String>{};
@@ -533,18 +578,23 @@ class Run {
       } else {
         auditLog.appendCheckpointAudit(safe);
       }
-      observe?.call(
-        type == 'runStarted' ||
-                type == 'modelResponded' ||
-                type == 'runFinished' ||
-                event.containsKey('responseModel') ||
-                isMcpInvocation(event['name']) ||
-                event.containsKey('feedback') ||
-                event['result'] is Json &&
-                    (event['result'] as Json).containsKey('feedback')
-            ? safe
-            : event,
-      );
+      if (observe == null) return;
+      final notification =
+          (type == 'runStarted' ||
+              type == 'modelResponded' ||
+              type == 'runFinished' ||
+              event.containsKey('responseModel') ||
+              isMcpInvocation(event['name']) ||
+              event.containsKey('feedback') ||
+              event['result'] is Json &&
+                  (event['result'] as Json).containsKey('feedback')
+          ? safe
+          : event);
+      if (pending == null) {
+        observe!(notification);
+      } else {
+        notifications.add(notification);
+      }
     }
 
     Json hookEvent(String type, [Json data = const {}]) =>
@@ -660,6 +710,7 @@ class Run {
       });
     }
     if (!resumed && policy != null) emit('configSnapshot', policy!.snapshot());
+    if (pending != null) await commit();
     if (hooks?.beforeTurn case final callback?) {
       final decision = await guard(callback, 'beforeTurn', {
         'resumed': resumed,
@@ -797,6 +848,7 @@ class Run {
             var proposal = decidePhase('proposal');
             if (proposal?['verdict'] != 'deny' &&
                 hooks?.beforeToolCall != null) {
+              if (pending != null) await commit();
               final decision = await guard(
                 hooks!.beforeToolCall!,
                 'beforeToolCall',
@@ -917,6 +969,7 @@ class Run {
               final ApprovalDecision answer;
               if (approvals == null) {
                 emit('approvalRequested', request);
+                if (pending != null) await commit();
                 answer = await Future.any([
                   answerLocally(request),
                   cancellation.signal.then(
@@ -945,6 +998,7 @@ class Run {
                 final visible = {...request, ...approval.envelope};
                 try {
                   emit('approvalRequested', visible);
+                  if (pending != null) await commit();
                   final response = !externalApprovals
                       ? Future.sync(() => answerLocally(visible)).then((
                           decision,
@@ -1064,6 +1118,7 @@ class Run {
                         .toIso8601String(),
                 };
                 emit('questionAsked', question);
+                if (pending != null) await commit();
                 answer = await respond?.call(question);
                 if (answer == null) {
                   if (nonInteractive || !pauseOnUnansweredQuestion) {
@@ -1121,6 +1176,7 @@ class Run {
                 );
                 if (tool.prepare case final prepare?) {
                   auditLog?.syncCheckpointAudit();
+                  if (pending != null) await commit();
                   prepare(arguments, context);
                 }
                 started = true;
@@ -1128,7 +1184,7 @@ class Run {
                   if (effectiveTimeout != null)
                     'effectiveTimeoutMs': effectiveTimeout,
                   ...call,
-                  if (policy != null)
+                  if (policy != null || tool.meta != null)
                     'sideEffect': tool.metaFor(name).sideEffect.name,
                   if (policy != null &&
                       tool.metaFor(name).sideEffect == SideEffect.write)
@@ -1140,6 +1196,8 @@ class Run {
                     'isolation': resource?['isolation'] ?? 'none',
                   if (resource?['kind'] == 'capability') 'capability': resource,
                 });
+                if (pending != null) await commit();
+                if (cancellation.cancelled) throw ToolFailure('cancelled');
                 result =
                     answer ??
                     (tool.start == null
@@ -1172,6 +1230,8 @@ class Run {
           } on Conflict {
             result = {'status': 'conflict'};
           } catch (e) {
+            // Never turn a failed journal write into a retryable tool result.
+            if (pending != null) await pending.flush();
             result = {'status': 'rejected', 'reason': e.toString()};
           }
         }
@@ -1190,6 +1250,7 @@ class Run {
           };
         }
         emit('toolFinished', {...call, 'result': result});
+        if (pending != null) await commit();
         if (started && hooks?.afterToolCall != null) {
           await notify(hooks!.afterToolCall, 'afterToolCall', {
             ...call,
@@ -1381,6 +1442,7 @@ class Run {
             },
           },
       });
+      if (pending != null) await commit();
       late Reply reply;
       final assembler = ResponseAssembler(
         onAccounting: (data) =>
