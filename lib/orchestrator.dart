@@ -616,12 +616,6 @@ final class Orchestrator {
         (_worktrees == null || scope.environment.workspace.isEmpty))
       throw ToolFailure('worktreeUnavailable');
     if (_closing != null) throw ToolFailure('taskEngineClosing');
-    final watcher = externalWatches;
-    if (watcher != null && watcher.supports(request.target)) {
-      // A failed append could have persisted the registration. Never admit
-      // another job or return a speculative running task before reopen.
-      if (watcher.failure case final failure?) throw failure;
-    }
     sweep();
     parsePermissionMode(scope.environment.permissionMode);
     final previous = tasks.findKey(
@@ -629,10 +623,19 @@ final class Orchestrator {
       scope.parentTaskId,
       request.idempotencyKey,
     );
+    if (previous != null &&
+        previous.toJson()['requestDigest'] != request.fingerprint) {
+      throw ToolFailure('taskIdempotencyConflict');
+    }
+    final watcher = externalWatches;
+    if (watcher != null && watcher.supports(request.target)) {
+      // A terminal receipt is independent of the watcher. A speculative
+      // transition, uncertain registration or new job still needs it.
+      final receipt = previous == null ? null : tasks.committed(previous.id);
+      if (receipt != null && receipt.state.terminal) return receipt;
+      if (watcher.failure case final failure?) throw failure;
+    }
     if (previous != null) {
-      if (previous.toJson()['requestDigest'] != request.fingerprint) {
-        throw ToolFailure('taskIdempotencyConflict');
-      }
       if (!_live.containsKey(previous.id) && _canReattach(previous)) {
         final data = previous.toJson();
         if (data['runId'] != scope.runId ||

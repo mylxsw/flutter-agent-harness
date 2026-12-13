@@ -71,6 +71,55 @@ void main() {
     'workspaceMode': 'remote',
   }, defaultKey: key);
 
+  for (final stored in [false, true]) {
+    test(
+      'committed replay survives another failed registration stored=$stored',
+      () async {
+        final watcher = await open()
+          ..start();
+        final directory = stored
+            ? null
+            : Directory.systemTemp.createTempSync('replay-tasks-');
+        if (directory != null)
+          addTearDown(() => directory.deleteSync(recursive: true));
+        final engine = stored
+            ? await HarnessEngine.stored(
+                ExampleStore(),
+                namespace: 'jobs',
+                externalWatches: watcher,
+              )
+            : HarnessEngine(taskDirectory: directory, externalWatches: watcher);
+        final jobs = engine.orchestrator!;
+        final scope = owner(TreeBudget());
+        final delivered = watcher.wakeups.first;
+        final a = await jobs.dispatchAsync(scope, request('completed'));
+        await jobs.applyExternalWakeAsync(await delivered);
+        final committed = jobs.statusFor('session', a.id);
+        expect(committed['state'], 'succeeded');
+        final failure = StateError('registration');
+        db.beforeCommit = (_) async => throw failure;
+        final failed = throwsA(
+          isA<HostFailure>().having((e) => e.cause, 'cause', same(failure)),
+        );
+        addTearDown(() async {
+          await engine.close();
+          await expectLater(watcher.close(), failed);
+        });
+        await expectLater(
+          jobs.dispatchAsync(scope, request('uncertain')),
+          failed,
+        );
+        final replay = await jobs.dispatchAsync(scope, request('completed'));
+        expect(replay.toJson(), committed);
+        for (final key in ['uncertain', 'new']) {
+          await expectLater(jobs.dispatchAsync(scope, request(key)), failed);
+        }
+        expect(agent.calls, 1);
+        expect(jobs.listSession('session'), hasLength(2));
+      },
+    );
+  }
+
   test(
     'failed registration blocks same and new keys until reconciliation',
     () async {
