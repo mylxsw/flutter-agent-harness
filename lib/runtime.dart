@@ -384,6 +384,9 @@ class Run {
   final SessionHooks? hooks;
   final String Function(String)? validateAnswer;
   final void Function(Json)? onDelta;
+
+  /// Ephemeral thinking text. See [onDelta] for answer text.
+  final void Function(Json)? onThinkingDelta;
   final List<Json> Function()? pendingInputs;
   final Json? inputReceipt;
   final String? fileRoot;
@@ -449,6 +452,7 @@ class Run {
     this.modelIdentity,
     this.steering,
     this.onDelta,
+    this.onThinkingDelta,
     this.logDeltas = true,
     this.hooks,
     this.validateAnswer,
@@ -559,6 +563,11 @@ class Run {
     final blocks = [for (final image in images) image.toJson()];
     runId ??= newId();
     final evidenceSecrets = evidenceCredentials ?? <String>{};
+    final modelSecrets = switch (client) {
+      final ModelCredentialSource source => source.credentialValues.toSet(),
+      _ => <String>{},
+    };
+    evidenceSecrets.addAll(modelSecrets);
     var mcp = _tools['mcp_invoke'];
     var protectedTurn = false;
     bool known(String value) =>
@@ -627,6 +636,31 @@ class Run {
       }
       if (sanitized['responseModel'] case final String name) {
         sanitized['responseModel'] = protectedText(name);
+      }
+      if (modelSecrets.isNotEmpty) {
+        void maskProviderFields(Json row) {
+          for (final field in ['providerId', 'name', 'rawStopReason']) {
+            if (row[field] case final String value
+                when modelSecrets.any(value.contains)) {
+              row[field] = maskKnownCredentials(value, modelSecrets);
+              if (field == 'providerId' || field == 'name') {
+                row['argumentsRedacted'] = true;
+              }
+            }
+          }
+          for (final field in ['calls', 'toolCalls', 'remainingCalls']) {
+            if (row[field] case final List calls) {
+              for (final call in calls.whereType<Json>()) {
+                maskProviderFields(call);
+              }
+            }
+          }
+          for (final field in ['checkpoint', 'next']) {
+            if (row[field] case final Json nested) maskProviderFields(nested);
+          }
+        }
+
+        maskProviderFields(sanitized);
       }
       final result = sanitized['result'];
       if (result is Json && result['feedback'] is String) {
@@ -697,14 +731,15 @@ class Run {
       }
     }
 
-    Json hookEvent(String type, [Json data = const {}]) =>
-        _freeze({
-              'type': type,
-              'sessionId': log.sessionId,
-              'runId': runId,
-              ...data,
-            })
-            as Json;
+    Json hookEvent(String type, [Json data = const {}]) {
+      final row = {
+        'type': type,
+        'sessionId': log.sessionId,
+        'runId': runId,
+        ...data,
+      };
+      return _freeze(modelSecrets.isEmpty ? row : evidence(row)) as Json;
+    }
 
     Future<void> notify(HookObserver? observer, String type, Json data) async {
       if (observer == null) return;
@@ -745,6 +780,10 @@ class Run {
       // Once terminal observers see an outcome, every consumer must see the
       // same status even if a signal interrupts observer cleanup.
       final outcome = {'status': status, ...details};
+      if (outcome['answer'] case final String answer
+          when evidenceSecrets.isNotEmpty) {
+        outcome['answer'] = maskKnownCredentials(answer, displaySecrets());
+      }
       if (finalizeInputs != null) await finalizeInputs!(status);
       emit('runFinished', outcome);
       if (hooks != null) {
@@ -1132,7 +1171,9 @@ class Run {
                 },
               };
               Future<ApprovalDecision> answerLocally(Json request) {
-                final proposal = jsonDecode(jsonEncode(request)) as Json;
+                final proposal = modelSecrets.isEmpty
+                    ? jsonDecode(jsonEncode(request)) as Json
+                    : evidence(request);
                 return decideWithReason?.call(proposal) ??
                     (decide?.call(proposal) ??
                             (approve?.call(proposal) ?? Future.value(false))
@@ -1817,7 +1858,22 @@ class Run {
         return cancellation.cancelled ? finish('cancelled') : pause('deadline');
       }
       late Reply reply;
+      final thinkingDisplay = StreamRedactor(displaySecrets());
+      void showThinking(String text) {
+        if (text.isEmpty || onThinkingDelta == null || cancellation.cancelled)
+          return;
+        onThinkingDelta!({
+          'type': 'thinkingDelta',
+          'ephemeral': true,
+          'attemptId': attemptId,
+          'text': redactCredentialText(text),
+        });
+      }
+
       final assembler = ResponseAssembler(
+        onThinking: onThinkingDelta == null
+            ? null
+            : (text) => showThinking(thinkingDisplay.add(text)),
         onAccounting: (data) =>
             emit('modelUsageReported', {'attemptId': attemptId, ...data}),
         redactArgumentError: (name, raw) {
@@ -1952,6 +2008,7 @@ class Run {
               : await pause('deadline');
         }
         showDelta(display.flush());
+        showThinking(thinkingDisplay.flush());
         reply = response;
       } on _JournalFailure {
         rethrow;
@@ -2074,6 +2131,8 @@ class Run {
             continuation != null &&
             saveContinuation != null &&
             !protectedTurn &&
+            (modelSecrets.isEmpty ||
+                !displaySecrets().any(jsonEncode(continuation).contains)) &&
             !checkedCalls.any((call) => call['argumentsRedacted'] == true))
           'continuation': saveContinuation!(
             attemptId,

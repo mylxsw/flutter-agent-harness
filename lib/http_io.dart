@@ -19,6 +19,9 @@ Transport ioTransport(
               (uri.host == 'localhost' ||
                   (InternetAddress.tryParse(uri.host)?.isLoopback ?? false))))
     throw FormatException('Expected HTTPS base URL or loopback HTTP');
+  final prefix = uri.replace(
+    path: '${uri.path.replaceFirst(RegExp(r'/+$'), '')}/',
+  );
   return (path, headers, body, streaming, cancel) async* {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 30);
@@ -30,7 +33,7 @@ Transport ioTransport(
     try {
       if (cancel.cancelled) throw StateError('cancelled');
       final req = await client.postUrl(
-        Uri.parse('${base.replaceFirst(RegExp(r'/+$'), '')}/$path'),
+        prefix.resolveUri(endpointReference(path)),
       );
       req.followRedirects = false;
       headers.forEach(req.headers.set);

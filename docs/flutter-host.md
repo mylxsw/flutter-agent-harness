@@ -1,0 +1,163 @@
+# Flutter host integration
+
+Use `flutter_agent_harness` from Dart code in your Flutter app. The package
+does not depend on Flutter. Keep UI state in the host and close session and
+capability resources when their owner is disposed.
+
+## Consume turn events
+
+Create a `DurableSession` over a `SessionRepository`, or use `SessionStore`
+and `DurableSession(directory)` for a native file-backed session. The host
+provides a stable request ID for each message. Keep the ID for reconnection and
+cancellation. Use a new ID for a new message or a fresh attempt after a
+terminal failure.
+
+```dart
+import 'package:flutter_agent_harness/harness.dart';
+import 'package:flutter_agent_harness/http_io.dart';
+import 'package:flutter_agent_harness/providers/openai_chat.dart';
+
+Future<TurnOutcome> sendMessage({
+  required DurableSession session,
+  required String requestId,
+  required String message,
+  required String apiKey,
+  required Future<bool> Function(Json) askApproval,
+  required void Function(Json) showAnswerDelta,
+  required void Function(Json) showThinkingDelta,
+  required void Function(Json) showSessionEvent,
+  required Cancellation cancellation,
+  PolicyOptions? policy,
+}) {
+  final client = OpenAiChatClient(
+    'o4-mini',
+    apiKey,
+    ioTransport('https://api.openai.com/v1'),
+    true, // SSE
+    null, // Provider output limit
+    thinkingLevel: ThinkingLevel.low,
+  );
+  return session.submit(
+    requestId,
+    message,
+    null, // Supply the wire client below.
+    askApproval,
+    client: client,
+    policy: policy,
+    cancel: cancellation,
+    onDelta: showAnswerDelta,
+    onThinkingDelta: showThinkingDelta,
+    onEvent: showSessionEvent,
+  );
+}
+```
+
+- `onDelta` emits ephemeral `textDelta` for streaming assistant text.
+  `onThinkingDelta` emits ephemeral `thinkingDelta` with display text the
+  provider supplies, including summaries returned in a nonstreaming result.
+  Both use `text` and `attemptId`. Thinking never becomes an answer or a
+  transcript row. Provider continuation data is managed by the runtime.
+- `onEvent` delivers session events such as `toolStarted`,
+  `approvalRequested`, `approvalDecided`, and `toolFinished`. Use the
+  approval callback to show the proposal and return the user's decision.
+  Use `modelUsageReported` for live cumulative usage and `modelResponded`
+  or `modelAttemptFailed` for attempt outcomes.
+- Group provisional output by `attemptId`. Clear or mark it when
+  `modelAttemptFailed` or `modelAttemptAborted` closes that attempt. The
+  failure event's `disposition` indicates whether the runtime will retry.
+  Use `TurnOutcome.answer` with the terminal status for the final answer.
+- Stop an active call with `cancellation.cancel()` or
+  `await session.cancelAsync(requestId)`. To resume a paused turn, call
+  `submit` with the same request ID and `resume: true` plus the current
+  `expectedPauseSequence` when available. After reconnecting, restore committed
+  events with `await session.read()`. The live thinking buffer belongs to the
+  UI and may be discarded on disconnect.
+
+## Configure providers
+
+All four clients accept `thinkingLevel`, `thinkingBudget`, `extraHeaders`
+and `endpointPath` as named options. Existing positional constructors and
+mutable `thinkingBudget` remain available. Choose an eligible model when
+enabling thinking. `off` omits thinking configuration unless an explicit
+legacy budget takes precedence. Provider defaults still apply.
+
+| Client | Thinking request |
+| --- | --- |
+| `AnthropicClient` | An explicit positive budget takes precedence. Otherwise low, medium, and high request 1,024, 4,096, and 8,192 tokens respectively. The budget stays below the output limit, with a minimum of 1,024. A nonpositive budget, an output limit of 1,024 or less, or tool history missing an Anthropic continuation omits the config. |
+| `GeminiClient` | Supported Gemini 3 Pro and Flash text models use `thinkingLevel` and request thoughts. The original Gemini 3 Pro maps medium to high. Gemini 3.1 Pro accepts medium. Supported Gemini 2.5 Pro and Flash variants use the explicit budget ahead of the same level-to-token defaults, with model-specific bounds. Use `-1` for a dynamic budget or `0` to omit the config. |
+| `OpenAiChatClient` | Sends `reasoning_effort` when enabled. Accepts gateway display fields `reasoning_content` or `reasoning`. Set `includeStreamUsage: false` for gateways that reject `stream_options`. |
+| `OpenAiResponsesClient` | Sends the selected effort and requests `summary: 'auto'` when enabled. |
+
+See the [Gemini model thinking levels](https://ai.google.dev/gemini-api/docs/thinking) for Gemini model support. Both OpenAI clients use the level for effort. Provider and gateway support for
+displayable thoughts and usage varies. Empty tool inventories omit tool
+declarations and their associated request options.
+
+A relative `endpointPath` appends to the configured transport base path. A
+leading slash selects a path from the same origin root. A query string is
+allowed. Keep credentials in headers, and configure the trusted origin through
+`ioTransport`. Provider count requests keep their standard paths. Header names
+match case-insensitively. Provider-generated headers (including authentication
+when a key is supplied) and transport-managed headers take precedence over
+extras. For other duplicates, the last supplied value wins. Pass an empty key
+to use custom authentication. The runtime treats extra header values as
+sensitive by default, including names it cannot classify.
+
+When supplying public attribution in `extraHeaders`, opt in with
+`publicAttributionHeaders: const {'X-Title', 'HTTP-Referer'}` on any of the
+four clients. Names match case-insensitively. Use only the names you intend to
+publish and supply values such as a public app name or public site URL without
+credentials, private paths, or query secrets. This allows matching text to
+appear in UI and session history. Other names are rejected, and Bearer or
+Basic values remain sensitive even in opted-in attribution headers. Avoid
+logging transport arguments or raw provider frames in host code.
+
+## Configure Skills and MCP
+
+Supply workspace-relative Skill directories and a map of registered MCP
+sources in the private host configuration passed to `LocalCapabilities`.
+Add the capability tools with
+`PolicyOptions(capabilities: capabilities.tools)` when submitting the turn.
+Use `skillDirectories` for host-defined discovery roots or `SkillSource` for
+hosted Skill content. See [Local capabilities](local-capabilities.md) for
+frontmatter, environment references and approval behavior.
+
+```dart
+import 'package:flutter_agent_harness/harness.dart';
+
+Future<List<Json>> probeNotes(
+  LocalCapabilities capabilities,
+  HarnessPolicy policy,
+  Cancellation cancellation,
+) => capabilities.probeMcpServer(
+  {
+    'type': 'streamable-http',
+    'url': 'https://notes.example/mcp',
+    'secretEnv': ['NOTES_API_TOKEN'],
+    'headers': {'Authorization': r'Bearer ${NOTES_API_TOKEN}'},
+  },
+  policy: policy,
+  cancellation: cancellation,
+);
+```
+
+Supply the environment values through `LocalCapabilities(environment: ...)`.
+Use the workspace's `HarnessPolicy` for executable and working-directory
+resolution. The probe takes one source object and returns its tool names,
+descriptions and normalized input schemas. It opens and closes its own
+connection and leaves the registered capability catalog alone. Run probes
+only for sources the host user has chosen. A stdio probe launches the supplied
+executable. Use `type: 'sse'` for legacy SSE or `type: 'stdio'` with
+`command`, `args` and optional `cwd` for a child process.
+`timeout` bounds the exchange up to five seconds. Connection teardown follows
+both successful and failed probes.
+
+## Platform support
+
+- Desktop Flutter can use Dart IO, native file-backed sessions, and stdio
+  servers when the executable and OS permissions allow them.
+- Native iOS and Android can use provider HTTP and remote MCP with platform
+  network permissions. Use app-private storage or a host repository. Keep
+  subprocess-based tools and stdio MCP out of mobile app configurations.
+- Flutter web cannot import the native IO host stack. Run Harness on a host
+  service and relay approved UI events to the browser. Keep provider and MCP
+  credentials on the service.

@@ -71,8 +71,13 @@ class GeminiClient extends WireClient {
     super.key,
     super.transport,
     super.streaming,
-    super.maxOutputTokens,
-  );
+    super.maxOutputTokens, {
+    super.thinkingLevel,
+    super.thinkingBudget,
+    super.extraHeaders,
+    super.publicAttributionHeaders,
+    super.endpointPath,
+  });
   @override
   String get adapter => 'gemini';
   @override
@@ -109,6 +114,51 @@ class GeminiClient extends WireClient {
       },
     if (value['items'] is Json) 'items': schema(value['items']),
   };
+  Json? _thinkingConfig() {
+    final level = thinkingEffort;
+    final budget = thinkingBudget;
+    final id = model.toLowerCase();
+    if (level != null &&
+        RegExp(r'^gemini-3(?:\.\d+)?-(pro|flash)(?:-|$)').hasMatch(id) &&
+        !id.contains('-image') &&
+        !id.contains('-tts')) {
+      // The original Gemini 3 Pro accepts LOW and HIGH.
+      final supported = level == 'medium' && id.startsWith('gemini-3-pro')
+          ? 'high'
+          : level;
+      return {
+        'includeThoughts': true,
+        'thinkingLevel': supported.toUpperCase(),
+      };
+    }
+    if (!RegExp(r'^gemini-2\.5-(pro|flash)(?:-|$)').hasMatch(id) ||
+        RegExp(
+          r'-(image|tts|native-audio|live|computer-use)(?:-|$)',
+        ).hasMatch(id)) {
+      return null;
+    }
+    final tokens =
+        budget ??
+        switch (thinkingLevel) {
+          ThinkingLevel.off => 0,
+          ThinkingLevel.low => 1024,
+          ThinkingLevel.medium => 4096,
+          ThinkingLevel.high => 8192,
+        };
+    if (tokens == 0 || tokens < -1) return null;
+    final min = id.contains('-pro')
+        ? 128
+        : id.contains('-lite')
+        ? 512
+        : 0;
+    return {
+      'includeThoughts': true,
+      'thinkingBudget': tokens == -1
+          ? tokens
+          : tokens.clamp(min, id.contains('-pro') ? 32768 : 24576),
+    };
+  }
+
   @override
   Json request(List<Json> messages, Map<String, Json> tools) {
     final contents = <Json>[];
@@ -157,22 +207,27 @@ class GeminiClient extends WireClient {
             {'text': instructions},
           ],
         },
-      'generationConfig': {'maxOutputTokens': maxOutputTokens ?? 8192},
-      'tools': [
-        {
-          'functionDeclarations': [
-            for (final t in tools.entries)
-              {
-                'name': t.key,
-                'description': t.value['description'] ?? '',
-                'parameters': schema(t.value),
-              },
-          ],
-        },
-      ],
-      'toolConfig': {
-        'functionCallingConfig': {'mode': 'AUTO'},
+      'generationConfig': {
+        'maxOutputTokens': maxOutputTokens ?? 8192,
+        if (_thinkingConfig() case final Json config) 'thinkingConfig': config,
       },
+      if (tools.isNotEmpty)
+        'tools': [
+          {
+            'functionDeclarations': [
+              for (final t in tools.entries)
+                {
+                  'name': t.key,
+                  'description': t.value['description'] ?? '',
+                  'parameters': schema(t.value),
+                },
+            ],
+          },
+        ],
+      if (tools.isNotEmpty)
+        'toolConfig': {
+          'functionCallingConfig': {'mode': 'AUTO'},
+        },
     };
   }
 
@@ -219,7 +274,12 @@ class GeminiClient extends WireClient {
         for (final part in c['content']?['parts'] ?? []) {
           parts.add(part);
           signed |= part['thoughtSignature'] != null || part['thought'] == true;
-          if (part['thought'] == true) continue;
+          if (part['thought'] == true) {
+            if (part['text'] case final String text when text.isNotEmpty) {
+              yield ThinkingDelta(text);
+            }
+            continue;
+          }
           if (part['text'] != null) yield TextDelta(part['text']);
           final call = part['functionCall'];
           if (call != null)

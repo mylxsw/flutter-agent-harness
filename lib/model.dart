@@ -113,6 +113,19 @@ sealed class ModelDelta {
   const ModelDelta();
 }
 
+/// Provider-emitted display text for reasoning, separate from the answer.
+class ThinkingDelta extends ModelDelta {
+  final String text;
+  ThinkingDelta(this.text);
+}
+
+enum ThinkingLevel { off, low, medium, high }
+
+/// Credentials a model adapter needs the host to protect in evidence.
+abstract interface class ModelCredentialSource {
+  Iterable<String> get credentialValues;
+}
+
 class TextDelta extends ModelDelta {
   final String text;
   TextDelta(this.text);
@@ -153,7 +166,12 @@ class ResponseAssembler {
 
   /// Redacts malformed arguments before truncation. Null omits the snippet.
   final String? Function(String toolName, String raw)? redactArgumentError;
-  ResponseAssembler({this.onAccounting, this.redactArgumentError});
+  final void Function(String)? onThinking;
+  ResponseAssembler({
+    this.onAccounting,
+    this.redactArgumentError,
+    this.onThinking,
+  });
 
   final text = StringBuffer();
   final _calls = <int, _Call>{};
@@ -174,6 +192,8 @@ class ResponseAssembler {
   void add(ModelDelta event) {
     if (event is TextDelta) {
       _outputBytes += utf8.encode(event.text).length;
+    } else if (event is ThinkingDelta) {
+      _outputBytes += utf8.encode(event.text).length;
     } else if (event is CallFragment) {
       _outputBytes +=
           utf8.encode(event.name ?? '').length +
@@ -184,6 +204,8 @@ class ResponseAssembler {
     switch (event) {
       case TextDelta():
         text.write(event.text);
+      case ThinkingDelta():
+        onThinking?.call(event.text);
       case CallFragment():
         if (event.name != null && _calls.containsKey(event.index))
           throw FormatException('Duplicate tool call');
