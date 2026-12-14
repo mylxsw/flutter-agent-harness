@@ -21,6 +21,7 @@ class OpenAiResponsesClient extends WireClient {
     super.thinkingLevel,
     super.thinkingBudget,
     super.extraHeaders,
+    super.publicAttributionHeaders,
     super.endpointPath,
   });
   @override

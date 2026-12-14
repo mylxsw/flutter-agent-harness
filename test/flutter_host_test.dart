@@ -314,8 +314,57 @@ void main() {
     },
   );
 
+  test('only explicitly public attribution can bypass header redaction', () {
+    OpenAiChatClient client(
+      Map<String, String> headers, {
+      Set<String> public = const {},
+    }) => OpenAiChatClient(
+      'fixture',
+      '',
+      noWire,
+      true,
+      null,
+      extraHeaders: headers,
+      publicAttributionHeaders: public,
+    );
+
+    const headers = {
+      'X-Title': 'AIdea',
+      'HTTP-Referer': 'https://example.org/',
+      'X-Custom-Header': 'synthetic-custom-value',
+      'Authorization': 'bEaReR synthetic-auth-value',
+    };
+    expect(client(headers).credentialValues, containsAll(headers.values));
+    expect(
+      client(headers, public: {'x-title', 'Http-Referer'}).credentialValues,
+      unorderedEquals([
+        'synthetic-custom-value',
+        'bEaReR synthetic-auth-value',
+        'synthetic-auth-value',
+      ]),
+    );
+    expect(
+      client(
+        {
+          'X-Title': 'Basic synthetic-basic-value',
+          'HTTP-Referer': 'Bearer synthetic-bearer-value',
+        },
+        public: {'X-Title', 'HTTP-Referer'},
+      ).credentialValues,
+      unorderedEquals([
+        'Basic synthetic-basic-value',
+        'synthetic-basic-value',
+        'Bearer synthetic-bearer-value',
+        'synthetic-bearer-value',
+      ]),
+    );
+    for (final name in ['Authorization', 'Cookie', 'X-Custom-Header']) {
+      expect(() => client(headers, public: {name}), throwsArgumentError);
+    }
+  });
+
   test(
-    'IO endpoint, protected case-insensitive headers, split echoes and durable host events',
+    'IO public attribution preserves session history while split credential echoes are masked',
     () async {
       const credential = 'synthetic-private-value';
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -337,15 +386,29 @@ void main() {
         expect(request.headers.value('host'), '127.0.0.1:${server.port}');
         expect(request.headers.value('authorization'), 'Bearer built-in');
         expect(request.headers.value('X-Gateway-Credential'), credential);
+        expect(request.headers.value('X-Title'), 'AIdea');
         expect(request.headers.value('accept'), 'text/event-stream');
         expect(request.headers.contentType?.mimeType, 'application/json');
         final body = jsonDecode(await utf8.decoder.bind(request).join()) as Map;
         expect(body, isNot(contains('stream_options')));
+        final history = (body['messages'] as List).map(
+          (message) => message['content'],
+        );
+        if (paths.length == 2) {
+          expect(
+            history,
+            containsAllInOrder([
+              'Tell me about AIdea',
+              'AIdea answer [redacted].',
+              'Follow up about AIdea',
+            ]),
+          );
+        }
         final response = request.response;
         response.headers.contentType = ContentType('text', 'event-stream');
         for (final (delta, stop) in <(Json, String?)>[
-          ({'reasoning_content': 'thinking synthetic-pri'}, null),
-          ({'content': 'answer synthetic-pri'}, null),
+          ({'reasoning_content': 'AIdea thinking synthetic-pri'}, null),
+          ({'content': 'AIdea answer synthetic-pri'}, null),
           ({'reasoning_content': 'vate-value.'}, null),
           ({'content': 'vate-value.'}, 'stop'),
         ]) {
@@ -368,17 +431,19 @@ void main() {
         null,
         endpointPath: 'gateway/chat?version=2',
         includeStreamUsage: false,
+        publicAttributionHeaders: const {'x-TITLE'},
         extraHeaders: {
           'AUTHORIZATION': 'cannot-replace-key',
           'hOsT': 'invalid.example',
           'Accept': 'text/plain',
           'X-Gateway-Credential': credential,
+          'X-Title': 'AIdea',
         },
       );
       final thinking = <Json>[], text = <Json>[], events = <Json>[];
       final outcome = await session.submit(
         'request',
-        'hello',
+        'Tell me about AIdea',
         null,
         (_) async => false,
         client: client,
@@ -388,25 +453,46 @@ void main() {
       );
       expect(paths, ['/base/gateway/chat?version=2']);
       expect(outcome.status, 'completed');
-      expect(outcome.answer, 'answer [redacted].');
+      expect(outcome.answer, 'AIdea answer [redacted].');
       expect(
         thinking.every((event) => event['type'] == 'thinkingDelta'),
         isTrue,
       );
       expect(
         thinking.map((event) => event['text']).join(),
-        'thinking [redacted].',
+        'AIdea thinking [redacted].',
       );
       expect(text.every((event) => event['type'] == 'textDelta'), isTrue);
-      expect(text.map((event) => event['text']).join(), 'answer [redacted].');
+      expect(
+        text.map((event) => event['text']).join(),
+        'AIdea answer [redacted].',
+      );
       expect(events.map((e) => e['type']), contains('modelUsageReported'));
+      final followUp = await session.submit(
+        'follow-up',
+        'Follow up about AIdea',
+        null,
+        (_) async => false,
+        client: client,
+      );
+      expect(followUp.answer, 'AIdea answer [redacted].');
+      expect(paths, List.filled(2, '/base/gateway/chat?version=2'));
       final durable = jsonEncode((await session.read()).events);
       expect(
         durable,
         isNot(
-          contains(anyOf(credential, 'thinkingDelta', 'thinking [redacted]')),
+          contains(
+            anyOf(credential, 'thinkingDelta', 'AIdea thinking [redacted]'),
+          ),
         ),
       );
+      for (final text in [
+        'Tell me about AIdea',
+        'Follow up about AIdea',
+        'AIdea answer [redacted].',
+      ]) {
+        expect(durable, contains(text));
+      }
       for (final path in [
         '//other.example/x',
         'https://other.example/x',

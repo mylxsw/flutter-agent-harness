@@ -112,6 +112,8 @@ abstract class WireClient
   final int? maxOutputTokens;
   final Map<String, String> extraHeaders;
   final String? endpointPath;
+  final Set<String> _publicAttributionHeaders;
+  static const _attributionHeaderNames = {'x-title', 'http-referer'};
 
   static const _transportHeaders = {
     'accept',
@@ -143,14 +145,15 @@ abstract class WireClient
 
   @override
   Iterable<String> get credentialValues sync* {
-    for (final value in _customHeaders.values) {
+    for (final MapEntry(key: name, :value) in _customHeaders.entries) {
       final trimmed = value.trim();
-      if (value.isNotEmpty) yield value;
-      if (trimmed.isNotEmpty && trimmed != value) yield trimmed;
       final auth = RegExp(
         r'^(Bearer|Basic) +(.+)$',
         caseSensitive: false,
       ).firstMatch(trimmed);
+      if (auth == null && _publicAttributionHeaders.contains(name)) continue;
+      if (value.isNotEmpty) yield value;
+      if (trimmed.isNotEmpty && trimmed != value) yield trimmed;
       if (auth != null) yield auth[2]!;
     }
   }
@@ -164,6 +167,7 @@ abstract class WireClient
     this.thinkingLevel = ThinkingLevel.off,
     this.thinkingBudget,
     Map<String, String> extraHeaders = const {},
+    Set<String> publicAttributionHeaders = const {},
     String? endpointPath,
   }) : endpointPath = endpointPath == null
            ? null
@@ -171,7 +175,15 @@ abstract class WireClient
        extraHeaders = Map.unmodifiable({
          for (final entry in extraHeaders.entries)
            entry.key.toLowerCase(): entry.value,
-       }) {
+       }),
+       _publicAttributionHeaders = Set.unmodifiable(
+         publicAttributionHeaders.map((name) => name.toLowerCase()),
+       ) {
+    if (!_attributionHeaderNames.containsAll(_publicAttributionHeaders)) {
+      throw ArgumentError(
+        'Only X-Title and HTTP-Referer can be public attribution',
+      );
+    }
     for (final entry in this.extraHeaders.entries) {
       if (!RegExp(r"^[!#$%&'*+.^_`|~0-9a-z-]+$").hasMatch(entry.key) ||
           entry.value.contains(RegExp(r'[\u0000-\u001f\u007f-\uffff]'))) {

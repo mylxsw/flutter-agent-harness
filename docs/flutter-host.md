@@ -99,9 +99,17 @@ allowed. Keep credentials in headers, and configure the trusted origin through
 match case-insensitively. Provider-generated headers (including authentication
 when a key is supplied) and transport-managed headers take precedence over
 extras. For other duplicates, the last supplied value wins. Pass an empty key
-to use custom authentication. The runtime treats the values of all sent extra
-headers as sensitive, including custom header names it cannot classify. Avoid
-logging the transport arguments or raw provider frames in host code.
+to use custom authentication. The runtime treats extra header values as
+sensitive by default, including names it cannot classify.
+
+When supplying public attribution in `extraHeaders`, opt in with
+`publicAttributionHeaders: const {'X-Title', 'HTTP-Referer'}` on any of the
+four clients. Names match case-insensitively. Use only the names you intend to
+publish and supply values such as a public app name or public site URL without
+credentials, private paths, or query secrets. This allows matching text to
+appear in UI and session history. Other names are rejected, and Bearer or
+Basic values remain sensitive even in opted-in attribution headers. Avoid
+logging transport arguments or raw provider frames in host code.
 
 ## Configure Skills and MCP
 
