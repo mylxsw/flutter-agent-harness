@@ -8,6 +8,7 @@ import 'mcp_transport.dart';
 class StreamableHttpMcpTransport extends McpTransport {
   final Uri endpoint;
   final Map<String, String> headers;
+  final bool legacySse;
   final HttpClient _client = HttpClient();
   String? _session;
   Uri? _legacyPost;
@@ -18,7 +19,11 @@ class StreamableHttpMcpTransport extends McpTransport {
   int _reconnectsLeft = _maxReconnects;
   DateTime? _probeOnListAfter;
 
-  StreamableHttpMcpTransport(this.endpoint, this.headers);
+  StreamableHttpMcpTransport(
+    this.endpoint,
+    this.headers, {
+    this.legacySse = false,
+  });
 
   Future<HttpClientRequest> _open(String method, Uri uri) async {
     final req = await _client.openUrl(method, uri);
@@ -163,9 +168,10 @@ class StreamableHttpMcpTransport extends McpTransport {
       _reconnectsLeft = _maxReconnects;
       _retryNotifications();
     }
-    var response = await _post(message);
     final init = message['method'] == 'initialize';
-    if (init && [400, 404, 405].contains(response.statusCode)) {
+    if (init && legacySse) await _listen(legacy: true);
+    var response = await _post(message);
+    if (init && !legacySse && [400, 404, 405].contains(response.statusCode)) {
       await _boundedBody(response);
       await _listen(legacy: true);
       response = await _post(message);

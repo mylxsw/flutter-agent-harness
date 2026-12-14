@@ -150,6 +150,86 @@ final class LocalCapabilities {
     ConfigurationSource? reload,
   }) : _reload = reload;
 
+  /// Initializes and lists tools on one host-supplied server configuration.
+  /// Uses a private connection and the supplied workspace command policy.
+  Future<List<Json>> probeMcpServer(
+    Json server, {
+    required HarnessPolicy policy,
+    Cancellation? cancellation,
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    final config = jsonDecode(jsonEncode(server)) as Json;
+    final launch = _launch(policy, config);
+    if (launch.command['blocked'] == true) throw ToolFailure('mcpUnavailable');
+    final manager = McpConnectionManager();
+    try {
+      return await manager.use(
+        'probe',
+        launch.revision,
+        ToolContext(
+          cancellation ?? Cancellation(),
+          (_, _) {},
+          null,
+          timeout.inMilliseconds,
+        ),
+        () => _openMcp(
+          policy,
+          config,
+          launch,
+          legacySse: config['type'] == 'sse',
+        ),
+        (client) async {
+          final catalog = await mcpCatalog(
+            client,
+            'probe',
+            launch.revision,
+            {},
+          );
+          final secrets = {
+            ...launch.secrets,
+            if (launch.command['kind'] == 'http') ..._headers(config).values,
+          }.where((value) => value.isNotEmpty).toList();
+          return [
+            for (final tool in catalog.values)
+              {
+                for (final entry in _visibleDescriptor(tool, secrets).entries)
+                  if (const {
+                    'name',
+                    'description',
+                    'inputSchema',
+                  }.contains(entry.key))
+                    entry.key: entry.value,
+              },
+          ];
+        },
+      );
+    } finally {
+      await manager.close();
+    }
+  }
+
+  Future<McpTransport> _openMcp(
+    HarnessPolicy gate,
+    Json config,
+    _Launch launch, {
+    bool legacySse = false,
+  }) async {
+    if (launch.command['kind'] == 'http') {
+      return StreamableHttpMcpTransport(
+        Uri.parse(config['url']),
+        _headers(config),
+        legacySse: legacySse,
+      );
+    }
+    return StdioMcpTransport.open(
+      launch.command['resolved'],
+      List<String>.from(launch.command['argsPrefix']),
+      gate.workspace.resolve(launch.command['cwd']),
+      launch.environment,
+      launch.secrets,
+    );
+  }
+
   final _observedCredentials = <String>{};
   bool get _dynamic => _reload != null || currentConfiguration != null;
 
@@ -428,20 +508,7 @@ final class LocalCapabilities {
         context,
         () async {
           await recheck();
-          if (launch.command['kind'] == 'http') {
-            final config = sources[source] as Json;
-            return StreamableHttpMcpTransport(
-              Uri.parse(config['url']),
-              _headers(config),
-            );
-          }
-          return StdioMcpTransport.open(
-            launch.command['resolved'],
-            List<String>.from(launch.command['argsPrefix']),
-            gate.workspace.resolve(launch.command['cwd']),
-            launch.environment,
-            secrets,
-          );
+          return _openMcp(gate, sources[source] as Json, launch);
         },
         (client) async {
           await recheck();

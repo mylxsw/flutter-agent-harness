@@ -17,8 +17,12 @@ class OpenAiResponsesClient extends WireClient {
     super.key,
     super.transport,
     super.streaming,
-    super.maxOutputTokens,
-  );
+    super.maxOutputTokens, {
+    super.thinkingLevel,
+    super.thinkingBudget,
+    super.extraHeaders,
+    super.endpointPath,
+  });
   @override
   String get adapter => 'openai-responses';
   @override
@@ -32,8 +36,10 @@ class OpenAiResponsesClient extends WireClient {
     'model': model,
     'store': false,
     if (instructions != null) 'instructions': instructions,
-    'parallel_tool_calls': false,
+    if (tools.isNotEmpty) 'parallel_tool_calls': false,
     'stream': streaming,
+    if (thinkingEffort case final String effort)
+      'reasoning': {'effort': effort, 'summary': 'auto'},
     'include': ['reasoning.encrypted_content'],
     'max_output_tokens': maxOutputTokens ?? 8192,
     'input': [
@@ -72,22 +78,44 @@ class OpenAiResponsesClient extends WireClient {
           },
       ],
     ],
-    'tools': [
-      for (final t in tools.entries)
-        {
-          'type': 'function',
-          'name': t.key,
-          'description': t.value['description'] ?? '',
-          'parameters': t.value,
-          'strict': false,
-        },
-    ],
+    if (tools.isNotEmpty)
+      'tools': [
+        for (final t in tools.entries)
+          {
+            'type': 'function',
+            'name': t.key,
+            'description': t.value['description'] ?? '',
+            'parameters': t.value,
+            'strict': false,
+          },
+      ],
   };
   @override
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
-    final reasoning = <Json>[], fragments = <int, StringBuffer>{};
+    final reasoning = <int, Json>{}, fragments = <int, StringBuffer>{};
     bool refusal = false;
     final finished = <int>{};
+    final summaries = <(int, int), StringBuffer>{};
+    String summarySuffix(int index, int part, String text) {
+      final shown = summaries.putIfAbsent((index, part), StringBuffer.new);
+      if (!text.startsWith(shown.toString())) return '';
+      final suffix = text.substring(shown.length);
+      shown.write(suffix);
+      return suffix;
+    }
+
+    Iterable<ThinkingDelta> readSummary(int index, Json item) sync* {
+      if (item['summary'] is! List) return;
+      for (final (part, entry) in (item['summary'] as List).indexed) {
+        if (entry is Json &&
+            entry['type'] == 'summary_text' &&
+            entry['text'] is String) {
+          final suffix = summarySuffix(index, part, entry['text']);
+          if (suffix.isNotEmpty) yield ThinkingDelta(suffix);
+        }
+      }
+    }
+
     await for (final frame in frames) {
       final response = streaming ? frame['response'] : frame;
       if (response?['model'] case final String model) {
@@ -119,7 +147,10 @@ class OpenAiResponsesClient extends WireClient {
                 id: item['call_id'],
               );
             case 'reasoning':
-              reasoning.add(item);
+              reasoning[i] = item;
+              for (final delta in readSummary(i, item)) {
+                yield delta;
+              }
             case 'message':
               for (final part in item['content']) {
                 if (part['type'] == 'refusal') {
@@ -142,7 +173,7 @@ class OpenAiResponsesClient extends WireClient {
                   _ => 'other',
                 },
           raw,
-          continuation: reasoning.isEmpty ? null : reasoning,
+          continuation: reasoning.isEmpty ? null : reasoning.values.toList(),
         );
         continue;
       }
@@ -173,12 +204,40 @@ class OpenAiResponsesClient extends WireClient {
           if (item['arguments'] != fragments[index]?.toString())
             throw const ModelError('protocol');
           finished.add(index);
+        case 'response.reasoning_summary_text.delta':
+          final part = frame['summary_index'] as int? ?? 0;
+          if (frame['delta'] case final String text when text.isNotEmpty) {
+            summaries.putIfAbsent((index, part), StringBuffer.new).write(text);
+            yield ThinkingDelta(text);
+          }
+        case 'response.reasoning_summary_text.done':
+          if (frame['text'] case final String text) {
+            final suffix = summarySuffix(
+              index,
+              frame['summary_index'] as int? ?? 0,
+              text,
+            );
+            if (suffix.isNotEmpty) yield ThinkingDelta(suffix);
+          }
         case 'response.output_item.done' when item['type'] == 'reasoning':
-          reasoning.add(item);
+          reasoning[index] = item;
+          for (final delta in readSummary(index, item)) {
+            yield delta;
+          }
         case 'response.completed' || 'response.incomplete':
           if (frame['type'] == 'response.completed' &&
               fragments.keys.any((i) => !finished.contains(i)))
             throw const ModelError('protocol');
+          if (response['output'] case final List output) {
+            for (final (i, entry) in output.indexed) {
+              if (entry is Json && entry['type'] == 'reasoning') {
+                reasoning.putIfAbsent(i, () => entry);
+                for (final delta in readSummary(i, entry)) {
+                  yield delta;
+                }
+              }
+            }
+          }
           final raw = response['incomplete_details']?['reason'] ?? 'completed';
           yield AttemptCompleted(
             refusal
@@ -190,7 +249,7 @@ class OpenAiResponsesClient extends WireClient {
                     _ => 'other',
                   },
             raw,
-            continuation: reasoning.isEmpty ? null : reasoning,
+            continuation: reasoning.isEmpty ? null : reasoning.values.toList(),
           );
         case 'error' || 'response.failed':
           throw mappedError(

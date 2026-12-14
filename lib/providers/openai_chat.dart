@@ -11,14 +11,24 @@ class OpenAiChatClient extends WireClient {
     'context_length_exceeded': 'contextOverflow',
     'server_error': 'transient',
     'rate_limit_exceeded': 'rateLimited',
+    'invalid_request_error': 'invalidRequest',
+    'unknown_parameter': 'invalidRequest',
+    'unsupported_parameter': 'invalidRequest',
   };
   OpenAiChatClient(
     super.model,
     super.key,
     super.transport,
     super.streaming,
-    super.maxOutputTokens,
-  );
+    super.maxOutputTokens, {
+    super.thinkingLevel,
+    super.thinkingBudget,
+    super.extraHeaders,
+    super.endpointPath,
+    this.includeStreamUsage = true,
+  });
+  final bool includeStreamUsage;
+
   @override
   String get adapter => 'openai-chat';
   @override
@@ -42,7 +52,7 @@ class OpenAiChatClient extends WireClient {
         else if (calls(m).isNotEmpty)
           {
             'role': 'assistant',
-            if (m['preamble'] != null) 'content': m['preamble'],
+            'content': m['preamble'],
             'tool_calls': [
               for (final c in calls(m))
                 {
@@ -68,24 +78,25 @@ class OpenAiChatClient extends WireClient {
                   ],
           },
     ],
-    'parallel_tool_calls': false,
-    'tools': [
-      for (final t in tools.entries)
-        {
-          'type': 'function',
-          'function': {
-            'name': t.key,
-            if (t.value['description'] != null)
-              'description': t.value['description'],
-            'parameters': t.value,
-            'strict': false,
+    if (tools.isNotEmpty) 'parallel_tool_calls': false,
+    if (tools.isNotEmpty)
+      'tools': [
+        for (final t in tools.entries)
+          {
+            'type': 'function',
+            'function': {
+              'name': t.key,
+              if (t.value['description'] != null)
+                'description': t.value['description'],
+              'parameters': t.value,
+              'strict': false,
+            },
           },
-        },
-    ],
-    if (streaming) ...{
-      'stream': true,
+      ],
+    if (streaming) 'stream': true,
+    if (streaming && includeStreamUsage)
       'stream_options': {'include_usage': true},
-    },
+    if (thinkingEffort case final String effort) 'reasoning_effort': effort,
     if (maxOutputTokens != null) 'max_tokens': maxOutputTokens,
   };
   @override
@@ -124,6 +135,14 @@ class OpenAiChatClient extends WireClient {
         if (m['refusal'] is String) {
           refusal = true;
           yield TextDelta(m['refusal']);
+        }
+        final thought =
+            m['reasoning_content'] is String &&
+                (m['reasoning_content'] as String).isNotEmpty
+            ? m['reasoning_content']
+            : m['reasoning'];
+        if (thought case final String text when text.isNotEmpty) {
+          yield ThinkingDelta(text);
         }
         if (m['content'] is String) yield TextDelta(m['content']);
         var index = 0;

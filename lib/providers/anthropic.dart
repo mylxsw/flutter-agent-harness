@@ -34,8 +34,12 @@ class AnthropicClient extends WireClient {
     super.key,
     super.transport,
     super.streaming,
-    super.maxOutputTokens,
-  );
+    super.maxOutputTokens, {
+    super.thinkingLevel,
+    super.thinkingBudget,
+    super.extraHeaders,
+    super.endpointPath,
+  });
   @override
   String get adapter => 'anthropic';
   @override
@@ -98,25 +102,41 @@ class AnthropicClient extends WireClient {
         });
       }
     }
+    final maxTokens = maxOutputTokens ?? 8192;
+    final budget =
+        thinkingBudget ??
+        switch (thinkingLevel) {
+          ThinkingLevel.off => null,
+          ThinkingLevel.low => 1024,
+          ThinkingLevel.medium => 4096,
+          ThinkingLevel.high => 8192,
+        };
     return {
       'model': model,
       'stream': streaming,
-      'max_tokens': maxOutputTokens ?? 8192,
+      'max_tokens': maxTokens,
       'messages': turns,
       if (instructions != null) 'system': instructions,
-      if (thinkingBudget != null &&
+      if (budget != null &&
+          budget > 0 &&
+          maxTokens > 1024 &&
           !messages.any(
-            (m) => calls(m).isNotEmpty && m['continuation'] == null,
+            (m) =>
+                calls(m).isNotEmpty && m['continuation']?['adapter'] != adapter,
           ))
-        'thinking': {'type': 'enabled', 'budget_tokens': thinkingBudget},
-      'tools': [
-        for (final t in tools.entries)
-          {
-            'name': t.key,
-            'description': t.value['description'] ?? '',
-            'input_schema': t.value,
-          },
-      ],
+        'thinking': {
+          'type': 'enabled',
+          'budget_tokens': budget.clamp(1024, maxTokens - 1),
+        },
+      if (tools.isNotEmpty)
+        'tools': [
+          for (final t in tools.entries)
+            {
+              'name': t.key,
+              'description': t.value['description'] ?? '',
+              'input_schema': t.value,
+            },
+        ],
     };
   }
 
@@ -125,6 +145,7 @@ class AnthropicClient extends WireClient {
     String? reason;
     final cumulativeUsage = <String, dynamic>{};
     final thinking = <Json>[];
+    final activeThinking = <int, Json>{};
     final openCalls = <int>{};
     await for (final frame in frames) {
       if (!streaming && frame['type'] == 'message') {
@@ -138,7 +159,13 @@ class AnthropicClient extends WireClient {
           switch (block['type']) {
             case 'text':
               yield TextDelta(block['text']);
-            case 'thinking' || 'redacted_thinking':
+            case 'thinking':
+              if (block['thinking'] case final String text
+                  when text.isNotEmpty) {
+                yield ThinkingDelta(text);
+              }
+              thinking.add(block);
+            case 'redacted_thinking':
               thinking.add(block);
             case 'tool_use':
               yield CallFragment(
@@ -173,7 +200,16 @@ class AnthropicClient extends WireClient {
               id: block['id'],
             );
           }
-          if (block['type'] == 'thinking') thinking.add({...block});
+          if (block['type'] == 'thinking') {
+            final current = {...(block as Json)};
+            thinking.add(current);
+            activeThinking[frame['index']] = current;
+            if (current['thinking'] case final String text
+                when text.isNotEmpty) {
+              yield ThinkingDelta(text);
+            }
+          }
+          if (block['type'] == 'redacted_thinking') thinking.add(block);
         case 'content_block_delta':
           switch (delta['type']) {
             case 'text_delta':
@@ -181,14 +217,22 @@ class AnthropicClient extends WireClient {
             case 'input_json_delta':
               yield CallFragment(frame['index'], delta['partial_json']);
             case 'thinking_delta':
-              thinking.last['thinking'] =
-                  (thinking.last['thinking'] ?? '') + delta['thinking'];
+              final current =
+                  activeThinking[frame['index']] ??
+                  (throw const ModelError('protocol'));
+              final text = delta['thinking'] as String;
+              current['thinking'] = (current['thinking'] ?? '') + text;
+              if (text.isNotEmpty) yield ThinkingDelta(text);
             case 'signature_delta':
-              thinking.last['signature'] =
-                  (thinking.last['signature'] ?? '') + delta['signature'];
+              final current =
+                  activeThinking[frame['index']] ??
+                  (throw const ModelError('protocol'));
+              current['signature'] =
+                  (current['signature'] ?? '') + delta['signature'];
           }
         case 'content_block_stop':
           openCalls.remove(frame['index']);
+          activeThinking.remove(frame['index']);
         case 'message_delta':
           reason = delta['stop_reason'];
           if (frame['usage'] case final Json usage) {

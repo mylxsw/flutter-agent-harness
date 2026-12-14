@@ -1912,6 +1912,7 @@ class DurableSession {
     bool pauseOnUnansweredQuestion = true,
     bool strictLimits = false,
     void Function(Json)? onDelta,
+    void Function(Json)? onThinkingDelta,
     int? costLimit,
     addCost,
     stallRepeat,
@@ -2801,6 +2802,7 @@ class DurableSession {
         batchCheckpointAudit: expectedPauseSequence != null,
         logDeltas: logDeltas,
         onDelta: onDelta,
+        onThinkingDelta: onThinkingDelta,
         respond: promptQuestion == null
             ? null
             : (q) async {

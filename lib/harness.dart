@@ -50,6 +50,8 @@ export 'model.dart'
         ResponseModelReported,
         ModelDelta,
         TextDelta,
+        ThinkingDelta,
+        ThinkingLevel,
         CallFragment,
         AttemptCompleted,
         UsageReported;

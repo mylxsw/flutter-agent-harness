@@ -86,6 +86,8 @@ is loaded at CLI startup, on `/new` and after a refresh, alongside the existing
 workspace `AGENTS.md` or `CLAUDE.md`. Only the operator edits this file. The
 low-level `harness memory` commands continue to manage session-scoped records.
 
+See the [Flutter host integration guide](docs/flutter-host.md) for embedded sessions, provider options, live thinking, and MCP discovery.
+
 ## Durable CLI sessions
 
 Run these commands from the repository root with Dart 3.14.2 and a POSIX shell. Fetch dependencies once with `dart pub get --enforce-lockfile`. The session commands below then run offline. Point `--workspace` at an existing project or use the small fixture below.
