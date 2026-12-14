@@ -88,6 +88,11 @@ legacy budget takes precedence. Provider defaults still apply.
 | `OpenAiChatClient` | Sends `reasoning_effort` when enabled. Accepts gateway display fields `reasoning_content` or `reasoning`. Set `includeStreamUsage: false` for gateways that reject `stream_options`. |
 | `OpenAiResponsesClient` | Sends the selected effort and requests `summary: 'auto'` when enabled. |
 
+OpenAI Chat replays a tool-calling assistant message's nonempty
+`reasoning_content` alongside its tool calls on later requests in the same
+user turn. A new user message ends replay for earlier turns. The `reasoning`
+alias and final-answer thinking are display-only.
+
 See the [Gemini model thinking levels](https://ai.google.dev/gemini-api/docs/thinking) for Gemini model support. Both OpenAI clients use the level for effort. Provider and gateway support for
 displayable thoughts and usage varies. Empty tool inventories omit tool
 declarations and their associated request options.

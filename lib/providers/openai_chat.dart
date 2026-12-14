@@ -39,71 +39,82 @@ class OpenAiChatClient extends WireClient {
     if (key.isNotEmpty) 'Authorization': 'Bearer $key',
   };
   @override
-  Json request(List<Json> messages, Map<String, Json> tools) => {
-    'model': model,
-    'messages': [
-      if (instructions != null) {'role': 'system', 'content': instructions},
-      for (final m in messages)
-        if (m['role'] == 'tool')
-          {
-            'role': 'tool',
-            'tool_call_id': requiredCallId(m),
-            'content': jsonEncode(m['result']),
-          }
-        else if (calls(m).isNotEmpty)
-          {
-            'role': 'assistant',
-            'content': m['preamble'],
-            'tool_calls': [
-              for (final c in calls(m))
-                {
-                  'id': requiredCallId(c),
-                  'type': 'function',
-                  'function': {'name': c['name'], 'arguments': arguments(c)},
-                },
-            ],
-          }
-        else
-          {
-            'role': m['role'],
-            'content': imageBlocks(m).isEmpty
-                ? m['text']
-                : [
-                    if (m['text'] != null && m['text'] != '')
-                      {'type': 'text', 'text': m['text']},
-                    for (final image in imageBlocks(m))
-                      {
-                        'type': 'image_url',
-                        'image_url': {'url': imageDataUrl(image)},
-                      },
-                  ],
-          },
-    ],
-    if (tools.isNotEmpty) 'parallel_tool_calls': false,
-    if (tools.isNotEmpty)
-      'tools': [
-        for (final t in tools.entries)
-          {
-            'type': 'function',
-            'function': {
-              'name': t.key,
-              if (t.value['description'] != null)
-                'description': t.value['description'],
-              'parameters': t.value,
-              'strict': false,
+  Json request(List<Json> messages, Map<String, Json> tools) {
+    final lastUser = messages.lastIndexWhere((m) => m['role'] == 'user');
+    return {
+      'model': model,
+      'messages': [
+        if (instructions != null) {'role': 'system', 'content': instructions},
+        for (final (index, m) in messages.indexed)
+          if (m['role'] == 'tool')
+            {
+              'role': 'tool',
+              'tool_call_id': requiredCallId(m),
+              'content': jsonEncode(m['result']),
+            }
+          else if (calls(m).isNotEmpty)
+            {
+              'role': 'assistant',
+              'content': m['preamble'],
+              if (lastUser >= 0 && index > lastUser && m['role'] == 'assistant')
+                if (m['continuation'] case {
+                  'adapter': final String source,
+                  'data': final String reasoning,
+                } when source == adapter && reasoning.isNotEmpty)
+                  'reasoning_content': reasoning,
+              'tool_calls': [
+                for (final c in calls(m))
+                  {
+                    'id': requiredCallId(c),
+                    'type': 'function',
+                    'function': {'name': c['name'], 'arguments': arguments(c)},
+                  },
+              ],
+            }
+          else
+            {
+              'role': m['role'],
+              'content': imageBlocks(m).isEmpty
+                  ? m['text']
+                  : [
+                      if (m['text'] != null && m['text'] != '')
+                        {'type': 'text', 'text': m['text']},
+                      for (final image in imageBlocks(m))
+                        {
+                          'type': 'image_url',
+                          'image_url': {'url': imageDataUrl(image)},
+                        },
+                    ],
             },
-          },
       ],
-    if (streaming) 'stream': true,
-    if (streaming && includeStreamUsage)
-      'stream_options': {'include_usage': true},
-    if (thinkingEffort case final String effort) 'reasoning_effort': effort,
-    if (maxOutputTokens != null) 'max_tokens': maxOutputTokens,
-  };
+      if (tools.isNotEmpty) 'parallel_tool_calls': false,
+      if (tools.isNotEmpty)
+        'tools': [
+          for (final t in tools.entries)
+            {
+              'type': 'function',
+              'function': {
+                'name': t.key,
+                if (t.value['description'] != null)
+                  'description': t.value['description'],
+                'parameters': t.value,
+                'strict': false,
+              },
+            },
+        ],
+      if (streaming) 'stream': true,
+      if (streaming && includeStreamUsage)
+        'stream_options': {'include_usage': true},
+      if (thinkingEffort case final String effort) 'reasoning_effort': effort,
+      if (maxOutputTokens != null) 'max_tokens': maxOutputTokens,
+    };
+  }
+
   @override
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
     String? reason;
     var refusal = false;
+    final reasoning = StringBuffer();
     final started = <int, (String?, String?)>{};
     final receivedArguments = <int>{};
     final pendingEmptyObjects = <int>{};
@@ -137,12 +148,11 @@ class OpenAiChatClient extends WireClient {
           refusal = true;
           yield TextDelta(m['refusal']);
         }
-        final thought =
-            m['reasoning_content'] is String &&
-                (m['reasoning_content'] as String).isNotEmpty
-            ? m['reasoning_content']
-            : m['reasoning'];
-        if (thought case final String text when text.isNotEmpty) {
+        if (m['reasoning_content'] case final String text
+            when text.isNotEmpty) {
+          reasoning.write(text);
+          yield ThinkingDelta(text);
+        } else if (m['reasoning'] case final String text when text.isNotEmpty) {
           yield ThinkingDelta(text);
         }
         if (m['content'] is String) yield TextDelta(m['content']);
@@ -186,18 +196,25 @@ class OpenAiChatClient extends WireClient {
     for (final position in pendingEmptyObjects) {
       yield CallFragment(position, '{}');
     }
-    if (reason != null)
-      yield AttemptCompleted(
-        refusal
-            ? 'refusal'
-            : switch (reason) {
-                'stop' => 'endTurn',
-                'tool_calls' || 'function_call' => 'toolUse',
-                'length' => 'maxOutputTokens',
-                'content_filter' => 'contentFilter',
-                _ => 'other',
-              },
-        reason,
-      );
+    if (reason == null) return;
+    final stop = refusal
+        ? 'refusal'
+        : switch (reason) {
+            'stop' => 'endTurn',
+            'tool_calls' || 'function_call' => 'toolUse',
+            'length' => 'maxOutputTokens',
+            'content_filter' => 'contentFilter',
+            _ => 'other',
+          };
+    yield AttemptCompleted(
+      stop,
+      reason,
+      continuation:
+          (stop == 'toolUse' || stop == 'endTurn') &&
+              started.isNotEmpty &&
+              reasoning.isNotEmpty
+          ? reasoning.toString()
+          : null,
+    );
   }
 }
