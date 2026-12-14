@@ -515,7 +515,7 @@ void main() {
   );
 
   test(
-    'tool call with null content keeps thinking out of arguments and history',
+    'tool call with null content replays thinking only in reasoning_content',
     () async {
       final log = MemoryLog();
       final display = <Json>[], approvals = <Json>[], requests = <Json>[];
@@ -590,13 +590,197 @@ void main() {
               as Json;
       expect(call, containsPair('content', null));
       expect(call, contains('tool_calls'));
+      expect(call.remove('reasoning_content'), 'I should call the tool');
       expect(display.single['text'], 'I should call the tool');
       expect(
-        jsonEncode([log.events, requests]),
+        jsonEncode([log.events, approvals, requests]),
         isNot(contains('I should call the tool')),
       );
     },
   );
+
+  for (final streaming in [true, false]) {
+    test(
+      'OpenAI Chat replays only current-turn reasoning (stream: $streaming)',
+      () async {
+        final root = Directory.systemTemp.createTempSync('chat-reasoning');
+        addTearDown(() => root.deleteSync(recursive: true));
+        final store = SessionStore(Directory('${root.path}/store'));
+        final engine = HarnessEngine();
+        addTearDown(engine.close);
+        final session = DurableSession(
+          store.create(root),
+          engine: engine,
+          store: store,
+        );
+        addTearDown(session.close);
+
+        const firstThought = '  plan\n思考 🧪\t';
+        const secondThought = ' \n ';
+        const alias = 'display-only thought';
+        const finalThought = 'final-answer thought';
+        final requests = <Json>[], display = <Json>[];
+        Stream<Json> gateway(
+          String _,
+          Map<String, String> _,
+          Json body,
+          bool stream,
+          Cancellation _,
+        ) async* {
+          expect(stream, streaming);
+          requests.add(body);
+          final step = requests.length;
+          final usesTool = step <= 3;
+          if (streaming && step == 1) {
+            for (final delta in [
+              {'reasoning_content': '  plan\n'},
+              {'reasoning': alias},
+            ]) {
+              yield {
+                'choices': [
+                  {'delta': delta},
+                ],
+              };
+            }
+          }
+          yield {
+            'choices': [
+              {
+                'finish_reason': usesTool ? 'tool_calls' : 'stop',
+                (streaming ? 'delta' : 'message'): {
+                  'content': usesTool ? 'Step $step.' : 'Done.',
+                  'reasoning_content': switch (step) {
+                    1 => streaming ? '思考 🧪\t' : firstThought,
+                    2 => secondThought,
+                    3 => '',
+                    _ => finalThought,
+                  },
+                  if (step == 3) 'reasoning': alias,
+                  if (usesTool)
+                    'tool_calls': [
+                      {
+                        'id': 'step-$step',
+                        'function': {
+                          'name': 'lookup',
+                          'arguments': jsonEncode({'step': step}),
+                        },
+                      },
+                    ],
+                },
+              },
+            ],
+          };
+        }
+
+        final client = OpenAiChatClient(
+          'fixture',
+          '',
+          gateway,
+          streaming,
+          null,
+        );
+        final executed = <int>[];
+        final tools = {
+          'lookup': Tool((args) {
+            executed.add(args['step'] as int);
+            return {'status': 'ok'};
+          }),
+        };
+        for (final (id, prompt) in [
+          ('first', 'Look up three values'),
+          ('next', 'This is a new turn'),
+        ]) {
+          final result = await session.submit(
+            id,
+            prompt,
+            null,
+            (_) async => true,
+            client: client,
+            tools: tools,
+            maxTurns: 4,
+            onThinkingDelta: display.add,
+          );
+          expect(result.status, 'completed');
+          expect(result.answer, 'Done.');
+        }
+
+        expect(executed, [1, 2, 3]);
+        expect(requests, hasLength(5));
+        final reasoningByStep = [firstThought, secondThought];
+        for (final (index, request) in requests.indexed) {
+          final messages = (request['messages'] as List).cast<Json>();
+          final assistants = messages.where((m) => m.containsKey('tool_calls'));
+          expect(assistants, [
+            for (var step = 1; step <= index && step <= 3; step++)
+              {
+                'role': 'assistant',
+                'content': 'Step $step.',
+                if (index < 4 && step <= reasoningByStep.length)
+                  'reasoning_content': reasoningByStep[step - 1],
+                'tool_calls': [
+                  {
+                    'id': 'step-$step',
+                    'type': 'function',
+                    'function': {
+                      'name': 'lookup',
+                      'arguments': jsonEncode({'step': step}),
+                    },
+                  },
+                ],
+              },
+          ]);
+          for (final message in assistants) {
+            message.remove('reasoning_content');
+          }
+        }
+        expect(
+          display.map((event) => event['text']).join(),
+          streaming
+              ? '  plan\n${alias}思考 🧪\t$secondThought$alias$finalThought$finalThought'
+              : '$firstThought$secondThought$alias$finalThought$finalThought',
+        );
+        final events = (await session.read()).events;
+        expect(
+          events.where((e) => e['continuation']?['format'] == 1),
+          hasLength(2),
+        );
+        expect(
+          jsonEncode([events, requests]),
+          isNot(
+            contains(
+              anyOf('reasoning_content', '  plan', '思考', alias, finalThought),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  test('OpenAI Chat ignores foreign and malformed reasoning continuations', () {
+    final client = OpenAiChatClient('fixture', '', noWire, false, null);
+    final history = <Json>[
+      {'role': 'user', 'text': 'Look up values'},
+      for (final (index, continuation) in <Object?>[
+        {'adapter': 'openai-responses', 'data': 'foreign thought'},
+        {
+          'adapter': 'openai-chat',
+          'data': ['wrong shape'],
+        },
+        {'adapter': 'openai-chat', 'data': ''},
+        'invalid continuation',
+        null,
+      ].indexed)
+        {
+          'role': 'assistant',
+          'continuation': continuation,
+          'calls': [
+            {'providerId': 'step-$index', 'name': 'lookup', 'arguments': {}},
+          ],
+        },
+    ];
+    final request = client.request(history, {});
+    expect(jsonEncode(request), isNot(contains('reasoning_content')));
+  });
 
   test(
     'thinking-only does not complete an answer and cancellation stops delivery',
