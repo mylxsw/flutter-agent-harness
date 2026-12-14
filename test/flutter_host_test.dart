@@ -364,7 +364,7 @@ void main() {
   });
 
   test(
-    'IO public attribution preserves session history while split credential echoes are masked',
+    'IO endpoint preserves public attribution and masks split credential echoes',
     () async {
       const credential = 'synthetic-private-value';
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -478,14 +478,13 @@ void main() {
       expect(followUp.answer, 'AIdea answer [redacted].');
       expect(paths, List.filled(2, '/base/gateway/chat?version=2'));
       final durable = jsonEncode((await session.read()).events);
-      expect(
-        durable,
-        isNot(
-          contains(
-            anyOf(credential, 'thinkingDelta', 'AIdea thinking [redacted]'),
-          ),
-        ),
-      );
+      for (final marker in [
+        credential,
+        'thinkingDelta',
+        'AIdea thinking [redacted]',
+      ]) {
+        expect(durable, isNot(contains(marker)));
+      }
       for (final text in [
         'Tell me about AIdea',
         'Follow up about AIdea',
@@ -744,14 +743,16 @@ void main() {
           events.where((e) => e['continuation']?['format'] == 1),
           hasLength(2),
         );
-        expect(
-          jsonEncode([events, requests]),
-          isNot(
-            contains(
-              anyOf('reasoning_content', '  plan', '思考', alias, finalThought),
-            ),
-          ),
-        );
+        final encoded = jsonEncode([events, requests]);
+        for (final marker in [
+          'reasoning_content',
+          '  plan',
+          '思考',
+          alias,
+          finalThought,
+        ]) {
+          expect(encoded, isNot(contains(marker)));
+        }
       },
     );
   }
