@@ -83,6 +83,28 @@ class GrantRecoveryRequired implements Exception {
             'calling rejectLegacyGrant for $unboundOperation';
 }
 
+/// A turn in conversation order. An active deletion keeps the question
+/// visible and exposes the operation ID the host can use to restore the reply.
+typedef TranscriptTurn = ({
+  String runId,
+  String userMessage,
+  List<Json> images,
+  int userSequence,
+  String? answer,
+  int? answerSequence,
+  String? adapter,
+  String? model,
+  String? responseModel,
+  int version,
+  String? deleteOperationId,
+});
+
+bool isReplyEdit(Json row) => const {
+  'replyRegenerated',
+  'replyDeleted',
+  'replyRestored',
+}.contains(row['type']);
+
 class Transcript {
   final jobs = <String, Json>{};
   final List<Json> events;
@@ -90,6 +112,99 @@ class Transcript {
       finishes = <String, Json>{},
       calls = <String, Json>{};
   final requests = <String, Json>{};
+  final _replacements = <String, Json>{};
+  final _deletions = <String, Json>{};
+  final _versions = <String, int>{};
+  final _answerModels = <String, Json>{};
+  int _lastEditIndex = -1;
+
+  /// Pass this snapshot's sequence to a durable edit.
+  int get sequence => events.lastOrNull?['sequence'] as int? ?? 0;
+
+  Iterable<TranscriptTurn> get visibleTurns sync* {
+    for (final entry in starts.entries) {
+      final id = entry.key, start = entry.value;
+      final finish = finishes[id], edit = _replacements[id];
+      final deleted = _deletions[id];
+      final answer = deleted == null
+          ? ((edit ?? finish)?['answer'] as String?)
+          : null;
+      final metadata = answer == null ? null : edit ?? _answerModels[id];
+      final model = metadata?['model'];
+      final userSequence = start['sequence'] as int;
+      final finishSequence = finish?['sequence'] as int?;
+      // A branch's synthetic finish follows the message that was selected.
+      final answerSequence =
+          finishSequence != null && finish?['status'] == 'branched'
+          ? finishSequence - 1
+          : finishSequence;
+      yield (
+        runId: id,
+        userMessage: start['message'] as String,
+        images: List.unmodifiable(
+          (start['images'] as List? ?? []).cast<Json>(),
+        ),
+        userSequence: userSequence,
+        answer: answer,
+        answerSequence: answer == null ? null : _versions[id] ?? answerSequence,
+        adapter: metadata?['provider']?['adapter'] as String?,
+        model: (model is Json ? model['model'] : model) as String?,
+        responseModel: metadata?['responseModel'] as String?,
+        version: _versions[id] ?? finishSequence ?? userSequence,
+        deleteOperationId: deleted?['operationId'] as String?,
+      );
+    }
+  }
+
+  // Standalone planners and tools also accept rows without session metadata.
+  static Iterable<Json> projectEvents(List<Json> rows) =>
+      rows.any(isReplyEdit) ? Transcript.fold(rows).effectiveEvents : rows;
+
+  /// Conversation evidence for context planning and history_search. The raw
+  /// events, call states and request receipts remain available for recovery.
+  Iterable<Json> get effectiveEvents sync* {
+    for (final (index, row) in events.indexed) {
+      final id = row['runId'];
+      switch (row['type']) {
+        case 'runFinished':
+          if (_deletions.containsKey(id)) {
+            yield {...row}..remove('answer');
+            continue;
+          }
+          if (_replacements[id] case final replacement?) {
+            yield {...row, 'answer': replacement['answer']};
+            continue;
+          }
+        case 'modelResponded':
+          if (_deletions.containsKey(id) ||
+              _replacements.containsKey(id) && row['kind'] == 'answer') {
+            continue;
+          }
+        case 'toolProposed' || 'toolFinished' || 'toolReconciled':
+          if (_deletions.containsKey(id)) continue;
+          // Cached search results may contain verbatim excerpts or ranges
+          // from a reply or summary that was visible before the edit.
+          if (row['type'] != 'toolProposed' &&
+              row['name'] == 'history_search' &&
+              index < _lastEditIndex) {
+            yield {
+              ...row,
+              'result': {'status': 'historyChanged'},
+            };
+            continue;
+          }
+        case 'compactionCommitted':
+          if (index < _lastEditIndex) continue;
+        case 'replyRegenerated':
+          if (_deletions.containsKey(id) ||
+              !identical(_replacements[id], row)) {
+            continue;
+          }
+      }
+      yield row;
+    }
+  }
+
   String? workspace;
   String? _fileRoot;
   String? get fileRoot => _fileRoot;
@@ -199,18 +314,31 @@ class Transcript {
     _ => null,
   };
   Transcript.fold(Iterable<Json> rows) : events = rows.toList() {
-    for (final e in events) {
+    for (final (index, e) in events.indexed) {
       if (binding(e) case final root?) {
         if (!p.isAbsolute(root) || _fileRoot != null && _fileRoot != root)
           throw const FormatException('Invalid workspace binding');
         _fileRoot = root;
       }
+      if (isReplyEdit(e)) {
+        _lastEditIndex = index;
+        _versions[e['runId']] = e['sequence'];
+      }
       switch (e['type']) {
+        case 'replyRegenerated':
+          _replacements[e['runId']] = e;
+        case 'replyDeleted':
+          _deletions[e['runId']] = e;
+        case 'replyRestored':
+          _deletions.remove(e['runId']);
         case 'sessionCreated':
           workspace = e['workspace'];
         case 'runStarted':
           starts[e['runId']] = e;
           if (e['requestId'] != null) requests[e['requestId']] = e;
+        case 'modelResponded'
+            when e['purpose'] != 'compaction' && e['kind'] == 'answer':
+          _answerModels[e['runId']] = e;
         case 'runFinished':
           finishes[e['runId']] = e;
         case 'jobSpawned' || 'jobFinished' || 'jobReconciled':
@@ -507,7 +635,15 @@ class Transcript {
   List<Json> modelHistory({
     Json? Function(Json)? restoreContinuation,
     List<Json> checkpointCalls = const [],
+    String? beforeRunId,
+    bool includeTools = true,
   }) {
+    final effective = effectiveEvents.toList();
+    final resultsById = {
+      for (final row in effective)
+        if (row['type'] == 'toolFinished' || row['type'] == 'toolReconciled')
+          row['toolCallId']: row,
+    };
     final history = <Json>[], group = <Json>[];
     final seen = <String>{};
     // Older deadline checkpoints wrote a skipped result for an unstarted call.
@@ -523,7 +659,7 @@ class Transcript {
     String? preamble;
     Json? continuation;
     void flush() {
-      if (group.isEmpty) return;
+      if (!includeTools || group.isEmpty) return;
       final messages = <Json>[], results = <Json>[];
       for (final proposed in group) {
         final id = proposed['toolCallId'];
@@ -532,7 +668,12 @@ class Transcript {
         final call = proposed['name'] == 'task_dispatch'
             ? proposed
             : pending[id] ?? proposed;
-        final result = calls[id];
+        final latest = calls[id];
+        final result =
+            latest?['type'] == 'toolFinished' ||
+                latest?['type'] == 'toolReconciled'
+            ? resultsById[id]
+            : null;
         if (!pending.containsKey(id) &&
             (result == null ||
                 retrying?.contains(call['toolCallId']) == true ||
@@ -590,7 +731,12 @@ class Transcript {
       group.clear();
     }
 
-    for (final event in events) {
+    for (final event in effective) {
+      if (beforeRunId != null &&
+          event['type'] == 'runStarted' &&
+          event['runId'] == beforeRunId) {
+        break;
+      }
       switch (event['type']) {
         case 'runStarted':
           flush();
@@ -611,7 +757,7 @@ class Transcript {
           flush();
           recoveredApproval = false;
           expectedCalls = (event['calls'] as List?)?.length;
-          continuation = restoreContinuation?.call(event);
+          continuation = includeTools ? restoreContinuation?.call(event) : null;
           preamble =
               event['kind'] == 'call' &&
                   event['content'] is String &&
@@ -624,7 +770,7 @@ class Transcript {
             recoveredApproval = true;
           }
         case 'toolProposed' || 'toolFinished' || 'toolReconciled':
-          if (seen.add(event['toolCallId'])) group.add(event);
+          if (includeTools && seen.add(event['toolCallId'])) group.add(event);
         case 'runFinished':
           flush();
           if (event['answer'] != null)

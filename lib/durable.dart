@@ -11,6 +11,7 @@ import 'tasks.dart'
     show DispatchIdentity, DispatchReceipt, TaskDispatch, WaitingTask;
 import 'hooks.dart';
 import 'model.dart';
+import 'http_transport.dart' show WireClient;
 import 'mcp_evidence.dart';
 import 'credential_redaction.dart';
 import 'questions.dart';
@@ -1094,6 +1095,51 @@ class DurableSession {
     return required;
   }
 
+  Directory? _taskBudgetDirectory(Orchestrator? accounting) {
+    if (accounting != null) {
+      return accounting.tasks.buffer == null
+          ? accounting.tasks.directory
+          : null;
+    }
+    final sessionStore = store;
+    return sessionStore == null
+        ? null
+        : Directory(p.join(sessionStore.directory.path, 'tasks'));
+  }
+
+  static int? _lockStandaloneTaskBudget(
+    Directory? directory,
+    Orchestrator? accounting,
+  ) {
+    if (accounting != null ||
+        directory == null ||
+        !(Platform.isMacOS || Platform.isLinux)) {
+      return null;
+    }
+    // Fence independent task writers while admitting and settling parent work.
+    directory.createSync(recursive: true);
+    return lockGraphDirectory(directory.path);
+  }
+
+  static List<Json>? _taskBudgetEntries(
+    Directory? directory,
+    Orchestrator? accounting,
+    String id,
+  ) {
+    if (directory == null) return accounting?.tasks.budgets[id];
+    final file = File(p.join(directory.path, 'budgets', '$id.jsonl'));
+    return file.existsSync()
+        ? readTaskRows(file, repair: false).toList()
+        : null;
+  }
+
+  static bool _hasTaskBudget(List<Json>? entries) =>
+      entries?.any(
+        (row) =>
+            row['type'] == 'budgetReserved' || row['type'] == 'taskTreeOpened',
+      ) ??
+      false;
+
   static BudgetCeiling _remaining(
     Directory? directory,
     Orchestrator? runtime,
@@ -1287,7 +1333,7 @@ class DurableSession {
           'reason': 'toolResultsElided',
         'latestCompaction':
             latest?['compactionId'] ??
-            state.events
+            state.effectiveEvents
                 .where((e) => e['type'] == 'compactionCommitted')
                 .lastOrNull?['compactionId'],
       };
@@ -1892,6 +1938,348 @@ class DurableSession {
     });
   }
 
+  Future<T> _editReply<T>(
+    int expectedSequence,
+    FutureOr<T> Function(SessionJournal, Transcript) edit, {
+    Cancellation? cancel,
+    void Function()? releaseTaskBudget,
+  }) async {
+    if (_closing != null) throw StateError('Session is closed');
+    final writer = await _open();
+    Completer<void>? ended;
+    try {
+      if (_closing != null) throw StateError('Session is closed');
+      ended = _turnEnded = Completer<void>();
+      _turnToken = cancel;
+      final state = Transcript.fold(writer.rows);
+      if (state.sequence != expectedSequence) {
+        throw StateError('Session sequence has changed');
+      }
+      if (hasLiveJobs ||
+          (engine?.hasLiveTasks(writer.sessionId) ?? false) ||
+          state.unfinished.isNotEmpty ||
+          state.pause != null ||
+          state.unresolved.isNotEmpty ||
+          state.jobs.values.any((job) => job['type'] == 'jobSpawned') ||
+          InputInbox.hasPendingFollowUps(writer.rows) ||
+          Transcript.pendingGrants(state.events).isNotEmpty ||
+          questions(state.events).any((q) => q['status'] == 'pending')) {
+        throw StateError('Session has active or unresolved work');
+      }
+      return await edit(writer, state);
+    } finally {
+      try {
+        await writer.close();
+      } finally {
+        releaseTaskBudget?.call();
+        if (ended != null) {
+          _turnToken = null;
+          _turnEnded = null;
+          ended.complete();
+        }
+      }
+    }
+  }
+
+  TranscriptTurn _completedReply(Transcript state, String runId) {
+    final turn = state.visibleTurns.where((t) => t.runId == runId).firstOrNull;
+    if (state.finishes[runId]?['status'] != 'completed' ||
+        turn == null ||
+        turn.answer == null) {
+      throw StateError('Turn has no visible completed reply');
+    }
+    return turn;
+  }
+
+  /// Hide the completed assistant reply and return its undo operation ID.
+  /// The user message stays in both visible history and model context.
+  Future<String> deleteTurn({
+    required String runId,
+    required int expectedSequence,
+  }) => _editReply(expectedSequence, (writer, state) {
+    _completedReply(state, runId);
+    final operationId = newId();
+    writer.record({
+      'type': 'replyDeleted',
+      'runId': runId,
+      'operationId': operationId,
+    });
+    return operationId;
+  });
+
+  /// Restore the reply hidden by this active deletion at its original position.
+  Future<void> undoDelete({
+    required String operationId,
+    required int expectedSequence,
+  }) => _editReply(expectedSequence, (writer, state) {
+    final target = state.visibleTurns
+        .where((t) => t.deleteOperationId == operationId)
+        .firstOrNull;
+    if (target == null) throw StateError('No active deletion for operation ID');
+    writer.record({
+      'type': 'replyRestored',
+      'runId': target.runId,
+      'operationId': operationId,
+    });
+  });
+
+  TranscriptTurn _regenerableReply(Transcript state, String runId) {
+    final turn = _completedReply(state, runId);
+    if (turn.images.isNotEmpty ||
+        state.events.any(
+          (e) =>
+              e['runId'] == runId &&
+              (e['type'] == 'inputApplied' ||
+                  e['type'] == 'toolProposed' ||
+                  e['type'] == 'modelResponded' && e['kind'] == 'call'),
+        )) {
+      throw StateError('Regeneration requires a plain-text exchange');
+    }
+    final start = state.starts[runId]!;
+    final digest = requestInputDigest(turn.userMessage, const []);
+    final receipt = start['inputId'] == null
+        ? null
+        : state.events
+              .where(
+                (row) =>
+                    row['type'] == 'inputReceived' &&
+                    row['inputId'] == start['inputId'],
+              )
+              .firstOrNull;
+    if (start.containsKey('requestInputSha256') &&
+            start['requestInputSha256'] != digest ||
+        receipt != null &&
+            receipt.containsKey('inputTextSha256') &&
+            receipt['inputTextSha256'] != digest) {
+      throw StateError('Original message is unavailable for regeneration');
+    }
+    return turn;
+  }
+
+  /// Replace a completed plain-text reply using the host's selected client.
+  /// Throws [ModelError] on cancellation, budget refusal or provider failure.
+  Future<void> regenerate({
+    required String runId,
+    required int expectedSequence,
+    required ModelClient client,
+    required Cancellation cancel,
+    String? model,
+    int outputReserve = 8192,
+    Json? prices,
+  }) {
+    int? standaloneBudgetLock;
+    return _editReply(
+      expectedSequence,
+      cancel: cancel,
+      releaseTaskBudget: () {
+        if (standaloneBudgetLock case final lock?) closeGraphLock(lock);
+      },
+      (writer, state) async {
+        if (cancel.cancelled) throw const ModelError('cancelled');
+        final turn = _regenerableReply(state, runId);
+        final caps = state.events
+            .where(
+              (e) =>
+                  e['type'] == 'constraintsDeclared' && e['scope'] == 'session',
+            )
+            .lastOrNull;
+        final accounting = caps == null ? null : engine?.orchestrator;
+        final taskDirectory = _taskBudgetDirectory(accounting);
+        if (caps != null) {
+          standaloneBudgetLock = _lockStandaloneTaskBudget(
+            taskDirectory,
+            accounting,
+          );
+          if (accounting == null &&
+              taskDirectory != null &&
+              standaloneBudgetLock == null) {
+            throw StateError('Cannot lock the original task ledger');
+          }
+          if (accounting?.tasks.buffer != null) await accounting!.tasks.flush();
+          // Flushing the task ledger may have published an outstanding task.
+          if (accounting?.hasLiveTasks(writer.sessionId) == true) {
+            throw StateError('Session has active or unresolved work');
+          }
+          for (final id in _meteredTrees(state.events, _TaskReceipts())) {
+            if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(id) ||
+                accounting == null && standaloneBudgetLock == null ||
+                !_hasTaskBudget(
+                  _taskBudgetEntries(taskDirectory, accounting, id),
+                )) {
+              throw StateError('Reopen the original task ledger to regenerate');
+            }
+          }
+        }
+
+        await _regenerateReply(
+          writer,
+          state,
+          turn: turn,
+          client: client,
+          cancel: cancel,
+          model: model,
+          outputReserve: outputReserve,
+          prices: prices ?? caps?['prices'],
+          sessionRemaining: caps == null
+              ? null
+              : () => _remaining(taskDirectory, accounting, writer.rows, caps),
+        );
+      },
+    );
+  }
+
+  Future<void> _regenerateReply(
+    SessionJournal writer,
+    Transcript state, {
+    required TranscriptTurn turn,
+    required ModelClient client,
+    required Cancellation cancel,
+    required String? model,
+    required int outputReserve,
+    required Json? prices,
+    required BudgetCeiling Function()? sessionRemaining,
+  }) async {
+    void checkCancellation() {
+      if (cancel.cancelled) throw const ModelError('cancelled');
+    }
+
+    checkCancellation();
+    final runId = turn.runId;
+    if (outputReserve < 0)
+      throw ArgumentError.value(outputReserve, 'outputReserve');
+    final history = [
+      for (final m in state.modelHistory(
+        beforeRunId: runId,
+        includeTools: false,
+      ))
+        if ((m['role'] == 'user' || m['role'] == 'assistant') &&
+            m['text'] is String)
+          {'role': m['role'], 'text': m['text']},
+      {'role': 'user', 'text': turn.userMessage},
+    ];
+    const schemas = <String, Json>{};
+    final input = estimateParts(
+      history,
+      schemas,
+      instructions: client is ModelInstructions
+          ? (client as ModelInstructions).instructions
+          : null,
+    ).values.fold(0, (a, b) => a + b);
+    final attempt = newId();
+    final ledger = BudgetLedger(
+      'regeneration:$attempt',
+      null,
+      (type, data) => writer.record({'type': type, 'runId': runId, ...data}),
+      const [],
+      parentScope: sessionRemaining == null
+          ? null
+          : 'session:${writer.sessionId}',
+      prices: prices,
+      sessionRemaining: sessionRemaining,
+    );
+    Future<void> flush() async {
+      if (writer case final BufferedEventLog log) await log.flush();
+    }
+
+    final credentials = <String>{
+      ..._inputCredentials,
+      if (client is ModelCredentialSource)
+        ...(client as ModelCredentialSource).credentialValues,
+    };
+    String protect(String value) =>
+        maskKnownCredentials(redactCredentialText(value), credentials);
+    final configuredModel =
+        model ?? (client is WireClient ? client.model : null);
+    final identity = {
+      'provider': {'adapter': protect(client.adapter)},
+      if (configuredModel != null) 'model': protect(configuredModel),
+    };
+    checkCancellation();
+    if (!ledger.reserve(
+      attempt,
+      input + outputReserve,
+      output: outputReserve,
+      purpose: 'regeneration',
+    )) {
+      throw ModelError(ledger.shortfall);
+    }
+    await flush();
+    if (cancel.cancelled) {
+      ledger.release(attempt, 'cancelled');
+      checkCancellation();
+    }
+
+    final response = ResponseAssembler();
+    String? answer;
+    String? failure;
+    try {
+      final stream = StreamIterator(client.stream(history, schemas, cancel));
+      Future<void>? stopped;
+      final detach = cancel.onCancel(() {
+        stopped = stream.cancel().onError((Object _, StackTrace _) {});
+      });
+      try {
+        while (await stream.moveNext()) {
+          checkCancellation();
+          final event = stream.current;
+          response.add(event);
+          if (event is CallFragment) throw const ModelError('toolUse');
+        }
+        checkCancellation();
+        if (response.terminal?.reason == 'toolUse') {
+          throw const ModelError('toolUse');
+        }
+        final reply = response.finish();
+        if (reply.kind != 'answer' || reply.text.trim().isEmpty) {
+          throw const ModelError('incompleteResponse');
+        }
+        credentials.addAll(credentialValuesInText(reply.text));
+        answer = protect(reply.text);
+      } finally {
+        detach();
+        await (stopped ?? stream.cancel());
+      }
+    } catch (error) {
+      failure = error is ModelError ? protect(error.kind) : 'protocol';
+      failure = redactJournal?.call(failure) ?? failure;
+    }
+    ledger.settleAttempt(attempt, response, input);
+    final evidence = response.accounting(
+      partial: failure != null || cancel.cancelled,
+    );
+    if (response.responseModel case final reported?) {
+      evidence['responseModel'] = protect(reported);
+    }
+    if (evidence['usage'] case final Json usage) {
+      evidence['usage'] = {
+        for (final entry in usage.entries) protect(entry.key): entry.value,
+      };
+    }
+    // Finish accounting before the replacement's commit boundary. A cancel
+    // while an asynchronous store settles usage still leaves the old answer.
+    await flush();
+    if (cancel.cancelled || failure != null || ledger.costOverrun) {
+      final reason = cancel.cancelled ? 'cancelled' : failure ?? 'costBudget';
+      writer.record({
+        'type': 'replyRegenerationFailed',
+        'runId': runId,
+        'attemptId': attempt,
+        ...identity,
+        ...evidence,
+        'reason': reason,
+      });
+      throw ModelError(reason);
+    }
+    writer.record({
+      'type': 'replyRegenerated',
+      'runId': runId,
+      'attemptId': attempt,
+      ...identity,
+      ...evidence,
+      'answer': answer!,
+    });
+  }
+
   Future<TurnOutcome> submit(
     String request,
     String task,
@@ -2460,12 +2848,7 @@ class DurableSession {
           : accounting!.tasks.flush;
       if (dependencies != null) await dependencies();
       budgetRuntime = restoreTree ? accounting : taskRuntime;
-      final taskDirectory = accounting?.tasks.buffer != null
-          ? null
-          : accounting?.tasks.directory ??
-                (store == null
-                    ? null
-                    : Directory(p.join(store!.directory.path, 'tasks')));
+      final taskDirectory = _taskBudgetDirectory(accounting);
       // A turn-only limit still needs prior receipts to identify replays.
       final receipts = _TaskReceipts();
       final requiredTrees =
@@ -2480,15 +2863,11 @@ class DurableSession {
       }
       final standaloneTree =
           restoreTree && accounting == null && requiredTrees.contains(turn);
-      if (client != null &&
-          (sessionLimit != null || standaloneTree) &&
-          accounting == null &&
-          taskDirectory != null &&
-          (Platform.isMacOS || Platform.isLinux)) {
-        // Standalone calls must not race a different process reserving in a
-        // tree. Never admit budgeted work from a stale cross-process snapshot.
-        taskDirectory.createSync(recursive: true);
-        standaloneBudgetLock = lockGraphDirectory(taskDirectory.path);
+      if (client != null && (sessionLimit != null || standaloneTree)) {
+        standaloneBudgetLock = _lockStandaloneTaskBudget(
+          taskDirectory,
+          accounting,
+        );
       }
       List<Json>? standaloneEntries;
       for (final id in requiredTrees) {
@@ -2496,20 +2875,8 @@ class DurableSession {
             accounting == null && standaloneBudgetLock == null) {
           throw StateError('Reopen the original task ledger to resume');
         }
-        final file = taskDirectory == null
-            ? null
-            : File(p.join(taskDirectory.path, 'budgets', '$id.jsonl'));
-        final entries = file == null
-            ? accounting?.tasks.budgets[id]
-            : file.existsSync()
-            ? readTaskRows(file, repair: false).toList()
-            : null;
-        if (entries == null ||
-            !entries.any(
-              (row) =>
-                  row['type'] == 'budgetReserved' ||
-                  row['type'] == 'taskTreeOpened',
-            )) {
+        final entries = _taskBudgetEntries(taskDirectory, accounting, id);
+        if (!_hasTaskBudget(entries)) {
           throw StateError('Missing task reservations');
         }
         if (standaloneTree && id == turn) standaloneEntries = entries;

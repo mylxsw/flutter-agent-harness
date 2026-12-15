@@ -24,7 +24,7 @@ export 'session_repository.dart'
         WorkspaceEffectLease;
 export 'continuations.dart' show Continuations;
 export 'session.dart' show SessionStore, SessionJournal;
-export 'transcript.dart' show Transcript;
+export 'transcript.dart' show Transcript, TranscriptTurn;
 export 'graph.dart';
 export 'graph_io.dart';
 export 'memory.dart';

@@ -73,6 +73,75 @@ Future<TurnOutcome> sendMessage({
   events with `await session.read()`. The live thinking buffer belongs to the
   UI and may be discarded on disconnect.
 
+## Edit a completed reply
+
+Render `(await session.read()).visibleTurns` in turn order. Each
+`TranscriptTurn` has a stable `runId`, the original `userMessage` and
+`images`, the effective `answer`, and a `version` that changes when the
+reply is edited. `adapter` and `model` describe the selected client when
+known. `responseModel` reports the provider's model identity when supplied.
+
+Use the sequence from the snapshot the user acted on. Reload after an edit
+or after a busy or stale-sequence error.
+
+```dart
+// Regenerate with the model currently selected in the host.
+await session.regenerate(
+  runId: selectedTurn.runId,
+  expectedSequence: displayedTranscript.sequence,
+  client: selectedClient,
+  cancel: cancellation,
+  model: selectedModelId, // Optional for built-in wire clients.
+);
+
+// Delete the assistant reply; the user question stays visible.
+final beforeDelete = await session.read();
+final operationId = await session.deleteTurn(
+  runId: selectedTurn.runId,
+  expectedSequence: beforeDelete.sequence,
+);
+
+// The undo button can also use visibleTurns' deleteOperationId after reopening.
+final beforeUndo = await session.read();
+await session.undoDelete(
+  operationId: operationId,
+  expectedSequence: beforeUndo.sequence,
+);
+```
+
+- The session writer checks the expected sequence and requires an idle
+  session with work resolved, including queued follow-ups. A stale sequence,
+  an ineligible turn, or an invalid undo ID raises `StateError`. A competing
+  writer raises `SessionBusy`.
+- Regeneration makes one text-only attempt. The original turn must be a
+  completed exchange without attachments, tools, or applied inputs.
+  The selected client receives the effective text before the target and
+  its original user message. If a stored input digest shows the original
+  message was redacted, regeneration raises `StateError` before calling
+  the model. The tool schema is empty. Tool responses, failed replies, and
+  cancellation before the replacement is handed to the journal leave the
+  current answer visible. Cancel via the supplied `Cancellation` and
+  handle model failures as `ModelError`.
+- The session reserves estimated input plus `outputReserve` (default 8192)
+  against its configured limits. Capped sessions use the original task
+  ledger when one is required. Set the provider's output limit on the
+  client. The attempt settles provider usage when reported, with estimates
+  for missing counts. Pass `prices` when the selected model's pricing
+  differs from the session rates. If the host process exits during an
+  attempt, an unsettled reservation still counts at its estimated amount.
+- Deletion hides the answer and that turn's associated assistant tool
+  exchanges from future model context. Undo restores them in place and
+  keeps later turns. Neither operation executes tools. Edits invalidate
+  earlier compaction summaries and cached history-search results.
+- Branching uses the selected journal cutoff. For visible conversation
+  points use `userSequence` or `answerSequence`, and for a deletion
+  use its turn's `version`. Branches inherit the edits and active
+  undo IDs recorded by their cutoff and can edit their own copy.
+- Edits are append-only. Keep using `events` for audit and recovery,
+  and use `visibleTurns` for display. A duplicate submit still returns
+  its original receipt. Edits leave written files and other tool effects
+  in place. Later replies can contain their own references to earlier text.
+
 ## Configure providers
 
 All four clients accept `thinkingLevel`, `thinkingBudget`, `extraHeaders`

@@ -329,7 +329,12 @@ class InputInbox {
     });
   }
 
-  Iterable<Json> _pending(List<Json> history) {
+  /// Includes protected follow-ups whose original text is no longer in memory.
+  static bool hasPendingFollowUps(List<Json> history) => _pending(
+    history,
+  ).any((e) => e['kind'] == 'queue' || e['kind'] == 'steer');
+
+  static Iterable<Json> _pending(List<Json> history) {
     final consumed = history
         .where(
           (e) => [

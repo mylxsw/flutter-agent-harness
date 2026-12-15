@@ -558,6 +558,18 @@ class SessionStore {
   }
 }
 
+// Use the same boundary rule when making a cut and when reading its lineage.
+bool _isBranchPoint(Json row) =>
+    Session.messageAt(row) != null ||
+    row['runId'] is String &&
+        switch (row['type']) {
+          'runFinished' =>
+            row['status'] != 'branched' && row['answer'] is String,
+          'replyRegenerated' => row['answer'] is String,
+          'replyDeleted' || 'replyRestored' => row['operationId'] is String,
+          _ => false,
+        };
+
 // A copied row belongs to the earliest branch cut that includes it.
 // Journal envelopes are local to the new session, task receipts are not.
 class BranchSources {
@@ -578,7 +590,7 @@ class BranchSources {
           owner is! String ||
           source == row['sessionId'] ||
           owner == row['sessionId'] ||
-          Session.messageAt(rows[cut - 1]) == null) {
+          !_isBranchPoint(rows[cut - 1])) {
         throw const FormatException('Invalid session branch boundary');
       }
       for (var n = cut; n < index; n++) {
@@ -635,7 +647,7 @@ void prepareBranch(
   final boundary = prefix.lastOrNull;
   if (boundary == null ||
       prefix.length != sequence ||
-      Session.messageAt(boundary) == null) {
+      !_isBranchPoint(boundary)) {
     throw const FormatException('Select a message in this session.');
   }
   for (final (index, row) in prefix.indexed) {
