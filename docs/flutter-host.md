@@ -110,18 +110,21 @@ await session.undoDelete(
 ```
 
 - The session writer checks the expected sequence and requires an idle
-  session with work resolved. A stale sequence, an ineligible turn, or an
-  unknown or already used undo ID raises `StateError`. A competing writer
-  raises `SessionBusy`.
+  session with work resolved, including queued follow-ups. A stale sequence,
+  an ineligible turn, or an invalid undo ID raises `StateError`. A competing
+  writer raises `SessionBusy`.
 - Regeneration makes one text-only attempt. The original turn must be a
   completed exchange without attachments, tools, or applied inputs.
   The selected client receives the effective text before the target and
-  its original user message. Its tool schema is empty. Tool responses,
-  failed replies, and cancellation before the replacement is handed to
-  the journal leave the current answer visible. Cancel via the supplied
-  `Cancellation` and handle model failures as `ModelError`.
+  its original user message. If a stored input digest shows the original
+  message was redacted, regeneration raises `StateError` before calling
+  the model. The tool schema is empty. Tool responses, failed replies, and
+  cancellation before the replacement is handed to the journal leave the
+  current answer visible. Cancel via the supplied `Cancellation` and
+  handle model failures as `ModelError`.
 - The session reserves estimated input plus `outputReserve` (default 8192)
-  against its configured limits. Set the provider's output limit on the
+  against its configured limits. Capped sessions use the original task
+  ledger when one is required. Set the provider's output limit on the
   client. The attempt settles provider usage when reported, with estimates
   for missing counts. Pass `prices` when the selected model's pricing
   differs from the session rates. If the host process exits during an

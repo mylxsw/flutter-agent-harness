@@ -132,6 +132,12 @@ class Transcript {
       final metadata = answer == null ? null : edit ?? _answerModels[id];
       final model = metadata?['model'];
       final userSequence = start['sequence'] as int;
+      final finishSequence = finish?['sequence'] as int?;
+      // A branch's synthetic finish follows the message that was selected.
+      final answerSequence =
+          finishSequence != null && finish?['status'] == 'branched'
+          ? finishSequence - 1
+          : finishSequence;
       yield (
         runId: id,
         userMessage: start['message'] as String,
@@ -140,13 +146,11 @@ class Transcript {
         ),
         userSequence: userSequence,
         answer: answer,
-        answerSequence: answer == null
-            ? null
-            : _versions[id] ?? finish?['sequence'] as int?,
+        answerSequence: answer == null ? null : _versions[id] ?? answerSequence,
         adapter: metadata?['provider']?['adapter'] as String?,
         model: (model is Json ? model['model'] : model) as String?,
         responseModel: metadata?['responseModel'] as String?,
-        version: _versions[id] ?? finish?['sequence'] as int? ?? userSequence,
+        version: _versions[id] ?? finishSequence ?? userSequence,
         deleteOperationId: deleted?['operationId'] as String?,
       );
     }

@@ -77,8 +77,13 @@ void main() {
   for (final file in [true, false]) {
     group(file ? 'file repository' : 'asynchronous repository', () {
       late DurableSession session;
-      late DurableSession Function() reopen;
-      late Future<DurableSession> Function(int) branch;
+      late DurableSession Function({
+        HarnessEngine? engine,
+        String Function(String)? redactJournal,
+      })
+      reopen;
+      late Future<DurableSession> Function(int, {DurableSession? from}) branch;
+      late SessionStore? fileStore;
       late ExampleStore? db;
 
       setUp(() async {
@@ -87,20 +92,44 @@ void main() {
           final root = await Directory.systemTemp.createTemp('reply-edits-');
           addTearDown(() => root.delete(recursive: true));
           final workspace = Directory('${root.path}/workspace')..createSync();
-          final store = SessionStore(Directory('${root.path}/sessions'));
+          final store = fileStore = SessionStore(
+            Directory('${root.path}/sessions'),
+          );
           final directory = store.create(workspace);
           final id = directory.uri.pathSegments.where((s) => s.isNotEmpty).last;
-          reopen = () => DurableSession(directory, store: store);
-          branch = (seq) async =>
-              DurableSession(store.branch(workspace, id, seq), store: store);
+          reopen = ({engine, redactJournal}) => DurableSession(
+            directory,
+            store: store,
+            engine: engine,
+            redactJournal: redactJournal,
+          );
+          branch = (seq, {from}) async {
+            final source =
+                (await from?.read())?.events.first['sessionId'] as String? ??
+                id;
+            return DurableSession(
+              store.branch(workspace, source, seq),
+              store: store,
+            );
+          };
         } else {
+          fileStore = null;
           db = ExampleStore();
           final sessions = Sessions(db!);
           final id = await sessions.create();
-          reopen = () => DurableSession.stored(sessions.session(id));
-          branch = (seq) async => DurableSession.stored(
-            sessions.session(await sessions.branch(id, seq)),
+          reopen = ({engine, redactJournal}) => DurableSession.stored(
+            sessions.session(id),
+            engine: engine,
+            redactJournal: redactJournal,
           );
+          branch = (seq, {from}) async {
+            final source =
+                (await from?.read())?.events.first['sessionId'] as String? ??
+                id;
+            return DurableSession.stored(
+              sessions.session(await sessions.branch(source, seq)),
+            );
+          };
         }
         session = reopen();
         addTearDown(() async {
@@ -631,6 +660,454 @@ void main() {
           );
         },
       );
+
+      test(
+        'all visible reply cutoffs support nested branches and capped edits',
+        () async {
+          await session.setBudget('cap', 20000, null, null);
+          final source = await _submit(
+            session,
+            'original question',
+            _answer('original answer'),
+          );
+          var snapshot = await session.read();
+          final cuts = [
+            (
+              snapshot.visibleTurns.single.answerSequence!,
+              'original answer' as String?,
+            ),
+          ];
+          await session.regenerate(
+            runId: source.turnId,
+            expectedSequence: snapshot.sequence,
+            client: _answer('edited answer'),
+            cancel: Cancellation(),
+          );
+          snapshot = await session.read();
+          cuts.add((
+            snapshot.visibleTurns.single.answerSequence!,
+            'edited answer',
+          ));
+          final deleted = await session.deleteTurn(
+            runId: source.turnId,
+            expectedSequence: snapshot.sequence,
+          );
+          snapshot = await session.read();
+          cuts.add((snapshot.visibleTurns.single.version, null));
+          await session.undoDelete(
+            operationId: deleted,
+            expectedSequence: snapshot.sequence,
+          );
+          snapshot = await session.read();
+          cuts.add((
+            snapshot.visibleTurns.single.answerSequence!,
+            'edited answer',
+          ));
+
+          final legacyCut =
+              snapshot.events.firstWhere(
+                    (e) =>
+                        e['type'] == 'modelResponded' &&
+                        e['runId'] == source.turnId,
+                  )['sequence']
+                  as int;
+          final legacyChild = await branch(legacyCut);
+          addTearDown(legacyChild.close);
+          final legacy = await legacyChild.read();
+          expect(legacy.visibleTurns.single.answerSequence, legacyCut);
+          await expectLater(
+            branch(
+              legacy.finishes[source.turnId]!['sequence'],
+              from: legacyChild,
+            ),
+            throwsFormatException,
+          );
+          final legacyGrandchild = await branch(legacyCut, from: legacyChild);
+          addTearDown(legacyGrandchild.close);
+          expect(
+            (await legacyGrandchild.read()).visibleTurns.single.answer,
+            'original answer',
+          );
+
+          for (final (cut, expected) in cuts) {
+            final child = await branch(cut);
+            addTearDown(child.close);
+            final inherited = await branch(cut, from: child);
+            addTearDown(inherited.close);
+            expect(
+              (await inherited.read()).visibleTurns.single.answer,
+              expected,
+            );
+            final next = await _submit(
+              child,
+              'next question',
+              _answer('next answer'),
+            );
+            expect(next.status, 'completed');
+
+            final childState = await child.read();
+            final grandchild = await branch(
+              childState.visibleTurns.last.answerSequence!,
+              from: child,
+            );
+            addTearDown(grandchild.close);
+            final before = await grandchild.read();
+            await grandchild.regenerate(
+              runId: next.turnId,
+              expectedSequence: before.sequence,
+              client: _answer('new descendant answer'),
+              cancel: Cancellation(),
+            );
+            final result = await grandchild.read();
+            expect(result.visibleTurns.first.answer, expected);
+            expect(result.visibleTurns.last.answer, 'new descendant answer');
+            expect(
+              result.events.where((e) => e['type'] == 'sessionBranched'),
+              hasLength(2),
+            );
+          }
+        },
+      );
+
+      test(
+        'pending follow-ups block all edits until consumed or discarded',
+        () async {
+          final target = await _submit(
+            session,
+            'original question',
+            _answer('original answer'),
+          );
+          final hidden = await _submit(
+            session,
+            'other question',
+            _answer('other answer'),
+          );
+          final operation = await session.deleteTurn(
+            runId: hidden.turnId,
+            expectedSequence: (await session.read()).sequence,
+          );
+          await session.queueAsync('next question', requestId: 'queue');
+          await session.close();
+          session = reopen();
+          final pending = await session.read();
+          final client = _answer('replacement');
+          await expectLater(
+            session.regenerate(
+              runId: target.turnId,
+              expectedSequence: pending.sequence,
+              client: client,
+              cancel: Cancellation(),
+            ),
+            throwsStateError,
+          );
+          await expectLater(
+            session.deleteTurn(
+              runId: target.turnId,
+              expectedSequence: pending.sequence,
+            ),
+            throwsStateError,
+          );
+          await expectLater(
+            session.undoDelete(
+              operationId: operation,
+              expectedSequence: pending.sequence,
+            ),
+            throwsStateError,
+          );
+          expect(client.requests, isEmpty);
+          expect((await session.read()).events, pending.events);
+
+          final next = await _submit(
+            session,
+            'next question',
+            _answer('next answer'),
+            request: 'queue',
+          );
+          expect(next.status, 'completed');
+          // A completed queue receipt still permits regeneration of that turn.
+          await session.regenerate(
+            runId: next.turnId,
+            expectedSequence: (await session.read()).sequence,
+            client: client,
+            cancel: Cancellation(),
+          );
+          expect(client.requests.single.last['text'], 'next question');
+
+          final discarded = await session.queueAsync(
+            'never sent',
+            requestId: 'discard',
+          );
+          await session.discardInput(discarded['inputId'], 'discard-receipt');
+          await session.undoDelete(
+            operationId: operation,
+            expectedSequence: (await session.read()).sequence,
+          );
+          await session.deleteTurn(
+            runId: target.turnId,
+            expectedSequence: (await session.read()).sequence,
+          );
+          expect((await session.read()).visibleTurns.map((t) => t.answer), [
+            null,
+            'other answer',
+            'replacement',
+          ]);
+        },
+      );
+
+      test(
+        'refuses regeneration of redacted direct and queued questions after reopening',
+        () async {
+          const sensitive = 'redaction-fixture-marker';
+          await session.close();
+          session = reopen(
+            redactJournal: (value) => value.replaceAll(sensitive, '[redacted]'),
+          );
+          final directClient = _answer('direct answer');
+          final direct = await _submit(
+            session,
+            'Direct $sensitive',
+            directClient,
+            request: 'direct',
+          );
+          expect(
+            directClient.requests.single.last['text'],
+            'Direct $sensitive',
+          );
+          final received = Completer<Json>();
+          final runner = _Client('queue-source', (_) async* {
+            received.complete(
+              await session.queueAsync(
+                'Queued $sensitive',
+                requestId: 'protected-queue',
+              ),
+            );
+            yield TextDelta('starter');
+            yield AttemptCompleted('endTurn', 'stop');
+          });
+          await _submit(session, 'queue starter', runner);
+          final receipt = await received.future;
+          expect(receipt['inputTextSha256'], isA<String>());
+          final queued = await _submit(
+            session,
+            'Queued $sensitive',
+            _answer('queued answer'),
+            request: 'protected-queue',
+          );
+          await session.setBudget('cap', 20000, null, null);
+          await session.close();
+          session = reopen();
+
+          final before = await session.read();
+          final client = _answer('unused');
+          expect(before.starts[queued.turnId]!['inputId'], receipt['inputId']);
+          for (final (turn, text, reply) in [
+            (direct, 'Direct [redacted]', 'direct answer'),
+            (queued, 'Queued [redacted]', 'queued answer'),
+          ]) {
+            expect(
+              before.starts[turn.turnId]!['requestInputSha256'],
+              isA<String>(),
+            );
+            final visible = before.visibleTurns.singleWhere(
+              (t) => t.runId == turn.turnId,
+            );
+            expect(visible.userMessage, text);
+            expect(visible.answer, reply);
+            await expectLater(
+              session.regenerate(
+                runId: turn.turnId,
+                expectedSequence: before.sequence,
+                client: client,
+                cancel: Cancellation(),
+              ),
+              throwsA(
+                isA<StateError>().having(
+                  (e) => e.message,
+                  'message',
+                  'Original message is unavailable for regeneration',
+                ),
+              ),
+            );
+          }
+          expect(client.requests, isEmpty);
+          expect((await session.read()).events, before.events);
+          expect(jsonEncode(before.events), isNot(contains(sensitive)));
+        },
+      );
+
+      test(
+        'a completed legacy turn without an input digest still regenerates',
+        () async {
+          final run = newId();
+          final writer = await session.repository.open();
+          try {
+            writer.record({
+              'type': 'runStarted',
+              'runId': run,
+              'requestId': 'legacy',
+              'message': 'legacy question',
+            });
+            writer.record({
+              'type': 'runFinished',
+              'runId': run,
+              'status': 'completed',
+              'answer': 'legacy answer',
+            });
+          } finally {
+            await writer.close();
+          }
+          final client = _answer('replacement');
+          await session.regenerate(
+            runId: run,
+            expectedSequence: (await session.read()).sequence,
+            client: client,
+            cancel: Cancellation(),
+          );
+          expect(client.requests.single.single['text'], 'legacy question');
+          expect(
+            (await session.read()).visibleTurns.single.answer,
+            'replacement',
+          );
+        },
+      );
+
+      if (file) {
+        test(
+          'capped regeneration fences the standalone file task ledger through teardown',
+          () async {
+            final target = await _submit(session, 'question', _answer('old'));
+            await session.setBudget('cap', 20000, null, null);
+            final before = await session.read();
+            Future<void> regenerate(ModelClient client, Cancellation cancel) =>
+                session.regenerate(
+                  runId: target.turnId,
+                  expectedSequence: before.sequence,
+                  client: client,
+                  cancel: cancel,
+                );
+
+            final owner = HarnessEngine(taskDirectory: fileStore!.directory);
+            addTearDown(owner.close);
+            expect(owner.orchestrator, isNotNull);
+            final blocked = _answer('unused');
+            await expectLater(
+              regenerate(blocked, Cancellation()),
+              throwsA(isA<SessionBusy>()),
+            );
+            expect(blocked.requests, isEmpty);
+            expect((await session.read()).events, before.events);
+            await owner.close();
+
+            final entered = Completer<void>();
+            final cancel = Cancellation();
+            final stream = StreamController<ModelDelta>(
+              onListen: entered.complete,
+            );
+            addTearDown(stream.close);
+            final pending = regenerate(
+              _Client('blocked-model', (_) => stream.stream),
+              cancel,
+            );
+            final cancelled = expectLater(
+              pending,
+              throwsA(_modelError('cancelled')),
+            );
+            await entered.future;
+            final other = HarnessEngine(taskDirectory: fileStore!.directory);
+            addTearDown(other.close);
+            try {
+              expect(() => other.orchestrator, throwsA(isA<SessionBusy>()));
+            } finally {
+              await session.close();
+            }
+            expect(other.orchestrator, isNotNull);
+            await other.close();
+            await cancelled;
+            session = reopen();
+            final failure = _Client('failed-model', (_) async* {
+              throw const ModelError('protocol');
+            });
+            final latest = await session.read();
+            await expectLater(
+              session.regenerate(
+                runId: target.turnId,
+                expectedSequence: latest.sequence,
+                client: failure,
+                cancel: Cancellation(),
+                outputReserve: 16,
+              ),
+              throwsA(_modelError('protocol')),
+            );
+            final reopenedOwner = HarnessEngine(
+              taskDirectory: fileStore!.directory,
+            );
+            addTearDown(reopenedOwner.close);
+            expect(reopenedOwner.orchestrator, isNotNull);
+            expect((await session.read()).visibleTurns.single.answer, 'old');
+          },
+        );
+      } else {
+        test(
+          'capped regeneration waits for pending asynchronous task charges to commit',
+          () async {
+            final ledgerStore = ExampleStore();
+            final engine = await HarnessEngine.stored(
+              ledgerStore,
+              namespace: 'reply-edits',
+            );
+            addTearDown(engine.close);
+            await session.close();
+            session = reopen(engine: engine);
+            final target = await _submit(session, 'question', _answer('old'));
+            await session.setBudget('cap', 100, null, null);
+            final tasks = engine.orchestrator!.tasks;
+            final id = newId();
+            tasks.recordBudget(target.turnId, {
+              'type': 'budgetReserved',
+              'reservationId': id,
+              'tokens': 100,
+            });
+            await tasks.flush();
+
+            final entered = Completer<void>(), commit = Completer<void>();
+            ledgerStore.beforeCommit = (batch) async {
+              if (batch.rows.any((row) => row['type'] == 'budgetSettled')) {
+                entered.complete();
+                await commit.future;
+              }
+            };
+            tasks.recordBudget(target.turnId, {
+              'type': 'budgetSettled',
+              'reservationId': id,
+              'actual': {'tokens': 5},
+            });
+            final client = _answer('after accounting');
+            final before = await session.read();
+            final editing = session.regenerate(
+              runId: target.turnId,
+              expectedSequence: before.sequence,
+              client: client,
+              cancel: Cancellation(),
+              outputReserve: 16,
+            );
+            // If regeneration returns before starting the task flush, fail
+            // immediately instead of waiting for a barrier it never reached.
+            try {
+              await Future.any([entered.future, editing]);
+              expect(entered.isCompleted, isTrue);
+              expect(client.requests, isEmpty);
+              expect((await session.read()).events, before.events);
+            } finally {
+              commit.complete();
+            }
+            await editing;
+            expect(
+              (await session.read()).visibleTurns.single.answer,
+              'after accounting',
+            );
+          },
+        );
+      }
 
       if (!file) {
         test(

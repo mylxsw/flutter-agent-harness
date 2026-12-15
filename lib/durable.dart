@@ -1095,6 +1095,32 @@ class DurableSession {
     return required;
   }
 
+  Directory? _taskBudgetDirectory(Orchestrator? accounting) {
+    if (accounting != null) {
+      return accounting.tasks.buffer == null
+          ? accounting.tasks.directory
+          : null;
+    }
+    final sessionStore = store;
+    return sessionStore == null
+        ? null
+        : Directory(p.join(sessionStore.directory.path, 'tasks'));
+  }
+
+  static int? _lockStandaloneTaskBudget(
+    Directory? directory,
+    Orchestrator? accounting,
+  ) {
+    if (accounting != null ||
+        directory == null ||
+        !(Platform.isMacOS || Platform.isLinux)) {
+      return null;
+    }
+    // Fence independent task writers while admitting and settling parent work.
+    directory.createSync(recursive: true);
+    return lockGraphDirectory(directory.path);
+  }
+
   static List<Json>? _taskBudgetEntries(
     Directory? directory,
     Orchestrator? accounting,
@@ -1916,6 +1942,7 @@ class DurableSession {
     int expectedSequence,
     FutureOr<T> Function(SessionJournal, Transcript) edit, {
     Cancellation? cancel,
+    void Function()? releaseTaskBudget,
   }) async {
     if (_closing != null) throw StateError('Session is closed');
     final writer = await _open();
@@ -1934,6 +1961,7 @@ class DurableSession {
           state.pause != null ||
           state.unresolved.isNotEmpty ||
           state.jobs.values.any((job) => job['type'] == 'jobSpawned') ||
+          InputInbox.hasPendingFollowUps(writer.rows) ||
           Transcript.pendingGrants(state.events).isNotEmpty ||
           questions(state.events).any((q) => q['status'] == 'pending')) {
         throw StateError('Session has active or unresolved work');
@@ -1943,6 +1971,7 @@ class DurableSession {
       try {
         await writer.close();
       } finally {
+        releaseTaskBudget?.call();
         if (ended != null) {
           _turnToken = null;
           _turnEnded = null;
@@ -1994,22 +2023,7 @@ class DurableSession {
     });
   });
 
-  /// Replace a completed plain-text reply using the host's selected client.
-  /// Throws [ModelError] on cancellation, budget refusal or provider failure.
-  Future<void> regenerate({
-    required String runId,
-    required int expectedSequence,
-    required ModelClient client,
-    required Cancellation cancel,
-    String? model,
-    int outputReserve = 8192,
-    Json? prices,
-  }) => _editReply(expectedSequence, cancel: cancel, (writer, state) async {
-    void checkCancellation() {
-      if (cancel.cancelled) throw const ModelError('cancelled');
-    }
-
-    checkCancellation();
+  TranscriptTurn _regenerableReply(Transcript state, String runId) {
     final turn = _completedReply(state, runId);
     if (turn.images.isNotEmpty ||
         state.events.any(
@@ -2021,6 +2035,116 @@ class DurableSession {
         )) {
       throw StateError('Regeneration requires a plain-text exchange');
     }
+    final start = state.starts[runId]!;
+    final digest = requestInputDigest(turn.userMessage, const []);
+    final receipt = start['inputId'] == null
+        ? null
+        : state.events
+              .where(
+                (row) =>
+                    row['type'] == 'inputReceived' &&
+                    row['inputId'] == start['inputId'],
+              )
+              .firstOrNull;
+    if (start.containsKey('requestInputSha256') &&
+            start['requestInputSha256'] != digest ||
+        receipt != null &&
+            receipt.containsKey('inputTextSha256') &&
+            receipt['inputTextSha256'] != digest) {
+      throw StateError('Original message is unavailable for regeneration');
+    }
+    return turn;
+  }
+
+  /// Replace a completed plain-text reply using the host's selected client.
+  /// Throws [ModelError] on cancellation, budget refusal or provider failure.
+  Future<void> regenerate({
+    required String runId,
+    required int expectedSequence,
+    required ModelClient client,
+    required Cancellation cancel,
+    String? model,
+    int outputReserve = 8192,
+    Json? prices,
+  }) {
+    int? standaloneBudgetLock;
+    return _editReply(
+      expectedSequence,
+      cancel: cancel,
+      releaseTaskBudget: () {
+        if (standaloneBudgetLock case final lock?) closeGraphLock(lock);
+      },
+      (writer, state) async {
+        if (cancel.cancelled) throw const ModelError('cancelled');
+        final turn = _regenerableReply(state, runId);
+        final caps = state.events
+            .where(
+              (e) =>
+                  e['type'] == 'constraintsDeclared' && e['scope'] == 'session',
+            )
+            .lastOrNull;
+        final accounting = caps == null ? null : engine?.orchestrator;
+        final taskDirectory = _taskBudgetDirectory(accounting);
+        if (caps != null) {
+          standaloneBudgetLock = _lockStandaloneTaskBudget(
+            taskDirectory,
+            accounting,
+          );
+          if (accounting == null &&
+              taskDirectory != null &&
+              standaloneBudgetLock == null) {
+            throw StateError('Cannot lock the original task ledger');
+          }
+          if (accounting?.tasks.buffer != null) await accounting!.tasks.flush();
+          // Flushing the task ledger may have published an outstanding task.
+          if (accounting?.hasLiveTasks(writer.sessionId) == true) {
+            throw StateError('Session has active or unresolved work');
+          }
+          for (final id in _meteredTrees(state.events, _TaskReceipts())) {
+            if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(id) ||
+                accounting == null && standaloneBudgetLock == null ||
+                !_hasTaskBudget(
+                  _taskBudgetEntries(taskDirectory, accounting, id),
+                )) {
+              throw StateError('Reopen the original task ledger to regenerate');
+            }
+          }
+        }
+
+        await _regenerateReply(
+          writer,
+          state,
+          turn: turn,
+          client: client,
+          cancel: cancel,
+          model: model,
+          outputReserve: outputReserve,
+          prices: prices ?? caps?['prices'],
+          sessionRemaining: caps == null
+              ? null
+              : () => _remaining(taskDirectory, accounting, writer.rows, caps),
+        );
+      },
+    );
+  }
+
+  Future<void> _regenerateReply(
+    SessionJournal writer,
+    Transcript state, {
+    required TranscriptTurn turn,
+    required ModelClient client,
+    required Cancellation cancel,
+    required String? model,
+    required int outputReserve,
+    required Json? prices,
+    required BudgetCeiling Function()? sessionRemaining,
+  }) async {
+    void checkCancellation() {
+      if (cancel.cancelled) throw const ModelError('cancelled');
+    }
+
+    checkCancellation();
+    final runId = turn.runId;
     if (outputReserve < 0)
       throw ArgumentError.value(outputReserve, 'outputReserve');
     final history = [
@@ -2041,39 +2165,17 @@ class DurableSession {
           ? (client as ModelInstructions).instructions
           : null,
     ).values.fold(0, (a, b) => a + b);
-    final caps = state.events
-        .where(
-          (e) => e['type'] == 'constraintsDeclared' && e['scope'] == 'session',
-        )
-        .lastOrNull;
-    final accounting = caps == null ? null : engine?.orchestrator;
-    final taskDirectory = accounting?.tasks.buffer != null
-        ? null
-        : accounting?.tasks.directory ??
-              (store == null
-                  ? null
-                  : Directory(p.join(store!.directory.path, 'tasks')));
-    if (caps != null) {
-      for (final id in _meteredTrees(state.events, _TaskReceipts())) {
-        if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(id) ||
-            !_hasTaskBudget(
-              _taskBudgetEntries(taskDirectory, accounting, id),
-            )) {
-          throw StateError('Reopen the original task ledger to regenerate');
-        }
-      }
-    }
-
     final attempt = newId();
     final ledger = BudgetLedger(
       'regeneration:$attempt',
       null,
       (type, data) => writer.record({'type': type, 'runId': runId, ...data}),
       const [],
-      parentScope: caps == null ? null : 'session:${writer.sessionId}',
-      prices: prices ?? caps?['prices'],
-      sessionRemaining: () =>
-          _remaining(taskDirectory, accounting, writer.rows, caps),
+      parentScope: sessionRemaining == null
+          ? null
+          : 'session:${writer.sessionId}',
+      prices: prices,
+      sessionRemaining: sessionRemaining,
     );
     Future<void> flush() async {
       if (writer case final BufferedEventLog log) await log.flush();
@@ -2176,7 +2278,7 @@ class DurableSession {
       ...evidence,
       'answer': answer!,
     });
-  });
+  }
 
   Future<TurnOutcome> submit(
     String request,
@@ -2746,12 +2848,7 @@ class DurableSession {
           : accounting!.tasks.flush;
       if (dependencies != null) await dependencies();
       budgetRuntime = restoreTree ? accounting : taskRuntime;
-      final taskDirectory = accounting?.tasks.buffer != null
-          ? null
-          : accounting?.tasks.directory ??
-                (store == null
-                    ? null
-                    : Directory(p.join(store!.directory.path, 'tasks')));
+      final taskDirectory = _taskBudgetDirectory(accounting);
       // A turn-only limit still needs prior receipts to identify replays.
       final receipts = _TaskReceipts();
       final requiredTrees =
@@ -2766,15 +2863,11 @@ class DurableSession {
       }
       final standaloneTree =
           restoreTree && accounting == null && requiredTrees.contains(turn);
-      if (client != null &&
-          (sessionLimit != null || standaloneTree) &&
-          accounting == null &&
-          taskDirectory != null &&
-          (Platform.isMacOS || Platform.isLinux)) {
-        // Standalone calls must not race a different process reserving in a
-        // tree. Never admit budgeted work from a stale cross-process snapshot.
-        taskDirectory.createSync(recursive: true);
-        standaloneBudgetLock = lockGraphDirectory(taskDirectory.path);
+      if (client != null && (sessionLimit != null || standaloneTree)) {
+        standaloneBudgetLock = _lockStandaloneTaskBudget(
+          taskDirectory,
+          accounting,
+        );
       }
       List<Json>? standaloneEntries;
       for (final id in requiredTrees) {
