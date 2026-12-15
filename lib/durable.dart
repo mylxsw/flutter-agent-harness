@@ -11,6 +11,7 @@ import 'tasks.dart'
     show DispatchIdentity, DispatchReceipt, TaskDispatch, WaitingTask;
 import 'hooks.dart';
 import 'model.dart';
+import 'http_transport.dart' show WireClient;
 import 'mcp_evidence.dart';
 import 'credential_redaction.dart';
 import 'questions.dart';
@@ -1094,6 +1095,25 @@ class DurableSession {
     return required;
   }
 
+  static List<Json>? _taskBudgetEntries(
+    Directory? directory,
+    Orchestrator? accounting,
+    String id,
+  ) {
+    if (directory == null) return accounting?.tasks.budgets[id];
+    final file = File(p.join(directory.path, 'budgets', '$id.jsonl'));
+    return file.existsSync()
+        ? readTaskRows(file, repair: false).toList()
+        : null;
+  }
+
+  static bool _hasTaskBudget(List<Json>? entries) =>
+      entries?.any(
+        (row) =>
+            row['type'] == 'budgetReserved' || row['type'] == 'taskTreeOpened',
+      ) ??
+      false;
+
   static BudgetCeiling _remaining(
     Directory? directory,
     Orchestrator? runtime,
@@ -1287,7 +1307,7 @@ class DurableSession {
           'reason': 'toolResultsElided',
         'latestCompaction':
             latest?['compactionId'] ??
-            state.events
+            state.effectiveEvents
                 .where((e) => e['type'] == 'compactionCommitted')
                 .lastOrNull?['compactionId'],
       };
@@ -1891,6 +1911,272 @@ class DurableSession {
       if (receipt != null && receipt != request) 'cancelReceipt': receipt,
     });
   }
+
+  Future<T> _editReply<T>(
+    int expectedSequence,
+    FutureOr<T> Function(SessionJournal, Transcript) edit, {
+    Cancellation? cancel,
+  }) async {
+    if (_closing != null) throw StateError('Session is closed');
+    final writer = await _open();
+    Completer<void>? ended;
+    try {
+      if (_closing != null) throw StateError('Session is closed');
+      ended = _turnEnded = Completer<void>();
+      _turnToken = cancel;
+      final state = Transcript.fold(writer.rows);
+      if (state.sequence != expectedSequence) {
+        throw StateError('Session sequence has changed');
+      }
+      if (hasLiveJobs ||
+          (engine?.hasLiveTasks(writer.sessionId) ?? false) ||
+          state.unfinished.isNotEmpty ||
+          state.pause != null ||
+          state.unresolved.isNotEmpty ||
+          state.jobs.values.any((job) => job['type'] == 'jobSpawned') ||
+          Transcript.pendingGrants(state.events).isNotEmpty ||
+          questions(state.events).any((q) => q['status'] == 'pending')) {
+        throw StateError('Session has active or unresolved work');
+      }
+      return await edit(writer, state);
+    } finally {
+      try {
+        await writer.close();
+      } finally {
+        if (ended != null) {
+          _turnToken = null;
+          _turnEnded = null;
+          ended.complete();
+        }
+      }
+    }
+  }
+
+  TranscriptTurn _completedReply(Transcript state, String runId) {
+    final turn = state.visibleTurns.where((t) => t.runId == runId).firstOrNull;
+    if (state.finishes[runId]?['status'] != 'completed' ||
+        turn == null ||
+        turn.answer == null) {
+      throw StateError('Turn has no visible completed reply');
+    }
+    return turn;
+  }
+
+  /// Hide the completed assistant reply and return its undo operation ID.
+  /// The user message stays in both visible history and model context.
+  Future<String> deleteTurn({
+    required String runId,
+    required int expectedSequence,
+  }) => _editReply(expectedSequence, (writer, state) {
+    _completedReply(state, runId);
+    final operationId = newId();
+    writer.record({
+      'type': 'replyDeleted',
+      'runId': runId,
+      'operationId': operationId,
+    });
+    return operationId;
+  });
+
+  /// Restore the reply hidden by this active deletion at its original position.
+  Future<void> undoDelete({
+    required String operationId,
+    required int expectedSequence,
+  }) => _editReply(expectedSequence, (writer, state) {
+    final target = state.visibleTurns
+        .where((t) => t.deleteOperationId == operationId)
+        .firstOrNull;
+    if (target == null) throw StateError('No active deletion for operation ID');
+    writer.record({
+      'type': 'replyRestored',
+      'runId': target.runId,
+      'operationId': operationId,
+    });
+  });
+
+  /// Replace a completed plain-text reply using the host's selected client.
+  /// Throws [ModelError] on cancellation, budget refusal or provider failure.
+  Future<void> regenerate({
+    required String runId,
+    required int expectedSequence,
+    required ModelClient client,
+    required Cancellation cancel,
+    String? model,
+    int outputReserve = 8192,
+    Json? prices,
+  }) => _editReply(expectedSequence, cancel: cancel, (writer, state) async {
+    void checkCancellation() {
+      if (cancel.cancelled) throw const ModelError('cancelled');
+    }
+
+    checkCancellation();
+    final turn = _completedReply(state, runId);
+    if (turn.images.isNotEmpty ||
+        state.events.any(
+          (e) =>
+              e['runId'] == runId &&
+              (e['type'] == 'inputApplied' ||
+                  e['type'] == 'toolProposed' ||
+                  e['type'] == 'modelResponded' && e['kind'] == 'call'),
+        )) {
+      throw StateError('Regeneration requires a plain-text exchange');
+    }
+    if (outputReserve < 0)
+      throw ArgumentError.value(outputReserve, 'outputReserve');
+    final history = [
+      for (final m in state.modelHistory(
+        beforeRunId: runId,
+        includeTools: false,
+      ))
+        if ((m['role'] == 'user' || m['role'] == 'assistant') &&
+            m['text'] is String)
+          {'role': m['role'], 'text': m['text']},
+      {'role': 'user', 'text': turn.userMessage},
+    ];
+    const schemas = <String, Json>{};
+    final input = estimateParts(
+      history,
+      schemas,
+      instructions: client is ModelInstructions
+          ? (client as ModelInstructions).instructions
+          : null,
+    ).values.fold(0, (a, b) => a + b);
+    final caps = state.events
+        .where(
+          (e) => e['type'] == 'constraintsDeclared' && e['scope'] == 'session',
+        )
+        .lastOrNull;
+    final accounting = caps == null ? null : engine?.orchestrator;
+    final taskDirectory = accounting?.tasks.buffer != null
+        ? null
+        : accounting?.tasks.directory ??
+              (store == null
+                  ? null
+                  : Directory(p.join(store!.directory.path, 'tasks')));
+    if (caps != null) {
+      for (final id in _meteredTrees(state.events, _TaskReceipts())) {
+        if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(id) ||
+            !_hasTaskBudget(
+              _taskBudgetEntries(taskDirectory, accounting, id),
+            )) {
+          throw StateError('Reopen the original task ledger to regenerate');
+        }
+      }
+    }
+
+    final attempt = newId();
+    final ledger = BudgetLedger(
+      'regeneration:$attempt',
+      null,
+      (type, data) => writer.record({'type': type, 'runId': runId, ...data}),
+      const [],
+      parentScope: caps == null ? null : 'session:${writer.sessionId}',
+      prices: prices ?? caps?['prices'],
+      sessionRemaining: () =>
+          _remaining(taskDirectory, accounting, writer.rows, caps),
+    );
+    Future<void> flush() async {
+      if (writer case final BufferedEventLog log) await log.flush();
+    }
+
+    final credentials = <String>{
+      ..._inputCredentials,
+      if (client is ModelCredentialSource)
+        ...(client as ModelCredentialSource).credentialValues,
+    };
+    String protect(String value) =>
+        maskKnownCredentials(redactCredentialText(value), credentials);
+    final configuredModel =
+        model ?? (client is WireClient ? client.model : null);
+    final identity = {
+      'provider': {'adapter': protect(client.adapter)},
+      if (configuredModel != null) 'model': protect(configuredModel),
+    };
+    checkCancellation();
+    if (!ledger.reserve(
+      attempt,
+      input + outputReserve,
+      output: outputReserve,
+      purpose: 'regeneration',
+    )) {
+      throw ModelError(ledger.shortfall);
+    }
+    await flush();
+    if (cancel.cancelled) {
+      ledger.release(attempt, 'cancelled');
+      checkCancellation();
+    }
+
+    final response = ResponseAssembler();
+    String? answer;
+    String? failure;
+    try {
+      final stream = StreamIterator(client.stream(history, schemas, cancel));
+      Future<void>? stopped;
+      final detach = cancel.onCancel(() {
+        stopped = stream.cancel().onError((Object _, StackTrace _) {});
+      });
+      try {
+        while (await stream.moveNext()) {
+          checkCancellation();
+          final event = stream.current;
+          response.add(event);
+          if (event is CallFragment) throw const ModelError('toolUse');
+        }
+        checkCancellation();
+        if (response.terminal?.reason == 'toolUse') {
+          throw const ModelError('toolUse');
+        }
+        final reply = response.finish();
+        if (reply.kind != 'answer' || reply.text.trim().isEmpty) {
+          throw const ModelError('incompleteResponse');
+        }
+        credentials.addAll(credentialValuesInText(reply.text));
+        answer = protect(reply.text);
+      } finally {
+        detach();
+        await (stopped ?? stream.cancel());
+      }
+    } catch (error) {
+      failure = error is ModelError ? protect(error.kind) : 'protocol';
+      failure = redactJournal?.call(failure) ?? failure;
+    }
+    ledger.settleAttempt(attempt, response, input);
+    final evidence = response.accounting(
+      partial: failure != null || cancel.cancelled,
+    );
+    if (response.responseModel case final reported?) {
+      evidence['responseModel'] = protect(reported);
+    }
+    if (evidence['usage'] case final Json usage) {
+      evidence['usage'] = {
+        for (final entry in usage.entries) protect(entry.key): entry.value,
+      };
+    }
+    // Finish accounting before the replacement's commit boundary. A cancel
+    // while an asynchronous store settles usage still leaves the old answer.
+    await flush();
+    if (cancel.cancelled || failure != null || ledger.costOverrun) {
+      final reason = cancel.cancelled ? 'cancelled' : failure ?? 'costBudget';
+      writer.record({
+        'type': 'replyRegenerationFailed',
+        'runId': runId,
+        'attemptId': attempt,
+        ...identity,
+        ...evidence,
+        'reason': reason,
+      });
+      throw ModelError(reason);
+    }
+    writer.record({
+      'type': 'replyRegenerated',
+      'runId': runId,
+      'attemptId': attempt,
+      ...identity,
+      ...evidence,
+      'answer': answer!,
+    });
+  });
 
   Future<TurnOutcome> submit(
     String request,
@@ -2496,20 +2782,8 @@ class DurableSession {
             accounting == null && standaloneBudgetLock == null) {
           throw StateError('Reopen the original task ledger to resume');
         }
-        final file = taskDirectory == null
-            ? null
-            : File(p.join(taskDirectory.path, 'budgets', '$id.jsonl'));
-        final entries = file == null
-            ? accounting?.tasks.budgets[id]
-            : file.existsSync()
-            ? readTaskRows(file, repair: false).toList()
-            : null;
-        if (entries == null ||
-            !entries.any(
-              (row) =>
-                  row['type'] == 'budgetReserved' ||
-                  row['type'] == 'taskTreeOpened',
-            )) {
+        final entries = _taskBudgetEntries(taskDirectory, accounting, id);
+        if (!_hasTaskBudget(entries)) {
           throw StateError('Missing task reservations');
         }
         if (standaloneTree && id == turn) standaloneEntries = entries;

@@ -635,7 +635,10 @@ void prepareBranch(
   final boundary = prefix.lastOrNull;
   if (boundary == null ||
       prefix.length != sequence ||
-      Session.messageAt(boundary) == null) {
+      Session.messageAt(boundary) == null &&
+          !isReplyEdit(boundary) &&
+          !(boundary['type'] == 'runFinished' &&
+              boundary['answer'] is String)) {
     throw const FormatException('Select a message in this session.');
   }
   for (final (index, row) in prefix.indexed) {

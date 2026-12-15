@@ -4,9 +4,11 @@ import 'package:crypto/crypto.dart';
 import 'runtime.dart';
 import 'model.dart';
 import 'budget.dart';
+import 'transcript.dart';
 
 String? visibleText(Json e) => switch (e['type']) {
   'runStarted' => e['message'],
+  'replyRegenerated' => e['answer'],
   'inputReceived' when e['visibility'] != 'host' => e['text'],
   'modelResponded'
       when e['purpose'] != 'compaction' && e['kind'] != 'incomplete' =>
@@ -22,7 +24,7 @@ String? visibleText(Json e) => switch (e['type']) {
 String? historyKind(Json event) => switch (event['type']) {
   'runStarted' => 'user',
   'inputReceived' => event['kind'],
-  'modelResponded' => 'assistant',
+  'modelResponded' || 'replyRegenerated' => 'assistant',
   'toolFinished' || 'toolReconciled' => 'toolResult',
   'toolProposed' => 'toolCall',
   'compactionCommitted' => 'summary',
@@ -31,7 +33,7 @@ String? historyKind(Json event) => switch (event['type']) {
 
 Tool historySearch(List<Json> Function() rows) => Tool(
   (args) {
-    final records = rows(), ref = args['ref'];
+    final records = Transcript.projectEvents(rows()), ref = args['ref'];
     final applied = records
         .where((e) => e['type'] == 'inputApplied')
         .map((e) => e['inputId'])
@@ -238,7 +240,8 @@ class ContextPlanner {
     bool skipCompaction = false,
     Json Function(Json)? protectEvidence,
   }) async {
-    final events = rows();
+    final journal = rows();
+    final events = Transcript.projectEvents(journal).toList();
     final results = {
       for (final e in events.where(
         (e) => ['toolFinished', 'toolReconciled'].contains(e['type']),
@@ -650,7 +653,14 @@ class ContextPlanner {
           'toSequence': cut,
           'sourceSha256': sha256
               .convert(
-                utf8.encode(covered.map((e) => '${jsonEncode(e)}\n').join()),
+                utf8.encode(
+                  journal
+                      .where(
+                        (e) => e['sequence'] is int && e['sequence'] <= cut,
+                      )
+                      .map((e) => '${jsonEncode(e)}\n')
+                      .join(),
+                ),
               )
               .toString(),
           ...safeDocuments,
