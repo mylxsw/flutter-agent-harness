@@ -822,6 +822,7 @@ class AgentController {
     }
     final cliBudget = execution?.budgetMicros;
     final prices = executionPrices(profile, cliBudget);
+    final roles = catalog.resolveSubagentRoles();
     final s = ensure();
     final rate = usageRate;
     final turnConnection = using;
@@ -883,6 +884,7 @@ class AgentController {
               : (tools, gate, deadline) => TaskEnvironment(
                   workspace: workspace.path,
                   model: () => catalog.build(taskProfile),
+                  roles: roles,
                   permissionMode: permissionMode,
                   tools: {...tools, ...taskToolNames},
                   policy: gate,

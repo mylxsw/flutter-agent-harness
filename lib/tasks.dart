@@ -53,9 +53,14 @@ enum TaskWorkspaceMode {
   final String wire;
 }
 
+const subagentRoleNamePattern = r'[a-z0-9][a-z0-9_-]{0,31}';
+
 final class TaskRequest {
   TaskRequest(Json args, {required String defaultKey})
-    : target = args['target'] as String,
+    : target = switch (args['target']) {
+        final String value => value,
+        _ => throw ToolFailure('invalidTaskTarget'),
+      },
       title = args['title'] as String,
       prompt = args['prompt'] as String,
       workspaceMode = TaskWorkspaceMode.values.singleWhere(
@@ -71,7 +76,7 @@ final class TaskRequest {
           : jsonDecode(jsonEncode(args['outputSchema'])) as Json,
       requestedPermissionMode = args['permissionMode'] as String? {
     if (!RegExp(
-      r'^(subagent:(coder|reviewer)|(?:cli|acp|mcp):[a-zA-Z0-9_-]+)$',
+      '^(subagent:$subagentRoleNamePattern|(?:cli|acp|mcp):[a-zA-Z0-9_-]+)\$',
     ).hasMatch(target)) {
       throw ToolFailure('invalidTaskTarget');
     }
@@ -352,6 +357,7 @@ final class TaskStore {
     required String Function(String) redact,
     bool Function(Object?)? redactScalar,
     required DateTime? deadlineAt,
+    String? roleBinding,
   }) {
     final previous = request.existing(this, owner, parentTaskId);
     if (previous != null) return previous;
@@ -392,6 +398,7 @@ final class TaskStore {
       'idempotencyKey': digest({'key': request.idempotencyKey}),
       'requestDigest': request.fingerprint,
       'target': request.target,
+      if (roleBinding != null) 'roleBinding': roleBinding,
       'pollCount': 0,
       'watch': {
         if (request.pollIntervalMs != null)

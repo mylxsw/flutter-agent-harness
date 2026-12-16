@@ -3,6 +3,8 @@ import 'package:flutter_agent_harness/configuration.dart';
 import 'dart:io';
 import 'paths.dart';
 import 'package:flutter_agent_harness/runtime.dart';
+import 'package:flutter_agent_harness/model.dart' show ThinkingLevel;
+import 'package:flutter_agent_harness/orchestrator.dart' show TaskRole;
 import 'package:flutter_agent_harness/policy.dart';
 import 'package:flutter_agent_harness/private_file.dart';
 import 'host.dart';
@@ -49,6 +51,7 @@ class Settings {
       : 'default';
   Json get connections => data['connections'];
   Json get aliases => data['aliases'];
+  Json get subagentRoles => data['subagentRoles'] as Json? ?? const {};
 
   /// Per-model overrides, keyed by `connection/model`.
   Json get modelSettings => data['models'];
@@ -177,6 +180,33 @@ class Settings {
           'aliases.${entry.key}.model must be CONNECTION/MODEL.',
         );
       validateOverrides(alias, 'aliases.${entry.key}', extra: const ['model']);
+    }
+    if (data.containsKey('subagentRoles') && data['subagentRoles'] is! Json) {
+      throw const FormatException('subagentRoles must be an object.');
+    }
+    for (final entry in subagentRoles.entries) {
+      final role = entry.value;
+      if (!TaskRole.isValidName(entry.key) ||
+          role is! Json ||
+          role.keys.any(
+            (key) => !const {
+              'model',
+              'instructions',
+              'description',
+              'thinkingLevel',
+            }.contains(key),
+          ) ||
+          role['model'] is! String ||
+          !RegExp(r'^\S+$').hasMatch(role['model']) ||
+          role['instructions'] is! String ||
+          (role['instructions'] as String).trim().isEmpty ||
+          role.containsKey('description') && role['description'] is! String ||
+          role.containsKey('thinkingLevel') &&
+              !ThinkingLevel.values.any(
+                (level) => level.name == role['thinkingLevel'],
+              )) {
+        throw const FormatException('Invalid subagentRoles entry.');
+      }
     }
     store = Directory(paths.store(data['store']));
     for (final c in connections.values) {

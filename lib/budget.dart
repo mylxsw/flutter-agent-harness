@@ -52,6 +52,7 @@ class BudgetLedger {
   // Descendants can outlive the writer that supplied sessionRemaining.
   ReservationGuard? guardReservation;
   final Json? prices;
+  final bool independentPrices;
   final _heldCosts = <String, int>{};
   int spent = 0;
   String shortfall = 'tokenBudget';
@@ -73,6 +74,7 @@ class BudgetLedger {
     this.parentScope,
     this.costLimit,
     this.prices,
+    this.independentPrices = false,
     this.shared,
     this.sessionRemaining,
   }) {
@@ -126,7 +128,14 @@ class BudgetLedger {
     int claim, {
     int output = 0,
     String purpose = 'turn',
-  }) => _reserve(id, claim, output, purpose, scope);
+  }) => _reserve(
+    id,
+    claim,
+    output,
+    purpose,
+    scope,
+    independentPrices ? this : null,
+  );
 
   bool _reserve(
     String id,
@@ -134,13 +143,24 @@ class BudgetLedger {
     int output,
     String purpose,
     String origin,
+    BudgetLedger? pricing,
   ) {
     if (claim < 0 || _reserved.containsKey(id))
       throw ArgumentError('Invalid reservation');
-    final projected = cost(claim - output, output);
-    if (costLimit != null &&
-        spent + _heldCosts.values.fold<int>(0, (a, b) => a + b) + projected >
-            costLimit!) {
+    final rate = pricing ?? this;
+    final projected = rate.cost(claim - output, output);
+    final incompatibleCurrency =
+        pricing != null &&
+        rate.prices != null &&
+        rate.prices!['currency'] != (prices?['currency'] ?? 'USD');
+    final limit = costLimit;
+    if (incompatibleCurrency ||
+        limit != null &&
+            (pricing != null && rate.prices == null ||
+                projected >
+                    limit -
+                        spent -
+                        _heldCosts.values.fold<int>(0, (a, b) => a + b))) {
       shortfall = 'costBudget';
       return false;
     }
@@ -148,13 +168,13 @@ class BudgetLedger {
     if (_remaining != null && claim > _remaining!) return false;
     final session = sessionRemaining?.call();
     if (session?.costMicros case final amount?
-        when prices == null || projected > amount) {
+        when rate.prices == null || projected > amount) {
       shortfall = 'costBudget';
       return false;
     }
     if (session?.tokens case final amount? when claim > amount) return false;
     if (shared case final parent?) {
-      if (!parent._reserve(id, claim, output, purpose, origin)) {
+      if (!parent._reserve(id, claim, output, purpose, origin, pricing)) {
         shortfall = parent.shortfall;
         return false;
       }
@@ -163,7 +183,7 @@ class BudgetLedger {
       'attemptId': id,
       'reservationId': id,
       'tokens': claim,
-      if (prices != null) 'costMicros': projected,
+      if (rate.prices != null) 'costMicros': projected,
       'purpose': purpose,
       'scopes': [scope, if (parentScope != null) parentScope],
       if (origin != scope) 'originScope': origin,
@@ -182,19 +202,29 @@ class BudgetLedger {
     settle(id, input + output, output: output);
   }
 
-  void settle(String id, int actual, {int output = 0, int? costMicros}) {
+  void settle(String id, int actual, {int output = 0, int? costMicros}) =>
+      _settle(id, actual, output, costMicros, independentPrices ? this : null);
+
+  void _settle(
+    String id,
+    int actual,
+    int output,
+    int? costMicros,
+    BudgetLedger? pricing,
+  ) {
     final claim = _reserved[id] ?? (throw StateError('Unknown reservation'));
-    final actualCost = costMicros ?? cost(actual - output, output);
+    final rate = pricing ?? this;
+    final actualCost = costMicros ?? rate.cost(actual - output, output);
     emit('budgetSettled', {
       'reservationId': id,
       'actual': {
         'tokens': actual,
-        if (prices != null) 'costMicros': actualCost,
+        if (rate.prices != null || costMicros != null) 'costMicros': actualCost,
       },
       'overrun': actual > claim ? actual - claim : 0,
       'bound': 'estimate',
     });
-    shared?.settle(id, actual, output: output, costMicros: costMicros);
+    shared?._settle(id, actual, output, costMicros, pricing);
     _reserved.remove(id);
     settled += actual;
     spent += actualCost;

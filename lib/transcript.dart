@@ -604,6 +604,12 @@ class Transcript {
         };
       }
       if (awaiting.isNotEmpty) {
+        final roleBindings = <String, String>{
+          for (final call in awaiting)
+            if (calls[call['toolCallId']]?['taskRoleBinding']
+                case final String binding)
+              call['toolCallId'] as String: binding,
+        };
         yield {
           'runId': run['runId'],
           'type': 'runPaused',
@@ -611,6 +617,7 @@ class Transcript {
           ...intervention,
           'recovered': true,
           'checkpoint': {
+            if (roleBindings.isNotEmpty) 'taskRoleBindings': roleBindings,
             'next': {
               'kind': 'toolCalls',
               'calls': awaiting,

@@ -2671,6 +2671,7 @@ class DurableSession {
       final limits = previousRows
           .where((e) => e['type'] == 'constraintsDeclared')
           .lastOrNull;
+      final requestedDeadline = resume ? deadline : null;
       if (resume) {
         tokenBudget = limits?['tokenBudget'];
         costLimit = limits?['costMicros'];
@@ -2679,13 +2680,6 @@ class DurableSession {
         final previousDeadline = previousRows
             .where((e) => e['deadline'] != null)
             .lastOrNull?['deadline'];
-        if (deadline != null)
-          writer.record({
-            'type': 'budgetExtended',
-            'runId': turn,
-            'deadline': deadline.toIso8601String(),
-            'requestId': request,
-          });
         deadline ??= previousDeadline == null
             ? null
             : DateTime.parse(previousDeadline);
@@ -2705,25 +2699,12 @@ class DurableSession {
           if (stallRepeat != null) 'stallRepeat': stallRepeat,
           'outputReserve': outputReserve ?? 8192,
         });
-      if (addTokens != null || addCost != null) {
-        if (!resume ||
-            addTokens != null && (tokenBudget == null || addTokens <= 0) ||
-            addCost != null && costLimit == null)
-          throw FormatException(
-            'Expected a positive top-up on a budgeted turn',
-          );
-        if (!previousRows.any(
-          (e) => e['type'] == 'budgetExtended' && e['requestId'] == request,
-        ))
-          writer.record({
-            'type': 'budgetExtended',
-            'runId': turn,
-            'scope': 'turn:$turn',
-            if (addTokens != null) 'tokens': addTokens,
-            if (addCost != null) 'costMicros': addCost,
-            'requestId': request,
-          });
-      }
+      final topUp = addTokens != null || addCost != null;
+      if (topUp &&
+          (!resume ||
+              addTokens != null && (tokenBudget == null || addTokens <= 0) ||
+              addCost != null && costLimit == null))
+        throw FormatException('Expected a positive top-up on a budgeted turn');
       if (state.events.length != writer.length)
         state = Transcript.fold(writer.rows);
       active = true;
@@ -2821,10 +2802,6 @@ class DurableSession {
             _liveInput!(input);
           });
       }
-      final rows = state.events.where((e) => e['runId'] == turn);
-      final extensions = rows
-          .where((e) => e['type'] == 'budgetExtended')
-          .fold<int>(0, (v, e) => v + (e['tokens'] as int? ?? 0));
       final sessionLimit = state.events
           .where(
             (e) =>
@@ -2847,6 +2824,83 @@ class DurableSession {
           ? null
           : accounting!.tasks.flush;
       if (dependencies != null) await dependencies();
+      final baseTools = _sessionTools(
+        gate,
+        workspace,
+        tools,
+        disabled,
+        client == null ? null : () => writer.rows,
+      );
+      for (final call in checkpointCalls) {
+        final tool = baseTools[call['name']];
+        if (!fileToolNames.contains(call['name'])) continue;
+        if (requiresLocalFiles(call) != (tool?.workspaceRoot != null)) {
+          throw const FormatException('Checkpoint tool workspace changed');
+        }
+      }
+      if (taskEnvironment != null && workspace != null)
+        verifyWorkspaceRoot(workspace.root);
+      // Use the same trusted configuration for preflight and execution.
+      final environment = taskRuntime == null || taskEnvironment == null
+          ? null
+          : taskEnvironment(
+              baseTools.entries
+                  .where(
+                    (entry) =>
+                        entry.value.metaFor(entry.key).visibility ==
+                        ToolVisibility.model,
+                  )
+                  .map((entry) => entry.key)
+                  .toSet(),
+              gate,
+              deadline,
+            ).protectEvidence(
+              (value) => maskKnownCredentials(
+                redactJournal?.call(value) ?? value,
+                _inputCredentials,
+              ),
+              scalar: hasInputCredentialScalar,
+            );
+      if (resume) {
+        Orchestrator.verifyCheckpointRoles(
+          pause!['checkpoint'] as Json,
+          checkpointCalls,
+          taskWait,
+          environment,
+        );
+        if (environment != null && taskWait != null) {
+          taskRuntime!.verifyRestoredWaitRoles(
+            writer.sessionId,
+            environment,
+            taskWait,
+          );
+        }
+      }
+      if (requestedDeadline != null)
+        writer.record({
+          'type': 'budgetExtended',
+          'runId': turn,
+          'deadline': requestedDeadline.toIso8601String(),
+          'requestId': request,
+        });
+      if (topUp &&
+          !previousRows.any(
+            (e) => e['type'] == 'budgetExtended' && e['requestId'] == request,
+          ))
+        writer.record({
+          'type': 'budgetExtended',
+          'runId': turn,
+          'scope': 'turn:$turn',
+          if (addTokens != null) 'tokens': addTokens,
+          if (addCost != null) 'costMicros': addCost,
+          'requestId': request,
+        });
+      if (state.events.length != writer.length)
+        state = Transcript.fold(writer.rows);
+      final rows = state.events.where((e) => e['runId'] == turn);
+      final extensions = rows
+          .where((e) => e['type'] == 'budgetExtended')
+          .fold<int>(0, (v, e) => v + (e['tokens'] as int? ?? 0));
       budgetRuntime = restoreTree ? accounting : taskRuntime;
       final taskDirectory = _taskBudgetDirectory(accounting);
       // A turn-only limit still needs prior receipts to identify replays.
@@ -3019,20 +3073,6 @@ class DurableSession {
                   ? sessionRemaining
                   : null,
             );
-      final baseTools = _sessionTools(
-        gate,
-        workspace,
-        tools,
-        disabled,
-        client == null ? null : () => writer.rows,
-      );
-      for (final call in checkpointCalls) {
-        final tool = baseTools[call['name']];
-        if (!fileToolNames.contains(call['name'])) continue;
-        if (requiresLocalFiles(call) != (tool?.workspaceRoot != null)) {
-          throw const FormatException('Checkpoint tool workspace changed');
-        }
-      }
       if (standaloneEntries case final entries?) {
         final parent = Orchestrator.sessionUsage(null, rows);
         final combined = Orchestrator.sessionUsage(
@@ -3050,32 +3090,12 @@ class DurableSession {
         owner: writer.sessionId,
         parentHistory: rows,
       );
-      if (taskEnvironment != null && workspace != null)
-        verifyWorkspaceRoot(workspace.root);
-      final scope = taskRuntime == null || taskEnvironment == null
+      final scope = environment == null
           ? null
           : TaskScope(
               sessionId: writer.sessionId,
               runId: turn,
-              environment:
-                  taskEnvironment(
-                    baseTools.entries
-                        .where(
-                          (entry) =>
-                              entry.value.metaFor(entry.key).visibility ==
-                              ToolVisibility.model,
-                        )
-                        .map((entry) => entry.key)
-                        .toSet(),
-                    gate,
-                    deadline,
-                  ).protectEvidence(
-                    (value) => maskKnownCredentials(
-                      redactJournal?.call(value) ?? value,
-                      _inputCredentials,
-                    ),
-                    scalar: hasInputCredentialScalar,
-                  ),
+              environment: environment,
               budget: tree!,
             );
       final continuations = writer.continuations;
@@ -3158,6 +3178,10 @@ class DurableSession {
                 );
               },
         checkpointCalls: checkpointCalls,
+        checkpointTaskRole: scope == null
+            ? null
+            : (call) =>
+                  Orchestrator.checkpointTaskRole(call, scope.environment),
         completedCalls: completedCalls,
         toolCheckpoint: taskWait,
         externalWakeIds:

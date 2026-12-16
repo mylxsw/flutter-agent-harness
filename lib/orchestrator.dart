@@ -26,7 +26,12 @@ import 'watcher.dart';
 import 'worktree.dart';
 
 export 'tasks.dart'
-    hide DispatchIdentity, DispatchReceipt, TaskDispatch, WaitingTask;
+    hide
+        DispatchIdentity,
+        DispatchReceipt,
+        TaskDispatch,
+        WaitingTask,
+        subagentRoleNamePattern;
 export 'worktree.dart';
 
 const taskToolNames = {
@@ -37,6 +42,82 @@ const taskToolNames = {
   'task_message',
   'task_cancel',
 };
+
+const _builtinSubagents = {'subagent:coder', 'subagent:reviewer'};
+
+bool _isNamedSubagent(Object? target) =>
+    target is String &&
+    target.startsWith('subagent:') &&
+    !_builtinSubagents.contains(target);
+
+/// A trusted host registration for a local, read-only subagent.
+final class TaskRole {
+  TaskRole({
+    required this.name,
+    required this.model,
+    required this.instructions,
+    required this.createClient,
+    this.description,
+    this.thinkingLevel,
+    this.modelRevision,
+    Json? prices,
+    this.outputReserve = 8192,
+  }) : prices = prices == null ? null : Map.unmodifiable(prices) {
+    if (!isValidName(name) ||
+        model.trim().isEmpty ||
+        instructions.trim().isEmpty ||
+        utf8.encode(instructions).length > 64 * 1024 ||
+        description != null &&
+            (description!.trim().isEmpty || description!.length > 256) ||
+        outputReserve < 1) {
+      throw const FormatException('Invalid subagent role.');
+    }
+    if (prices != null &&
+        (prices['currency'] is! String ||
+            (prices['currency'] as String).isEmpty ||
+            const ['inputPerMillion', 'outputPerMillion'].any((key) {
+              final rate = prices[key];
+              return rate is! num || !rate.isFinite || rate < 0;
+            }))) {
+      throw const FormatException('Invalid subagent model prices.');
+    }
+  }
+
+  static bool isValidName(String name) =>
+      RegExp('^$subagentRoleNamePattern\$').hasMatch(name) &&
+      !_builtinSubagents.contains('subagent:$name');
+
+  final String name, model, instructions;
+  final String? description;
+  final ThinkingLevel? thinkingLevel;
+  final int outputReserve;
+  final Json? prices;
+
+  /// An opaque version of the host's effective model configuration. Change
+  /// it if the same model name can point at a different endpoint or settings.
+  final String? modelRevision;
+
+  /// Build a fresh client using this registration's model, instructions and
+  /// thinking level. Credentials stay inside the host's factory.
+  final ModelClient Function(
+    String model,
+    String instructions,
+    ThinkingLevel? thinkingLevel,
+  )
+  createClient;
+
+  String get target => 'subagent:$name';
+
+  late final String _binding = digest({
+    'target': target,
+    'model': model,
+    'revision': modelRevision,
+    'instructions': instructions,
+    'thinkingLevel': thinkingLevel?.name,
+    'prices': prices,
+    'outputReserve': outputReserve,
+  });
+}
 
 final class TaskEnvironment {
   TaskEnvironment({
@@ -56,10 +137,26 @@ final class TaskEnvironment {
     this.deadline,
     this.privatePaths = const [],
     this.resumeContext,
-  }) : tools = Set.unmodifiable(tools);
+    Iterable<TaskRole> roles = const [],
+  }) : tools = Set.unmodifiable(tools),
+       roles = Map.unmodifiable(_roleTargets(roles));
+
+  static Map<String, TaskRole> _roleTargets(Iterable<TaskRole> roles) {
+    final targets = <String, TaskRole>{};
+    for (final role in roles) {
+      if (targets.containsKey(role.target)) {
+        throw const FormatException('Duplicate subagent role.');
+      }
+      targets[role.target] = role;
+    }
+    return targets;
+  }
 
   final String workspace, permissionMode;
   final ModelClient Function() model;
+
+  /// Registered custom roles indexed by their task dispatch targets.
+  final Map<String, TaskRole> roles;
   final Set<String> tools;
   final PolicyGate? policy;
   final void Function(Json)? event;
@@ -85,6 +182,7 @@ final class TaskEnvironment {
   }) => TaskEnvironment(
     workspace: workspace,
     model: model,
+    roles: roles.values,
     permissionMode: permissionMode,
     tools: tools,
     policy: policy,
@@ -171,10 +269,11 @@ final class TaskScope {
 }
 
 final class _LiveTask {
-  _LiveTask(this.request, this.parent, this.permissionMode);
+  _LiveTask(this.request, this.parent, this.permissionMode, this.role);
   final TaskRequest request;
   final TaskScope parent;
   final String permissionMode;
+  final TaskRole? role;
   final token = Cancellation();
   final steering = Steering();
   final inputs = <Json>[];
@@ -596,7 +695,7 @@ final class Orchestrator {
         ledger.settle(
           entry.key,
           entry.value['tokens'] as int,
-          costMicros: entry.value['costMicros'] as int?,
+          costMicros: entry.value['costMicros'] as int? ?? 0,
         );
       }
       return TreeBudget(
@@ -639,6 +738,103 @@ final class Orchestrator {
         last?['type'] == 'runPaused' &&
         last?['reason'] == 'awaitingTasks' &&
         last?['checkpoint']?['format'] == 1;
+  }
+
+  /// The checkpoint stores host evidence outside the model's tool arguments.
+  static String? checkpointTaskRole(Json call, TaskEnvironment? environment) {
+    final arguments = call['arguments'];
+    if (call['name'] != 'task_dispatch' || arguments is! Json) return null;
+    final target = arguments['target'];
+    if (!_isNamedSubagent(target)) return null;
+    return digest({
+      'target': target,
+      'role': environment?.roles[target]?._binding,
+    });
+  }
+
+  static void verifyCheckpointRoles(
+    Json checkpoint,
+    List<Json> calls,
+    Json? wait,
+    TaskEnvironment? environment,
+  ) {
+    final bindings = checkpoint['taskRoleBindings'];
+    if (bindings != null && bindings is! Json) {
+      throw ToolFailure('taskRoleChanged');
+    }
+    final admitted = admittedWaitCallId(wait);
+    for (final call in calls) {
+      final id = call['toolCallId'];
+      if (admitted != null && id == admitted) continue;
+      final expected = checkpointTaskRole(call, environment);
+      if (bindings == null && expected != null) {
+        throw ToolFailure('taskRoleBindingMissing');
+      }
+      if ((bindings as Json?)?[id] != expected) {
+        throw ToolFailure('taskRoleChanged');
+      }
+    }
+  }
+
+  void verifyRestoredWaitRoles(
+    String owner,
+    TaskEnvironment environment,
+    Json wait, {
+    String? parent,
+  }) {
+    final replayingDispatch = admittedWaitCallId(wait) != null;
+    for (final task in _selected(owner, wait, parent)) {
+      _verifyRestoredTaskRoles(
+        task,
+        environment,
+        replayingDispatch: replayingDispatch,
+      );
+    }
+  }
+
+  void _verifyAdmittedRole(TaskRecord task, TaskEnvironment environment) {
+    final data = task.toJson();
+    final target = data['target'];
+    if (_isNamedSubagent(target) &&
+        data['roleBinding'] != environment.roles[target]?._binding) {
+      throw ToolFailure('taskRoleChanged');
+    }
+  }
+
+  // Preflight before launching any worker or consuming its suspended journal.
+  // The original configuration can still resume the entire waiting chain.
+  void _verifyRestoredTaskRoles(
+    TaskRecord task,
+    TaskEnvironment environment, {
+    bool replayingDispatch = false,
+  }) {
+    if (task.state.terminal) return;
+    final reattaching = !_live.containsKey(task.id) && _canReattach(task);
+    // A dispatch replay checks the admitted role even when its worker is live.
+    if (replayingDispatch || reattaching) {
+      _verifyAdmittedRole(task, environment);
+    }
+    if (!reattaching) return;
+    final head = tasks.childHeads[task.id]!;
+    final saved = _StoredTaskLog.readWait(
+      _TaskContinuations(task.id, _unchanged, tasks.buffer),
+      head,
+    );
+    if (saved?['taskId'] != task.id || saved?['pause'] is! Json) return;
+    final pause = saved!['pause'] as Json;
+    final wait = pause['taskWait'];
+    final checkpoint = pause['checkpoint'];
+    if (pause['sessionId'] != task.owner ||
+        pause['runId'] != head['runId'] ||
+        pause['sequence'] != head['sequence'] ||
+        checkpoint is! Json ||
+        wait is! Json ||
+        !validTaskWait(wait))
+      return;
+    final calls = checkpoint['next']?['calls'];
+    if (calls is! List) return;
+    verifyCheckpointRoles(checkpoint, calls.cast<Json>(), wait, environment);
+    verifyRestoredWaitRoles(task.owner, environment, wait, parent: task.id);
   }
 
   bool _restorableChain(TaskRecord task) {
@@ -779,19 +975,27 @@ final class Orchestrator {
       throw ToolFailure('worktreeUnavailable');
     if (_closing != null) throw ToolFailure('taskEngineClosing');
     sweep();
-    parsePermissionMode(scope.environment.permissionMode);
+    final env = scope.environment;
+    parsePermissionMode(env.permissionMode);
     final previous = request.existing(
       tasks,
       scope.sessionId,
       scope.parentTaskId,
     );
+    final customTarget = _isNamedSubagent(request.target);
+    final role = env.roles[request.target];
+    if (customTarget && previous?.state.terminal != true) {
+      if (previous != null) _verifyAdmittedRole(previous, env);
+      if (role == null) throw ToolFailure('unknownTaskRole');
+    }
     final watcher = externalWatches;
-    if (watcher != null && watcher.supports(request.target)) {
+    final external = !customTarget && watcher?.supports(request.target) == true;
+    if (external) {
       // A terminal receipt is independent of the watcher. A speculative
       // transition, uncertain registration or new job still needs it.
       final receipt = previous == null ? null : tasks.committed(previous.id);
       if (receipt != null && receipt.state.terminal) return receipt;
-      if (watcher.failure case final failure?) throw failure;
+      if (watcher!.failure case final failure?) throw failure;
     }
     if (previous != null) {
       if (!_live.containsKey(previous.id) && _canReattach(previous)) {
@@ -803,13 +1007,22 @@ final class Orchestrator {
                 permissionModeRank(data['permissionMode'])) {
           throw ToolFailure('taskResumeMismatch');
         }
+        _verifyRestoredTaskRoles(previous, env);
         scope.budget.admit(scope.depth + 1);
-        _launch(previous, request, scope, data['permissionMode'], resume: true);
+        _launch(
+          previous,
+          request,
+          scope,
+          data['permissionMode'],
+          role,
+          resume: true,
+        );
       }
       return previous;
     }
-    final env = scope.environment;
-    final external = externalWatches?.supports(request.target) == true;
+    if (role != null && request.workspaceMode == TaskWorkspaceMode.remote) {
+      throw ToolFailure('taskExecutorUnavailable');
+    }
     if (external &&
         (request.workspaceMode != TaskWorkspaceMode.remote ||
             scope.parentTaskId != null ||
@@ -874,9 +1087,10 @@ final class Orchestrator {
         redact: env.redact,
         redactScalar: env.redactScalar,
         deadlineAt: deadline,
+        roleBinding: role?._binding,
       );
       if (external) return _dispatchExternal(task, scope, request, deadline);
-      _launch(task, request, scope, permissionMode);
+      _launch(task, request, scope, permissionMode, role);
       return task;
     } catch (_) {
       scope.budget._active--;
@@ -888,10 +1102,16 @@ final class Orchestrator {
     TaskRecord task,
     TaskRequest request,
     TaskScope scope,
-    String permissionMode, {
+    String permissionMode,
+    TaskRole? role, {
     bool resume = false,
   }) {
-    final active = _live[task.id] = _LiveTask(request, scope, permissionMode);
+    final active = _live[task.id] = _LiveTask(
+      request,
+      scope,
+      permissionMode,
+      role,
+    );
     _live[scope.parentTaskId]?.descendants.add(task.id);
     unawaited(
       Future.microtask(() => _execute(task, active, resume: resume)).catchError(
@@ -1158,7 +1378,14 @@ final class Orchestrator {
 
       verifyRoot();
       var executionRoot = admittedRoot;
-      final provider = env.model();
+      final role = live.role;
+      final provider = role == null
+          ? env.model()
+          : role.createClient(
+              role.model,
+              role.instructions,
+              role.thinkingLevel,
+            );
       final childRun = resume ? task.toJson()['childRunId'] as String : newId();
       if (request.workspaceMode == TaskWorkspaceMode.worktree) {
         final pending = {
@@ -1319,6 +1546,7 @@ final class Orchestrator {
     final childEnv = TaskEnvironment(
       workspace: workspace?.root ?? env.workspace,
       model: env.model,
+      roles: env.roles.values,
       permissionMode: live.permissionMode,
       tools: {
         for (final name in env.tools)
@@ -1375,6 +1603,8 @@ final class Orchestrator {
             (_, _) {},
             const [],
             shared: parent.budget.ledger,
+            independentPrices: live.role != null,
+            prices: live.role?.prices,
           );
     List<Json> checkpoint = const [];
     Json? toolCheckpoint;
@@ -1433,7 +1663,8 @@ final class Orchestrator {
             logDeltas: false,
             maxTurns: env.maxTurns,
             strictLimits: true,
-            outputReserve: env.outputReserve,
+            outputReserve: live.role?.outputReserve ?? env.outputReserve,
+            instructionTokenEstimate: tokens(live.role?.instructions ?? ''),
             ledger: childLedger,
             steering: live.steering,
             redactCredentialEvidence: env.redact,
@@ -1442,6 +1673,7 @@ final class Orchestrator {
             saveContinuation: log.continuations.save,
             history: log.modelHistory(checkpoint, provider.adapter),
             checkpointCalls: checkpoint,
+            checkpointTaskRole: (call) => checkpointTaskRole(call, childEnv),
             toolCheckpoint: toolCheckpoint,
             pendingInputs: () {
               final inputs = live.inputs.toList();
@@ -1993,6 +2225,17 @@ final class Orchestrator {
     const integer = {'type': 'integer', 'minimum': 1};
     const object = {'type': 'object'};
     const id = {'taskId': string};
+    final env = scope.environment;
+    final localTargets = [
+      ..._builtinSubagents,
+      for (final role in env.roles.values)
+        if (env.redact(role.target) == role.target)
+          [
+            role.target,
+            if (role.description case final description?)
+              env.redact(description),
+          ].join(' - '),
+    ];
     Tool tool(
       String name,
       String description,
@@ -2081,7 +2324,12 @@ final class Orchestrator {
         'task_dispatch',
         'Start a delegated task. Set wait to suspend this turn until the task needs intervention or ends.',
         {
-          'target': string,
+          'target': {
+            ...string,
+            if (env.roles.isNotEmpty)
+              'description':
+                  'Available local subagent targets are ${localTargets.join(', ')}.',
+          },
           'title': string,
           'prompt': string,
           'workspaceMode': {
@@ -2303,13 +2551,18 @@ final class _StoredTaskLog extends _TaskLog
     throw ToolFailure('taskResumeMismatch');
   }
 
-  Json restore(Json head, String prompt, String run) {
-    length = head['sequence'] as int;
+  static Json? readWait(Continuations continuations, Json head) {
     final saved = continuations.read({
-      'attemptId': 'wait-$length',
+      'attemptId': 'wait-${head['sequence']}',
       'continuation': head['checkpoint'],
     }, 'taskWait')?['data'];
-    if (saved is! Json ||
+    return saved is Json ? saved : null;
+  }
+
+  Json restore(Json head, String prompt, String run) {
+    length = head['sequence'] as int;
+    final saved = readWait(continuations, head);
+    if (saved == null ||
         saved['adapter'] != adapter ||
         saved['taskId'] != taskId ||
         saved['pause']?['sessionId'] != sessionId ||

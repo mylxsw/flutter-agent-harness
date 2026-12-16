@@ -150,6 +150,39 @@ harness --model corp/some-new-id
 
 For non-interactive initialization, pass a saved connection name or provide the environment reference explicitly with `harness init --non-interactive --provider … --model … --api-key-env VAR`. Use `--name` to create an alias.
 
+### Dynamic subagent roles
+
+Add `subagentRoles` to the user configuration to register local roles for
+`task_dispatch`. Each role names a catalog model or alias. Add a model to
+its connection's `models` list or give it a per-model entry when the endpoint
+doesn't publish a catalog.
+
+```json
+{
+  "subagentRoles": {
+    "summarizer": {
+      "model": "corp/qwen3-coder-plus",
+      "description": "Summarize source evidence",
+      "instructions": "Summarize the source and cite relevant file locations.",
+      "thinkingLevel": "low"
+    }
+  }
+}
+```
+
+The dispatch tool advertises `subagent:summarizer` and its optional description.
+Role names use lowercase letters, digits, underscores and hyphens, start with
+a letter or digit, and are up to 32 characters. `coder` and `reviewer` are
+reserved built-in roles. The optional thinking level is `off`, `low`,
+`medium` or `high` and uses the selected adapter's reasoning settings.
+Each role uses its model's output limit and prices. Set compatible prices
+for any role that needs to run under a monetary budget.
+
+A custom role has read-only local workspace access within the parent's
+authority. Its role instructions and task context go to the selected connection.
+Each parent turn uses its selected model. Reattaching an unfinished role task requires
+the original model configuration, instructions, thinking level and pricing.
+
 ## Non-interactive execution
 
 ```sh

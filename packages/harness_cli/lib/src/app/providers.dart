@@ -79,13 +79,17 @@ class ClientFactory {
     final client = ModelProfile(
       profile,
       instructions: profile['instructionsFile'] == null
-          ? null
+          ? profile['instructions'] as String?
           : File(profile['instructionsFile']).readAsStringSync(),
     ).build(entry.$4, apiKey: apiKey);
-    if (profile['provider'] == 'anthropic')
+    if (profile['thinkingLevel'] case final ThinkingLevel level) {
+      client.thinkingLevel = level;
+      client.thinkingBudget = null;
+    } else if (profile['provider'] == 'anthropic') {
       client.thinkingBudget = int.tryParse(
         env['ANTHROPIC_THINKING_BUDGET'] ?? '',
       );
+    }
     return client;
   }
 }

@@ -25,3 +25,9 @@ bool sameTaskWait(Map<String, dynamic> saved, Object? args) {
   }
   return true;
 }
+
+/// An admitted dispatch has a separate durable task receipt.
+Object? admittedWaitCallId(Object? wait) =>
+    wait is Map<String, dynamic> && wait['dispatch'] is Map<String, dynamic>
+    ? wait['toolCallId']
+    : null;
