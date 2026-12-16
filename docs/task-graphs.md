@@ -1,5 +1,8 @@
 # Run and recover local task graphs
 
+For parent-directed claims, review, and revision during a session, see
+[Controlled work items](controlled-work-items.md).
+
 The CLI can run static graph roles as model-backed subagents. Pass `--model CONNECTION/MODEL` or `--profile ALIAS` with the same selection on `graph run`, `status`, `resume`, and `resolve`. Each model receives the admitted snapshot and bound inputs, then produces the role's declared output artifacts. The graph journal pins the model executor on admission and reuses completed worker receipts on replay.
 
 Invocations without a model selection use the offline roles and local effect recorder. A

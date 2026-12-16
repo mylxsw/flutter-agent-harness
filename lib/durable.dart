@@ -3134,11 +3134,7 @@ class DurableSession {
                 if (treeBound) return;
                 final request = TaskRequest(arguments, defaultKey: call);
                 final tasks = taskRuntime!.tasks;
-                final prior = tasks.findKey(
-                  writer.sessionId,
-                  null,
-                  request.idempotencyKey,
-                );
+                final prior = request.previous(tasks, writer.sessionId, null);
                 final committed = prior == null
                     ? null
                     : tasks.committed(prior.id);

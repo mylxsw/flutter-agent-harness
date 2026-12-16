@@ -55,6 +55,78 @@ enum TaskWorkspaceMode {
 
 const subagentRoleNamePattern = r'[a-z0-9][a-z0-9_-]{0,31}';
 
+const workItemReviewPrompt = 'Review the work item.';
+
+enum WorkItemAction { claim, review, rework }
+
+/// An optional association on a regular task admission.
+final class TaskWorkItem {
+  TaskWorkItem._(
+    this.id,
+    this.action,
+    this.reviewer,
+    this.taskId,
+    this.sequence,
+  );
+
+  factory TaskWorkItem.parse(Object? value) {
+    if (value is! Json ||
+        value['id'] is! String ||
+        _itemId.stringMatch(value['id']) != value['id']) {
+      throw ToolFailure('invalidWorkItem');
+    }
+    final id = value['id'] as String;
+    return switch (value) {
+      {'action': 'claim', 'reviewer': final String reviewer}
+          when value.length == 3 =>
+        TaskWorkItem._(id, WorkItemAction.claim, reviewer, null, null),
+      {
+        'action': 'review' || 'rework',
+        'taskId': final String taskId,
+        'sequence': final int sequence,
+      }
+          when value.length == 4 &&
+              _taskId.stringMatch(taskId) == taskId &&
+              sequence > 0 =>
+        TaskWorkItem._(
+          id,
+          value['action'] == 'review'
+              ? WorkItemAction.review
+              : WorkItemAction.rework,
+          null,
+          taskId,
+          sequence,
+        ),
+      _ => throw ToolFailure('invalidWorkItem'),
+    };
+  }
+
+  static final _itemId = RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$');
+  static final _taskId = RegExp(r'^[a-f0-9]{32}$');
+
+  final String id;
+  final WorkItemAction action;
+  final String? reviewer, taskId;
+  final int? sequence;
+
+  Json toJson() => {
+    'id': id,
+    'action': action.name,
+    if (reviewer != null) 'reviewer': reviewer,
+    if (taskId != null) 'taskId': taskId,
+    if (sequence != null) 'sequence': sequence,
+  };
+
+  String get _key => digest({
+    'workItem': id,
+    'action': action.name,
+    if (action == WorkItemAction.review) 'taskId': taskId,
+  });
+
+  bool references(TaskRecord task) =>
+      taskId == task.id && sequence == task.sequence;
+}
+
 final class TaskRequest {
   TaskRequest(Json args, {required String defaultKey})
     : target = switch (args['target']) {
@@ -75,8 +147,22 @@ final class TaskRequest {
           ? null
           : jsonDecode(jsonEncode(args['outputSchema'])) as Json,
       requestedPermissionMode = args['permissionMode'] as String?,
+      workItem = args['workItem'] == null
+          ? null
+          : TaskWorkItem.parse(args['workItem']),
       openSession = args['openSession'] as bool? ?? false,
       subagentSessionId = args['subagentSessionId'] as String? {
+    final item = workItem;
+    if (item != null &&
+        (workspaceMode != TaskWorkspaceMode.inheritReadonly ||
+            usesSubagentSession ||
+            args.containsKey('idempotencyKey') ||
+            outputSchema != null ||
+            item.action == WorkItemAction.review &&
+                (prompt != workItemReviewPrompt ||
+                    requestedPermissionMode != null))) {
+      throw ToolFailure('invalidWorkItemTask');
+    }
     final sessionId = subagentSessionId;
     if (sessionId != null &&
         (openSession || !RegExp(r'^[a-f0-9]{32}$').hasMatch(sessionId))) {
@@ -105,6 +191,7 @@ final class TaskRequest {
   final TaskWorkspaceMode workspaceMode;
   final int? pollIntervalMs, deadlineMs, stallAfterMs;
   final Json? outputSchema;
+  final TaskWorkItem? workItem;
   final String? requestedPermissionMode;
   final bool openSession;
   final String? subagentSessionId;
@@ -121,6 +208,7 @@ final class TaskRequest {
     'stallAfterMs': stallAfterMs,
     'outputSchema': outputSchema,
     'permissionMode': requestedPermissionMode,
+    if (workItem case final item?) 'workItem': item.toJson(),
     if (openSession) 'openSession': true,
     if (subagentSessionId != null) 'subagentSessionId': subagentSessionId,
   });
@@ -136,15 +224,16 @@ typedef DispatchIdentity = ({
 });
 
 extension TaskDispatch on TaskRequest {
-  DispatchIdentity identity(String owner, String? parent) => (
-    owner: owner,
-    parent: parent,
-    key: digest({'key': idempotencyKey}),
-    fingerprint: fingerprint,
-  );
+  String get _keyDigest => workItem?._key ?? digest({'key': idempotencyKey});
+
+  DispatchIdentity identity(String owner, String? parent) =>
+      (owner: owner, parent: parent, key: _keyDigest, fingerprint: fingerprint);
+
+  TaskRecord? previous(TaskStore store, String owner, String? parent) =>
+      store._findKey(owner, parent, _keyDigest);
 
   TaskRecord? existing(TaskStore store, String owner, String? parent) {
-    final previous = store.findKey(owner, parent, idempotencyKey);
+    final previous = this.previous(store, owner, parent);
     if (previous != null && !identity(owner, parent).matches(previous._data)) {
       throw ToolFailure('taskIdempotencyConflict');
     }
@@ -174,6 +263,16 @@ final class TaskRecord {
   final int sequence;
   String get id => _data['taskId'] as String;
   String get owner => _data['sessionId'] as String;
+  TaskWorkItem? get workItem =>
+      _data['workItem'] == null ? null : TaskWorkItem.parse(_data['workItem']);
+  String get target => _data['target'] as String;
+  String? get workItemReviewerBinding =>
+      _data['workItemReviewerBinding'] as String?;
+  Json? get workItemReview => switch (_data['workItemReview']) {
+    final Json review => Map.unmodifiable(review),
+    _ => null,
+  };
+  String? get reason => _data['reason'] as String?;
   String get title => _data['taskTitle'] as String;
   String get rootRunId => _data['rootRunId'] as String;
   String? get externalWatchId => _data['externalWatchId'] as String?;
@@ -356,17 +455,18 @@ final class TaskStore {
 
   TaskRecord? lookup(String id) => _records[id];
 
-  TaskRecord? findKey(String owner, String? parent, String key) {
-    final keyDigest = digest({'key': key});
-    return _records.values
-        .where(
-          (record) =>
-              record.owner == owner &&
-              record.parentTaskId == parent &&
-              record._data['idempotencyKey'] == keyDigest,
-        )
-        .firstOrNull;
-  }
+  TaskRecord? findKey(String owner, String? parent, String key) =>
+      _findKey(owner, parent, digest({'key': key}));
+
+  TaskRecord? _findKey(String owner, String? parent, String keyDigest) =>
+      _records.values
+          .where(
+            (record) =>
+                record.owner == owner &&
+                record.parentTaskId == parent &&
+                record._data['idempotencyKey'] == keyDigest,
+          )
+          .firstOrNull;
 
   TaskRecord enqueue(
     TaskRequest request, {
@@ -380,6 +480,7 @@ final class TaskStore {
     bool Function(Object?)? redactScalar,
     required DateTime? deadlineAt,
     String? roleBinding,
+    String? workItemReviewerBinding,
     ({String binding, int turn})? subagentSession,
   }) {
     final previous = request.existing(this, owner, parentTaskId);
@@ -418,10 +519,13 @@ final class TaskStore {
       'workspace': workspace,
       if (fileRoot != null) 'fileRoot': fileRoot,
       'workspaceMode': request.workspaceMode.wire,
-      'idempotencyKey': digest({'key': request.idempotencyKey}),
+      'idempotencyKey': request._keyDigest,
       'requestDigest': request.fingerprint,
       'target': request.target,
       if (roleBinding != null) 'roleBinding': roleBinding,
+      if (request.workItem case final item?) 'workItem': item.toJson(),
+      if (workItemReviewerBinding != null)
+        'workItemReviewerBinding': workItemReviewerBinding,
       if (subagentSession != null) ...{
         'subagentSessionId': request.subagentSessionId ?? id,
         'subagentSessionTurn': subagentSession.turn,
