@@ -1,0 +1,54 @@
+# Coordinate controlled work items
+
+A parent session can use its existing task tools to assign text work, request
+independent review, request one revision if returned, and collect accepted
+deliverables. Use locally registered named subagent roles and the
+`inherit_readonly` workspace mode.
+
+1. Call `task_dispatch` with the worker as `target`, the work in `prompt`,
+   and `workItem: {"id":"facts","action":"claim","reviewer":"subagent:fact-checker"}`.
+   Choose a reviewer role distinct from the worker. The claim pins both role
+   registrations. Use an item ID of 1–64 letters, digits, underscores or hyphens,
+   starting with a letter or digit.
+2. Wait for the successful worker receipt. Call `task_dispatch` with the pinned
+   reviewer as `target`, `"Review the work item."` as `prompt`, and the same
+   work item ID. Set `action` to `review` and copy `taskId` and `sequence`
+   from the worker receipt into `workItem`. The runner supplies the stored
+   redacted title and deliverable. Define the acceptance criteria in the
+   reviewer's role instructions. The reviewer has no tools or steering and
+   returns a JSON verdict with `decision` (`approve` or `return`) and `reason`.
+3. If returned, the parent can explicitly call `task_dispatch` with the
+   original assignee, revision instructions in `prompt`, and `action` set
+   to `rework`. Copy `taskId` and `sequence` from the return receipt into
+   `workItem`. The runner supplies the prior deliverable and review reason.
+   Review the revised receipt by repeating step 2. A second return ends the
+   item with `workItemReworkExhausted`.
+4. Call `task_list` with `{"workItems":true}` for the audit trail and the
+   `accepted` collection. Use that collection as the input to final
+   synthesis. It contains only approved current text, linked to its worker
+   version and review receipt. The audit trail includes earlier receipts,
+   reasons, and any pending action. The normal task status path can inspect
+   individual receipts during work and review.
+
+Include the usual `title` and `workspaceMode` on each dispatch. Use `wait: true`
+or the ordinary `task_wait` tool. Controlled dispatch derives its key from
+the item and slot. Retry the same request to retrieve its receipt. Competing
+claims or conflicting requests cannot create another task for that slot.
+The orchestrator owns work-item admission and state changes. When a work
+item is restored, the ledger checks the reviewer's role and binding against
+the original claim and the review's task ID and sequence against the delivery.
+Resuming a work-item wait requires the task orchestrator and its tools.
+The task ledger preserves each admission and its first terminal receipt
+across restart. If the title matches credential patterns, the task ledger
+stores a redacted title.
+Controlled dispatch excludes caller-supplied keys, durable subagent sessions,
+and custom output schemas. Budgets, deadlines, task cancellation and tool
+policies still apply through the normal task runner. If a role binding changes,
+the original configuration is required to replay the dispatch or advance the
+item. An interrupted worker follows normal task recovery, which can mark its
+receipt terminal without starting a replacement.
+
+Dart hosts can use `TaskRequest`, `Orchestrator.dispatchAsync` and
+`Orchestrator.workItems(scope)` from `package:flutter_agent_harness/harness.dart`.
+Authenticated daemon clients can use `task.workItems` with the parent
+`sessionId` to get the same audit and accepted-result view.

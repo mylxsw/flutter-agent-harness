@@ -8,7 +8,7 @@ import 'watcher.dart';
 import 'storage.dart';
 
 export 'approval_coordinator.dart';
-export 'orchestrator.dart';
+export 'orchestrator.dart' hide WorkItemWriter;
 export 'model.dart' show ModelClient, ImageContent;
 export 'runtime.dart'
     show

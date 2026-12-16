@@ -55,6 +55,8 @@ Use the [ACP v1 guide](docs/acp.md) to run Harness as an agent for an IDE or ano
 
 The [local capability guide](docs/local-capabilities.md) covers Skill activation and stdio MCP discovery in the CLI.
 
+The [controlled work item guide](docs/controlled-work-items.md) covers unique claims, independent review, and accepted results.
+
 The [local task graph guide](docs/task-graphs.md) shows how to run a graph, verify its artifact handoffs and recover after interruption.
 
 ## Project controls

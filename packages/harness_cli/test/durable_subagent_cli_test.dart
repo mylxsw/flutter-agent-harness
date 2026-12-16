@@ -41,6 +41,191 @@ void main() {
   });
   tearDownAll(() => build?.deleteSync(recursive: true));
 
+  test('ordinary dispatch baseline for independent acceptance', () async {
+    final fixture = await Fixture.start(binary);
+    final elapsed = Stopwatch()..start();
+    Future<Json> dispatch(String key, String prompt, {bool review = false}) {
+      final label = 'team baseline turn ${fixture.dispatches.length}';
+      fixture.dispatches[label] = {
+        ...Fixture.request(key, prompt),
+        if (review) 'target': 'subagent:verifier',
+      };
+      return fixture.turn(label);
+    }
+
+    final alpha = await dispatch('alpha', 'team produce alpha');
+    final replay = await dispatch('alpha', 'team produce alpha');
+    expect(replay['taskId'], alpha['taskId']);
+    final duplicate = await dispatch(
+      'second alpha claim',
+      'team produce alpha',
+    );
+    expect(duplicate['taskId'], isNot(alpha['taskId']));
+    final beta = await dispatch('beta', 'team produce beta');
+    Future<Json> review(String key, Json work) => dispatch(
+      key,
+      'team verdict ${jsonEncode(work['output'])}',
+      review: true,
+    );
+    final acceptedAlpha = await review('review alpha', alpha);
+    final rejectedBeta = await review('review beta', beta);
+    expect(jsonDecode(acceptedAlpha['output'])['decision'], 'approve');
+    expect(jsonDecode(rejectedBeta['output'])['decision'], 'return');
+    final fixed = await dispatch('fix beta', 'team produce beta revised');
+    expect(
+      jsonDecode((await review('review fix', fixed))['output'])['decision'],
+      'approve',
+    );
+    final rows =
+        await fixture.client.call('task.list', {'sessionId': fixture.session})
+            as List;
+    expect(rows, hasLength(7));
+    expect(fixture.counts['team produce alpha'], [2, 0]);
+    // Ordinary receipts expose task outputs, with no authoritative acceptance
+    // view that excludes the rejected result and duplicate claim.
+    expect(rows.where((row) => row['output'] == 'beta=wrong'), hasLength(1));
+    expect(rows.every((row) => !row.containsKey('workItem')), isTrue);
+    fixture.reportTeamMetrics('ordinary', elapsed, accepted: 2, duplicates: 1);
+  });
+
+  test('controlled work items through compiled daemon and restart', () async {
+    final fixture = await Fixture.start(binary);
+    final elapsed = Stopwatch()..start();
+    Future<Json> run(Json args) {
+      final label = 'team controlled turn ${fixture.dispatches.length}';
+      fixture.dispatches[label] = args;
+      return fixture.turn(label);
+    }
+
+    final claimAlpha = Fixture.work('alpha', 'claim', 'team produce alpha');
+    final alpha = await run(claimAlpha);
+    for (var attempt = 0; attempt < 2; attempt++) {
+      expect((await run(claimAlpha))['taskId'], alpha['taskId']);
+    }
+    final beta = await run(Fixture.work('beta', 'claim', 'team produce beta'));
+    final alphaReview = await run(Fixture.work('alpha', 'review', null, alpha));
+    final betaReview = await run(Fixture.work('beta', 'review', null, beta));
+    expect(alphaReview['workItemReview']['decision'], 'approve');
+    expect(betaReview['workItemReview'], {
+      'decision': 'return',
+      'reason': 'Expected blue',
+    });
+    final rework = Fixture.work(
+      'beta',
+      'rework',
+      'team produce beta revised',
+      betaReview,
+    );
+    final fixed = await run(rework);
+    final fixedReview = await run(Fixture.work('beta', 'review', null, fixed));
+    expect(fixedReview['workItemReview']['decision'], 'approve');
+    final summary = await fixture.workItems();
+    expect((summary['accepted'] as List).map((row) => row['output']), [
+      'alpha=amber',
+      'beta=blue',
+    ]);
+    final items = (summary['workItems'] as List).cast<Json>();
+    expect(items[0], containsPair('assignee', 'subagent:recall'));
+    expect(items[0]['receipts'], hasLength(2));
+    expect(items[1], containsPair('round', 2));
+    expect(items[1]['receipts'], hasLength(4));
+    expect(fixture.counts['team produce alpha'], [1, 0]);
+    fixture.reportTeamMetrics(
+      'controlled',
+      elapsed,
+      accepted: 2,
+      duplicates: 0,
+    );
+
+    final childRequests = fixture.counts.values.fold<int>(
+      0,
+      (sum, n) => sum + n[0],
+    );
+    await fixture.restart();
+    expect(await fixture.workItems(), summary);
+    expect((await run(claimAlpha))['taskId'], alpha['taskId']);
+    expect((await run(rework))['taskId'], fixed['taskId']);
+    expect(
+      await run(Fixture.work('beta', 'review', null, beta)),
+      containsPair('reason', 'staleWorkItemVersion'),
+    );
+    fixture.workItemLists.add('team summary');
+    expect(await fixture.turn('team summary'), summary);
+    expect(
+      fixture.counts.values.fold<int>(0, (sum, n) => sum + n[0]),
+      childRequests,
+    );
+  });
+
+  test(
+    'compiled daemon restores a returned version without accepting it',
+    () async {
+      final fixture = await Fixture.start(binary);
+      fixture.dispatches['team rejected claim'] = Fixture.work(
+        'beta',
+        'claim',
+        'team produce beta',
+      );
+      final work = await fixture.turn('team rejected claim');
+      final args = Fixture.work('beta', 'review', null, work);
+      fixture.dispatches['team return decision'] = args;
+      final decision = await fixture.turn('team return decision');
+      expect(decision['workItemReview'], {
+        'decision': 'return',
+        'reason': 'Expected blue',
+      });
+      final before = await fixture.workItems();
+      expect(before['accepted'], isEmpty);
+      final item = (before['workItems'] as List).single;
+      expect(item, containsPair('state', 'returned'));
+      expect(item, containsPair('nextAction', 'rework'));
+
+      await fixture.restart();
+      expect(await fixture.workItems(), before);
+      fixture.dispatches['team return replay'] = args;
+      expect(await fixture.turn('team return replay'), decision);
+      expect(fixture.counts['team produce beta'], [1, 0]);
+      expect(fixture.counts.values, hasLength(2));
+      expect(fixture.counts.values, everyElement([1, 0]));
+    },
+  );
+
+  test(
+    'compiled daemon preserves a controlled wait after reviewer revocation',
+    () async {
+      late Json receipt;
+      final fixture = await Fixture.start(
+        binary,
+        prepare: (fixture) async {
+          fixture.dispatches['team paused'] = Fixture.work(
+            'alpha',
+            'claim',
+            'team produce alpha',
+          );
+          receipt = await fixture.seedPausedDispatch('team paused');
+        },
+      );
+      final journal = Directory(p.join(fixture.store.path, fixture.session));
+      final before = Session.history(journal).toList();
+      expect(before.last, containsPair('reason', 'awaitingTasks'));
+      final original = fixture.config.readAsStringSync();
+      final revoked = jsonDecode(original) as Json;
+      (revoked['subagentRoles'] as Json).remove('verifier');
+      fixture.config.writeAsStringSync(jsonEncode(revoked));
+      await expectLater(
+        fixture.submitTurn('', resume: true),
+        throwsA(isA<DaemonError>()),
+      );
+      expect(Session.history(journal).toList(), before);
+      expect(fixture.counts['team produce alpha'], [1, 0]);
+      fixture.config.writeAsStringSync(original);
+      final restored = await fixture.submitTurn('', resume: true);
+      expect(restored['status'], 'completed');
+      expect(jsonDecode(restored['answer']), receipt);
+      expect(fixture.counts['team produce alpha'], [1, 0]);
+    },
+  );
+
   test('fresh dispatch needs a second file read after restart', () async {
     final fixture = await Fixture.start(binary);
     final initial = await fixture.turn('fresh alpha');
@@ -245,6 +430,7 @@ class Fixture {
   final counts = <String, List<int>>{};
   final dispatches = <String, Json>{};
   final closures = <String, String>{};
+  final workItemLists = <String>{};
   final parentRequests = <String, int>{};
   final childContext = <String, String>{};
 
@@ -290,6 +476,11 @@ class Fixture {
           },
         },
         'subagentRoles': {
+          'verifier': {
+            'model': 'fixture/child',
+            'instructions': 'Review the supplied result.',
+            'tools': [],
+          },
           'recall': {
             'model': 'fixture/child',
             'instructions': 'Report the requested fact.',
@@ -439,6 +630,9 @@ class Fixture {
       parentRequests.update(user, (value) => value + 1, ifAbsent: () => 1);
       if (results.isNotEmpty)
         return response(results.last['content'] as String);
+      if (workItemLists.contains(user)) {
+        return response(null, 'task_list', {'workItems': true});
+      }
       if (closures[user] case final id?) {
         return response(null, 'task_cancel', {'subagentSessionId': id});
       }
@@ -451,6 +645,27 @@ class Fixture {
     expect(body['model'], 'child');
     final count = counts.putIfAbsent(user, () => [0, 0]);
     count[0]++;
+    if (user.startsWith('team produce ')) {
+      if (user.contains('\n')) {
+        final evidence = jsonDecode(user.split('\n').last) as Json;
+        expect(evidence['deliverable'], 'beta=wrong');
+        expect(evidence['feedback'], 'Expected blue');
+      }
+      return response(switch (user.split('\n').first) {
+        'team produce alpha' => 'alpha=amber',
+        'team produce beta' => 'beta=wrong',
+        'team produce beta revised' => 'beta=blue',
+        _ => throw StateError('Unexpected work prompt'),
+      });
+    }
+    if (user.startsWith('Review the supplied deliverable')) {
+      expect(body['tools'] ?? [], isEmpty);
+      final evidence = jsonDecode(user.split('\n').last) as Json;
+      return verdict(evidence['deliverable']);
+    }
+    if (user.startsWith('team verdict ')) {
+      return verdict(jsonDecode(user.substring('team verdict '.length)));
+    }
     final file = user.split(' ').last;
     if (results.isNotEmpty) {
       final result = jsonDecode(results.single['content']) as Json;
@@ -471,6 +686,51 @@ class Fixture {
     }
     count[1]++;
     return response(null, 'read_file', {'path': file});
+  }
+
+  Future<Json> workItems() async =>
+      await client.call('task.workItems', {'sessionId': session}) as Json;
+
+  static Json verdict(String deliverable) {
+    final approved = deliverable != 'beta=wrong';
+    return response(
+      jsonEncode({
+        'decision': approved ? 'approve' : 'return',
+        'reason': approved ? 'Matches expected fact' : 'Expected blue',
+      }),
+    );
+  }
+
+  static Json work(String id, String action, String? prompt, [Json? receipt]) =>
+      {
+        ...request('unused', prompt ?? 'Review the work item.')
+          ..remove('idempotencyKey'),
+        if (action == 'review') 'target': 'subagent:verifier',
+        'workItem': {
+          'id': id,
+          'action': action,
+          if (action == 'claim') 'reviewer': 'subagent:verifier',
+          if (receipt != null) ...{
+            'taskId': receipt['taskId'],
+            'sequence': receipt['sequence'],
+          },
+        },
+      };
+
+  void reportTeamMetrics(
+    String label,
+    Stopwatch elapsed, {
+    required int accepted,
+    required int duplicates,
+  }) {
+    final parent = parentRequests.values.fold(0, (sum, n) => sum + n);
+    final child = counts.values.fold(0, (sum, count) => sum + count[0]);
+    final requests = parent + child;
+    print(
+      'Team $label: accepted=$accepted duplicates=$duplicates '
+      'elapsedMs=${elapsed.elapsedMilliseconds} parent=$parent child=$child '
+      'inputTokens=${requests * 128} outputTokens=${requests * 16} cost=0',
+    );
   }
 
   static Json request(String key, String prompt) => {

@@ -54,6 +54,7 @@ or rejected operation, `-32001` a busy session, execution or task ledger,
 | `approval.submit` | `sessionId, approvalId, payloadDigest, origin: {sessionId, runId, toolCallId}, grant`. Optional `reason` | `{receipt}`, including `applied`, `duplicate`, `conflict`, `expired`, `invalid` and `cancelled` |
 | `question.submit` | `sessionId, questionId, answer`. Optional `taskId` | Boolean indicating the answer was accepted |
 | `task.list` | `sessionId` | Array of current and historical task records |
+| `task.workItems` | `sessionId` | Work-item receipts, pending actions and accepted current deliverables |
 | `task.status` | `sessionId, taskId` | Task record |
 | `task.cancel` | `sessionId, taskId` | Resulting task record |
 | `task.message` | `sessionId, taskId`, plus `text` or `questionId, answer` for a delegated input request | `{taskId, accepted}` |
