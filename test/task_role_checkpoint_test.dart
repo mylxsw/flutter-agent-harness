@@ -520,17 +520,31 @@ void main() {
     });
   }
 
-  for (final nested in [false, true]) {
+  for (final (nested, linked) in [
+    (false, false),
+    (true, false),
+    if (!Platform.isWindows) (true, true),
+  ]) {
     test(
-      'pending role dispatch survives restart and drift (nested=$nested)',
+      'pending role dispatch survives restart and drift (nested=$nested, linked=$linked)',
       () async {
+        Link? workspaceLink;
+        Directory? workspace;
+        if (linked) {
+          final fixture = Directory.systemTemp.createTempSync('role-linked-');
+          addTearDown(() => fixture.deleteSync(recursive: true));
+          workspace = Directory('${fixture.path}/real')..createSync();
+          File('${workspace.path}/note').writeAsStringSync('original');
+          workspaceLink = Link('${fixture.path}/alias')
+            ..createSync(workspace.path);
+        }
         final taskStore = ExampleStore();
         final sessionStore = ExampleStore();
         final sessions = Sessions(sessionStore);
         final owner = await sessions.create();
         final repository = sessions.session(owner);
         final initialRequests = <String>[], recoveryRequests = <String>[];
-        final initialReceipts = <String>[], recoveryReceipts = <String>[];
+        final initialReceipts = <Json>[], recoveryReceipts = <Json>[];
         final extensionRequests = <String>[];
         var recovering = false;
         var recoveryTraffic = 0;
@@ -554,10 +568,13 @@ void main() {
                   },
                 }
               else if (prompt == 'delegate' && contents.length == 1)
-                for (final (target, message) in [
-                  ('subagent:reviewer', 'read'),
-                  ('subagent:audit', 'inspect'),
-                ])
+                for (final (target, message)
+                    in linked
+                        ? [('subagent:audit', 'bound')]
+                        : [
+                            ('subagent:reviewer', 'read'),
+                            ('subagent:audit', 'inspect'),
+                          ])
                   {
                     'functionCall': {
                       'name': 'task_dispatch',
@@ -566,13 +583,27 @@ void main() {
                         'target': target,
                         'prompt': message,
                         'wait': true,
+                        if (linked) 'openSession': true,
                       },
                     },
                   }
+              else if (prompt == 'bound' && contents.length == 1)
+                {
+                  'functionCall': {
+                    'name': 'read_file',
+                    'args': {'path': 'note'},
+                  },
+                }
               else
                 {'text': 'done'},
             ];
-            if (prompt == 'read' || prompt == 'inspect') {
+            if (prompt == 'bound' && contents.length > 1) {
+              final result =
+                  contents[2]['parts'].first['functionResponse']['response']
+                      as Json;
+              expect(result['content'], 'original');
+            }
+            if (const {'read', 'inspect', 'bound'}.contains(prompt)) {
               (recovering ? recoveryRequests : initialRequests).add(
                 '$prompt:$model',
               );
@@ -581,9 +612,7 @@ void main() {
               final response =
                   contents[2]['parts'].first['functionResponse']['response']
                       as Json;
-              (recovering ? recoveryReceipts : initialReceipts).add(
-                response['taskId'] as String,
-              );
+              (recovering ? recoveryReceipts : initialReceipts).add(response);
             }
             yield {
               'candidates': [
@@ -599,9 +628,10 @@ void main() {
         );
         TaskEnvironment environment(String? model, {required bool revoked}) =>
             TaskEnvironment(
+              workspace: workspaceLink?.path ?? '',
               model: () => client('parent'),
               permissionMode: 'default',
-              tools: taskToolNames,
+              tools: {...taskToolNames, if (linked) 'read_file'},
               outputReserve: 128,
               roles: [
                 if (model != null)
@@ -610,7 +640,9 @@ void main() {
                     model: model,
                     instructions: 'Inspect the fixture.',
                     prices: zeroPrices,
-                    tools: revoked ? const [] : const ['task_list'],
+                    tools: revoked
+                        ? const []
+                        : ['task_list', if (linked) 'read_file'],
                     createClient: (model, brief, _) =>
                         client(model)..instructions = brief,
                   ),
@@ -677,7 +709,9 @@ void main() {
         expect(runtime.statusFor(owner, waitingTask)['state'], 'succeeded');
         await initialSession.close();
         await initial.close();
-        final firstId = nested ? initialReceipts.single : waitingTask;
+        final firstId = nested
+            ? initialReceipts.single['taskId'] as String
+            : waitingTask;
         if (nested) {
           final key = taskStore.data.keys.single;
           final saved = taskStore.data[key]!;
@@ -703,12 +737,31 @@ void main() {
           );
           taskStore.data[key] = JournalData(retained, blobs: saved.blobs);
         }
-        expect(initialRequests, ['read:parent', if (nested) 'inspect:A']);
+        expect(
+          initialRequests,
+          linked
+              ? ['bound:A', 'bound:A']
+              : ['read:parent', if (nested) 'inspect:A'],
+        );
         recovering = true;
         final restored = await open();
         addTearDown(restored.close);
         final worker = restored.orchestrator!;
-        expect(worker.statusFor(owner, firstId)['output'], 'done');
+        Iterable<Json> auditEvents() => taskStore.data.values.single.rows.where(
+          (row) => row['childTask'] == firstId,
+        );
+        final originalAuditEvents = auditEvents().toList();
+        final firstReceipt = worker.statusFor(owner, firstId);
+        expect(firstReceipt['output'], 'done');
+        if (linked) {
+          expect(firstReceipt['subagentSessionId'], firstId);
+          expect(firstReceipt['progress'], {'completedTools': 1});
+          final outer = worker.statusFor(owner, waitingTask);
+          expect(outer['workspace'], workspaceLink!.path);
+          expect(outer['fileRoot'], workspace!.resolveSymbolicLinksSync());
+          expect(firstReceipt['fileRoot'], outer['fileRoot']);
+          File('${workspace.path}/note').writeAsStringSync('modified');
+        }
         final session = DurableSession.stored(repository, engine: restored);
         addTearDown(session.close);
         Future<void> resume(
@@ -788,6 +841,28 @@ void main() {
           );
           expect((await session.read()).pause!['sequence'], pause['sequence']);
         }
+        if (linked) {
+          final originalTaskRows = taskStore.data.values.single.rows.toList();
+          final other = Directory('${workspace!.parent.path}/other')
+            ..createSync();
+          workspaceLink!.updateSync(other.path);
+          await expectLater(
+            resume('A'),
+            throwsA(
+              isA<ToolFailure>().having(
+                (e) => e.reason,
+                'reason',
+                'workspaceChanged',
+              ),
+            ),
+          );
+          expect(await repository.history(), originalHistory);
+          expect((await session.read()).pause, pause);
+          expect(taskStore.data.values.single.rows, originalTaskRows);
+          expect(worker.statusFor(owner, firstId), firstReceipt);
+          expect(recoveryTraffic, 0);
+          workspaceLink.updateSync(workspace.path);
+        }
         await resume('A', extend: true);
         final extensions = (await repository.history())
             .where((row) => row['type'] == 'budgetExtended')
@@ -808,8 +883,14 @@ void main() {
         expect(extensions.map((row) => row['requestId']).toSet(), {
           extensionRequests.last,
         });
-        expect(recoveryRequests, ['inspect:A']);
-        expect(recoveryReceipts, [firstId]);
+        expect(recoveryRequests, linked ? isEmpty : ['inspect:A']);
+        expect(recoveryReceipts.single['taskId'], firstId);
+        expect(worker.statusFor(owner, firstId), firstReceipt);
+        if (linked) {
+          expect(recoveryReceipts.single, initialReceipts.single);
+          expect(auditEvents(), originalAuditEvents);
+          expect(recoveryTraffic, 2);
+        }
       },
     );
   }

@@ -984,7 +984,7 @@ final class Orchestrator {
       data['target'],
       data['workspaceMode'],
       data['permissionMode'],
-      environment.workspace,
+      _verifiedLocalTaskRoot(data, environment.workspace),
       task.deadlineAt,
     );
     verifyCheckpointRoles(checkpoint, calls, wait, child);
@@ -1080,6 +1080,15 @@ final class Orchestrator {
 
   String _worktreeLocation() =>
       digest({'directory': worktrees.verifiedDirectory});
+
+  String _verifiedLocalTaskRoot(Json data, String workspace) {
+    final admitted = (data['fileRoot'] ?? data['workspace']) as String;
+    final current = workspace.isEmpty
+        ? ''
+        : Directory(workspace).resolveSymbolicLinksSync();
+    if (current != admitted) throw ToolFailure('workspaceChanged');
+    return admitted;
+  }
 
   String _worktreeRoot(Json data) {
     final root = (data['fileRoot'] ?? data['workspace']) as String;
@@ -1665,18 +1674,8 @@ final class Orchestrator {
         return;
       }
       final recorded = task.toJson();
-      final admittedRoot =
-          recorded['fileRoot'] as String? ?? recorded['workspace'] as String;
-      void verifyRoot() {
-        if (env.workspace.isNotEmpty &&
-            Directory(env.workspace).resolveSymbolicLinksSync() !=
-                admittedRoot) {
-          throw ToolFailure('workspaceChanged');
-        }
-      }
-
-      verifyRoot();
-      var executionRoot = admittedRoot;
+      String verifyRoot() => _verifiedLocalTaskRoot(recorded, env.workspace);
+      var executionRoot = verifyRoot();
       final role = live.role;
       final provider = role == null
           ? env.model()
