@@ -164,7 +164,8 @@ doesn't publish a catalog.
       "model": "corp/qwen3-coder-plus",
       "description": "Summarize source evidence",
       "instructions": "Summarize the source and cite relevant file locations.",
-      "thinkingLevel": "low"
+      "thinkingLevel": "low",
+      "tools": ["read_file", "list_dir"]
     }
   }
 }
@@ -179,9 +180,16 @@ Each role uses its model's output limit and prices. Set compatible prices
 for any role that needs to run under a monetary budget.
 
 A custom role has read-only local workspace access within the parent's
-authority. Its role instructions and task context go to the selected connection.
+authority. The optional `tools` array further limits the tools advertised to
+the model and available for execution. Use exact, case-sensitive names.
+Omit the array to inherit the existing local tool set or use `[]` to expose
+no tools. A name only takes effect when the parent and local executor both
+provide it. Descendants inherit the filtered set, including any restrictions
+on task delegation. Existing path and approval rules still apply.
+Role instructions and task context go to the selected connection.
 Each parent turn uses its selected model. Reattaching an unfinished role task requires
-the original model configuration, instructions, thinking level and pricing.
+the original model configuration, instructions, thinking level, pricing and
+effective tool set.
 
 ## Non-interactive execution
 

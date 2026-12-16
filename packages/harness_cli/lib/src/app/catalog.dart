@@ -1047,6 +1047,7 @@ class Catalog {
       model: '${connection.name}/${parts.$2}',
       instructions: instructions,
       description: description,
+      tools: (role['tools'] as List?)?.cast<String>(),
       thinkingLevel: level == null ? null : ThinkingLevel.values.byName(level),
       modelRevision: digest({
         'connection': connection.checkFingerprint,

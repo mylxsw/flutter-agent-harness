@@ -62,7 +62,9 @@ final class TaskRole {
     this.modelRevision,
     Json? prices,
     this.outputReserve = 8192,
-  }) : prices = prices == null ? null : Map.unmodifiable(prices) {
+    Iterable<String>? tools,
+  }) : prices = prices == null ? null : Map.unmodifiable(prices),
+       tools = tools == null ? null : Set.unmodifiable(tools) {
     if (!isValidName(name) ||
         model.trim().isEmpty ||
         instructions.trim().isEmpty ||
@@ -81,17 +83,28 @@ final class TaskRole {
             }))) {
       throw const FormatException('Invalid subagent model prices.');
     }
+    if (this.tools?.any((name) => !isValidToolName(name)) ?? false) {
+      throw const FormatException('Invalid subagent tool name.');
+    }
   }
 
   static bool isValidName(String name) =>
       RegExp('^$subagentRoleNamePattern\$').hasMatch(name) &&
       !_builtinSubagents.contains('subagent:$name');
 
+  static bool isValidToolName(Object? name) =>
+      name is String && _toolName.stringMatch(name) == name;
+
+  static final _toolName = RegExp(r'^[A-Za-z0-9_-]+$');
+
   final String name, model, instructions;
   final String? description;
   final ThinkingLevel? thinkingLevel;
   final int outputReserve;
   final Json? prices;
+
+  /// An optional exact tool allowlist. An empty set exposes no tools.
+  final Set<String>? tools;
 
   /// An opaque version of the host's effective model configuration. Change
   /// it if the same model name can point at a different endpoint or settings.
@@ -198,6 +211,76 @@ final class TaskEnvironment {
     deadline: deadline,
     privatePaths: privatePaths,
     resumeContext: resumeContext,
+  );
+
+  Set<String> _childTools(
+    String target,
+    Object? workspaceMode,
+    String permissionMode,
+  ) {
+    if (workspaceMode == TaskWorkspaceMode.remote.wire) return const {};
+    final allowlist = roles[target]?.tools;
+    // Only tools implemented by the local child runner can be inherited.
+    return {
+      for (final name in {
+        ...taskToolNames,
+        'ask_user',
+        if (workspace.isNotEmpty) ...{
+          'list_dir',
+          'read_file',
+          if (workspaceMode == TaskWorkspaceMode.worktree.wire &&
+              target == 'subagent:coder' &&
+              permissionMode != 'plan') ...{
+            'write_file',
+            'edit_file',
+            'delete_file',
+          },
+        },
+      })
+        if (tools.contains(name) && (allowlist?.contains(name) ?? true)) name,
+    };
+  }
+
+  String? _roleBinding(
+    String target,
+    Object? workspaceMode, {
+    bool legacy = false,
+  }) {
+    final role = roles[target];
+    if (role == null) return null;
+    // Older journals carry only the registration digest. They can resume
+    // with the original role when it still inherits the default tool set.
+    if (legacy) return role.tools == null ? role._binding : null;
+    return digest({
+      'role': role._binding,
+      'tools': _childTools(target, workspaceMode, permissionMode).toList()
+        ..sort(),
+    });
+  }
+
+  TaskEnvironment _forChild(
+    String target,
+    Object? workspaceMode,
+    String mode,
+    String root,
+    DateTime? childDeadline,
+  ) => TaskEnvironment(
+    workspace: root,
+    model: model,
+    roles: roles.values,
+    permissionMode: mode,
+    tools: _childTools(target, workspaceMode, mode),
+    policy: policy,
+    event: event,
+    approve: approve,
+    externalApprovals: externalApprovals,
+    approvalTtl: approvalTtl,
+    maxTurns: maxTurns,
+    outputReserve: outputReserve,
+    redact: redact,
+    redactScalar: redactScalar,
+    deadline: childDeadline,
+    privatePaths: privatePaths,
   );
 }
 
@@ -741,14 +824,26 @@ final class Orchestrator {
   }
 
   /// The checkpoint stores host evidence outside the model's tool arguments.
-  static String? checkpointTaskRole(Json call, TaskEnvironment? environment) {
+  static String? checkpointTaskRole(Json call, TaskEnvironment? environment) =>
+      _checkpointTaskRole(call, environment);
+
+  static String? _checkpointTaskRole(
+    Json call,
+    TaskEnvironment? environment, {
+    bool legacy = false,
+  }) {
     final arguments = call['arguments'];
     if (call['name'] != 'task_dispatch' || arguments is! Json) return null;
     final target = arguments['target'];
     if (!_isNamedSubagent(target)) return null;
+    if (legacy && environment?.roles[target]?.tools != null) return null;
     return digest({
       'target': target,
-      'role': environment?.roles[target]?._binding,
+      'role': environment?._roleBinding(
+        target as String,
+        arguments['workspaceMode'],
+        legacy: legacy,
+      ),
     });
   }
 
@@ -770,7 +865,11 @@ final class Orchestrator {
       if (bindings == null && expected != null) {
         throw ToolFailure('taskRoleBindingMissing');
       }
-      if ((bindings as Json?)?[id] != expected) {
+      final recorded = (bindings as Json?)?[id];
+      if (recorded != expected &&
+          (recorded == null ||
+              recorded !=
+                  _checkpointTaskRole(call, environment, legacy: true))) {
         throw ToolFailure('taskRoleChanged');
       }
     }
@@ -795,8 +894,12 @@ final class Orchestrator {
   void _verifyAdmittedRole(TaskRecord task, TaskEnvironment environment) {
     final data = task.toJson();
     final target = data['target'];
-    if (_isNamedSubagent(target) &&
-        data['roleBinding'] != environment.roles[target]?._binding) {
+    if (!_isNamedSubagent(target)) return;
+    final binding = data['roleBinding'];
+    final mode = data['workspaceMode'];
+    if (binding == null ||
+        (binding != environment._roleBinding(target, mode) &&
+            binding != environment._roleBinding(target, mode, legacy: true))) {
       throw ToolFailure('taskRoleChanged');
     }
   }
@@ -833,8 +936,16 @@ final class Orchestrator {
       return;
     final calls = checkpoint['next']?['calls'];
     if (calls is! List) return;
-    verifyCheckpointRoles(checkpoint, calls.cast<Json>(), wait, environment);
-    verifyRestoredWaitRoles(task.owner, environment, wait, parent: task.id);
+    final data = task.toJson();
+    final child = environment._forChild(
+      data['target'],
+      data['workspaceMode'],
+      data['permissionMode'],
+      environment.workspace,
+      task.deadlineAt,
+    );
+    verifyCheckpointRoles(checkpoint, calls.cast<Json>(), wait, child);
+    verifyRestoredWaitRoles(task.owner, child, wait, parent: task.id);
   }
 
   bool _restorableChain(TaskRecord task) {
@@ -1087,7 +1198,10 @@ final class Orchestrator {
         redact: env.redact,
         redactScalar: env.redactScalar,
         deadlineAt: deadline,
-        roleBinding: role?._binding,
+        roleBinding: env._roleBinding(
+          request.target,
+          request.workspaceMode.wire,
+        ),
       );
       if (external) return _dispatchExternal(task, scope, request, deadline);
       _launch(task, request, scope, permissionMode, role);
@@ -1543,28 +1657,12 @@ final class Orchestrator {
     if (workspace != null && workspace.root != executionRoot) {
       throw ToolFailure('workspaceChanged');
     }
-    final childEnv = TaskEnvironment(
-      workspace: workspace?.root ?? env.workspace,
-      model: env.model,
-      roles: env.roles.values,
-      permissionMode: live.permissionMode,
-      tools: {
-        for (final name in env.tools)
-          if (writable ||
-              !const {'write_file', 'edit_file', 'delete_file'}.contains(name))
-            name,
-      },
-      policy: env.policy,
-      event: env.event,
-      approve: env.approve,
-      externalApprovals: env.externalApprovals,
-      approvalTtl: env.approvalTtl,
-      maxTurns: env.maxTurns,
-      outputReserve: env.outputReserve,
-      redact: env.redact,
-      redactScalar: env.redactScalar,
-      deadline: task.deadlineAt,
-      privatePaths: env.privatePaths,
+    final childEnv = env._forChild(
+      live.request.target,
+      live.request.workspaceMode.wire,
+      live.permissionMode,
+      workspace?.root ?? env.workspace,
+      task.deadlineAt,
     );
     final scope = TaskScope._child(
       parent.sessionId,
@@ -1577,13 +1675,10 @@ final class Orchestrator {
       parent._rootTaskId ?? id,
     );
     final available = {
-      if (workspace != null)
-        ...workspace.tools(writable: writable)
-          ..remove('search_text')
-          ..remove('glob_files'),
+      if (workspace != null) ...workspace.tools(writable: writable),
       'ask_user': askUser,
       ...tools(scope),
-    }..removeWhere((name, _) => !env.tools.contains(name));
+    }..removeWhere((name, _) => !childEnv.tools.contains(name));
     final log = tasks.buffer == null
         ? _TaskLog(parent.sessionId, _TaskContinuations(id, env.redact))
         : _StoredTaskLog(
