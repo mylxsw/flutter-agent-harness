@@ -49,7 +49,7 @@ final class TaskEnvironment {
     this.approve,
     this.externalApprovals = false,
     this.approvalTtl = const Duration(minutes: 15),
-    this.maxTurns = 12,
+    this.maxTurns,
     this.outputReserve = 8192,
     this.redact = _unchanged,
     this.redactScalar,
@@ -66,7 +66,11 @@ final class TaskEnvironment {
   final Future<ApprovalDecision> Function(Json)? approve;
   final bool externalApprovals;
   final Duration approvalTtl;
-  final int maxTurns, outputReserve;
+
+  /// Optional model turn cap for local dynamic tasks and their descendants.
+  /// A null value leaves the run without a turn cap.
+  final int? maxTurns;
+  final int outputReserve;
   final String Function(String) redact;
   final bool Function(Object?)? redactScalar;
   final DateTime? deadline;

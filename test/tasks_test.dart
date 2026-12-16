@@ -55,6 +55,7 @@ void main() {
       ...taskToolNames,
     },
     bool externalApprovals = false,
+    int? maxTurns,
     PolicyGate? gate,
     void Function(Json)? observe,
   }) => TaskScope(
@@ -69,6 +70,7 @@ void main() {
       event: observe,
       policy: gate,
       externalApprovals: externalApprovals,
+      maxTurns: maxTurns,
       outputReserve: 32,
     ),
   );
@@ -390,6 +392,51 @@ void main() {
       expect(records.last['state'], 'succeeded');
     },
   );
+
+  for (final capped in [false, true]) {
+    test('nested local task respects the turn cap when set: $capped', () async {
+      var attempts = 0;
+      final model = _Model((history, _, _) async* {
+        if (history.first['text'] == 'nested') {
+          if (++attempts <= 24) {
+            yield call('list_dir', {});
+            return;
+          }
+          yield TextDelta('finished 24 tools');
+        } else if (history.last['role'] != 'tool') {
+          yield call('task_dispatch', {
+            'target': 'subagent:reviewer',
+            'title': 'nested',
+            'prompt': 'nested',
+            'workspaceMode': 'inherit_readonly',
+            'wait': true,
+          });
+          return;
+        } else {
+          yield TextDelta('parent finished');
+        }
+        yield AttemptCompleted('endTurn', 'stop');
+      });
+      final owner = scope(() => model, maxTurns: capped ? 12 : null);
+      expect(
+        owner.environment.protectEvidence((value) => value).maxTurns,
+        capped ? 12 : null,
+      );
+      final parent = runtime.dispatch(owner, request('parent'));
+      expect((await settled(parent))['state'], 'succeeded');
+      final nested = runtime
+          .list(owner)
+          .singleWhere((task) => task['parentTaskId'] == parent.id);
+      expect(nested['state'], capped ? 'failed' : 'succeeded');
+      expect(nested['progress'], {'completedTools': capped ? 12 : 24});
+      expect(attempts, capped ? 12 : 25);
+      if (capped) {
+        expect(nested['reason'], 'Turn limit reached');
+      } else {
+        expect(nested['output'], 'finished 24 tools');
+      }
+    });
+  }
 
   for (final kind in [
     'tokenBudget',
