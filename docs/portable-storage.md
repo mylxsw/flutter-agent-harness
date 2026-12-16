@@ -173,9 +173,12 @@ task before cancelling the wait. Retrying cannot start a replacement.
 
 Pending named-role dispatches carry the host's role digest by call ID.
 A mismatch returns `taskRoleChanged` before replay and keeps the pause
-available for a retry with the original configuration. Older checkpoints
-can replay built-in targets and match already admitted tasks to their
-receipts. A pending named-role dispatch without a binding returns
+available for a retry with the original configuration. Resume checks the
+waiting task tree before recording budget or deadline extensions. If the
+host stopped while asking for approval, the approval record supplies the
+role digest when the checkpoint is rebuilt, and the resumed call asks again.
+Older checkpoints can replay built-in targets and match already admitted
+tasks to their receipts. A pending named-role dispatch without a binding returns
 `taskRoleBindingMissing`. Cancel that pause before issuing a new dispatch.
 
 For `task_wait`, the first pause fixes the ordered task IDs and the wait

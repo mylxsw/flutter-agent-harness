@@ -776,9 +776,13 @@ final class Orchestrator {
     }
   }
 
-  void verifyRestoredWaitRoles(TaskScope scope, Json wait) {
-    for (final task in _selected(scope.sessionId, wait, scope.parentTaskId)) {
-      _verifyRestoredTaskRoles(task, scope.environment);
+  void verifyRestoredWaitRoles(
+    String owner,
+    TaskEnvironment environment,
+    Json wait,
+  ) {
+    for (final task in _selected(owner, wait)) {
+      _verifyRestoredTaskRoles(task, environment);
     }
   }
 

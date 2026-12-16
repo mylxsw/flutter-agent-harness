@@ -1199,7 +1199,15 @@ class Run {
                     'command': proposal?['resource'],
                   ...proposal!,
                 },
-              };
+              }..remove('taskRoleBinding');
+              void recordApproval(Json visible) {
+                emit('approvalRequested', {
+                  ...visible,
+                  if (checkpointTaskRole?.call(call) case final String binding)
+                    'taskRoleBinding': binding,
+                });
+              }
+
               Future<ApprovalDecision> answerLocally(Json request) {
                 final proposal = modelSecrets.isEmpty
                     ? jsonDecode(jsonEncode(request)) as Json
@@ -1214,7 +1222,7 @@ class Run {
               ApprovalRequest? ticket;
               final ApprovalDecision answer;
               if (approvals == null) {
-                emit('approvalRequested', request);
+                recordApproval(request);
                 if (pending != null || commitDependencies != null)
                   await commit();
                 answer = await Future.any([
@@ -1244,7 +1252,7 @@ class Run {
                 );
                 final visible = {...request, ...approval.envelope};
                 try {
-                  emit('approvalRequested', visible);
+                  recordApproval(visible);
                   if (pending != null || commitDependencies != null)
                     await commit();
                   final response = !externalApprovals
