@@ -34,6 +34,9 @@ Include the usual `title` and `workspaceMode` on each dispatch. Use `wait: true`
 or the ordinary `task_wait` tool. Controlled dispatch derives its key from
 the item and slot. Retry the same request to retrieve its receipt. Competing
 claims or conflicting requests cannot create another task for that slot.
+The task ledger preserves each admission and its first terminal receipt
+across restart. If the title matches credential patterns, the task ledger
+stores a redacted title.
 Controlled dispatch excludes caller-supplied keys, durable subagent sessions,
 and custom output schemas. Budgets, deadlines, task cancellation and tool
 policies still apply through the normal task runner. If a role binding changes,

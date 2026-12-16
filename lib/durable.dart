@@ -926,10 +926,7 @@ class DurableSession {
         final file = File(
           p.join(store!.directory.path, 'tasks', id, 'events.jsonl'),
         );
-        if (file.existsSync()) {
-          final row = readTaskRows(file, repair: false).lastOrNull;
-          if (row != null) receipt = TaskRecord.read(row);
-        }
+        if (file.existsSync()) receipt = readTaskReceipt(file, id);
       }
       if (receipt == null ||
           receipt.id != id ||

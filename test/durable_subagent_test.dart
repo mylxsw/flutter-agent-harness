@@ -40,20 +40,17 @@ void main() {
     String? sessionId,
     bool reviewer = true,
     bool alternate = false,
+    bool defaultRedaction = false,
     int? maxTurns,
     BudgetLedger? ledger,
     String permissionMode = 'default',
-  }) => TaskScope(
-    sessionId: sessionId ?? owner,
-    runId: newId(),
-    budget: TreeBudget(ledger: ledger),
-    environment: TaskEnvironment(
+  }) {
+    final environment = TaskEnvironment(
       workspace: workingDirectory ?? workspace.path,
       model: () => model,
       permissionMode: permissionMode,
       maxTurns: maxTurns,
       tools: {'read_file', ...taskToolNames},
-      redact: (text) => text.replaceAll('fixture-private-value', '[redacted]'),
       roles: [
         if (alternate)
           TaskRole(
@@ -83,8 +80,18 @@ void main() {
           createClient: (_, _, _) => model,
         ),
       ],
-    ),
-  );
+    );
+    return TaskScope(
+      sessionId: sessionId ?? owner,
+      runId: newId(),
+      budget: TreeBudget(ledger: ledger),
+      environment: defaultRedaction
+          ? environment
+          : environment.protectEvidence(
+              (text) => text.replaceAll('fixture-private-value', '[redacted]'),
+            ),
+    );
+  }
 
   Future<Json> finish(TaskRecord task) async {
     await runtime.wait(task.owner, {
@@ -294,6 +301,22 @@ void main() {
       final task = admissions.first;
       expect(admissions.map((task) => task.id).toSet(), {task.id});
       await working.future;
+      final active = runtime.tasks.lookup(task.id)!;
+      expect(
+        () => runtime.tasks.update(task.id, {'workItem': null}),
+        throwsStateError,
+      );
+      expect(
+        () => runtime.tasks.update(task.id, {'sessionId': newId()}),
+        throwsStateError,
+      );
+      expect(
+        () => runtime.tasks.update(task.id, {
+          'workItemReview': {'decision': 'approve', 'reason': 'premature'},
+        }),
+        throwsStateError,
+      );
+      expect(runtime.tasks.lookup(task.id)!.sequence, active.sequence);
       expect(executions, 1);
       release.complete();
       final result = await finish(task);
@@ -369,6 +392,57 @@ void main() {
   );
 
   test(
+    'the default environment protects titles before persistence and review',
+    () async {
+      const placeholder = 'synthetic-title-placeholder';
+      const title = 'Check Authorization: Bearer $placeholder';
+      final model = _Model((history, _, _) async* {
+        final prompt = history.last['text'] as String;
+        if (prompt.startsWith('Review the supplied deliverable')) {
+          expect(jsonDecode(prompt.split('\n').last), {
+            'title': '[redacted]',
+            'deliverable': 'verified result',
+          });
+          yield TextDelta('{"decision":"approve","reason":"checked"}');
+        } else {
+          yield TextDelta('verified result');
+        }
+        yield AttemptCompleted('endTurn', 'stop');
+      });
+      final parent = scope(model, defaultRedaction: true);
+      final dispatch = work('protected', 'claim', prompt: 'work', title: title);
+      final admission = await runtime.dispatchAsync(parent, dispatch);
+      expect(admission.title, '[redacted]');
+      final result = await finish(admission);
+      final ordinary = await finish(
+        await runtime.dispatchAsync(parent, request('normal title')),
+      );
+      expect(ordinary['taskTitle'], 'Audit');
+
+      await runtime.close();
+      for (final journal in store.data.values) {
+        expect(jsonEncode(journal.rows), isNot(contains(placeholder)));
+      }
+      runtime = await open();
+      final view = runtime.workItems(parent);
+      expect(
+        (view['workItems'] as List).single,
+        containsPair('title', '[redacted]'),
+      );
+      expect(jsonEncode(view), isNot(contains(placeholder)));
+      expect((await runtime.dispatchAsync(parent, dispatch)).id, admission.id);
+      final review = await finish(
+        await runtime.dispatchAsync(
+          parent,
+          work('protected', 'review', receipt: result),
+        ),
+      );
+      expect(review['workItemReview'], containsPair('decision', 'approve'));
+      expect(runtime.workItems(parent)['accepted'], hasLength(1));
+    },
+  );
+
+  test(
     'controlled rework terminates after two returns and failures stay out of the summary',
     () async {
       final blocking = Completer<void>();
@@ -399,10 +473,63 @@ void main() {
           finish(await runtime.dispatchAsync(parent, request));
       final first = await dispatch(work('beta', 'claim', prompt: 'first'));
       final initial = await dispatch(work('beta', 'review', receipt: first));
+      final returned = runtime.workItems(parent);
       expect(
-        (runtime.workItems(parent)['workItems'] as List).single,
+        (returned['workItems'] as List).single,
         containsPair('nextAction', 'rework'),
       );
+      expect(returned['accepted'], isEmpty);
+      final reviewId = initial['taskId'] as String;
+      const forgedVerdict = {'decision': 'approve', 'reason': 'edited verdict'};
+      expect(
+        () => runtime.tasks.update(reviewId, {'workItemReview': forgedVerdict}),
+        throwsStateError,
+      );
+      expect(
+        () =>
+            runtime.tasks.update(first['taskId'], {'output': 'edited result'}),
+        throwsStateError,
+      );
+      expect(runtime.workItems(parent), returned);
+
+      await runtime.close();
+      const key = (collection: 'tasks', id: 'durable-subagents');
+      final clean = store.data[key]!;
+      final terminal = clean.rows.lastWhere(
+        (row) =>
+            row['task']?['taskId'] == reviewId && row['state'] == 'succeeded',
+      );
+      final edited = {
+        ...terminal,
+        'sequence': (terminal['sequence'] as int) + 1,
+        'task': {...terminal['task'] as Json, 'workItemReview': forgedVerdict},
+      };
+      final queued = clean.rows.indexWhere(
+        (row) => row['task']?['taskId'] == reviewId && row['state'] == 'queued',
+      );
+      final linked = clean.rows[queued]['task'] as Json;
+      final mutatedAdmission = {
+        ...clean.rows[queued],
+        'task': {
+          ...linked,
+          'workItem': {...linked['workItem'] as Json, 'sequence': 1},
+        },
+      };
+      for (final rows in [
+        [...clean.rows, edited],
+        [...clean.rows]..[queued] = mutatedAdmission,
+      ]) {
+        store.data[key] = JournalData(rows, blobs: clean.blobs);
+        await expectLater(open(), throwsFormatException);
+      }
+      store.data[key] = clean;
+      runtime = await open();
+      expect(runtime.workItems(parent), returned);
+      expect(
+        runtime.statusFor(owner, reviewId)['workItemReview'],
+        containsPair('decision', 'return'),
+      );
+
       final revised = await dispatch(
         work('beta', 'rework', receipt: initial, prompt: 'revise'),
       );
@@ -554,11 +681,13 @@ TaskRequest work(
   String id,
   String action, {
   String? prompt,
+  String title = 'Audit',
   String? target,
   Json? receipt,
   bool forged = false,
 }) => TaskRequest({
   ...args(prompt ?? 'Review the work item.'),
+  'title': title,
   'target':
       target ?? (action == 'review' ? 'subagent:verify' : 'subagent:audit'),
   'workItem': {

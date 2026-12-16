@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
-import 'credential_redaction.dart' show redactedCredential;
+import 'credential_redaction.dart' show isCredentialText, redactedCredential;
 import 'policy_host.dart' show digest;
 import 'private_file.dart';
 import 'runtime.dart';
@@ -54,6 +54,9 @@ enum TaskWorkspaceMode {
 }
 
 const subagentRoleNamePattern = r'[a-z0-9][a-z0-9_-]{0,31}';
+
+String _safeTaskTitle(String title) =>
+    isCredentialText(title) ? redactedCredential : title;
 
 const workItemReviewPrompt = 'Review the work item.';
 
@@ -273,7 +276,7 @@ final class TaskRecord {
     _ => null,
   };
   String? get reason => _data['reason'] as String?;
-  String get title => _data['taskTitle'] as String;
+  String get title => _safeTaskTitle(_data['taskTitle'] as String);
   String get rootRunId => _data['rootRunId'] as String;
   String? get externalWatchId => _data['externalWatchId'] as String?;
   int get externalWakeSerial => _data['externalWakeSerial'] as int? ?? 0;
@@ -288,7 +291,12 @@ final class TaskRecord {
     _ => null,
   };
   DateTime? get deadlineAt => DateTime.tryParse(_data['deadlineAt'] ?? '');
-  Json get _projection => {..._data, 'state': state.wire, 'sequence': sequence};
+  Json get _projection => {
+    ..._data,
+    'taskTitle': title,
+    'state': state.wire,
+    'sequence': sequence,
+  };
   Json toJson() => jsonDecode(jsonEncode(_projection)) as Json;
 }
 
@@ -320,6 +328,80 @@ extension WaitingTask on TaskRecord {
     }
     return false;
   }
+}
+
+// Controlled receipts supply versioned evidence to later tasks. Preserve the
+// admission and stop the history at its first terminal row.
+bool _validWorkItemAppend(TaskRecord? previous, TaskRecord next) {
+  final item = next.workItem;
+  if (item == null) {
+    return previous?.workItem == null &&
+        !next._data.containsKey('workItemReview') &&
+        !next._data.containsKey('workItemReviewerBinding');
+  }
+  if (previous != null &&
+      (previous.workItem == null ||
+          previous.state.terminal ||
+          _admissionDigest(previous) != _admissionDigest(next))) {
+    return false;
+  }
+  for (final field in const ['executor', 'permissionMode', 'childRunId']) {
+    if (previous?._data.containsKey(field) == true &&
+        previous!._data[field] != next._data[field]) {
+      return false;
+    }
+  }
+  final verdict = next._data['workItemReview'];
+  final output = next._data['output'];
+  if (next.state != TaskState.succeeded)
+    return verdict == null && output == null;
+  if (item.action != WorkItemAction.review) {
+    return verdict == null && output is String && output.trim().isNotEmpty;
+  }
+  return output == null &&
+      verdict is Json &&
+      verdict.length == 2 &&
+      const {'approve', 'return'}.contains(verdict['decision']) &&
+      verdict['reason'] is String &&
+      (verdict['reason'] as String).trim().isNotEmpty;
+}
+
+String _admissionDigest(TaskRecord task) => digest({
+  for (final entry in task._data.entries)
+    if (!const {
+      'executor',
+      'permissionMode',
+      'childRunId',
+      'approval',
+      'input',
+      'interventionSequence',
+      'progress',
+      'status',
+      'reason',
+      'retryable',
+      'output',
+      'workItemReview',
+    }.contains(entry.key))
+      entry.key: entry.value,
+});
+
+TaskRecord _restoreTaskRow(String id, TaskRecord? previous, Json row) {
+  final task = TaskRecord.read(row);
+  try {
+    if (row['schemaVersion'] == 1 &&
+        task.id == id &&
+        task.sequence == (previous?.sequence ?? 0) + 1 &&
+        (previous == null
+            ? task.state == TaskState.queued
+            : previous.state == task.state ||
+                  previous.state.permits(task.state)) &&
+        _validWorkItemAppend(previous, task)) {
+      return task;
+    }
+  } on ToolFailure {
+    // An invalid work-item association has the same status as a broken chain.
+  }
+  throw const FormatException('Invalid task history');
 }
 
 /// The ledger is authoritative. The index is a replaceable projection.
@@ -386,18 +468,10 @@ final class TaskStore {
     }
   }
   void _restore(String id, Json row) {
-    final previous = _records[id];
-    final task = TaskRecord.read(row);
-    if (row['schemaVersion'] != 1 ||
-        task.id != id ||
-        task.sequence != (previous?.sequence ?? 0) + 1 ||
-        (previous == null
-            ? task.state != TaskState.queued
-            : previous.state != task.state &&
-                  !previous.state.permits(task.state))) {
-      throw const FormatException('Invalid task history');
-    }
-    _published[id] = _records[id] = task;
+    // Hosted buffers expose their own mutable JSON snapshots. Do not share
+    // those maps with the authoritative receipts kept by the task store.
+    final snapshot = buffer == null ? row : jsonDecode(jsonEncode(row)) as Json;
+    _published[id] = _records[id] = _restoreTaskRow(id, _records[id], snapshot);
   }
 
   void Function(HostFailure, StackTrace)? onFailure;
@@ -511,7 +585,7 @@ final class TaskStore {
     final id = newId();
     return _append(id, TaskState.queued, 1, {
       'taskId': id,
-      'taskTitle': redact(request.title),
+      'taskTitle': redact(_safeTaskTitle(request.title)),
       'sessionId': owner,
       'runId': runId,
       'rootRunId': rootRunId,
@@ -566,13 +640,12 @@ final class TaskStore {
   TaskRecord _append(String id, TaskState state, int sequence, Json data) {
     if (buffer == null && _lock == null)
       throw StateError('Task store is closed');
-    final file = buffer == null ? _journal(id) : null;
-    if (file != null && sequence == 1) {
-      file.parent.createSync();
-      file.createSync(exclusive: true);
-      restrictPrivateFile(file);
+    if (!_validWorkItemAppend(
+      _records[id],
+      TaskRecord._(data, state, sequence),
+    )) {
+      throw StateError('Invalid controlled task update');
     }
-    final TaskRecord record;
     final event = <String, dynamic>{
       'schemaVersion': 1,
       'sequence': sequence,
@@ -580,13 +653,18 @@ final class TaskStore {
       'state': state.wire,
       'task': data,
     };
+    final encoded = jsonEncode(event);
+    final record = TaskRecord.read(jsonDecode(encoded) as Json);
+    final file = buffer == null ? _journal(id) : null;
     if (file == null) {
       buffer!.add(event);
-      record = TaskRecord.read(buffer!.rows.last);
     } else {
-      final encoded = jsonEncode(event);
+      if (sequence == 1) {
+        file.parent.createSync();
+        file.createSync(exclusive: true);
+        restrictPrivateFile(file);
+      }
       file.writeAsStringSync('$encoded\n', mode: FileMode.append, flush: true);
-      record = TaskRecord.read(jsonDecode(encoded) as Json);
     }
     _records[id] = record;
     afterCommit(() => _published[id] = record);
@@ -629,6 +707,15 @@ final class TaskStore {
     if (_lock case final lock?) closeGraphLock(lock);
     _lock = null;
   }
+}
+
+/// Read a receipt without owning the writer or repairing an interrupted append.
+TaskRecord? readTaskReceipt(File file, String id) {
+  TaskRecord? receipt;
+  for (final row in readTaskRows(file, repair: false)) {
+    receipt = _restoreTaskRow(id, receipt, row);
+  }
+  return receipt;
 }
 
 /// Discard an interrupted final append. Complete rows always end in a newline.

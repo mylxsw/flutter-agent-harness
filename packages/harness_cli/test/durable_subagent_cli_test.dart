@@ -158,6 +158,39 @@ void main() {
   });
 
   test(
+    'compiled daemon restores a returned version without accepting it',
+    () async {
+      final fixture = await Fixture.start(binary);
+      fixture.dispatches['team rejected claim'] = Fixture.work(
+        'beta',
+        'claim',
+        'team produce beta',
+      );
+      final work = await fixture.turn('team rejected claim');
+      final args = Fixture.work('beta', 'review', null, work);
+      fixture.dispatches['team return decision'] = args;
+      final decision = await fixture.turn('team return decision');
+      expect(decision['workItemReview'], {
+        'decision': 'return',
+        'reason': 'Expected blue',
+      });
+      final before = await fixture.workItems();
+      expect(before['accepted'], isEmpty);
+      final item = (before['workItems'] as List).single;
+      expect(item, containsPair('state', 'returned'));
+      expect(item, containsPair('nextAction', 'rework'));
+
+      await fixture.restart();
+      expect(await fixture.workItems(), before);
+      fixture.dispatches['team return replay'] = args;
+      expect(await fixture.turn('team return replay'), decision);
+      expect(fixture.counts['team produce beta'], [1, 0]);
+      expect(fixture.counts.values, hasLength(2));
+      expect(fixture.counts.values, everyElement([1, 0]));
+    },
+  );
+
+  test(
     'compiled daemon preserves a controlled wait after reviewer revocation',
     () async {
       late Json receipt;
