@@ -70,6 +70,7 @@ void main() {
       final session = p.basename(SessionStore(store).create(workspace).path);
 
       final reviewer = Completer<void>();
+      final successfulWrites = <String, List<int>>{};
       final provider = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() async {
         if (!reviewer.isCompleted) reviewer.complete();
@@ -89,7 +90,7 @@ void main() {
           final input =
               jsonDecode(await utf8.decoder.bind(request).join()) as Json;
           request.response.write(
-            jsonEncode(await reply(input, reviewer.future)),
+            jsonEncode(await reply(input, reviewer.future, successfulWrites)),
           );
         }
         await request.response.close();
@@ -263,6 +264,11 @@ void main() {
       final right = tasks.singleWhere((task) => task['taskTitle'] == 'right');
       Directory tree(Json task) =>
           Directory(p.join(store.path, 'worktrees', task['taskId']));
+      for (final (task, steps) in [(left, 12), (right, 24)]) {
+        expect(task['progress'], {'completedTools': steps});
+        expect(task['output'], 'wrote ${task['taskTitle']}');
+        expect(successfulWrites[task['taskTitle']], [12]);
+      }
       expect(left['artifacts']['changedFiles'], ['left.txt']);
       expect(right['artifacts']['changedFiles'], ['right.txt']);
       expect(left['artifacts']['diffSummary'], contains('left.txt'));
@@ -273,6 +279,10 @@ void main() {
       expect(
         git(['show', '${left['artifacts']['branchRef']}:left.txt']),
         'left',
+      );
+      expect(
+        git(['show', '${right['artifacts']['branchRef']}:right.txt']),
+        'right',
       );
       expect(File(p.join(tree(left).path, 'right.txt')).existsSync(), isFalse);
       expect(File(p.join(tree(right).path, 'left.txt')).existsSync(), isFalse);
@@ -407,7 +417,11 @@ Future<void> untilAsync(Future<bool> Function() condition) async {
   }
 }
 
-Future<Json> reply(Json input, Future<void> reviewer) async {
+Future<Json> reply(
+  Json input,
+  Future<void> reviewer,
+  Map<String, List<int>> successfulWrites,
+) async {
   final messages = (input['messages'] as List).cast<Json>();
   final lastUser = messages.lastIndexWhere((row) => row['role'] == 'user');
   final user = messages[lastUser]['content'] as String;
@@ -482,7 +496,35 @@ Future<Json> reply(Json input, Future<void> reviewer) async {
   } else if (user.startsWith('write ')) {
     final name = user.substring(6);
     expect(schemas, isNot(contains('run_shell')));
-    if (results.isEmpty) {
+    if (name == 'left' || name == 'right') {
+      final step = results.length;
+      final limit = name == 'left' ? 12 : 24;
+      if (step > 0) {
+        final last = results.last;
+        final result = jsonDecode(last['content']) as Json;
+        final calls = messages[messages.length - 2]['tool_calls'] as List;
+        final call = calls.single as Json;
+        expect(last['tool_call_id'], call['id']);
+        if (call['function']['name'] == 'write_file') {
+          expect(step, 12);
+          expect(result['status'], 'ok');
+          (successfulWrites[name] ??= []).add(step);
+        } else {
+          expect(call['function']['name'], 'read_file');
+          expect(result['content'], step < 12 ? 'original\n' : '$name\n');
+        }
+      }
+      if (step < 11) {
+        offer('read_file', {'path': 'shared.txt'});
+      } else if (step == 11) {
+        offer('write_file', {'path': '$name.txt', 'content': '$name\n'});
+      } else if (step < limit) {
+        offer('read_file', {'path': '$name.txt'});
+      } else {
+        expect(step, limit);
+        answer = 'wrote $name';
+      }
+    } else if (results.isEmpty) {
       offer('write_file', {'path': '$name.txt', 'content': '$name\n'});
     } else {
       expect((jsonDecode(results.last['content']) as Json)['status'], 'ok');
