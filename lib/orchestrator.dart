@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 import 'approval_coordinator.dart';
 import 'budget.dart';
 import 'continuations.dart';
+import 'credential_redaction.dart' show redactCredentialText;
 import 'graph.dart';
 import 'graph_io.dart';
 import 'model.dart';
@@ -916,6 +917,19 @@ final class Orchestrator {
     // A dispatch replay checks the admitted role even when its worker is live.
     if (replayingDispatch || reattaching) {
       _verifyAdmittedRole(task, environment);
+      if (task.subagentSessionBinding case final binding?) {
+        final data = task.toJson();
+        final root = TaskScope._capture(environment.workspace);
+        if (binding !=
+            _sessionBinding(
+              environment,
+              data['target'],
+              data['permissionMode'],
+              root,
+            )) {
+          throw ToolFailure('subagentSessionBindingChanged');
+        }
+      }
     }
     if (!reattaching) return;
     final head = tasks.childHeads[task.id]!;
@@ -1064,6 +1078,95 @@ final class Orchestrator {
     }
   }
 
+  TaskRecord _sessionAnchor(TaskScope scope, String id) {
+    final task = tasks.lookup(id);
+    if (task == null ||
+        task.subagentSessionId != id ||
+        task.owner != scope.sessionId ||
+        task.parentTaskId != scope.parentTaskId) {
+      throw ToolFailure('unknownSubagentSession');
+    }
+    return task;
+  }
+
+  List<TaskRecord> _sessionTurns(TaskRecord anchor) =>
+      tasks.records
+          .where(
+            (task) =>
+                task.subagentSessionId == anchor.id &&
+                task.owner == anchor.owner &&
+                task.parentTaskId == anchor.parentTaskId,
+          )
+          .toList()
+        ..sort(
+          (a, b) => b.subagentSessionTurn!.compareTo(a.subagentSessionTurn!),
+        );
+
+  void _requireSessionIdle(TaskRecord latest) {
+    if (!latest.state.terminal || _live.containsKey(latest.id)) {
+      throw ToolFailure('subagentSessionBusy');
+    }
+  }
+
+  String _sessionBinding(
+    TaskEnvironment env,
+    String target,
+    String permissionMode,
+    String? fileRoot,
+  ) => digest({
+    'target': target,
+    'role': env._roleBinding(target, TaskWorkspaceMode.inheritReadonly.wire),
+    'permissionMode': permissionMode,
+    'workspace': env.workspace,
+    'fileRoot': fileRoot,
+    'privatePaths': env.privatePaths.toSet().toList()..sort(),
+  });
+
+  /// Close an idle session. A busy session can be closed after its task ends
+  /// or after the caller cancels that task and waits for cleanup.
+  Future<Json> closeSubagentSession(TaskScope scope, String id) async {
+    _checkFailure();
+    if (_closing != null) throw ToolFailure('taskEngineClosing');
+    if (parsePermissionMode(scope.environment.permissionMode) == 'plan')
+      throw ToolFailure('taskReadOnlyParent');
+    final anchor = _sessionAnchor(scope, id);
+    if (!anchor.subagentSessionClosed) {
+      _requireSessionIdle(_sessionTurns(anchor).first);
+      tasks.update(id, {'subagentSessionClosed': true});
+    }
+    await tasks.flush();
+    return {'subagentSessionId': id, 'closed': true};
+  }
+
+  List<Json> _sessionHistory(TaskScope scope, TaskRecord task) {
+    final id = task.subagentSessionId;
+    if (id == null || id == task.id) return const [];
+    final prior = _sessionTurns(_sessionAnchor(scope, id))
+        .where(
+          (turn) =>
+              turn.state == TaskState.succeeded &&
+              turn.subagentSessionTurn! < task.subagentSessionTurn! &&
+              turn.textOutput?.trim().isNotEmpty == true,
+        )
+        .take(4)
+        .toList();
+    if (prior.isEmpty) return const [];
+    return [
+      {
+        'role': 'user',
+        'text': [
+          'Earlier replies from this same subagent session (for reference):',
+          for (final turn in prior.reversed)
+            String.fromCharCodes(
+              redactCredentialText(
+                scope.environment.redact(turn.textOutput!),
+              ).runes.take(1024),
+            ),
+        ].join('\n\n'),
+      },
+    ];
+  }
+
   Future<TaskRecord> dispatchAsync(TaskScope scope, TaskRequest request) async {
     _checkFailure();
     final task = _dispatch(scope, request);
@@ -1095,9 +1198,65 @@ final class Orchestrator {
     );
     final customTarget = _isNamedSubagent(request.target);
     final role = env.roles[request.target];
-    if (customTarget && previous?.state.terminal != true) {
+    if (request.usesSubagentSession &&
+        (!customTarget ||
+            request.workspaceMode != TaskWorkspaceMode.inheritReadonly)) {
+      throw ToolFailure('invalidSubagentSessionTarget');
+    }
+    final anchor = switch (request.subagentSessionId) {
+      final String id => _sessionAnchor(scope, id),
+      null => null,
+    };
+    if (customTarget &&
+        (request.usesSubagentSession || previous?.state.terminal != true)) {
       if (previous != null) _verifyAdmittedRole(previous, env);
       if (role == null) throw ToolFailure('unknownTaskRole');
+    }
+
+    late final requested = parsePermissionMode(
+      request.requestedPermissionMode ?? env.permissionMode,
+    );
+    late final permissionMode =
+        permissionModeRank(requested) < permissionModeRank(env.permissionMode)
+        ? requested
+        : env.permissionMode;
+    // Capture local execution identity before any asynchronous ledger write.
+    late final fileRoot =
+        request.target.startsWith('subagent:') &&
+            request.workspaceMode != TaskWorkspaceMode.remote &&
+            env.workspace.isNotEmpty
+        ? Directory(env.workspace).resolveSymbolicLinksSync()
+        : null;
+    void verifyFileRoot() {
+      if (fileRoot != null && fileRoot != scope._fileRoot)
+        throw ToolFailure('workspaceChanged');
+    }
+
+    ({String binding, int turn})? sessionAdmission;
+    if (request.usesSubagentSession) {
+      if (env.permissionMode == 'plan') throw ToolFailure('taskReadOnlyParent');
+      verifyFileRoot();
+      final binding = _sessionBinding(
+        env,
+        request.target,
+        permissionMode,
+        fileRoot,
+      );
+      final bound = previous ?? anchor;
+      if (bound != null && bound.subagentSessionBinding != binding) {
+        throw ToolFailure('subagentSessionBindingChanged');
+      }
+      if (previous == null) {
+        var turn = 1;
+        if (anchor != null) {
+          if (anchor.subagentSessionClosed)
+            throw ToolFailure('subagentSessionClosed');
+          final latest = _sessionTurns(anchor).first;
+          _requireSessionIdle(latest);
+          turn = latest.subagentSessionTurn! + 1;
+        }
+        sessionAdmission = (binding: binding, turn: turn);
+      }
     }
     final watcher = externalWatches;
     final external = !customTarget && watcher?.supports(request.target) == true;
@@ -1146,13 +1305,6 @@ final class Orchestrator {
         tasks.lookup(scope.parentTaskId ?? '')?.toJson()['workspace']
             as String? ??
         env.workspace;
-    final requested = parsePermissionMode(
-      request.requestedPermissionMode ?? env.permissionMode,
-    );
-    final permissionMode =
-        permissionModeRank(requested) < permissionModeRank(env.permissionMode)
-        ? requested
-        : env.permissionMode;
     if (env.permissionMode == 'plan') throw ToolFailure('taskReadOnlyParent');
     if (env.redact(permissionMode) != permissionMode)
       throw ToolFailure('protectedTaskControl');
@@ -1175,16 +1327,7 @@ final class Orchestrator {
               !_externalBudgets.containsKey(task.id),
         )
         .length;
-    // Bind local execution before any asynchronous ledger write. Remote
-    // adapters and directory-free workers have no filesystem identity.
-    final fileRoot =
-        request.target.startsWith('subagent:') &&
-            request.workspaceMode != TaskWorkspaceMode.remote &&
-            env.workspace.isNotEmpty
-        ? Directory(env.workspace).resolveSymbolicLinksSync()
-        : null;
-    if (fileRoot != null && fileRoot != scope._fileRoot)
-      throw ToolFailure('workspaceChanged');
+    verifyFileRoot();
     scope.budget._admit(scope.depth + 1, restored);
     try {
       final task = tasks.enqueue(
@@ -1198,6 +1341,7 @@ final class Orchestrator {
         redact: env.redact,
         redactScalar: env.redactScalar,
         deadlineAt: deadline,
+        subagentSession: sessionAdmission,
         roleBinding: env._roleBinding(
           request.target,
           request.workspaceMode.wire,
@@ -1766,7 +1910,10 @@ final class Orchestrator {
             redactScalar: env.redactScalar,
             resumed: resumed,
             saveContinuation: log.continuations.save,
-            history: log.modelHistory(checkpoint, provider.adapter),
+            history: [
+              ..._sessionHistory(parent, task),
+              ...log.modelHistory(checkpoint, provider.adapter),
+            ],
             checkpointCalls: checkpoint,
             checkpointTaskRole: (call) => checkpointTaskRole(call, childEnv),
             toolCheckpoint: toolCheckpoint,
@@ -1882,7 +2029,14 @@ final class Orchestrator {
       }
       final answer = env.redact(log.end?['answer'] as String? ?? '');
       final schema = live.request.outputSchema;
-      if (schema == null) return {'status': status, 'output': answer};
+      if (schema == null) {
+        return {
+          'status': status,
+          'output': task.subagentSessionId == null
+              ? answer
+              : redactCredentialText(answer),
+        };
+      }
       try {
         final original = log.end?['answer'] as String? ?? '';
         final output = redactTaskData(
@@ -2006,15 +2160,22 @@ final class Orchestrator {
     );
   }
 
-  Json status(TaskScope scope, String id) =>
-      _published(scope.sessionId, id, scope.parentTaskId).toJson();
+  bool _inTaskScope(TaskScope scope, TaskRecord task) =>
+      task.owner == scope.sessionId &&
+      (task.parentTaskId == scope.parentTaskId ||
+          scope.parentTaskId == null && task.subagentSessionId == null);
+
+  TaskRecord _scopedTask(TaskScope scope, String id) {
+    final task = _published(scope.sessionId, id, scope.parentTaskId);
+    if (!_inTaskScope(scope, task)) throw ToolFailure('unknownTask');
+    return task;
+  }
+
+  Json status(TaskScope scope, String id) => _scopedTask(scope, id).toJson();
 
   List<Json> list(TaskScope scope) => [
     for (final task in tasks.published)
-      if (task.owner == scope.sessionId &&
-          (scope.parentTaskId == null ||
-              scope.parentTaskId == task.parentTaskId))
-        _published(scope.sessionId, task.id, scope.parentTaskId).toJson(),
+      if (_inTaskScope(scope, task)) _scopedTask(scope, task.id).toJson(),
   ];
 
   void _stop(String id, TaskState terminal) {
@@ -2384,8 +2545,14 @@ final class Orchestrator {
       return dispatchAsync(scope, request);
     }
 
-    List<TaskRecord> selected(Json spec) =>
-        _selected(scope.sessionId, spec, scope.parentTaskId);
+    List<TaskRecord> selected(Json spec) {
+      if (!validTaskWait(spec)) throw ToolFailure('invalidTaskWait');
+      return [
+        for (final id in (spec['taskIds'] as List).cast<String>())
+          _scopedTask(scope, id),
+      ];
+    }
+
     void suspend(Json args, ToolContext context) {
       final saved = context.checkpoint;
       if (saved != null && !sameTaskWait(saved, args)) {
@@ -2417,7 +2584,11 @@ final class Orchestrator {
     return {
       'task_dispatch': tool(
         'task_dispatch',
-        'Start a delegated task. Set wait to suspend this turn until the task needs intervention or ends.',
+        'Start a delegated task. For a named local role in inherit_readonly '
+            'mode, set openSession to start a durable subagent session, or pass '
+            'subagentSessionId to send a follow-up as a new task. Use a distinct '
+            'idempotencyKey for each message and reuse it on retries. Set wait '
+            'to suspend until the task needs intervention or ends.',
         {
           'target': {
             ...string,
@@ -2432,6 +2603,8 @@ final class Orchestrator {
             'enum': TaskWorkspaceMode.values.map((mode) => mode.wire).toList(),
           },
           'idempotencyKey': string,
+          'openSession': {'type': 'boolean', 'default': false},
+          'subagentSessionId': string,
           'permissionMode': {'type': 'string', 'enum': permissionModes},
           'watch': {
             'type': 'object',
@@ -2476,19 +2649,21 @@ final class Orchestrator {
         'Steer a task or answer its pending input question.',
         {...id, 'text': string, 'questionId': string, 'answer': object},
         ['taskId'],
-        (args, _) async =>
-            await messageExternal(
-              scope.sessionId,
-              args['taskId'],
-              args,
-              parent: scope.parentTaskId,
-            ) ??
-            message(
-              scope.sessionId,
-              args['taskId'],
-              args,
-              parent: scope.parentTaskId,
-            ),
+        (args, _) async {
+          final task = _scopedTask(scope, args['taskId']);
+          return await messageExternal(
+                scope.sessionId,
+                task.id,
+                args,
+                parent: scope.parentTaskId,
+              ) ??
+              message(
+                scope.sessionId,
+                task.id,
+                args,
+                parent: scope.parentTaskId,
+              );
+        },
       ),
       'task_wait': tool(
         'task_wait',
@@ -2508,11 +2683,22 @@ final class Orchestrator {
       ),
       'task_cancel': tool(
         'task_cancel',
-        'Cancel a task and wait for cleanup.',
-        id,
-        ['taskId'],
-        (args, _) =>
-            cancel(scope.sessionId, args['taskId'], parent: scope.parentTaskId),
+        'Cancel a task by taskId and wait for cleanup, or close an idle '
+            'durable session by subagentSessionId. Supply exactly one ID.',
+        {...id, 'subagentSessionId': string},
+        [],
+        (args, _) {
+          return switch (args) {
+            {'subagentSessionId': final String id} when args.length == 1 =>
+              closeSubagentSession(scope, id),
+            {'taskId': final String id} when args.length == 1 => cancel(
+              scope.sessionId,
+              _scopedTask(scope, id).id,
+              parent: scope.parentTaskId,
+            ),
+            _ => throw ToolFailure('invalidTaskCancel'),
+          };
+        },
       ),
     };
   }
