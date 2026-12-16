@@ -3078,6 +3078,17 @@ class DurableSession {
                   ),
               budget: tree!,
             );
+      if (resume) {
+        Orchestrator.verifyCheckpointRoles(
+          pause!['checkpoint'] as Json,
+          checkpointCalls,
+          taskWait,
+          scope?.environment,
+        );
+        if (scope != null && taskWait != null) {
+          taskRuntime!.verifyRestoredWaitRoles(scope, taskWait);
+        }
+      }
       final continuations = writer.continuations;
       Future<void> commitContext() async {
         if (dependencies != null) await dependencies();
@@ -3158,6 +3169,10 @@ class DurableSession {
                 );
               },
         checkpointCalls: checkpointCalls,
+        checkpointTaskRole: scope == null
+            ? null
+            : (call) =>
+                  Orchestrator.checkpointTaskRole(call, scope.environment),
         completedCalls: completedCalls,
         toolCheckpoint: taskWait,
         externalWakeIds:

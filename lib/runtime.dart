@@ -403,6 +403,7 @@ class Run {
   /// Called only after the terminal event was committed successfully.
   final FutureOr<void> Function(String)? onFinished;
   final List<Json> checkpointCalls;
+  final String? Function(Json call)? checkpointTaskRole;
   final Map<String, Json> completedCalls;
   final Json? toolCheckpoint;
   final List<String>? externalWakeIds;
@@ -472,6 +473,7 @@ class Run {
     this.finalizeInputs,
     this.onFinished,
     this.checkpointCalls = const [],
+    this.checkpointTaskRole,
     this.completedCalls = const {},
     this.toolCheckpoint,
     this.externalWakeIds,
@@ -816,10 +818,21 @@ class Run {
         }
         return 'cancelled';
       }
+      final calls = (next['calls'] ?? next['remainingCalls']) as List?;
+      final admitted = admittedWaitCallId(details['taskWait']);
+      final roleBindings = <String, String>{
+        for (final call in (calls ?? const []).whereType<Json>())
+          if (call['toolCallId'] case final String id when id != admitted)
+            if (checkpointTaskRole?.call(call) case final String binding)
+              id: binding,
+      };
       emit('runPaused', {
         'reason': reason,
         ...details,
-        'checkpoint': {'next': next},
+        'checkpoint': {
+          'next': next,
+          if (roleBindings.isNotEmpty) 'taskRoleBindings': roleBindings,
+        },
       });
       if (hooks != null) {
         if (pending != null || commitDependencies != null) await commit();
@@ -1042,6 +1055,19 @@ class Run {
               if (decision.action == HookAction.modify) {
                 final modified = _freeze(decision.arguments) as Json;
                 final original = arguments;
+                if (identical(calls, checkpointCalls) &&
+                    name == 'task_dispatch' &&
+                    original['target'] != modified['target'] &&
+                    checkpointTaskRole?.call(call) !=
+                        checkpointTaskRole?.call({
+                          ...call,
+                          'arguments': modified,
+                        })) {
+                  throw PolicyDenied({
+                    'reason': 'taskResumeMismatch',
+                    'executed': false,
+                  });
+                }
                 if (waiting != null &&
                     switch (name) {
                       'task_wait' => !sameTaskWait(waiting, modified),

@@ -45,6 +45,11 @@ const taskToolNames = {
 
 const _builtinSubagents = {'subagent:coder', 'subagent:reviewer'};
 
+bool _isNamedSubagent(Object? target) =>
+    target is String &&
+    target.startsWith('subagent:') &&
+    !_builtinSubagents.contains(target);
+
 /// A trusted host registration for a local, read-only subagent.
 final class TaskRole {
   TaskRole({
@@ -735,6 +740,86 @@ final class Orchestrator {
         last?['checkpoint']?['format'] == 1;
   }
 
+  /// The checkpoint stores host evidence outside the model's tool arguments.
+  static String? checkpointTaskRole(Json call, TaskEnvironment? environment) {
+    final arguments = call['arguments'];
+    if (call['name'] != 'task_dispatch' || arguments is! Json) return null;
+    final target = arguments['target'];
+    if (!_isNamedSubagent(target)) return null;
+    return digest({
+      'target': target,
+      'role': environment?.roles[target]?._binding,
+    });
+  }
+
+  static void verifyCheckpointRoles(
+    Json checkpoint,
+    List<Json> calls,
+    Json? wait,
+    TaskEnvironment? environment,
+  ) {
+    final bindings = checkpoint['taskRoleBindings'];
+    if (bindings != null && bindings is! Json) {
+      throw ToolFailure('taskRoleChanged');
+    }
+    final admitted = admittedWaitCallId(wait);
+    for (final call in calls) {
+      final id = call['toolCallId'];
+      if (admitted != null && id == admitted) continue;
+      final expected = checkpointTaskRole(call, environment);
+      if (bindings == null && expected != null) {
+        throw ToolFailure('taskRoleBindingMissing');
+      }
+      if ((bindings as Json?)?[id] != expected) {
+        throw ToolFailure('taskRoleChanged');
+      }
+    }
+  }
+
+  void verifyRestoredWaitRoles(TaskScope scope, Json wait) {
+    for (final task in _selected(scope.sessionId, wait, scope.parentTaskId)) {
+      _verifyRestoredTaskRoles(task, scope.environment);
+    }
+  }
+
+  void _verifyAdmittedRole(TaskRecord task, TaskEnvironment environment) {
+    final data = task.toJson();
+    final target = data['target'];
+    if (_isNamedSubagent(target) &&
+        data['roleBinding'] != environment.roles[target]?._binding) {
+      throw ToolFailure('taskRoleChanged');
+    }
+  }
+
+  // Preflight before launching any worker or consuming its suspended journal.
+  // The original configuration can still resume the entire waiting chain.
+  void _verifyRestoredTaskRoles(TaskRecord task, TaskEnvironment environment) {
+    if (_live.containsKey(task.id) || !_canReattach(task)) return;
+    _verifyAdmittedRole(task, environment);
+    final head = tasks.childHeads[task.id]!;
+    final saved = _StoredTaskLog.readWait(
+      _TaskContinuations(task.id, _unchanged, tasks.buffer),
+      head,
+    );
+    if (saved?['taskId'] != task.id || saved?['pause'] is! Json) return;
+    final pause = saved!['pause'] as Json;
+    final wait = pause['taskWait'];
+    final checkpoint = pause['checkpoint'];
+    if (pause['sessionId'] != task.owner ||
+        pause['runId'] != head['runId'] ||
+        pause['sequence'] != head['sequence'] ||
+        checkpoint is! Json ||
+        wait is! Json ||
+        !validTaskWait(wait))
+      return;
+    final calls = checkpoint['next']?['calls'];
+    if (calls is! List) return;
+    verifyCheckpointRoles(checkpoint, calls.cast<Json>(), wait, environment);
+    for (final child in _selected(task.owner, wait, task.id)) {
+      _verifyRestoredTaskRoles(child, environment);
+    }
+  }
+
   bool _restorableChain(TaskRecord task) {
     final seen = <String>{};
     while (_canReattach(task) && seen.add(task.id)) {
@@ -880,15 +965,10 @@ final class Orchestrator {
       scope.sessionId,
       scope.parentTaskId,
     );
-    final customTarget =
-        request.target.startsWith('subagent:') &&
-        !_builtinSubagents.contains(request.target);
+    final customTarget = _isNamedSubagent(request.target);
     final role = env.roles[request.target];
     if (customTarget && previous?.state.terminal != true) {
-      if (previous != null &&
-          previous.toJson()['roleBinding'] != role?._binding) {
-        throw ToolFailure('taskRoleChanged');
-      }
+      if (previous != null) _verifyAdmittedRole(previous, env);
       if (role == null) throw ToolFailure('unknownTaskRole');
     }
     final watcher = externalWatches;
@@ -910,6 +990,7 @@ final class Orchestrator {
                 permissionModeRank(data['permissionMode'])) {
           throw ToolFailure('taskResumeMismatch');
         }
+        _verifyRestoredTaskRoles(previous, env);
         scope.budget.admit(scope.depth + 1);
         _launch(
           previous,
@@ -1575,6 +1656,7 @@ final class Orchestrator {
             saveContinuation: log.continuations.save,
             history: log.modelHistory(checkpoint, provider.adapter),
             checkpointCalls: checkpoint,
+            checkpointTaskRole: (call) => checkpointTaskRole(call, childEnv),
             toolCheckpoint: toolCheckpoint,
             pendingInputs: () {
               final inputs = live.inputs.toList();
@@ -2452,13 +2534,18 @@ final class _StoredTaskLog extends _TaskLog
     throw ToolFailure('taskResumeMismatch');
   }
 
-  Json restore(Json head, String prompt, String run) {
-    length = head['sequence'] as int;
+  static Json? readWait(Continuations continuations, Json head) {
     final saved = continuations.read({
-      'attemptId': 'wait-$length',
+      'attemptId': 'wait-${head['sequence']}',
       'continuation': head['checkpoint'],
     }, 'taskWait')?['data'];
-    if (saved is! Json ||
+    return saved is Json ? saved : null;
+  }
+
+  Json restore(Json head, String prompt, String run) {
+    length = head['sequence'] as int;
+    final saved = readWait(continuations, head);
+    if (saved == null ||
         saved['adapter'] != adapter ||
         saved['taskId'] != taskId ||
         saved['pause']?['sessionId'] != sessionId ||
