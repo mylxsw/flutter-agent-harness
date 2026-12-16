@@ -385,6 +385,14 @@ void main() {
         (_, _, body, _, token) async* {
           final prompt =
               body['contents'].first['parts'].first['text'] as String;
+          if (named) {
+            final declarations =
+                body['tools'].single['functionDeclarations'] as List;
+            expect(declarations.map((tool) => tool['name']).toSet(), {
+              'task_dispatch',
+              if (prompt == request.prompt) 'task_wait',
+            });
+          }
           sent.add(prompt);
           routes.add((model, prompt));
           final next = prompt == request.prompt
@@ -417,8 +425,8 @@ void main() {
                                 ...args,
                                 if (named)
                                   'target': prompt == request.prompt
-                                      ? 'subagent:coordinator'
-                                      : 'subagent:observer',
+                                      ? 'subagent:observer'
+                                      : 'subagent:reviewer',
                                 'prompt': next,
                                 if (mode == 'sameKey')
                                   'idempotencyKey': 'stable',
@@ -464,32 +472,39 @@ void main() {
         false,
         128,
       );
-      TaskScope tree({String coordinator = 'first', bool register = true}) =>
-          TaskScope(
-            sessionId: owner,
-            runId: run,
-            budget: TreeBudget(maxDepth: 3),
-            environment: TaskEnvironment(
-              permissionMode: 'default',
-              tools: taskToolNames,
-              model: () => client('fixture'),
-              roles: [
-                if (named && register)
-                  for (final (role, model) in [
-                    ('coordinator', coordinator),
-                    ('observer', 'second'),
-                  ])
-                    TaskRole(
-                      name: role,
-                      model: model,
-                      instructions: 'Check the fixture.',
-                      createClient: (id, instructions, thinking) =>
-                          (client(id) as GeminiClient)
-                            ..instructions = instructions,
-                    ),
-              ],
-            ),
-          );
+      TaskScope tree({
+        String coordinator = 'first',
+        bool register = true,
+        bool revokeNestedDispatch = false,
+      }) => TaskScope(
+        sessionId: owner,
+        runId: run,
+        budget: TreeBudget(maxDepth: 3),
+        environment: TaskEnvironment(
+          permissionMode: 'default',
+          tools: taskToolNames,
+          model: () => client('fixture'),
+          roles: [
+            if (named && register)
+              for (final (role, model) in [
+                ('coordinator', coordinator),
+                ('observer', 'second'),
+              ])
+                TaskRole(
+                  name: role,
+                  model: model,
+                  instructions: 'Check the fixture.',
+                  tools: [
+                    if (role == 'coordinator' || !revokeNestedDispatch)
+                      'task_dispatch',
+                    if (role == 'coordinator') 'task_wait' else 'task_list',
+                  ],
+                  createClient: (id, instructions, thinking) =>
+                      (client(id) as GeminiClient)..instructions = instructions,
+                ),
+          ],
+        ),
+      );
       Future<Orchestrator> open() => Orchestrator.open(
         db,
         namespace: 'tree',
@@ -536,6 +551,7 @@ void main() {
         for (final changed in [
           tree(coordinator: 'replacement'),
           tree(register: false),
+          tree(revokeNestedDispatch: true),
         ]) {
           await expectLater(
             runtime.dispatchAsync(changed, job),
@@ -568,11 +584,11 @@ void main() {
       if (named) {
         expect(routes, [
           ('first', request.prompt),
-          ('first', 'B'),
-          ('second', 'C'),
-          ('first', 'B'),
+          ('second', 'B'),
+          ('fixture', 'C'),
+          ('second', 'B'),
           ('first', request.prompt),
-          ('first', 'B'),
+          ('second', 'B'),
           ('first', request.prompt),
         ]);
         expect(

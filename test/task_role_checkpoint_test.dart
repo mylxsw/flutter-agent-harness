@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_agent_harness/harness.dart';
+import 'package:flutter_agent_harness/policy_host.dart' show digest;
 import 'package:flutter_agent_harness/providers/gemini.dart';
 import 'package:test/test.dart';
 
@@ -21,8 +23,9 @@ const zeroPrices = {
 };
 
 final class _FixtureModel implements ModelClient {
-  _FixtureModel(this.reply);
+  _FixtureModel(this.reply, {this.onTools});
   final FutureOr<Json> Function(List<Json> history) reply;
+  final void Function(Set<String>)? onTools;
 
   @override
   String get adapter => 'fixture';
@@ -33,6 +36,7 @@ final class _FixtureModel implements ModelClient {
     Map<String, Json> schemas,
     Cancellation cancel,
   ) async* {
+    onTools?.call(schemas.keys.toSet());
     final result = await reply(history);
     if (result['name'] case final String tool) {
       yield CallFragment(
@@ -49,13 +53,16 @@ final class _FixtureModel implements ModelClient {
   }
 }
 
-final class _AskBeforeDispatch implements PolicyGate {
+final class _AskBeforeTool implements PolicyGate {
+  _AskBeforeTool([this.toolName = 'task_dispatch']);
+  final String toolName;
+
   @override
   String get role => 'host';
 
   @override
   Json decision(String name, Tool tool, Json args) => {
-    'verdict': name == 'task_dispatch' ? 'ask' : 'allow',
+    'verdict': name == toolName ? 'ask' : 'allow',
     'permissionMode': 'default',
     'fingerprint': 'fixture-policy',
     'deciding': {'code': 'fixture'},
@@ -75,9 +82,168 @@ final class _AskBeforeDispatch implements PolicyGate {
 }
 
 void main() {
+  test('legacy pending role bindings require an inherited tool set', () {
+    TaskEnvironment environment({List<String>? tools}) => TaskEnvironment(
+      model: () => throw StateError('No model expected'),
+      permissionMode: 'default',
+      tools: {'task_list'},
+      roles: [
+        TaskRole(
+          name: 'audit',
+          model: 'fixture',
+          instructions: 'Check.',
+          tools: tools,
+          createClient: (_, _, _) => throw StateError('No model expected'),
+        ),
+      ],
+    );
+    final checkpoint = {
+      'taskRoleBindings': {
+        'pending': digest({
+          'target': 'subagent:audit',
+          'role': digest({
+            'target': 'subagent:audit',
+            'model': 'fixture',
+            'revision': null,
+            'instructions': 'Check.',
+            'thinkingLevel': null,
+            'prices': null,
+            'outputReserve': 8192,
+          }),
+        }),
+      },
+    };
+    final calls = [
+      {
+        'name': 'task_dispatch',
+        'toolCallId': 'pending',
+        'arguments': {...outerArgs, 'target': 'subagent:audit'},
+      },
+    ];
+    Orchestrator.verifyCheckpointRoles(checkpoint, calls, null, environment());
+    expect(
+      () => Orchestrator.verifyCheckpointRoles(
+        checkpoint,
+        calls,
+        null,
+        environment(tools: []),
+      ),
+      throwsA(
+        isA<ToolFailure>().having((e) => e.reason, 'reason', 'taskRoleChanged'),
+      ),
+    );
+  });
+
+  test(
+    'named read allowlist still requires approval and confines paths',
+    () async {
+      final root = Directory.systemTemp.createTempSync('role-tools-');
+      addTearDown(() => root.deleteSync(recursive: true));
+      final workspace = Directory('${root.path}/work')..createSync();
+      File('${workspace.path}/note').writeAsStringSync('in scope');
+      File('${root.path}/outside').writeAsStringSync('outside');
+      if (!Platform.isWindows) {
+        Link('${workspace.path}/link').createSync('${root.path}/outside');
+      }
+      final store = ExampleStore();
+      final runtime = await Orchestrator.open(
+        store,
+        namespace: 'role-tools',
+        approvals: ApprovalCoordinator(),
+      );
+      addTearDown(runtime.close);
+      final effects = <Json>[];
+      final approved = Completer<void>();
+      var approvals = 0;
+      final paths = ['note', '../outside', if (!Platform.isWindows) 'link'];
+      const unavailableInChild = {
+        'run_command',
+        'skill_activate',
+        'mcp__fixture__read',
+        'host_fixture',
+        'search_text',
+        'glob_files',
+        'write_file',
+      };
+      final requested = ['read_file', 'list_dir', ...unavailableInChild];
+      TaskRole registration(List<String> names) => TaskRole(
+        name: 'audit',
+        model: 'fixture',
+        instructions: 'Read the fixture.',
+        tools: names,
+        createClient: (_, _, _) => _FixtureModel((history) {
+          if (history.last['role'] == 'tool')
+            effects.add(history.last['result'] as Json);
+          if (effects.length == paths.length + 1) return {'answer': 'checked'};
+          return effects.length == paths.length
+              ? {'name': 'list_dir', 'arguments': <String, dynamic>{}}
+              : {
+                  'name': 'read_file',
+                  'arguments': {'path': paths[effects.length]},
+                };
+        }, onTools: (tools) => expect(tools, {'read_file'})),
+      );
+      expect(() => registration(['read_*']), throwsFormatException);
+      final audit = registration(requested);
+      requested.add('task_dispatch');
+      expect(audit.tools, {'read_file', 'list_dir', ...unavailableInChild});
+      final owner = newId();
+      final task = await runtime.dispatchAsync(
+        TaskScope(
+          sessionId: owner,
+          runId: newId(),
+          budget: TreeBudget(),
+          environment: TaskEnvironment(
+            workspace: workspace.path,
+            model: () => throw StateError('Expected a named role'),
+            permissionMode: 'default',
+            tools: {'read_file', 'task_dispatch', ...unavailableInChild},
+            roles: [audit],
+            policy: _AskBeforeTool('read_file'),
+            event: (row) {
+              if (row['type'] == 'approvalDecided') approved.complete();
+            },
+            approve: (_) async {
+              approvals++;
+              return const ApprovalDecision('once');
+            },
+          ),
+        ),
+        TaskRequest({
+          ...outerArgs,
+          'target': 'subagent:audit',
+        }, defaultKey: 'read'),
+      );
+      await approved.future.timeout(const Duration(seconds: 5));
+      await runtime.wait(owner, {
+        'taskIds': [task.id],
+      }, Cancellation());
+      expect(runtime.statusFor(owner, task.id)['output'], 'checked');
+      expect(approvals, 1);
+      expect(effects.first['content'], 'in scope');
+      final denied = effects.skip(1).take(paths.length - 1).toList();
+      expect(denied.first['reason'], contains('workspace-relative path'));
+      if (!Platform.isWindows) {
+        expect(
+          denied.last['reason'],
+          contains('Symbolic links are unavailable'),
+        );
+      }
+      expect(effects.last, {'status': 'unavailable'});
+      expect(
+        store.data.values.single.rows
+            .where((row) => row['type'] == 'toolStarted')
+            .map((row) => row['name']),
+        ['read_file'],
+      );
+    },
+  );
+
   for (final (scenario, nextModel) in [
     ('changed', 'B'),
     ('removed', null),
+    ('revoked tool', 'A'),
+    ('stricter parent', 'A'),
     ('terminal receipt', null),
   ]) {
     test('live dispatch resume with $scenario role', () async {
@@ -117,6 +283,8 @@ void main() {
         String request,
         String? role, {
         bool resume = true,
+        Set<String>? roleTools,
+        bool allowQuestion = true,
       }) => session.submit(
         request,
         resume ? '' : 'delegate',
@@ -134,7 +302,7 @@ void main() {
         taskEnvironment: (_, _, deadline) => TaskEnvironment(
           model: () => throw StateError('Expected a named role'),
           permissionMode: 'default',
-          tools: {...taskToolNames, 'ask_user'},
+          tools: {...taskToolNames, if (allowQuestion) 'ask_user'},
           deadline: deadline,
           event: (row) {
             if (row['type'] == 'questionClosed') questionClosed.complete();
@@ -147,6 +315,7 @@ void main() {
                 instructions: 'Inspect the fixture.',
                 prices: zeroPrices,
                 outputReserve: 128,
+                tools: roleTools ?? {'ask_user', 'task_list'},
                 createClient: (model, _, _) {
                   starts++;
                   return _FixtureModel((history) async {
@@ -206,7 +375,12 @@ void main() {
         final before = await repository.history();
         String? refusal;
         try {
-          await submit('drift', nextModel);
+          await submit(
+            'drift',
+            nextModel,
+            roleTools: scenario == 'revoked tool' ? {'task_list'} : null,
+            allowQuestion: scenario != 'stricter parent',
+          );
         } on ToolFailure catch (error) {
           refusal = error.reason;
         }
@@ -225,7 +399,11 @@ void main() {
         expect(runtime.statusFor(owner, id), child);
       }
       expect(
-        (await submit('accepted', terminal ? nextModel : 'A')).status,
+        (await submit(
+          'accepted',
+          terminal ? nextModel : 'A',
+          roleTools: {'task_list', 'ask_user'},
+        )).status,
         'completed',
       );
       expect(parentResults.single['taskId'], id);
@@ -334,23 +512,25 @@ void main() {
           false,
           128,
         );
-        TaskEnvironment environment(String? model) => TaskEnvironment(
-          model: () => client('parent'),
-          permissionMode: 'default',
-          tools: taskToolNames,
-          outputReserve: 128,
-          roles: [
-            if (model != null)
-              TaskRole(
-                name: 'audit',
-                model: model,
-                instructions: 'Inspect the fixture.',
-                prices: zeroPrices,
-                createClient: (model, brief, _) =>
-                    client(model)..instructions = brief,
-              ),
-          ],
-        );
+        TaskEnvironment environment(String? model, {required bool revoked}) =>
+            TaskEnvironment(
+              model: () => client('parent'),
+              permissionMode: 'default',
+              tools: taskToolNames,
+              outputReserve: 128,
+              roles: [
+                if (model != null)
+                  TaskRole(
+                    name: 'audit',
+                    model: model,
+                    instructions: 'Inspect the fixture.',
+                    prices: zeroPrices,
+                    tools: revoked ? const [] : const ['task_list'],
+                    createClient: (model, brief, _) =>
+                        client(model)..instructions = brief,
+                  ),
+              ],
+            );
         Future<HarnessEngine> open() =>
             HarnessEngine.stored(taskStore, namespace: 'role-checkpoint');
         Future<TurnOutcome> submit(
@@ -358,6 +538,7 @@ void main() {
           String? model, {
           bool resume = true,
           bool extend = false,
+          bool revoked = false,
         }) async {
           var environments = 0;
           final request = newId();
@@ -382,7 +563,7 @@ void main() {
               taskEnvironment: (_, _, deadline) {
                 environments++;
                 if (extend) expect(deadline, extendedDeadline);
-                return environment(model);
+                return environment(model, revoked: revoked);
               },
             );
           } finally {
@@ -445,11 +626,20 @@ void main() {
         expect(worker.statusFor(owner, firstId)['output'], 'done');
         final session = DurableSession.stored(repository, engine: restored);
         addTearDown(session.close);
-        Future<void> resume(String? model, {bool extend = false}) async {
-          var result = await submit(session, model, extend: extend);
+        Future<void> resume(
+          String? model, {
+          bool extend = false,
+          bool revoked = false,
+        }) async {
+          var result = await submit(
+            session,
+            model,
+            extend: extend,
+            revoked: revoked,
+          );
           while (result.status == 'paused') {
             await drain(worker, (await session.read()).pause!['taskWait']);
-            result = await submit(session, model);
+            result = await submit(session, model, revoked: revoked);
           }
           expect(result.status, 'completed');
         }
@@ -487,10 +677,14 @@ void main() {
           expect(recoveryRequests, isEmpty);
           sessionStore.data[key] = saved;
         }
-        for (final changed in ['B', null]) {
+        for (final (changed, revoked) in [
+          ('B', false),
+          (null, false),
+          ('A', true),
+        ]) {
           ToolFailure? refusal;
           try {
-            await resume(changed, extend: true);
+            await resume(changed, extend: true, revoked: revoked);
           } on ToolFailure catch (error) {
             refusal = error;
           }
@@ -525,7 +719,7 @@ void main() {
         );
         expect(topUp['costMicros'], 17);
         expect(topUp['tokens'], 23);
-        expect(extensionRequests.toSet(), hasLength(3));
+        expect(extensionRequests.toSet(), hasLength(4));
         expect(extensions.map((row) => row['requestId']).toSet(), {
           extensionRequests.last,
         });
@@ -576,7 +770,7 @@ void main() {
           return true;
         },
         resume: resume,
-        hostPolicy: _AskBeforeDispatch(),
+        hostPolicy: _AskBeforeTool(),
         taskEnvironment: (_, _, _) => TaskEnvironment(
           model: () => throw StateError('Expected a named role'),
           permissionMode: 'default',

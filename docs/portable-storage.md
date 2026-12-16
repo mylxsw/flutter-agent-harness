@@ -154,7 +154,11 @@ stores a digest of the execution registration. Reattaching a live or
 restored task requires a matching registration. Completed idempotent
 dispatches return the stored receipt even if the role is later removed.
 Custom roles inherit the parent's workspace and approval restrictions,
-with read-only local file tools. The built-in coder and reviewer routes
+with read-only local file tools. Pass `TaskRole(tools: ...)` to limit a role
+to exact, case-sensitive names from its parent's effective tools and the
+local executor's tool set. Omit `tools` to inherit that set, or pass an empty
+iterable to expose no tools. The same filtered set is used for tool schemas,
+execution and descendant dispatch. The built-in coder and reviewer routes
 continue to use the environment's default model factory.
 
 Use `dispatchAsync`, `applyExternalWakeAsync` and `mergeAsync` with stored
@@ -172,6 +176,7 @@ evidence to identify the task, reopen the original ledger and check the
 task before cancelling the wait. Retrying cannot start a replacement.
 
 Pending named-role dispatches carry the host's role digest by call ID.
+The digest binds the effective tool set independently of its order.
 A mismatch returns `taskRoleChanged` before replay and keeps the pause
 available for a retry with the original configuration. Resume checks the
 waiting task tree before recording budget or deadline extensions. If the

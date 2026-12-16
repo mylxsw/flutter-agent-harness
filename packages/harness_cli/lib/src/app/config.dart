@@ -194,6 +194,7 @@ class Settings {
               'instructions',
               'description',
               'thinkingLevel',
+              'tools',
             }.contains(key),
           ) ||
           role['model'] is! String ||
@@ -201,6 +202,9 @@ class Settings {
           role['instructions'] is! String ||
           (role['instructions'] as String).trim().isEmpty ||
           role.containsKey('description') && role['description'] is! String ||
+          role.containsKey('tools') &&
+              (role['tools'] is! List ||
+                  !(role['tools'] as List).every(TaskRole.isValidToolName)) ||
           role.containsKey('thinkingLevel') &&
               !ThinkingLevel.values.any(
                 (level) => level.name == role['thinkingLevel'],

@@ -272,16 +272,40 @@ void main() {
       addTearDown(() => server.close(force: true));
       final bodies = <Json>[];
       final dispatchTimes = <int>[], childTimes = <int>[];
+      final childResults = <String, Map<String, Json>>{};
       final watch = Stopwatch()..start();
       var parentRequests = 0;
       server.listen((request) async {
         final body =
             jsonDecode(await utf8.decoder.bind(request).join()) as Json;
         bodies.add(body);
-        final parent = body['model'] == 'parent';
-        if (!parent) childTimes.add(watch.elapsedMicroseconds);
+        final model = body['model'] as String;
+        final parent = model == 'parent';
+        final results = {
+          for (final message in (body['messages'] as List).cast<Json>())
+            if (message['role'] == 'tool')
+              message['tool_call_id'] as String:
+                  jsonDecode(message['content'] as String) as Json,
+        };
+        if (!parent && results.isNotEmpty) childResults[model] = results;
+        if (!parent && results.isEmpty)
+          childTimes.add(watch.elapsedMicroseconds);
         final next = parent ? parentRequests++ : 3;
-        final calls = next >= 3
+        final calls = !parent && results.isEmpty
+            ? [
+                for (final name in ['read_file', 'list_dir'])
+                  {
+                    'id': '$model-$name',
+                    'type': 'function',
+                    'function': {
+                      'name': name,
+                      'arguments': jsonEncode({
+                        if (name == 'read_file') 'path': 'note.txt',
+                      }),
+                    },
+                  },
+              ]
+            : next >= 3
             ? null
             : [
                 {
@@ -357,11 +381,19 @@ void main() {
               'description': 'Summarize the source',
               'instructions': 'Return the summary evidence.',
               'thinkingLevel': 'low',
+              'tools': [
+                'read_file',
+                'run_command',
+                'skill_activate',
+                'mcp__fixture__read',
+                'host_fixture',
+              ],
             },
             'audit': {
               'model': 'large',
               'instructions': 'Return the audit evidence.',
               'thinkingLevel': 'high',
+              'tools': [],
             },
             'premium': {
               'model': 'loopback/expensive',
@@ -379,7 +411,9 @@ void main() {
       expect(bodies.map((body) => body['model']), [
         'parent',
         'small',
+        'small',
         'parent',
+        'large',
         'large',
         'parent',
         'parent',
@@ -405,17 +439,30 @@ void main() {
           contains('subagent:audit'),
         ),
       );
-      for (final (body, brief, effort, reserve) in [
-        (bodies[1], 'Return the summary evidence.', 'low', 96),
-        (bodies[3], 'Return the audit evidence.', 'high', 192),
+      for (final (model, brief, effort, reserve, offeredTools) in [
+        ('small', 'Return the summary evidence.', 'low', 96, ['read_file']),
+        ('large', 'Return the audit evidence.', 'high', 192, <String>[]),
       ]) {
-        expect(system(body), brief);
-        expect(body['reasoning_effort'], effort);
-        expect(body['max_tokens'], reserve);
-        expect(
-          jsonEncode(body['tools']),
-          isNot(matches('write_file|edit_file|delete_file|run_shell')),
-        );
+        for (final body in bodies.where((row) => row['model'] == model)) {
+          expect(system(body), brief);
+          expect(body['reasoning_effort'], effort);
+          expect(body['max_tokens'], reserve);
+          expect([
+            for (final tool in (body['tools'] as List? ?? []))
+              tool['function']['name'],
+          ], offeredTools);
+        }
+      }
+      expect(
+        childResults['small']?['small-read_file'],
+        containsPair('content', 'readable'),
+      );
+      for (final (model, name) in [
+        ('small', 'list_dir'),
+        ('large', 'read_file'),
+        ('large', 'list_dir'),
+      ]) {
+        expect(childResults[model]?['$model-$name'], {'status': 'unavailable'});
       }
       final tasks =
           jsonDecode(
@@ -442,13 +489,15 @@ void main() {
       final reservations = events(evidence)
           .where((row) => row['originScope']?.startsWith('task:') == true)
           .toList();
-      expect(reservations, hasLength(2));
+      expect(reservations, hasLength(4));
       final settlements = events(
         evidence,
       ).where((row) => row['type'] == 'budgetSettled').toList();
       for (final (index, input, output, reserve, actual) in [
         (0, 2, 3, 96, 43),
-        (1, 11, 17, 192, 240),
+        (1, 2, 3, 96, 43),
+        (2, 11, 17, 192, 240),
+        (3, 11, 17, 192, 240),
       ]) {
         final claim = reservations[index];
         expect(
@@ -499,6 +548,15 @@ void main() {
         {...role, 'endpoint': 'http://127.0.0.1'},
         'Invalid subagentRoles entry.',
       ),
+      for (final invalid in [
+        null,
+        'read_file',
+        ['read_file', 1],
+        ['read_*'],
+        ['read_file\n'],
+        [''],
+      ])
+        ('audit', {...role, 'tools': invalid}, 'Invalid subagentRoles entry.'),
       ('audit', role, 'Unknown model in subagentRoles.'),
     ]) {
       config.writeAsStringSync(
