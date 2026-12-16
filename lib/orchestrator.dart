@@ -779,10 +779,16 @@ final class Orchestrator {
   void verifyRestoredWaitRoles(
     String owner,
     TaskEnvironment environment,
-    Json wait,
-  ) {
-    for (final task in _selected(owner, wait)) {
-      _verifyRestoredTaskRoles(task, environment);
+    Json wait, {
+    String? parent,
+  }) {
+    final replayingDispatch = admittedWaitCallId(wait) != null;
+    for (final task in _selected(owner, wait, parent)) {
+      _verifyRestoredTaskRoles(
+        task,
+        environment,
+        replayingDispatch: replayingDispatch,
+      );
     }
   }
 
@@ -797,9 +803,18 @@ final class Orchestrator {
 
   // Preflight before launching any worker or consuming its suspended journal.
   // The original configuration can still resume the entire waiting chain.
-  void _verifyRestoredTaskRoles(TaskRecord task, TaskEnvironment environment) {
-    if (_live.containsKey(task.id) || !_canReattach(task)) return;
-    _verifyAdmittedRole(task, environment);
+  void _verifyRestoredTaskRoles(
+    TaskRecord task,
+    TaskEnvironment environment, {
+    bool replayingDispatch = false,
+  }) {
+    if (task.state.terminal) return;
+    final reattaching = !_live.containsKey(task.id) && _canReattach(task);
+    // A dispatch replay checks the admitted role even when its worker is live.
+    if (replayingDispatch || reattaching) {
+      _verifyAdmittedRole(task, environment);
+    }
+    if (!reattaching) return;
     final head = tasks.childHeads[task.id]!;
     final saved = _StoredTaskLog.readWait(
       _TaskContinuations(task.id, _unchanged, tasks.buffer),
@@ -819,9 +834,7 @@ final class Orchestrator {
     final calls = checkpoint['next']?['calls'];
     if (calls is! List) return;
     verifyCheckpointRoles(checkpoint, calls.cast<Json>(), wait, environment);
-    for (final child in _selected(task.owner, wait, task.id)) {
-      _verifyRestoredTaskRoles(child, environment);
-    }
+    verifyRestoredWaitRoles(task.owner, environment, wait, parent: task.id);
   }
 
   bool _restorableChain(TaskRecord task) {

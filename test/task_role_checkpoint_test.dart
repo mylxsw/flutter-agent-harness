@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter_agent_harness/harness.dart';
 import 'package:flutter_agent_harness/providers/gemini.dart';
 import 'package:test/test.dart';
@@ -16,6 +19,35 @@ const zeroPrices = {
   'inputPerMillion': 0,
   'outputPerMillion': 0,
 };
+
+final class _FixtureModel implements ModelClient {
+  _FixtureModel(this.reply);
+  final FutureOr<Json> Function(List<Json> history) reply;
+
+  @override
+  String get adapter => 'fixture';
+
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    final result = await reply(history);
+    if (result['name'] case final String tool) {
+      yield CallFragment(
+        0,
+        jsonEncode(result['arguments']),
+        name: tool,
+        id: newId(),
+      );
+      yield AttemptCompleted('toolUse', 'tool_calls');
+    } else {
+      yield TextDelta(result['answer'] as String);
+      yield AttemptCompleted('endTurn', 'stop');
+    }
+  }
+}
 
 final class _AskBeforeDispatch implements PolicyGate {
   @override
@@ -43,6 +75,188 @@ final class _AskBeforeDispatch implements PolicyGate {
 }
 
 void main() {
+  for (final (scenario, nextModel) in [
+    ('changed', 'B'),
+    ('removed', null),
+    ('terminal receipt', null),
+  ]) {
+    test('live dispatch resume with $scenario role', () async {
+      final terminal = scenario == 'terminal receipt';
+      final sessions = Sessions(ExampleStore());
+      final owner = await sessions.create();
+      final repository = sessions.session(owner);
+      final engine = await HarnessEngine.stored(
+        ExampleStore(),
+        namespace: 'live-role',
+      );
+      addTearDown(engine.close);
+      final session = DurableSession.stored(repository, engine: engine);
+      addTearDown(session.close);
+      final runtime = engine.orchestrator!;
+      final parentResults = <Json>[];
+      final childRequests = <String>[];
+      final questionGate = Completer<void>();
+      final questionClosed = Completer<void>();
+      var parentRequests = 0, starts = 0;
+      final originalDeadline = DateTime.now().toUtc().add(
+        const Duration(hours: 1),
+      );
+      final extendedDeadline = originalDeadline.add(const Duration(hours: 1));
+      final parent = _FixtureModel((history) {
+        parentRequests++;
+        if (history.last['role'] == 'tool') {
+          parentResults.add(history.last['result'] as Json);
+          return {'answer': 'continued'};
+        }
+        return {
+          'name': 'task_dispatch',
+          'arguments': {...outerArgs, 'target': 'subagent:audit', 'wait': true},
+        };
+      });
+      Future<TurnOutcome> submit(
+        String request,
+        String? role, {
+        bool resume = true,
+      }) => session.submit(
+        request,
+        resume ? '' : 'delegate',
+        null,
+        (_) async => true,
+        client: parent,
+        resume: resume,
+        costLimit: 100,
+        tokenBudget: 100000,
+        prices: zeroPrices,
+        outputReserve: 128,
+        deadline: resume ? extendedDeadline : originalDeadline,
+        addCost: resume ? 17 : null,
+        addTokens: resume ? 23 : null,
+        taskEnvironment: (_, _, deadline) => TaskEnvironment(
+          model: () => throw StateError('Expected a named role'),
+          permissionMode: 'default',
+          tools: {...taskToolNames, 'ask_user'},
+          deadline: deadline,
+          event: (row) {
+            if (row['type'] == 'questionClosed') questionClosed.complete();
+          },
+          roles: [
+            if (role != null)
+              TaskRole(
+                name: 'audit',
+                model: role,
+                instructions: 'Inspect the fixture.',
+                prices: zeroPrices,
+                outputReserve: 128,
+                createClient: (model, _, _) {
+                  starts++;
+                  return _FixtureModel((history) async {
+                    childRequests.add(model);
+                    if (history.last['role'] == 'tool') {
+                      return {'answer': 'answered'};
+                    }
+                    await questionGate.future;
+                    return {
+                      'name': 'ask_user',
+                      'arguments': {
+                        'question': 'Choose one',
+                        'options': [
+                          {'id': 'a', 'label': 'First'},
+                        ],
+                      },
+                    };
+                  });
+                },
+              ),
+          ],
+        ),
+      );
+      final initial = await submit(
+        'start',
+        'A',
+        resume: false,
+      ).whenComplete(() => questionGate.complete());
+      expect(initial.status, 'paused');
+      final pause = (await session.read()).pause!;
+      final wait = pause['taskWait'] as Json;
+      final id = (wait['taskIds'] as List).single as String;
+      await runtime
+          .wait(owner, wait, Cancellation())
+          .timeout(const Duration(seconds: 10));
+      final child = runtime.statusFor(owner, id);
+      expect(child['state'], 'waiting_input');
+      expect((parentRequests, childRequests.length, starts), (1, 1, 1));
+
+      Future<void> answer() async {
+        runtime.message(owner, id, {
+          'questionId': child['input']['questionId'],
+          'answer': {'choice': 'a'},
+        });
+        await questionClosed.future.timeout(const Duration(seconds: 10));
+        await runtime
+            .wait(owner, {
+              'taskIds': [id],
+            }, Cancellation())
+            .timeout(const Duration(seconds: 10));
+        expect(runtime.statusFor(owner, id)['state'], 'succeeded');
+      }
+
+      if (terminal) {
+        await answer();
+      } else {
+        final before = await repository.history();
+        String? refusal;
+        try {
+          await submit('drift', nextModel);
+        } on ToolFailure catch (error) {
+          refusal = error.reason;
+        }
+        final after = await repository.history();
+        expect(
+          (
+            refusal,
+            parentRequests,
+            childRequests.length,
+            (await session.read()).pause?['sequence'],
+            after.where((row) => row['type'] == 'budgetExtended').length,
+          ),
+          ('taskRoleChanged', 1, 1, pause['sequence'], 0),
+        );
+        expect(after, before);
+        expect(runtime.statusFor(owner, id), child);
+      }
+      expect(
+        (await submit('accepted', terminal ? nextModel : 'A')).status,
+        'completed',
+      );
+      expect(parentResults.single['taskId'], id);
+      expect(
+        parentResults.single['state'],
+        terminal ? 'succeeded' : 'waiting_input',
+      );
+      if (!terminal) await answer();
+      expect(parentRequests, 2);
+      expect(childRequests, ['A', 'A']);
+      expect(starts, 1);
+      expect(runtime.listSession(owner).single['taskId'], id);
+      final extensions = (await repository.history())
+          .where((row) => row['type'] == 'budgetExtended')
+          .toList();
+      expect(extensions, hasLength(2));
+      expect(extensions.map((row) => row['requestId']).toSet(), {'accepted'});
+      final credits = extensions.singleWhere(
+        (row) => row.containsKey('costMicros'),
+      );
+      expect(credits['costMicros'], 17);
+      expect(credits['tokens'], 23);
+      expect(
+        extensions.singleWhere(
+          (row) => row.containsKey('deadline'),
+        )['deadline'],
+        extendedDeadline.toIso8601String(),
+      );
+    });
+  }
+
   for (final nested in [false, true]) {
     test(
       'pending role dispatch survives restart and drift (nested=$nested)',
