@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import 'credential_redaction.dart' show isCredentialText, redactedCredential;
+import 'orchestrator.dart' show WorkItemWriter;
 import 'policy_host.dart' show digest;
 import 'private_file.dart';
 import 'runtime.dart';
@@ -404,6 +405,78 @@ TaskRecord _restoreTaskRow(String id, TaskRecord? previous, Json row) {
   throw const FormatException('Invalid task history');
 }
 
+// Use the same cross-receipt checks for admission, recovery and aggregation.
+void validateWorkItemHistory(List<TaskRecord> records) {
+  Never invalid() => throw const FormatException('Invalid work item history');
+  final claim = records
+      .where((task) => task.workItem!.action == WorkItemAction.claim)
+      .singleOrNull;
+  final reviewer = claim?.workItem?.reviewer;
+  final reviewerBinding = claim?.workItemReviewerBinding;
+  if (claim == null ||
+      reviewer == null ||
+      reviewer == claim.target ||
+      reviewerBinding == null ||
+      reviewerBinding.isEmpty) {
+    invalid();
+  }
+  final revisions = records.where(
+    (task) => task.workItem!.action == WorkItemAction.rework,
+  );
+  if (revisions.length > 1) invalid();
+  final revision = revisions.singleOrNull;
+  final deliveries = {
+    claim.id: claim,
+    if (revision != null) revision.id: revision,
+  };
+  final reviews = <String, TaskRecord>{};
+  Object? workspace(TaskRecord task) =>
+      task._data['fileRoot'] ?? task._data['workspace'];
+
+  for (final task in records) {
+    final data = task._data;
+    final item = task.workItem!;
+    final binding = data['roleBinding'];
+    if (task.owner != claim.owner ||
+        task.parentTaskId != null ||
+        item.id != claim.workItem!.id ||
+        data['workspaceMode'] != TaskWorkspaceMode.inheritReadonly.wire ||
+        workspace(task) != workspace(claim) ||
+        binding is! String ||
+        binding.isEmpty ||
+        (data.containsKey('executor') && data['executor'] != task.target) ||
+        (task.state == TaskState.succeeded &&
+            (data['executor'] != task.target ||
+                data['childRunId'] is! String))) {
+      invalid();
+    }
+    if (item.action != WorkItemAction.review) continue;
+    final delivery = deliveries[item.taskId];
+    if (task.target != reviewer ||
+        binding != reviewerBinding ||
+        (data.containsKey('permissionMode') &&
+            data['permissionMode'] != 'plan') ||
+        delivery == null ||
+        delivery.state != TaskState.succeeded ||
+        !item.references(delivery) ||
+        reviews.containsKey(delivery.id)) {
+      invalid();
+    }
+    reviews[delivery.id] = task;
+  }
+
+  if (revision != null) {
+    final firstReview = reviews[claim.id];
+    if (revision.target != claim.target ||
+        revision._data['roleBinding'] != claim._data['roleBinding'] ||
+        firstReview == null ||
+        firstReview.workItemReview?['decision'] != 'return' ||
+        !revision.workItem!.references(firstReview)) {
+      invalid();
+    }
+  }
+}
+
 /// The ledger is authoritative. The index is a replaceable projection.
 /// One engine owns the store, including when several clients use its daemon.
 final class TaskStore {
@@ -415,9 +488,10 @@ final class TaskStore {
     return Directory(tasks.resolveSymbolicLinksSync());
   }
 
-  TaskStore(Directory store)
+  TaskStore(Directory store, {WorkItemWriter? workItemWriter})
     : _directory = _openDirectory(store),
-      buffer = null {
+      _workItemWriter = workItemWriter,
+      _buffer = null {
     _lock = lockGraphDirectory(directory.path);
     if (_lock == null)
       throw UnsupportedError('Task store locking is unavailable');
@@ -432,6 +506,7 @@ final class TaskStore {
           _restore(id, row);
         }
       }
+      _validateRestoredWorkItems();
       _snapshot();
     } catch (_) {
       close();
@@ -441,13 +516,16 @@ final class TaskStore {
 
   final Directory? _directory;
   Directory get directory => _directory ?? (throw StateError('Hosted tasks'));
-  final JournalBuffer? buffer;
+  final JournalBuffer? _buffer;
+  final WorkItemWriter? _workItemWriter;
+  bool get hosted => _buffer != null;
   final childHeads = <String, Json>{};
   final budgets = <String, List<Json>>{};
 
-  TaskStore.stored(JournalBuffer journal)
+  TaskStore.stored(JournalBuffer journal, {WorkItemWriter? workItemWriter})
     : _directory = null,
-      buffer = journal {
+      _workItemWriter = workItemWriter,
+      _buffer = journal {
     for (final row in journal.rows) {
       if (row['childTask'] case final String id) {
         final task = _records[id];
@@ -466,18 +544,34 @@ final class TaskStore {
         _restore(row['task']['taskId'], row);
       }
     }
+    _validateRestoredWorkItems();
   }
+
+  void _validateRestoredWorkItems() {
+    final items = <(String, String), List<TaskRecord>>{};
+    for (final task in _records.values) {
+      if (task.workItem case final item?) {
+        items.putIfAbsent((task.owner, item.id), () => []).add(task);
+      }
+    }
+    for (final receipts in items.values) {
+      validateWorkItemHistory(receipts);
+    }
+  }
+
   void _restore(String id, Json row) {
     // Hosted buffers expose their own mutable JSON snapshots. Do not share
     // those maps with the authoritative receipts kept by the task store.
-    final snapshot = buffer == null ? row : jsonDecode(jsonEncode(row)) as Json;
+    final snapshot = _buffer == null
+        ? row
+        : jsonDecode(jsonEncode(row)) as Json;
     _published[id] = _records[id] = _restoreTaskRow(id, _records[id], snapshot);
   }
 
   void Function(HostFailure, StackTrace)? onFailure;
   Future<void> flush() async {
     try {
-      await buffer?.flush();
+      await _buffer?.flush();
     } catch (e, stack) {
       final failure = HostFailure('tasks', e);
       onFailure?.call(failure, stack);
@@ -486,11 +580,11 @@ final class TaskStore {
   }
 
   Future<void> finish() async {
-    if (buffer == null) {
+    if (_buffer == null) {
       close();
     } else {
       try {
-        await buffer!.close();
+        await _buffer.close();
       } catch (e) {
         throw HostFailure('tasks', e);
       }
@@ -498,8 +592,9 @@ final class TaskStore {
   }
 
   void recordBudget(String run, Json row) {
-    final entry = {'budgetRun': run, ...row};
-    buffer!.add(entry);
+    if (row.containsKey('childTask')) throw StateError('Invalid budget event');
+    final entry = {...row, 'budgetRun': run};
+    _buffer!.add(entry);
     final rows = budgets.putIfAbsent(run, () => []);
     // Pending claims already consume capacity. Never release a claim or
     // reduce its cost until the settlement is committed.
@@ -516,10 +611,10 @@ final class TaskStore {
   Iterable<TaskRecord> get published => List.unmodifiable(_published.values);
   TaskRecord? committed(String id) => _published[id];
   void afterCommit(void Function() callback) {
-    if (buffer == null) {
+    if (_buffer == null) {
       callback();
     } else {
-      buffer!.afterCommit(callback);
+      _buffer.afterCommit(callback);
     }
   }
 
@@ -555,6 +650,7 @@ final class TaskStore {
     required DateTime? deadlineAt,
     String? roleBinding,
     String? workItemReviewerBinding,
+    WorkItemWriter? workItemWriter,
     ({String binding, int turn})? subagentSession,
   }) {
     final previous = request.existing(this, owner, parentTaskId);
@@ -614,37 +710,59 @@ final class TaskStore {
       },
       if (deadlineAt != null)
         'deadlineAt': deadlineAt.toUtc().toIso8601String(),
-    });
+    }, workItemWriter);
   }
 
-  TaskRecord transition(String id, TaskState state, [Json data = const {}]) {
+  TaskRecord transition(
+    String id,
+    TaskState state, [
+    Json data = const {},
+    WorkItemWriter? workItemWriter,
+  ]) {
     final previous = _records[id]!;
     if (!previous.state.permits(state))
       throw StateError('Invalid task transition');
     return _append(id, state, previous.sequence + 1, {
       ...previous._data,
       ...data,
-    });
+    }, workItemWriter);
   }
 
-  TaskRecord update(String id, Json data) {
+  TaskRecord update(String id, Json data, {WorkItemWriter? workItemWriter}) {
     final previous = _records[id]!;
     return _append(id, previous.state, previous.sequence + 1, {
       ...previous._data,
       ...data,
-    });
+    }, workItemWriter);
   }
 
   File _journal(String id) => File(p.join(directory.path, id, 'events.jsonl'));
 
-  TaskRecord _append(String id, TaskState state, int sequence, Json data) {
-    if (buffer == null && _lock == null)
+  TaskRecord _append(
+    String id,
+    TaskState state,
+    int sequence,
+    Json data,
+    WorkItemWriter? writer,
+  ) {
+    if (_buffer == null && _lock == null)
       throw StateError('Task store is closed');
-    if (!_validWorkItemAppend(
-      _records[id],
-      TaskRecord._(data, state, sequence),
-    )) {
+    final previous = _records[id];
+    final next = TaskRecord._(data, state, sequence);
+    final item = next.workItem;
+    if ((item != null || previous?.workItem != null) &&
+        (writer == null || !identical(writer, _workItemWriter))) {
+      throw StateError('Controlled work items require the orchestrator writer');
+    }
+    if (!_validWorkItemAppend(previous, next)) {
       throw StateError('Invalid controlled task update');
+    }
+    if (previous == null && item != null) {
+      validateWorkItemHistory([
+        for (final task in _records.values)
+          if (task.owner == next.owner && task.workItem?.id == item.id) task,
+        next,
+      ]);
     }
     final event = <String, dynamic>{
       'schemaVersion': 1,
@@ -655,9 +773,9 @@ final class TaskStore {
     };
     final encoded = jsonEncode(event);
     final record = TaskRecord.read(jsonDecode(encoded) as Json);
-    final file = buffer == null ? _journal(id) : null;
+    final file = _buffer == null ? _journal(id) : null;
     if (file == null) {
-      buffer!.add(event);
+      _buffer!.add(event);
     } else {
       if (sequence == 1) {
         file.parent.createSync();
@@ -714,6 +832,9 @@ TaskRecord? readTaskReceipt(File file, String id) {
   TaskRecord? receipt;
   for (final row in readTaskRows(file, repair: false)) {
     receipt = _restoreTaskRow(id, receipt, row);
+  }
+  if (receipt?.workItem != null) {
+    throw ToolFailure('workItemEnvironmentUnavailable');
   }
   return receipt;
 }

@@ -34,6 +34,10 @@ Include the usual `title` and `workspaceMode` on each dispatch. Use `wait: true`
 or the ordinary `task_wait` tool. Controlled dispatch derives its key from
 the item and slot. Retry the same request to retrieve its receipt. Competing
 claims or conflicting requests cannot create another task for that slot.
+The orchestrator owns work-item admission and state changes. When a work
+item is restored, the ledger checks the reviewer's role and binding against
+the original claim and the review's task ID and sequence against the delivery.
+Resuming a work-item wait requires the task orchestrator and its tools.
 The task ledger preserves each admission and its first terminal receipt
 across restart. If the title matches credential patterns, the task ledger
 stores a redacted title.

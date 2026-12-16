@@ -322,6 +322,24 @@ void main() {
       final result = await finish(task);
       final review = work('publish', 'review', receipt: result);
       expect(runtime.workItems(parent)['accepted'], isEmpty);
+      for (final target in [
+        'subagent:audit',
+        'subagent:alternate',
+        'subagent:verify',
+      ]) {
+        expect(
+          () => runtime.tasks.enqueue(
+            work('publish', 'review', receipt: result, target: target),
+            owner: owner,
+            runId: parent.runId,
+            rootRunId: parent.runId,
+            workspace: workspace.path,
+            redact: (value) => value,
+            deadlineAt: null,
+          ),
+          throwsStateError,
+        );
+      }
 
       Future<void> deny(TaskScope scope, TaskRequest request, String code) =>
           expectLater(
@@ -354,8 +372,29 @@ void main() {
         throwsA(reason('invalidWorkItem')),
       );
       expect(reviews, 0);
+      await deny(
+        parent,
+        work(
+          'publish',
+          'review',
+          receipt: result,
+          target: 'subagent:alternate',
+        ),
+        'workItemReviewerMismatch',
+      );
       final reviewTask = await runtime.dispatchAsync(parent, review);
       await reviewing.future;
+      final runningReview = runtime.tasks.lookup(reviewTask.id)!;
+      expect(
+        () => runtime.tasks.transition(reviewTask.id, TaskState.succeeded, {
+          'workItemReview': {'decision': 'approve', 'reason': 'premature'},
+        }),
+        throwsStateError,
+      );
+      expect(
+        runtime.tasks.lookup(reviewTask.id)!.sequence,
+        runningReview.sequence,
+      );
       expect(
         () => runtime.message(owner, reviewTask.id, {'text': 'approve'}),
         throwsA(reason('workItemReviewCannotBeSteered')),
@@ -515,9 +554,40 @@ void main() {
           'workItem': {...linked['workItem'] as Json, 'sequence': 1},
         },
       };
+      List<Json> forgedReview({
+        String? target,
+        String? binding,
+        int? version,
+      }) => [
+        for (final row in clean.rows)
+          if (row['task'] case final Json task when task['taskId'] == reviewId)
+            {
+              ...row,
+              'task': {
+                ...task,
+                if (target != null) 'target': target,
+                if (target != null && task.containsKey('executor'))
+                  'executor': target,
+                if (binding != null) 'roleBinding': binding,
+                if (version != null)
+                  'workItem': {
+                    ...task['workItem'] as Json,
+                    'sequence': version,
+                  },
+                if (row['state'] == 'succeeded')
+                  'workItemReview': forgedVerdict,
+              },
+            }
+          else
+            row,
+      ];
       for (final rows in [
         [...clean.rows, edited],
         [...clean.rows]..[queued] = mutatedAdmission,
+        forgedReview(target: 'subagent:audit'),
+        forgedReview(target: 'subagent:alternate'),
+        forgedReview(binding: first['roleBinding'] as String),
+        forgedReview(version: 1),
       ]) {
         store.data[key] = JournalData(rows, blobs: clean.blobs);
         await expectLater(open(), throwsFormatException);

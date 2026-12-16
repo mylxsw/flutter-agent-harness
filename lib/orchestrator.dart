@@ -32,7 +32,8 @@ export 'tasks.dart'
         DispatchReceipt,
         TaskDispatch,
         WaitingTask,
-        subagentRoleNamePattern;
+        subagentRoleNamePattern,
+        validateWorkItemHistory;
 export 'worktree.dart';
 
 const taskToolNames = {
@@ -459,6 +460,11 @@ final class _LiveTask {
   TaskState? stopping;
 }
 
+/// The orchestrator creates and retains this capability for its task ledger.
+final class WorkItemWriter {
+  WorkItemWriter._();
+}
+
 /// Provides the deterministic graph mode and the dynamic task mode. One
 /// orchestrator owns a store for the lifetime of an engine.
 final class Orchestrator {
@@ -470,7 +476,9 @@ final class Orchestrator {
     this.maxDepth = 2,
     this.retention = const Duration(hours: 24),
   }) : _worktrees = WorktreeManager(directory),
-       tasks = TaskStore(directory) {
+       _taskJournal = null,
+       _workItemWriter = WorkItemWriter._() {
+    _tasks = TaskStore(directory, workItemWriter: _workItemWriter);
     try {
       _recover();
     } catch (_) {
@@ -482,20 +490,27 @@ final class Orchestrator {
   final ApprovalCoordinator approvals;
   final TaskWatcher? externalWatches;
   final _externalBudgets = <String, TreeBudget>{};
-  final TaskStore tasks;
+  late final TaskStore _tasks;
+  TaskStore get tasks => _tasks;
+  final WorkItemWriter _workItemWriter;
+  final JournalBuffer? _taskJournal;
   final WorktreeManager? _worktrees;
   WorktreeManager get worktrees =>
       _worktrees ?? (throw ToolFailure('worktreeUnavailable'));
 
   Orchestrator._stored(
-    this.tasks,
+    TaskStore taskStore,
+    this._workItemWriter,
+    this._taskJournal,
     this.approvals,
     this.externalWatches,
     this.maxConcurrency,
     this.maxDepth,
     this.retention,
     this._worktrees,
-  );
+  ) {
+    _tasks = taskStore;
+  }
 
   static Future<Orchestrator> open(
     JournalStore store, {
@@ -512,8 +527,11 @@ final class Orchestrator {
       id: namespace,
     ));
     try {
+      final writer = WorkItemWriter._();
       final runtime = Orchestrator._stored(
-        TaskStore.stored(journal),
+        TaskStore.stored(journal, workItemWriter: writer),
+        writer,
+        journal,
         approvals,
         externalWatches,
         maxConcurrency,
@@ -797,7 +815,7 @@ final class Orchestrator {
       }
       final List<Json> rows;
       final void Function(Json) write;
-      if (tasks.buffer != null) {
+      if (tasks.hosted) {
         rows = tasks.budgets.putIfAbsent(runId, () => []);
         write = (row) => tasks.recordBudget(runId, row);
       } else {
@@ -826,7 +844,7 @@ final class Orchestrator {
           'actual': {'tokens': root.settled, 'costMicros': root.spent},
         };
         write(carry);
-        if (tasks.buffer == null) rows.add(carry);
+        if (!tasks.hosted) rows.add(carry);
       }
       // A standalone continuation may have added parent charges only to
       // the session. Replace mirrored reservations by ID, never by totals.
@@ -1072,7 +1090,7 @@ final class Orchestrator {
     if (!reattaching) return;
     final head = tasks.childHeads[task.id]!;
     final saved = _StoredTaskLog.readWait(
-      _TaskContinuations(task.id, _unchanged, tasks.buffer),
+      _TaskContinuations(task.id, _unchanged, _taskJournal),
       head,
     );
     if (saved?['taskId'] != task.id || saved?['pause'] is! Json) return;
@@ -1138,13 +1156,13 @@ final class Orchestrator {
       }
       if (_restorableChain(task)) continue;
       if (task.state == TaskState.queued || task.state.intervention) {
-        tasks.transition(task.id, TaskState.cancelled, {
+        _transition(task.id, TaskState.cancelled, {
           'reason': 'engineInterrupted',
           'approval': null,
           'input': null,
         });
       } else if (!task.state.terminal) {
-        tasks.transition(task.id, TaskState.failed, {
+        _transition(task.id, TaskState.failed, {
           'reason': 'engineInterrupted',
           'retryable': false,
         });
@@ -1487,7 +1505,7 @@ final class Orchestrator {
   }
 
   TaskRecord dispatch(TaskScope scope, TaskRequest request) {
-    if (tasks.buffer != null ||
+    if (tasks.hosted ||
         externalWatches?.stored == true &&
             externalWatches!.supports(request.target))
       throw StateError('Use dispatchAsync for stored tasks');
@@ -1660,6 +1678,7 @@ final class Orchestrator {
         deadlineAt: deadline,
         subagentSession: sessionAdmission,
         workItemReviewerBinding: reviewerBinding,
+        workItemWriter: _workItemWriter,
         roleBinding: env._roleBinding(
           request.target,
           request.workspaceMode.wire,
@@ -1733,7 +1752,7 @@ final class Orchestrator {
       });
     }
 
-    if (tasks.buffer == null && !watcher.stored) {
+    if (!tasks.hosted && !watcher.stored) {
       try {
         watcher.dispatch(
           target: request.target,
@@ -1802,7 +1821,7 @@ final class Orchestrator {
   }
 
   String applyExternalWake(TaskWake wake) {
-    if (tasks.buffer != null)
+    if (tasks.hosted)
       throw StateError('Use applyExternalWakeAsync for stored tasks');
     return _applyExternalWake(wake);
   }
@@ -1891,7 +1910,7 @@ final class Orchestrator {
       ...data,
       if (state.intervention)
         'interventionSequence': tasks.lookup(id)!.sequence + 1,
-    });
+    }, _workItemWriter);
     tasks.afterCommit(_notify);
     return task;
   }
@@ -1931,7 +1950,7 @@ final class Orchestrator {
         return live.stopping != null;
       }
 
-      if (tasks.buffer != null) await tasks.flush();
+      if (tasks.hosted) await tasks.flush();
       if (stopped()) return;
       if (!request.target.startsWith('subagent:') ||
           request.workspaceMode == TaskWorkspaceMode.remote) {
@@ -1958,7 +1977,7 @@ final class Orchestrator {
           'worktreePending': true,
           'worktreeLocation': _worktreeLocation(),
         };
-        if (tasks.buffer != null) {
+        if (tasks.hosted) {
           tasks.update(id, pending);
           await tasks.flush();
           if (stopped()) return;
@@ -1968,13 +1987,13 @@ final class Orchestrator {
           _worktreeRoot({...recorded, ...pending}),
           id,
           beforeCreate: () {
-            if (tasks.buffer == null) tasks.update(id, pending);
+            if (!tasks.hosted) tasks.update(id, pending);
           },
         );
         executionRoot = Directory(lease.directory).resolveSymbolicLinksSync();
       }
       if (!resume) _transition(id, TaskState.running, {'childRunId': childRun});
-      if (tasks.buffer != null) await tasks.flush();
+      if (tasks.hosted) await tasks.flush();
       if (stopped()) return;
       if (task.deadlineAt case final deadline?) {
         final remaining = deadline.difference(DateTime.now());
@@ -2096,7 +2115,7 @@ final class Orchestrator {
         : Workspace(
             Directory(lease?.directory ?? env.workspace),
             confine: (path) => confinedTaskPath(path, [
-              if (tasks.buffer == null &&
+              if (!tasks.hosted &&
                   lease == null &&
                   !p.isWithin(
                     tasks.directory.parent.absolute.path,
@@ -2133,11 +2152,12 @@ final class Orchestrator {
       'ask_user': askUser,
       ...tools(scope),
     }..removeWhere((name, _) => reviewing || !childEnv.tools.contains(name));
-    final log = tasks.buffer == null
+    final log = !tasks.hosted
         ? _TaskLog(parent.sessionId, _TaskContinuations(id, env.redact))
         : _StoredTaskLog(
             parent.sessionId,
             tasks,
+            _taskJournal!,
             id,
             env.redact,
             provider.adapter,
@@ -2306,7 +2326,7 @@ final class Orchestrator {
                 case 'toolFinished':
                   tasks.update(id, {
                     'progress': {'completedTools': ++steps},
-                  });
+                  }, workItemWriter: _workItemWriter);
               }
             },
           ).execute(
@@ -2448,7 +2468,7 @@ final class Orchestrator {
   }
 
   TaskRecord _published(String owner, String id, [String? parent]) {
-    if (tasks.buffer == null) return _owned(owner, id, parent);
+    if (!tasks.hosted) return _owned(owner, id, parent);
     final task = tasks.committed(id);
     if (task == null ||
         task.owner != owner ||
@@ -2480,7 +2500,9 @@ final class Orchestrator {
     final views = <Json>[];
     final accepted = <Json>[];
     for (final id in items.keys.toList()..sort()) {
-      final history = _WorkItemHistory(items[id]!);
+      final receipts = items[id]!;
+      validateWorkItemHistory(receipts);
+      final history = _WorkItemHistory(receipts);
       final view = history.view();
       views.add(view);
       if (view['state'] == 'accepted') {
@@ -2695,7 +2717,7 @@ final class Orchestrator {
 
   Future<void> wait(String owner, Json spec, Cancellation cancel) async {
     _checkFailure();
-    if (tasks.buffer != null && externalWatches != null) {
+    if (tasks.hosted && externalWatches != null) {
       for (final task in _selected(owner, spec)) {
         if (task.state.intervention) _owned(owner, task.id);
       }
@@ -2760,8 +2782,7 @@ final class Orchestrator {
   }
 
   String merge(String owner, String id, String reviewedTree) {
-    if (tasks.buffer != null)
-      throw StateError('Use mergeAsync for stored tasks');
+    if (tasks.hosted) throw StateError('Use mergeAsync for stored tasks');
     return _merge(owner, id, reviewedTree) as String;
   }
 
@@ -2814,7 +2835,7 @@ final class Orchestrator {
       return commit;
     }
 
-    if (tasks.buffer != null)
+    if (tasks.hosted)
       return tasks.flush().then((_) {
         final latest = _published(owner, id);
         final current = latest.toJson();
@@ -3165,16 +3186,18 @@ final class _StoredTaskLog extends _TaskLog
   _StoredTaskLog(
     String owner,
     this.store,
+    this.journal,
     this.taskId,
     this.redact,
     this.adapter,
-  ) : super(owner, _TaskContinuations(taskId, redact, store.buffer));
+  ) : super(owner, _TaskContinuations(taskId, redact, journal));
   final TaskStore store;
+  final JournalBuffer journal;
   final String taskId, adapter;
   final String Function(String) redact;
 
   @override
-  void afterCommit(void Function() notify) => store.buffer!.afterCommit(notify);
+  void afterCommit(void Function() notify) => journal.afterCommit(notify);
 
   @override
   void append(Json event) {
@@ -3211,7 +3234,7 @@ final class _StoredTaskLog extends _TaskLog
       ])
         if (event[key] case final String value) key: redact(value),
     };
-    store.buffer!.add(row);
+    journal.add(row);
     store.childHeads[taskId] = row;
   }
 

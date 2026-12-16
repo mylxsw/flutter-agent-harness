@@ -933,6 +933,9 @@ class DurableSession {
           receipt.owner != owner ||
           receipt.parentTaskId != null)
         unavailable();
+      if (readOnly && receipt.workItem != null) {
+        throw ToolFailure('workItemEnvironmentUnavailable');
+      }
       if (readOnly && receipt.subagentSessionId != null) {
         throw ToolFailure('subagentSessionEnvironmentUnavailable');
       }
@@ -1097,9 +1100,7 @@ class DurableSession {
 
   Directory? _taskBudgetDirectory(Orchestrator? accounting) {
     if (accounting != null) {
-      return accounting.tasks.buffer == null
-          ? accounting.tasks.directory
-          : null;
+      return !accounting.tasks.hosted ? accounting.tasks.directory : null;
     }
     final sessionStore = store;
     return sessionStore == null
@@ -1150,7 +1151,7 @@ class DurableSession {
     final used = Orchestrator.sessionUsage(
       directory,
       history,
-      budgets: runtime?.tasks.buffer == null ? null : runtime!.tasks.budgets,
+      budgets: runtime?.tasks.hosted != true ? null : runtime!.tasks.budgets,
     );
     final tokenCap = caps['tokenBudget'] as int?;
     final costCap = caps['costMicros'] as int?;
@@ -2095,7 +2096,7 @@ class DurableSession {
               standaloneBudgetLock == null) {
             throw StateError('Cannot lock the original task ledger');
           }
-          if (accounting?.tasks.buffer != null) await accounting!.tasks.flush();
+          if (accounting?.tasks.hosted == true) await accounting!.tasks.flush();
           // Flushing the task ledger may have published an outstanding task.
           if (accounting?.hasLiveTasks(writer.sessionId) == true) {
             throw StateError('Session has active or unresolved work');
@@ -2781,7 +2782,7 @@ class DurableSession {
           ? orchestrator ?? engine?.orchestrator
           : null;
       final taskRuntime = taskEnvironment == null ? null : accounting;
-      final dependencies = accounting?.tasks.buffer == null
+      final dependencies = accounting?.tasks.hosted != true
           ? null
           : accounting!.tasks.flush;
       if (dependencies != null) await dependencies();
@@ -3047,7 +3048,7 @@ class DurableSession {
       void record(String type, Json data) {
         // A synchronous file session must not promise a tree reservation
         // that exists only in the asynchronous task writer's pending batch.
-        if (type == 'budgetReserved' && budgetRuntime?.tasks.buffer != null) {
+        if (type == 'budgetReserved' && budgetRuntime?.tasks.hosted == true) {
           budgetRuntime!.tasks.afterCommit(() => publish(type, data));
         } else {
           publish(type, data);
