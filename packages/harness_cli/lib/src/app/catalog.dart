@@ -4,6 +4,10 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/model.dart';
+import 'package:flutter_agent_harness/orchestrator.dart' show TaskRole;
+import 'package:flutter_agent_harness/policy_host.dart' show digest;
+import 'package:flutter_agent_harness/credential_redaction.dart'
+    show isCredentialText;
 import 'package:path/path.dart' as p;
 import 'config.dart';
 import 'providers.dart';
@@ -992,6 +996,83 @@ class Catalog {
     if (key == null) throw FormatException(keyRequired(profile['connection']));
     if (key.isNotEmpty) config.secrets.add(key);
     return config.host.clients.build(profile, env, apiKey: key);
+  }
+
+  /// Resolve trusted registrations without discovering models over the network.
+  List<TaskRole> resolveSubagentRoles() => [
+    for (final entry in config.subagentRoles.entries)
+      _resolveSubagentRole(entry.key, entry.value as Json),
+  ];
+
+  TaskRole _resolveSubagentRole(String name, Json role) {
+    final spec = role['model'] as String;
+    final alias = config.aliases[spec] as Json?;
+    final parts = split(alias?['model'] ?? spec);
+    if (parts == null ||
+        !models(
+          parts.$1,
+          all: true,
+        ).any((entry) => entry.info.id == parts.$2)) {
+      throw const FormatException('Unknown model in subagentRoles.');
+    }
+    final profile = resolve(spec);
+    final connection = parts.$1;
+    final instructionsPath = profile.remove('instructionsFile') as String?;
+    final String instructions;
+    try {
+      instructions = [
+        if (instructionsPath != null)
+          File(config.paths.absolute(instructionsPath)).readAsStringSync(),
+        role['instructions'] as String,
+      ].join('\n\n');
+    } on FileSystemException {
+      throw const FormatException('Cannot read subagent model instructions.');
+    }
+    final description = role['description'] as String?;
+    final key = keyFor(profile);
+    if ([name, parts.$2, instructions, ?description].any(
+      (text) =>
+          isCredentialText(text) ||
+          config.redact(text) != text ||
+          key != null && key.isNotEmpty && text.contains(key),
+    )) {
+      throw const FormatException(
+        'Credentials are forbidden in subagent role fields.',
+      );
+    }
+    final level = role['thinkingLevel'] as String?;
+    final outputReserve = profile['maxOutputTokens'] as int? ?? 8192;
+    return TaskRole(
+      name: name,
+      model: '${connection.name}/${parts.$2}',
+      instructions: instructions,
+      description: description,
+      thinkingLevel: level == null ? null : ThinkingLevel.values.byName(level),
+      modelRevision: digest({
+        'connection': connection.checkFingerprint,
+        'stream': profile['stream'],
+        if (profile['provider'] == 'anthropic' && level == null)
+          'thinkingBudget': int.tryParse(
+            env['ANTHROPIC_THINKING_BUDGET'] ?? '',
+          ),
+      }),
+      prices: profile['prices'] as Json?,
+      outputReserve: outputReserve,
+      createClient: (_, brief, thinking) {
+        if (key == null) throw ToolFailure('taskModelCredentialsUnavailable');
+        if (key.isNotEmpty) config.secrets.add(key);
+        return config.host.clients.build(
+          {
+            ...profile,
+            'maxOutputTokens': outputReserve,
+            'instructions': brief,
+            if (thinking != null) 'thinkingLevel': thinking,
+          },
+          env,
+          apiKey: key,
+        );
+      },
+    );
   }
 
   /// Every spec the user can name: aliases, then each model of each visible

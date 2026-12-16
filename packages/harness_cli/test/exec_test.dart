@@ -8,6 +8,10 @@ import 'package:flutter_agent_harness/session.dart';
 import 'package:flutter_agent_harness/transcript.dart';
 import 'package:harness_cli/harness_cli.dart';
 import 'package:harness_cli/src/app/providers.dart' show providers;
+import 'package:harness_cli/src/app/workspace_info.dart'
+    show canonicalStorePath;
+import 'package:harness_cli/src/daemon/server.dart' show serveDaemon;
+import 'package:harness_cli/src/daemon/transport.dart' show DaemonEndpoint;
 import 'package:test/test.dart';
 
 import 'support/cli_terminal.dart';
@@ -168,6 +172,8 @@ void main() {
     List<String>? input,
     bool interruptAfterDelta = false,
     ClientFactory clients = const ClientFactory(),
+    String model = 'scripted:test',
+    bool viaDaemon = false,
   }) async {
     final terminal = TestTerminal([
       if (interruptAfterDelta) ('"type":"assistant_delta"', '<interrupt>'),
@@ -188,7 +194,36 @@ void main() {
       input.forEach(terminal.input.add);
       unawaited(terminal.input.close());
     }
-    final code = await Harness(host).run(['--model', 'scripted:test', ...args]);
+    if (viaDaemon) {
+      final store = canonicalStorePath(Directory('${root.path}/store'));
+      final endpoint = DaemonEndpoint(store);
+      final running = serveDaemon(store, host);
+      addTearDown(() async {
+        final control = endpoint.connect();
+        try {
+          await control?.call('daemon.stop');
+        } finally {
+          control?.close();
+          await running;
+        }
+      });
+      final ready = Stopwatch()..start();
+      while (!endpoint.file('daemon.json').existsSync()) {
+        if (ready.elapsed > const Duration(seconds: 10)) {
+          fail('Daemon did not publish its endpoint.');
+        }
+        await Future.any([
+          running,
+          Future<void>.delayed(const Duration(milliseconds: 20)),
+        ]);
+      }
+      final control = await endpoint.ensureRunning(start: false);
+      control.close();
+    }
+    final code = await Harness(
+      host,
+      daemon: viaDaemon,
+    ).run(['--model', model, ...args]);
     return (
       code: code,
       out: terminal.writes.join(),
@@ -207,11 +242,274 @@ void main() {
           .map((dir) => Transcript.fold(Session.history(dir)))
           .singleWhere((state) => state.events.first['sessionId'] == sessionId);
 
+  test(
+    'daemon exec dispatches named roles with independent wire settings and rates',
+    () async {
+      void git(List<String> args) {
+        final result = Process.runSync(
+          'git',
+          args,
+          workingDirectory: work.path,
+        );
+        expect(result.exitCode, 0, reason: result.stderr.toString());
+      }
+
+      git(['init', '-q']);
+      git(['add', 'note.txt']);
+      git([
+        '-c',
+        'user.name=Fixture',
+        '-c',
+        'user.email=fixture@localhost',
+        '-c',
+        'core.hooksPath=/dev/null',
+        'commit',
+        '--no-gpg-sign',
+        '-qm',
+        'fixture',
+      ]);
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final bodies = <Json>[];
+      final dispatchTimes = <int>[], childTimes = <int>[];
+      final watch = Stopwatch()..start();
+      var parentRequests = 0;
+      server.listen((request) async {
+        final body =
+            jsonDecode(await utf8.decoder.bind(request).join()) as Json;
+        bodies.add(body);
+        final parent = body['model'] == 'parent';
+        if (!parent) childTimes.add(watch.elapsedMicroseconds);
+        final next = parent ? parentRequests++ : 3;
+        final calls = next >= 3
+            ? null
+            : [
+                {
+                  'id': 'dispatch-$next',
+                  'type': 'function',
+                  'function': {
+                    'name': 'task_dispatch',
+                    'arguments': jsonEncode({
+                      'target':
+                          'subagent:${['digest', 'audit', 'premium'][next]}',
+                      'title': 'Job $next',
+                      'prompt': 'Inspect fixture $next',
+                      'workspaceMode': next == 1
+                          ? 'worktree'
+                          : 'inherit_readonly',
+                      'permissionMode': 'bypassPermissions',
+                      'wait': true,
+                    }),
+                  },
+                },
+              ];
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(
+          jsonEncode({
+            'model': body['model'],
+            'choices': [
+              {
+                'index': 0,
+                'message': {
+                  'role': 'assistant',
+                  if (calls != null) 'tool_calls': calls else 'content': 'done',
+                },
+                'finish_reason': calls == null ? 'stop' : 'tool_calls',
+              },
+            ],
+            'usage': {'prompt_tokens': 11, 'completion_tokens': 7},
+          }),
+        );
+        if (next < 2) dispatchTimes.add(watch.elapsedMicroseconds);
+        await request.response.close();
+      });
+      Json rates(int input, int output, int reserve) => {
+        'maxOutputTokens': reserve,
+        'prices': {
+          'currency': 'USD',
+          'inputPerMillion': input,
+          'outputPerMillion': output,
+        },
+      };
+      config.writeAsStringSync(
+        jsonEncode({
+          'schemaVersion': 2,
+          'connections': {
+            'loopback': {
+              'protocol': 'openai',
+              'baseUrl': 'http://127.0.0.1:${server.port}/v1',
+              'apiKeyEnv': 'FIXTURE_TOKEN',
+              'discovery': 'off',
+            },
+          },
+          'models': {
+            'loopback/parent': rates(1, 1, 128),
+            'loopback/small': rates(2, 3, 96),
+            'loopback/large': rates(11, 17, 192),
+            'loopback/expensive': rates(500000, 500000, 64),
+          },
+          'aliases': {
+            'large': {'model': 'loopback/large'},
+          },
+          'subagentRoles': {
+            'digest': {
+              'model': 'loopback/small',
+              'description': 'Summarize the source',
+              'instructions': 'Return the summary evidence.',
+              'thinkingLevel': 'low',
+            },
+            'audit': {
+              'model': 'large',
+              'instructions': 'Return the audit evidence.',
+              'thinkingLevel': 'high',
+            },
+            'premium': {
+              'model': 'loopback/expensive',
+              'instructions': 'Review the source.',
+            },
+          },
+        }),
+      );
+      final result = await run(
+        ['exec', '--json', '--no-sandbox', '--budget-usd', '0.1', 'Inspect'],
+        model: 'loopback/parent',
+        viaDaemon: true,
+      );
+      expect(result.code, 0, reason: '${result.out}\n${result.errors}');
+      expect(bodies.map((body) => body['model']), [
+        'parent',
+        'small',
+        'parent',
+        'large',
+        'parent',
+        'parent',
+      ]);
+      expect(parentRequests, 4);
+      String system(Json body) =>
+          (body['messages'] as List).first['content'] as String;
+      expect(
+        bodies.where((body) => body['model'] == 'parent').map(system).toSet(),
+        {system(bodies.first)},
+      );
+      expect(bodies.first.containsKey('reasoning_effort'), isFalse);
+      final parentTools = (bodies.first['tools'] as List).cast<Json>();
+      final dispatch = parentTools.singleWhere(
+        (tool) => tool['function']['name'] == 'task_dispatch',
+      );
+      final offered =
+          dispatch['function']['parameters']['properties']['target']['description'];
+      expect(
+        offered,
+        allOf(
+          contains('subagent:digest - Summarize the source'),
+          contains('subagent:audit'),
+        ),
+      );
+      for (final (body, brief, effort, reserve) in [
+        (bodies[1], 'Return the summary evidence.', 'low', 96),
+        (bodies[3], 'Return the audit evidence.', 'high', 192),
+      ]) {
+        expect(system(body), brief);
+        expect(body['reasoning_effort'], effort);
+        expect(body['max_tokens'], reserve);
+        expect(
+          jsonEncode(body['tools']),
+          isNot(matches('write_file|edit_file|delete_file|run_shell')),
+        );
+      }
+      final tasks =
+          jsonDecode(
+                File('${root.path}/store/tasks/index.json').readAsStringSync(),
+              )['tasks']
+              as List;
+      expect(tasks.where((task) => task['state'] == 'succeeded'), hasLength(2));
+      final audit = tasks.singleWhere(
+        (task) => task['target'] == 'subagent:audit',
+      );
+      expect(audit['workspaceMode'], 'worktree');
+      expect(audit['permissionMode'], 'default');
+      expect(audit['artifacts']['changedFiles'], isEmpty);
+      expect(File('${work.path}/note.txt').readAsStringSync(), 'readable');
+      expect(
+        tasks.singleWhere(
+          (task) => task['target'] == 'subagent:premium',
+        )['reason'],
+        'costBudget',
+      );
+      final evidence = Directory(
+        '${root.path}/store/tasks/budgets',
+      ).listSync().whereType<File>().single.readAsStringSync();
+      final reservations = events(evidence)
+          .where((row) => row['originScope']?.startsWith('task:') == true)
+          .toList();
+      expect(reservations, hasLength(2));
+      final settlements = events(
+        evidence,
+      ).where((row) => row['type'] == 'budgetSettled').toList();
+      for (final (index, input, output, reserve, actual) in [
+        (0, 2, 3, 96, 43),
+        (1, 11, 17, 192, 240),
+      ]) {
+        final claim = reservations[index];
+        expect(
+          claim['costMicros'],
+          (claim['tokens'] - reserve) * input + reserve * output,
+        );
+        expect(
+          settlements.singleWhere(
+            (row) => row['reservationId'] == claim['reservationId'],
+          )['actual']['costMicros'],
+          actual,
+        );
+      }
+      expect(
+        result.out + evidence + jsonEncode(tasks),
+        isNot(contains('private-fixture-value')),
+      );
+      print(
+        'Loopback dispatch-to-request latency in microseconds was '
+        '${childTimes[0] - dispatchTimes[0]}, ${childTimes[1] - dispatchTimes[1]}',
+      );
+    },
+    skip: Platform.isWindows || !providers.containsKey('openai'),
+  );
+
   test('explicit prompt mode treats command names as prompt text', () async {
     for (final prompt in ['task', 'tasks', 'schedule', 'daemon', 'exec']) {
       final result = await run(['--local', '-p', '--', prompt]);
       expect(result.code, 0, reason: result.errors);
       expect(result.out, contains('You said: $prompt'));
+    }
+  });
+
+  test('exec rejects invalid trusted subagent role settings', () async {
+    const role = {
+      'model': 'missing/model',
+      'instructions': 'Check the source.',
+    };
+    for (final (name, settings, message) in [
+      ('coder', role, 'Invalid subagentRoles entry.'),
+      (
+        'audit',
+        {...role, 'thinkingLevel': 'maximum'},
+        'Invalid subagentRoles entry.',
+      ),
+      (
+        'audit',
+        {...role, 'endpoint': 'http://127.0.0.1'},
+        'Invalid subagentRoles entry.',
+      ),
+      ('audit', role, 'Unknown model in subagentRoles.'),
+    ]) {
+      config.writeAsStringSync(
+        jsonEncode({
+          'schemaVersion': 2,
+          'subagentRoles': {name: settings},
+        }),
+      );
+      final result = await run(['exec', '--json', '--no-sandbox', 'Inspect']);
+      expect(result.code, 1);
+      expect(result.out, contains(message));
     }
   });
 

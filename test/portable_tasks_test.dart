@@ -346,11 +346,21 @@ void main() {
     'immediate',
     'malformed',
     'sameKey',
+    'named',
   ]) {
     final cancel = mode == 'cancel' || mode == 'immediate';
     final malformed = mode == 'malformed' || mode == 'sameKey';
+    final named = mode == 'named';
     test('three-level committed wait reattaches its children $mode', () async {
       final sent = <String>[];
+      final routes = <(String, String)>[];
+      final job = named
+          ? TaskRequest({
+              ...args,
+              'target': 'subagent:coordinator',
+              'prompt': request.prompt,
+            }, defaultKey: 'job')
+          : request;
       final resuming = Completer<void>();
       var reopened = false;
       final parked = Completer<void>();
@@ -369,95 +379,117 @@ void main() {
             ))
           parked.complete();
       };
-      TaskScope tree() => TaskScope(
-        sessionId: owner,
-        runId: run,
-        budget: TreeBudget(maxDepth: 3),
-        environment: TaskEnvironment(
-          permissionMode: 'default',
-          tools: taskToolNames,
-          model: () => GeminiClient(
-            'fixture',
-            '',
-            (_, _, body, _, token) async* {
-              final prompt =
-                  body['contents'].first['parts'].first['text'] as String;
-              sent.add(prompt);
-              final next = prompt == request.prompt
-                  ? 'B'
-                  : prompt == 'B'
-                  ? 'C'
-                  : null;
-              if (reopened && cancel && prompt == 'B') {
-                resuming.complete();
-                await token.signal;
-                return;
-              }
-              if (malformed && prompt == 'C') await parked.future;
-              final first = next != null && body['contents'].length == 1;
-              final waiting =
-                  malformed &&
-                  prompt == request.prompt &&
-                  body['contents'].length == 3;
-              yield {
-                'candidates': [
-                  {
-                    'content': {
-                      'parts': first
-                          ? [
-                              {
-                                'thoughtSignature': 'signature-$prompt',
-                                'functionCall': {
-                                  'name': 'task_dispatch',
-                                  'args': {
-                                    ...args,
-                                    'prompt': next,
-                                    if (mode == 'sameKey')
-                                      'idempotencyKey': 'stable',
-                                    if (malformed && prompt == request.prompt)
-                                      'wait': false,
-                                  },
-                                },
+      ModelClient client(String model) => GeminiClient(
+        model,
+        '',
+        (_, _, body, _, token) async* {
+          final prompt =
+              body['contents'].first['parts'].first['text'] as String;
+          sent.add(prompt);
+          routes.add((model, prompt));
+          final next = prompt == request.prompt
+              ? 'B'
+              : prompt == 'B'
+              ? 'C'
+              : null;
+          if (reopened && cancel && prompt == 'B') {
+            resuming.complete();
+            await token.signal;
+            return;
+          }
+          if (malformed && prompt == 'C') await parked.future;
+          final first = next != null && body['contents'].length == 1;
+          final waiting =
+              malformed &&
+              prompt == request.prompt &&
+              body['contents'].length == 3;
+          yield {
+            'candidates': [
+              {
+                'content': {
+                  'parts': first
+                      ? [
+                          {
+                            'thoughtSignature': 'signature-$prompt',
+                            'functionCall': {
+                              'name': 'task_dispatch',
+                              'args': {
+                                ...args,
+                                if (named)
+                                  'target': prompt == request.prompt
+                                      ? 'subagent:coordinator'
+                                      : 'subagent:observer',
+                                'prompt': next,
+                                if (mode == 'sameKey')
+                                  'idempotencyKey': 'stable',
+                                if (malformed && prompt == request.prompt)
+                                  'wait': false,
                               },
-                            ]
-                          : waiting
-                          ? [
-                              {
-                                'functionCall': {
-                                  'name': 'task_wait',
-                                  'args': {
-                                    'taskIds': [
-                                      body['contents']
-                                          .last['parts']
-                                          .first['functionResponse']['response']['taskId'],
-                                    ],
-                                  },
-                                },
+                            },
+                          },
+                        ]
+                      : waiting
+                      ? [
+                          {
+                            'functionCall': {
+                              'name': 'task_wait',
+                              'args': {
+                                'taskIds': [
+                                  body['contents']
+                                      .last['parts']
+                                      .first['functionResponse']['response']['taskId'],
+                                ],
                               },
-                              {
-                                'functionCall': {
-                                  'name': 'task_dispatch',
-                                  'args': <String, dynamic>{
-                                    if (mode == 'sameKey')
-                                      'idempotencyKey': 'stable',
-                                  },
-                                },
+                            },
+                          },
+                          {
+                            'functionCall': {
+                              'name': 'task_dispatch',
+                              'args': <String, dynamic>{
+                                if (mode == 'sameKey')
+                                  'idempotencyKey': 'stable',
                               },
-                            ]
-                          : [
-                              {'text': 'done'},
-                            ],
-                    },
-                    'finishReason': 'STOP',
-                  },
-                ],
-              };
-            },
-            false,
-            128,
-          ),
-        ),
+                            },
+                          },
+                        ]
+                      : [
+                          {'text': 'done'},
+                        ],
+                },
+                'finishReason': 'STOP',
+              },
+            ],
+          };
+        },
+        false,
+        128,
       );
+      TaskScope tree({String coordinator = 'first', bool register = true}) =>
+          TaskScope(
+            sessionId: owner,
+            runId: run,
+            budget: TreeBudget(maxDepth: 3),
+            environment: TaskEnvironment(
+              permissionMode: 'default',
+              tools: taskToolNames,
+              model: () => client('fixture'),
+              roles: [
+                if (named && register)
+                  for (final (role, model) in [
+                    ('coordinator', coordinator),
+                    ('observer', 'second'),
+                  ])
+                    TaskRole(
+                      name: role,
+                      model: model,
+                      instructions: 'Check the fixture.',
+                      createClient: (id, instructions, thinking) =>
+                          (client(id) as GeminiClient)
+                            ..instructions = instructions,
+                    ),
+              ],
+            ),
+          );
       Future<Orchestrator> open() => Orchestrator.open(
         db,
         namespace: 'tree',
@@ -466,7 +498,20 @@ void main() {
       );
       final initial = await open();
       final root = tree();
-      final task = await initial.dispatchAsync(root, request);
+      if (named) {
+        await expectLater(
+          initial.dispatchAsync(tree(register: false), job),
+          throwsA(
+            isA<ToolFailure>().having(
+              (e) => e.reason,
+              'reason',
+              'unknownTaskRole',
+            ),
+          ),
+        );
+        expect(initial.list(root), isEmpty);
+      }
+      final task = await initial.dispatchAsync(root, job);
       await settle(initial, task);
       final child = initial
           .list(root)
@@ -486,7 +531,26 @@ void main() {
       final runtime = await open();
       addTearDown(runtime.close);
       final again = tree();
-      final dispatch = runtime.dispatchAsync(again, request);
+      if (named) {
+        final before = routes.length;
+        for (final changed in [
+          tree(coordinator: 'replacement'),
+          tree(register: false),
+        ]) {
+          await expectLater(
+            runtime.dispatchAsync(changed, job),
+            throwsA(
+              isA<ToolFailure>().having(
+                (e) => e.reason,
+                'reason',
+                'taskRoleChanged',
+              ),
+            ),
+          );
+        }
+        expect(routes, hasLength(before));
+      }
+      final dispatch = runtime.dispatchAsync(again, job);
       if (mode == 'immediate') await runtime.cancel(owner, task.id);
       final resumed = await dispatch;
       if (cancel) {
@@ -501,6 +565,22 @@ void main() {
         expect(sent.skip(malformed ? 6 : 5), ['B', request.prompt]);
       }
       expect(sent.where((p) => p == 'C'), hasLength(1));
+      if (named) {
+        expect(routes, [
+          ('first', request.prompt),
+          ('first', 'B'),
+          ('second', 'C'),
+          ('first', 'B'),
+          ('first', request.prompt),
+          ('first', 'B'),
+          ('first', request.prompt),
+        ]);
+        expect(
+          (await runtime.dispatchAsync(tree(register: false), job)).id,
+          task.id,
+        );
+        expect(routes, hasLength(7));
+      }
       if (mode == 'immediate') {
         await runtime.close();
         final check = await open();

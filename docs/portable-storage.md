@@ -139,6 +139,24 @@ including relative paths, are identified by their canonical paths. If a workspac
 or worktree store alias changes during a task, restore the original mapping
 before retrying review or cleanup. Remote workspace names are kept as supplied.
 
+Pass `TaskRole` registrations in `TaskEnvironment(roles: ...)` for named
+subagents. The environment exposes a map keyed by `subagent:<name>` and
+advertises those targets in the dispatch tool. The factory receives the
+registered model ID, role instructions and optional `ThinkingLevel`. Supply
+a fresh client and use the same output limit as the registration's
+`outputReserve`. Pass model prices as `currency`, `inputPerMillion` and
+`outputPerMillion` to account for reservations in the shared tree. A
+monetary cap requires compatible prices for the selected role.
+
+Provide a stable, non-secret `modelRevision` when a model ID can keep its
+name across changes to its connection or effective settings. The ledger
+stores a digest of the execution registration. Reattaching a live or
+restored task requires a matching registration. Completed idempotent
+dispatches return the stored receipt even if the role is later removed.
+Custom roles inherit the parent's workspace and approval restrictions,
+with read-only local file tools. The built-in coder and reviewer routes
+continue to use the environment's default model factory.
+
 Use `dispatchAsync`, `applyExternalWakeAsync` and `mergeAsync` with stored
 tasks. Await `wait`, then read `statusFor`. Close the engine to release its
 exclusive namespace lease. A second owner must receive `SessionBusy`.

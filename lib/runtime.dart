@@ -416,6 +416,9 @@ class Run {
   final Future<void> Function()? commitDependencies;
   final BudgetLedger? ledger;
   final int outputReserve;
+
+  /// Fixed instruction tokens for a client without native input counting.
+  final int instructionTokenEstimate;
   final DateTime Function() now;
   final int? maxTurns;
   final Map<String, Tool> _tools;
@@ -483,6 +486,7 @@ class Run {
     this.commitDependencies,
     this.ledger,
     this.outputReserve = 8192,
+    this.instructionTokenEstimate = 0,
     DateTime Function()? clock,
     this.maxTurns,
     this.redactInputEvidence,
@@ -1780,7 +1784,7 @@ class Run {
           (native == null
               ? 0
               : planner?.calibratedSize(view, _schemas) ??
-                    estimate(view, _schemas));
+                    estimate(view, _schemas) + instructionTokenEstimate);
       if (planner != null && inputEstimate > planner!.usable) {
         if (!forceReduce) {
           forceReduce = true;
