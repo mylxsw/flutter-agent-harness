@@ -880,15 +880,38 @@ final class Orchestrator {
     String owner,
     TaskEnvironment environment,
     Json wait, {
+    required Json call,
+    PolicyGate? policy,
     String? parent,
   }) {
     final replayingDispatch = admittedWaitCallId(wait) != null;
-    for (final task in _selected(owner, wait, parent)) {
+    final selected = _selected(owner, wait, parent);
+    for (final task in selected) {
       _verifyRestoredTaskRoles(
         task,
         environment,
         replayingDispatch: replayingDispatch,
+        call: call,
       );
+    }
+    if (policy != null &&
+        selected.any((task) => task.subagentSessionId != null)) {
+      // Use the real tool metadata. Approval requests still go through the
+      // normal tool path after preflight. A denial leaves the wait intact.
+      final scope = TaskScope(
+        sessionId: owner,
+        runId: selected.first.rootRunId,
+        environment: environment,
+        budget: TreeBudget(),
+      );
+      final name = call['name'] as String;
+      final tool = tools(scope)[name];
+      final verdict = tool == null
+          ? null
+          : policy.decision(name, tool, call['arguments'])['verdict'];
+      if (verdict != 'allow' && verdict != 'ask') {
+        throw ToolFailure('taskResumePolicyDenied');
+      }
     }
   }
 
@@ -911,25 +934,30 @@ final class Orchestrator {
     TaskRecord task,
     TaskEnvironment environment, {
     bool replayingDispatch = false,
+    Json? call,
   }) {
-    if (task.state.terminal) return;
     final reattaching = !_live.containsKey(task.id) && _canReattach(task);
-    // A dispatch replay checks the admitted role even when its worker is live.
-    if (replayingDispatch || reattaching) {
+    if (task.subagentSessionId != null) {
+      // A terminal receipt still crosses the subagent session boundary.
       _verifyAdmittedRole(task, environment);
-      if (task.subagentSessionBinding case final binding?) {
-        final data = task.toJson();
-        final root = TaskScope._capture(environment.workspace);
-        if (binding !=
-            _sessionBinding(
-              environment,
-              data['target'],
-              data['permissionMode'],
-              root,
-            )) {
-          throw ToolFailure('subagentSessionBindingChanged');
-        }
+      if (environment.permissionMode == 'plan')
+        throw ToolFailure('taskReadOnlyParent');
+      final data = task.toJson();
+      final requested = call?['name'] == 'task_dispatch'
+          ? call!['arguments']['permissionMode'] as String?
+          : data['permissionMode'] as String?;
+      final permissionMode = _effectiveTaskPermission(environment, requested);
+      if (task.subagentSessionBinding !=
+          _sessionBinding(
+            environment,
+            data['target'],
+            permissionMode,
+            TaskScope._capture(environment.workspace),
+          )) {
+        throw ToolFailure('subagentSessionBindingChanged');
       }
+    } else if (!task.state.terminal && (replayingDispatch || reattaching)) {
+      _verifyAdmittedRole(task, environment);
     }
     if (!reattaching) return;
     final head = tasks.childHeads[task.id]!;
@@ -948,8 +976,9 @@ final class Orchestrator {
         wait is! Json ||
         !validTaskWait(wait))
       return;
-    final calls = checkpoint['next']?['calls'];
-    if (calls is! List) return;
+    final savedCalls = checkpoint['next']?['calls'];
+    if (savedCalls is! List || savedCalls.firstOrNull is! Json) return;
+    final calls = savedCalls.cast<Json>();
     final data = task.toJson();
     final child = environment._forChild(
       data['target'],
@@ -958,8 +987,15 @@ final class Orchestrator {
       environment.workspace,
       task.deadlineAt,
     );
-    verifyCheckpointRoles(checkpoint, calls.cast<Json>(), wait, child);
-    verifyRestoredWaitRoles(task.owner, child, wait, parent: task.id);
+    verifyCheckpointRoles(checkpoint, calls, wait, child);
+    verifyRestoredWaitRoles(
+      task.owner,
+      child,
+      wait,
+      call: calls.first,
+      policy: child.policy,
+      parent: task.id,
+    );
   }
 
   bool _restorableChain(TaskRecord task) {
@@ -1108,6 +1144,14 @@ final class Orchestrator {
     }
   }
 
+  String _effectiveTaskPermission(TaskEnvironment env, String? mode) {
+    final requested = parsePermissionMode(mode ?? env.permissionMode);
+    return permissionModeRank(requested) <
+            permissionModeRank(env.permissionMode)
+        ? requested
+        : env.permissionMode;
+  }
+
   String _sessionBinding(
     TaskEnvironment env,
     String target,
@@ -1213,13 +1257,10 @@ final class Orchestrator {
       if (role == null) throw ToolFailure('unknownTaskRole');
     }
 
-    late final requested = parsePermissionMode(
-      request.requestedPermissionMode ?? env.permissionMode,
+    late final permissionMode = _effectiveTaskPermission(
+      env,
+      request.requestedPermissionMode,
     );
-    late final permissionMode =
-        permissionModeRank(requested) < permissionModeRank(env.permissionMode)
-        ? requested
-        : env.permissionMode;
     // Capture local execution identity before any asynchronous ledger write.
     late final fileRoot =
         request.target.startsWith('subagent:') &&

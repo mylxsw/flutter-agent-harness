@@ -6,8 +6,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/durable.dart';
-import 'package:flutter_agent_harness/runtime.dart' show Json, newId;
+import 'package:flutter_agent_harness/engine.dart';
 import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/runtime.dart' show newId;
+import 'package:harness_cli/src/app/catalog.dart';
+import 'package:harness_cli/src/app/config.dart';
+import 'package:harness_cli/src/app/host.dart';
 import 'package:harness_cli/src/daemon/transport.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
@@ -60,6 +64,49 @@ void main() {
     expect(fresh['progress'], {'completedTools': 1});
     print('Fresh follow-up: 2 parent + 2 child requests, 1 child read_file');
   });
+
+  test(
+    'compiled daemon preserves a durable wait when its role is removed',
+    () async {
+      late Json receipt;
+      final fixture = await Fixture.start(
+        binary,
+        prepare: (fixture) async {
+          fixture.dispatches['open alpha'] = {
+            ...Fixture.request('alpha/open', 'alpha'),
+            'openSession': true,
+          };
+          receipt = await fixture.seedPausedDispatch('open alpha');
+        },
+      );
+      expect(receipt, containsPair('output', 'alpha=amber'));
+      final journal = Directory(p.join(fixture.store.path, fixture.session));
+      final before = Session.history(journal).toList();
+      expect(before.last, containsPair('reason', 'awaitingTasks'));
+      final original = fixture.config.readAsStringSync();
+      final revoked = (jsonDecode(original) as Json)..remove('subagentRoles');
+      fixture.config.writeAsStringSync(jsonEncode(revoked));
+      await expectLater(
+        fixture.submitTurn('', resume: true),
+        throwsA(isA<DaemonError>()),
+      );
+      expect(Session.history(journal).toList(), before);
+      expect(fixture.parentRequests['open alpha'], 1);
+      expect(fixture.counts['alpha'], [2, 1]);
+      final observed = await fixture.client.call('task.status', {
+        'sessionId': fixture.session,
+        'taskId': receipt['taskId'],
+      });
+      expect(observed, receipt);
+
+      fixture.config.writeAsStringSync(original);
+      final outcome = await fixture.submitTurn('', resume: true);
+      expect(outcome, containsPair('status', 'completed'));
+      expect(jsonDecode(outcome['answer']), receipt);
+      expect(fixture.parentRequests['open alpha'], 2);
+      expect(fixture.counts['alpha'], [2, 1]);
+    },
+  );
 
   test('durable follow-ups survive a compiled daemon restart', () async {
     final fixture = await Fixture.start(binary);
@@ -201,7 +248,13 @@ class Fixture {
   final parentRequests = <String, int>{};
   final childContext = <String, String>{};
 
-  static Future<Fixture> start(String binary) async {
+  Future<void>? holdChild;
+  static const environment = {'SUBAGENT_FIXTURE': 'mock-provider-key'};
+
+  static Future<Fixture> start(
+    String binary, {
+    Future<void> Function(Fixture)? prepare,
+  }) async {
     final temp = Directory.systemTemp.createTempSync('harness-subagent-');
     addTearDown(() => temp.deleteSync(recursive: true));
     final root = temp.resolveSymbolicLinksSync();
@@ -214,6 +267,7 @@ class Fixture {
       try {
         final body =
             jsonDecode(await utf8.decoder.bind(request).join()) as Json;
+        if (body['model'] == 'child') await f.holdChild;
         request.response.headers.contentType = ContentType.json;
         request.response.write(jsonEncode(f.reply(body)));
       } catch (error, stack) {
@@ -254,8 +308,66 @@ class Fixture {
       await local.close();
     }
     addTearDown(f.stop);
+    await prepare?.call(f);
     await f.restart();
     return f;
+  }
+
+  // Seed a real paused turn without the daemon automatically resuming it.
+  // The daemon opens the same file journals after the child has settled.
+  Future<Json> seedPausedDispatch(String prompt) async {
+    final engine = HarnessEngine(taskDirectory: store);
+    final durable = DurableSession(
+      Directory(p.join(store.path, session)),
+      store: SessionStore(store),
+      engine: engine,
+    );
+    final release = Completer<void>();
+    holdChild = release.future;
+    try {
+      final catalog = Catalog(
+        Settings(
+          HarnessHost(
+            IoTerminal(),
+            Platform.operatingSystem,
+            environment,
+            workspace,
+          ),
+          {'--store': store.path, '--config': config.path},
+        ),
+      );
+      final model = catalog.build(catalog.resolve('fixture/parent'));
+      final result = await durable.submit(
+        newId(),
+        prompt,
+        null,
+        (_) async => false,
+        client: model,
+        taskEnvironment: (_, _, deadline) => TaskEnvironment(
+          workspace: workspace.path,
+          model: () => model,
+          permissionMode: 'default',
+          tools: {'read_file', ...taskToolNames},
+          privatePaths: [config.path],
+          roles: catalog.resolveSubagentRoles(),
+          deadline: deadline,
+        ),
+      );
+      expect(result.status, 'paused');
+      final wait = (await durable.read()).pause!['taskWait'] as Json;
+      final id = (wait['taskIds'] as List).single as String;
+      release.complete();
+      final runtime = engine.orchestrator!;
+      await runtime
+          .wait(session, wait, Cancellation())
+          .timeout(const Duration(seconds: 10));
+      return runtime.statusFor(session, id);
+    } finally {
+      if (!release.isCompleted) release.complete();
+      holdChild = null;
+      await durable.close();
+      await engine.close();
+    }
   }
 
   Future<void> stop() async {
@@ -274,11 +386,12 @@ class Fixture {
       daemon = null;
     }
     final output = StringBuffer();
-    final process = daemon = await Process.start(
-      binary,
-      ['daemon', 'serve', '--store', store.path],
-      environment: {'SUBAGENT_FIXTURE': 'mock-provider-key'},
-    );
+    final process = daemon = await Process.start(binary, [
+      'daemon',
+      'serve',
+      '--store',
+      store.path,
+    ], environment: environment);
     process.stdout.transform(utf8.decoder).listen(output.write);
     process.stderr.transform(utf8.decoder).listen(output.write);
     final limit = DateTime.now().add(const Duration(seconds: 10));
@@ -292,22 +405,28 @@ class Fixture {
   }
 
   Future<Json> turn(String text, {String? owner}) async {
-    final result =
-        await client.call('session.turn', {
-              'sessionId': owner ?? session,
-              'requestId': newId(),
-              'text': text,
-              'cwd': workspace.path,
-              'config': config.path,
-              'model': 'fixture/parent',
-              'permissionMode': 'default',
-              'resume': false,
-              'images': [],
-            })
-            as Json;
+    final result = await submitTurn(text, owner: owner);
     expect(result['answer'], isA<String>(), reason: result.toString());
     return jsonDecode(result['answer']) as Json;
   }
+
+  Future<Json> submitTurn(
+    String text, {
+    String? owner,
+    bool resume = false,
+  }) async =>
+      await client.call('session.turn', {
+            'sessionId': owner ?? session,
+            'requestId': newId(),
+            'text': text,
+            'cwd': workspace.path,
+            'config': config.path,
+            'model': 'fixture/parent',
+            'permissionMode': 'default',
+            'resume': resume,
+            'images': [],
+          })
+          as Json;
 
   Json reply(Json body) {
     final messages = (body['messages'] as List).cast<Json>();

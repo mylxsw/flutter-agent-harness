@@ -54,15 +54,15 @@ final class _FixtureModel implements ModelClient {
 }
 
 final class _AskBeforeTool implements PolicyGate {
-  _AskBeforeTool([this.toolName = 'task_dispatch']);
-  final String toolName;
+  _AskBeforeTool([this.toolName = 'task_dispatch', this.verdict = 'ask']);
+  final String toolName, verdict;
 
   @override
   String get role => 'host';
 
   @override
   Json decision(String name, Tool tool, Json args) => {
-    'verdict': name == toolName ? 'ask' : 'allow',
+    'verdict': name == toolName ? verdict : 'allow',
     'permissionMode': 'default',
     'fingerprint': 'fixture-policy',
     'deciding': {'code': 'fixture'},
@@ -245,19 +245,24 @@ void main() {
     ('revoked tool', 'A'),
     ('stricter parent', 'A'),
     ('terminal receipt', null),
+    ('disabled task tools terminal receipt', null),
+    ('durable terminal receipt', null),
   ]) {
     test('live dispatch resume with $scenario role', () async {
-      final terminal = scenario == 'terminal receipt';
+      final terminal = scenario.endsWith('terminal receipt');
+      final durable = scenario == 'durable terminal receipt';
       final sessions = Sessions(ExampleStore());
       final owner = await sessions.create();
       final repository = sessions.session(owner);
-      final engine = await HarnessEngine.stored(
-        ExampleStore(),
-        namespace: 'live-role',
-      );
-      addTearDown(engine.close);
-      final session = DurableSession.stored(repository, engine: engine);
-      addTearDown(session.close);
+      final taskStore = ExampleStore();
+      Future<HarnessEngine> open() =>
+          HarnessEngine.stored(taskStore, namespace: 'live-role');
+      var engine = await open();
+      var session = DurableSession.stored(repository, engine: engine);
+      addTearDown(() async {
+        await session.close();
+        await engine.close();
+      });
       final runtime = engine.orchestrator!;
       final parentResults = <Json>[];
       final childRequests = <String>[];
@@ -276,21 +281,77 @@ void main() {
         }
         return {
           'name': 'task_dispatch',
-          'arguments': {...outerArgs, 'target': 'subagent:audit', 'wait': true},
+          'arguments': {
+            ...outerArgs,
+            'target': 'subagent:audit',
+            'wait': true,
+            if (durable) 'openSession': true,
+          },
         };
       });
+      TaskEnvironment environment(
+        String? role,
+        Set<String>? roleTools,
+        bool allowQuestion,
+        String permissionMode,
+        DateTime? deadline,
+      ) => TaskEnvironment(
+        model: () => throw StateError('Expected a named role'),
+        permissionMode: permissionMode,
+        tools: {...taskToolNames, if (allowQuestion) 'ask_user'},
+        deadline: deadline,
+        event: (row) {
+          if (row['type'] == 'questionClosed') questionClosed.complete();
+        },
+        roles: [
+          if (role != null)
+            TaskRole(
+              name: 'audit',
+              model: role,
+              instructions: 'Inspect the fixture.',
+              prices: zeroPrices,
+              outputReserve: 128,
+              tools: roleTools ?? {'ask_user', 'task_list'},
+              createClient: (model, _, _) {
+                starts++;
+                return _FixtureModel((history) async {
+                  childRequests.add(model);
+                  if (history.last['role'] == 'tool') {
+                    return {'answer': 'answered'};
+                  }
+                  await questionGate.future;
+                  return {
+                    'name': 'ask_user',
+                    'arguments': {
+                      'question': 'Choose one',
+                      'options': [
+                        {'id': 'a', 'label': 'First'},
+                      ],
+                    },
+                  };
+                });
+              },
+            ),
+        ],
+      );
       Future<TurnOutcome> submit(
         String request,
         String? role, {
         bool resume = true,
         Set<String>? roleTools,
         bool allowQuestion = true,
+        bool taskTools = true,
+        bool denyDispatch = false,
+        String permissionMode = 'default',
       }) => session.submit(
         request,
         resume ? '' : 'delegate',
         null,
         (_) async => true,
         client: parent,
+        hostPolicy: denyDispatch
+            ? _AskBeforeTool('task_dispatch', 'deny')
+            : null,
         resume: resume,
         costLimit: 100,
         tokenBudget: 100000,
@@ -299,45 +360,15 @@ void main() {
         deadline: resume ? extendedDeadline : originalDeadline,
         addCost: resume ? 17 : null,
         addTokens: resume ? 23 : null,
-        taskEnvironment: (_, _, deadline) => TaskEnvironment(
-          model: () => throw StateError('Expected a named role'),
-          permissionMode: 'default',
-          tools: {...taskToolNames, if (allowQuestion) 'ask_user'},
-          deadline: deadline,
-          event: (row) {
-            if (row['type'] == 'questionClosed') questionClosed.complete();
-          },
-          roles: [
-            if (role != null)
-              TaskRole(
-                name: 'audit',
-                model: role,
-                instructions: 'Inspect the fixture.',
-                prices: zeroPrices,
-                outputReserve: 128,
-                tools: roleTools ?? {'ask_user', 'task_list'},
-                createClient: (model, _, _) {
-                  starts++;
-                  return _FixtureModel((history) async {
-                    childRequests.add(model);
-                    if (history.last['role'] == 'tool') {
-                      return {'answer': 'answered'};
-                    }
-                    await questionGate.future;
-                    return {
-                      'name': 'ask_user',
-                      'arguments': {
-                        'question': 'Choose one',
-                        'options': [
-                          {'id': 'a', 'label': 'First'},
-                        ],
-                      },
-                    };
-                  });
-                },
+        taskEnvironment: !taskTools
+            ? null
+            : (_, _, deadline) => environment(
+                role,
+                roleTools,
+                allowQuestion,
+                permissionMode,
+                deadline,
               ),
-          ],
-        ),
       );
       final initial = await submit(
         'start',
@@ -371,6 +402,59 @@ void main() {
 
       if (terminal) {
         await answer();
+        final original = runtime.statusFor(owner, id);
+        await session.close();
+        await engine.close();
+        engine = await open();
+        session = DurableSession.stored(repository, engine: engine);
+        if (durable) {
+          final before = await repository.history();
+          for (final (request, role, enabled, mode, reason) in [
+            (
+              'disabled',
+              'A',
+              false,
+              'default',
+              'subagentSessionEnvironmentUnavailable',
+            ),
+            ('removed', null, true, 'default', 'taskRoleChanged'),
+            ('weaker', 'A', true, 'plan', 'taskReadOnlyParent'),
+            (
+              'elevated',
+              'A',
+              true,
+              'bypassPermissions',
+              'subagentSessionBindingChanged',
+            ),
+          ]) {
+            await expectLater(
+              submit(request, role, taskTools: enabled, permissionMode: mode),
+              throwsA(
+                isA<ToolFailure>().having(
+                  (error) => error.reason,
+                  'reason',
+                  reason,
+                ),
+              ),
+            );
+            expect(await repository.history(), before);
+            expect((await session.read()).pause, pause);
+            expect(engine.orchestrator!.statusFor(owner, id), original);
+            expect((parentRequests, childRequests.length, starts), (1, 2, 1));
+          }
+          await expectLater(
+            submit('denied', 'A', denyDispatch: true),
+            throwsA(
+              isA<ToolFailure>().having(
+                (error) => error.reason,
+                'reason',
+                'taskResumePolicyDenied',
+              ),
+            ),
+          );
+          expect(await repository.history(), before);
+          expect((parentRequests, childRequests.length, starts), (1, 2, 1));
+        }
       } else {
         final before = await repository.history();
         String? refusal;
@@ -401,7 +485,8 @@ void main() {
       expect(
         (await submit(
           'accepted',
-          terminal ? nextModel : 'A',
+          terminal && !durable ? nextModel : 'A',
+          taskTools: scenario != 'disabled task tools terminal receipt',
           roleTools: {'task_list', 'ask_user'},
         )).status,
         'completed',
@@ -415,7 +500,7 @@ void main() {
       expect(parentRequests, 2);
       expect(childRequests, ['A', 'A']);
       expect(starts, 1);
-      expect(runtime.listSession(owner).single['taskId'], id);
+      expect(engine.orchestrator!.listSession(owner).single['taskId'], id);
       final extensions = (await repository.history())
           .where((row) => row['type'] == 'budgetExtended')
           .toList();
