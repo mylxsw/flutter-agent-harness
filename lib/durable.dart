@@ -934,9 +934,12 @@ class DurableSession {
       if (receipt == null ||
           receipt.id != id ||
           receipt.owner != owner ||
-          receipt.parentTaskId != null ||
-          readOnly && !receipt.state.terminal)
+          receipt.parentTaskId != null)
         unavailable();
+      if (readOnly && receipt.subagentSessionId != null) {
+        throw ToolFailure('subagentSessionEnvironmentUnavailable');
+      }
+      if (readOnly && !receipt.state.terminal) unavailable();
       if (call['name'] == 'task_dispatch') {
         final identity = _dispatchIdentity(call, owner, call['toolCallId']);
         if (identity == null ||
@@ -2763,45 +2766,6 @@ class DurableSession {
       if (hostPolicy is HarnessPolicy) await hostPolicy.initialize();
       await gate?.initialize();
       gate?.rules?.history();
-      if (_directory != null)
-        InputPolicy.bind(
-          directory,
-          workspace!.root,
-          writer,
-          offlineInputPolicy,
-          hasCredentials:
-              redactJournal != null ||
-              gate?.tools.values.any((tool) => tool.credentialValues != null) ==
-                  true,
-        );
-      if (client != null) {
-        _liveInput = (input) {
-          if (!active || token.cancelled) {
-            throw StateError('No active turn to steer');
-          }
-          // Admission may await another ledger before runStarted exists.
-          if (input['requestId'] == request) {
-            final prior = inbox.received(writer.rows, input);
-            if (prior != null) return prior;
-            throw const FormatException(
-              'Request id belongs to the starting turn',
-            );
-          }
-          return inbox.record(writer, input, turn);
-        };
-        if (_directory != null)
-          inputChannel = await inbox.listen((input) {
-            if (_liveInput == null ||
-                !active ||
-                token.cancelled ||
-                input['target'] != null && input['target'] != turn) {
-              throw const FormatException(
-                'Input addressed to an inactive turn',
-              );
-            }
-            _liveInput!(input);
-          });
-      }
       final sessionLimit = state.events
           .where(
             (e) =>
@@ -2873,8 +2837,49 @@ class DurableSession {
             writer.sessionId,
             environment,
             taskWait,
+            call: checkpointCalls.first,
+            policy: hostPolicy ?? gate,
           );
         }
+      }
+      if (_directory != null)
+        InputPolicy.bind(
+          directory,
+          workspace!.root,
+          writer,
+          offlineInputPolicy,
+          hasCredentials:
+              redactJournal != null ||
+              gate?.tools.values.any((tool) => tool.credentialValues != null) ==
+                  true,
+        );
+      if (client != null) {
+        _liveInput = (input) {
+          if (!active || token.cancelled) {
+            throw StateError('No active turn to steer');
+          }
+          // Admission may await another ledger before runStarted exists.
+          if (input['requestId'] == request) {
+            final prior = inbox.received(writer.rows, input);
+            if (prior != null) return prior;
+            throw const FormatException(
+              'Request id belongs to the starting turn',
+            );
+          }
+          return inbox.record(writer, input, turn);
+        };
+        if (_directory != null)
+          inputChannel = await inbox.listen((input) {
+            if (_liveInput == null ||
+                !active ||
+                token.cancelled ||
+                input['target'] != null && input['target'] != turn) {
+              throw const FormatException(
+                'Input addressed to an inactive turn',
+              );
+            }
+            _liveInput!(input);
+          });
       }
       if (requestedDeadline != null)
         writer.record({

@@ -191,6 +191,32 @@ Each parent turn uses its selected model. Reattaching an unfinished role task re
 the original model configuration, instructions, thinking level, pricing and
 effective tool set.
 
+### Durable subagent sessions
+
+Set `openSession: true` on a `task_dispatch` call for a registered local role
+using `workspaceMode: "inherit_readonly"`. Save the returned
+`subagentSessionId`. On a later parent turn, call `task_dispatch` with that ID,
+the same target and effective permission mode, and the new prompt. Each
+message has its own task ID. Supply a new `idempotencyKey` for each message and
+reuse that key with the same arguments on retry. Use `task_wait` or
+`wait: true` to wait for the task to finish or need intervention.
+
+The session belongs to the opening parent session and, for a nested dispatch,
+to the exact parent task. Follow-ups require the original role, model,
+effective tools, permission mode and workspace. They use the current turn's
+budget, deadline and policy. Sessions carry up to four successful text
+replies, capped at 1,024 Unicode code points each after credential redaction.
+Prompts, tool calls, tool results and other sessions' history are omitted.
+Ask the role to include facts needed later in its reply.
+
+A session accepts one active task at a time. Cancel a busy task by `taskId`
+before closing its session, or wait until it settles. Call `task_cancel` with
+only `subagentSessionId` to close an idle session. Closure survives restart.
+Previously admitted requests keep their receipts. An interrupted task
+follows the existing task recovery rules. A fresh message uses a new key and
+can use the session's earlier successful replies. `task_message` continues to
+steer active tasks or answer their pending questions.
+
 ## Non-interactive execution
 
 ```sh

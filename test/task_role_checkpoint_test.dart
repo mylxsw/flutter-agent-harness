@@ -54,15 +54,15 @@ final class _FixtureModel implements ModelClient {
 }
 
 final class _AskBeforeTool implements PolicyGate {
-  _AskBeforeTool([this.toolName = 'task_dispatch']);
-  final String toolName;
+  _AskBeforeTool([this.toolName = 'task_dispatch', this.verdict = 'ask']);
+  final String toolName, verdict;
 
   @override
   String get role => 'host';
 
   @override
   Json decision(String name, Tool tool, Json args) => {
-    'verdict': name == toolName ? 'ask' : 'allow',
+    'verdict': name == toolName ? verdict : 'allow',
     'permissionMode': 'default',
     'fingerprint': 'fixture-policy',
     'deciding': {'code': 'fixture'},
@@ -245,19 +245,24 @@ void main() {
     ('revoked tool', 'A'),
     ('stricter parent', 'A'),
     ('terminal receipt', null),
+    ('disabled task tools terminal receipt', null),
+    ('durable terminal receipt', null),
   ]) {
     test('live dispatch resume with $scenario role', () async {
-      final terminal = scenario == 'terminal receipt';
+      final terminal = scenario.endsWith('terminal receipt');
+      final durable = scenario == 'durable terminal receipt';
       final sessions = Sessions(ExampleStore());
       final owner = await sessions.create();
       final repository = sessions.session(owner);
-      final engine = await HarnessEngine.stored(
-        ExampleStore(),
-        namespace: 'live-role',
-      );
-      addTearDown(engine.close);
-      final session = DurableSession.stored(repository, engine: engine);
-      addTearDown(session.close);
+      final taskStore = ExampleStore();
+      Future<HarnessEngine> open() =>
+          HarnessEngine.stored(taskStore, namespace: 'live-role');
+      var engine = await open();
+      var session = DurableSession.stored(repository, engine: engine);
+      addTearDown(() async {
+        await session.close();
+        await engine.close();
+      });
       final runtime = engine.orchestrator!;
       final parentResults = <Json>[];
       final childRequests = <String>[];
@@ -276,21 +281,77 @@ void main() {
         }
         return {
           'name': 'task_dispatch',
-          'arguments': {...outerArgs, 'target': 'subagent:audit', 'wait': true},
+          'arguments': {
+            ...outerArgs,
+            'target': 'subagent:audit',
+            'wait': true,
+            if (durable) 'openSession': true,
+          },
         };
       });
+      TaskEnvironment environment(
+        String? role,
+        Set<String>? roleTools,
+        bool allowQuestion,
+        String permissionMode,
+        DateTime? deadline,
+      ) => TaskEnvironment(
+        model: () => throw StateError('Expected a named role'),
+        permissionMode: permissionMode,
+        tools: {...taskToolNames, if (allowQuestion) 'ask_user'},
+        deadline: deadline,
+        event: (row) {
+          if (row['type'] == 'questionClosed') questionClosed.complete();
+        },
+        roles: [
+          if (role != null)
+            TaskRole(
+              name: 'audit',
+              model: role,
+              instructions: 'Inspect the fixture.',
+              prices: zeroPrices,
+              outputReserve: 128,
+              tools: roleTools ?? {'ask_user', 'task_list'},
+              createClient: (model, _, _) {
+                starts++;
+                return _FixtureModel((history) async {
+                  childRequests.add(model);
+                  if (history.last['role'] == 'tool') {
+                    return {'answer': 'answered'};
+                  }
+                  await questionGate.future;
+                  return {
+                    'name': 'ask_user',
+                    'arguments': {
+                      'question': 'Choose one',
+                      'options': [
+                        {'id': 'a', 'label': 'First'},
+                      ],
+                    },
+                  };
+                });
+              },
+            ),
+        ],
+      );
       Future<TurnOutcome> submit(
         String request,
         String? role, {
         bool resume = true,
         Set<String>? roleTools,
         bool allowQuestion = true,
+        bool taskTools = true,
+        bool denyDispatch = false,
+        String permissionMode = 'default',
       }) => session.submit(
         request,
         resume ? '' : 'delegate',
         null,
         (_) async => true,
         client: parent,
+        hostPolicy: denyDispatch
+            ? _AskBeforeTool('task_dispatch', 'deny')
+            : null,
         resume: resume,
         costLimit: 100,
         tokenBudget: 100000,
@@ -299,45 +360,15 @@ void main() {
         deadline: resume ? extendedDeadline : originalDeadline,
         addCost: resume ? 17 : null,
         addTokens: resume ? 23 : null,
-        taskEnvironment: (_, _, deadline) => TaskEnvironment(
-          model: () => throw StateError('Expected a named role'),
-          permissionMode: 'default',
-          tools: {...taskToolNames, if (allowQuestion) 'ask_user'},
-          deadline: deadline,
-          event: (row) {
-            if (row['type'] == 'questionClosed') questionClosed.complete();
-          },
-          roles: [
-            if (role != null)
-              TaskRole(
-                name: 'audit',
-                model: role,
-                instructions: 'Inspect the fixture.',
-                prices: zeroPrices,
-                outputReserve: 128,
-                tools: roleTools ?? {'ask_user', 'task_list'},
-                createClient: (model, _, _) {
-                  starts++;
-                  return _FixtureModel((history) async {
-                    childRequests.add(model);
-                    if (history.last['role'] == 'tool') {
-                      return {'answer': 'answered'};
-                    }
-                    await questionGate.future;
-                    return {
-                      'name': 'ask_user',
-                      'arguments': {
-                        'question': 'Choose one',
-                        'options': [
-                          {'id': 'a', 'label': 'First'},
-                        ],
-                      },
-                    };
-                  });
-                },
+        taskEnvironment: !taskTools
+            ? null
+            : (_, _, deadline) => environment(
+                role,
+                roleTools,
+                allowQuestion,
+                permissionMode,
+                deadline,
               ),
-          ],
-        ),
       );
       final initial = await submit(
         'start',
@@ -371,6 +402,59 @@ void main() {
 
       if (terminal) {
         await answer();
+        final original = runtime.statusFor(owner, id);
+        await session.close();
+        await engine.close();
+        engine = await open();
+        session = DurableSession.stored(repository, engine: engine);
+        if (durable) {
+          final before = await repository.history();
+          for (final (request, role, enabled, mode, reason) in [
+            (
+              'disabled',
+              'A',
+              false,
+              'default',
+              'subagentSessionEnvironmentUnavailable',
+            ),
+            ('removed', null, true, 'default', 'taskRoleChanged'),
+            ('weaker', 'A', true, 'plan', 'taskReadOnlyParent'),
+            (
+              'elevated',
+              'A',
+              true,
+              'bypassPermissions',
+              'subagentSessionBindingChanged',
+            ),
+          ]) {
+            await expectLater(
+              submit(request, role, taskTools: enabled, permissionMode: mode),
+              throwsA(
+                isA<ToolFailure>().having(
+                  (error) => error.reason,
+                  'reason',
+                  reason,
+                ),
+              ),
+            );
+            expect(await repository.history(), before);
+            expect((await session.read()).pause, pause);
+            expect(engine.orchestrator!.statusFor(owner, id), original);
+            expect((parentRequests, childRequests.length, starts), (1, 2, 1));
+          }
+          await expectLater(
+            submit('denied', 'A', denyDispatch: true),
+            throwsA(
+              isA<ToolFailure>().having(
+                (error) => error.reason,
+                'reason',
+                'taskResumePolicyDenied',
+              ),
+            ),
+          );
+          expect(await repository.history(), before);
+          expect((parentRequests, childRequests.length, starts), (1, 2, 1));
+        }
       } else {
         final before = await repository.history();
         String? refusal;
@@ -401,7 +485,8 @@ void main() {
       expect(
         (await submit(
           'accepted',
-          terminal ? nextModel : 'A',
+          terminal && !durable ? nextModel : 'A',
+          taskTools: scenario != 'disabled task tools terminal receipt',
           roleTools: {'task_list', 'ask_user'},
         )).status,
         'completed',
@@ -415,7 +500,7 @@ void main() {
       expect(parentRequests, 2);
       expect(childRequests, ['A', 'A']);
       expect(starts, 1);
-      expect(runtime.listSession(owner).single['taskId'], id);
+      expect(engine.orchestrator!.listSession(owner).single['taskId'], id);
       final extensions = (await repository.history())
           .where((row) => row['type'] == 'budgetExtended')
           .toList();
@@ -435,17 +520,31 @@ void main() {
     });
   }
 
-  for (final nested in [false, true]) {
+  for (final (nested, linked) in [
+    (false, false),
+    (true, false),
+    if (!Platform.isWindows) (true, true),
+  ]) {
     test(
-      'pending role dispatch survives restart and drift (nested=$nested)',
+      'pending role dispatch survives restart and drift (nested=$nested, linked=$linked)',
       () async {
+        Link? workspaceLink;
+        Directory? workspace;
+        if (linked) {
+          final fixture = Directory.systemTemp.createTempSync('role-linked-');
+          addTearDown(() => fixture.deleteSync(recursive: true));
+          workspace = Directory('${fixture.path}/real')..createSync();
+          File('${workspace.path}/note').writeAsStringSync('original');
+          workspaceLink = Link('${fixture.path}/alias')
+            ..createSync(workspace.path);
+        }
         final taskStore = ExampleStore();
         final sessionStore = ExampleStore();
         final sessions = Sessions(sessionStore);
         final owner = await sessions.create();
         final repository = sessions.session(owner);
         final initialRequests = <String>[], recoveryRequests = <String>[];
-        final initialReceipts = <String>[], recoveryReceipts = <String>[];
+        final initialReceipts = <Json>[], recoveryReceipts = <Json>[];
         final extensionRequests = <String>[];
         var recovering = false;
         var recoveryTraffic = 0;
@@ -469,10 +568,13 @@ void main() {
                   },
                 }
               else if (prompt == 'delegate' && contents.length == 1)
-                for (final (target, message) in [
-                  ('subagent:reviewer', 'read'),
-                  ('subagent:audit', 'inspect'),
-                ])
+                for (final (target, message)
+                    in linked
+                        ? [('subagent:audit', 'bound')]
+                        : [
+                            ('subagent:reviewer', 'read'),
+                            ('subagent:audit', 'inspect'),
+                          ])
                   {
                     'functionCall': {
                       'name': 'task_dispatch',
@@ -481,13 +583,27 @@ void main() {
                         'target': target,
                         'prompt': message,
                         'wait': true,
+                        if (linked) 'openSession': true,
                       },
                     },
                   }
+              else if (prompt == 'bound' && contents.length == 1)
+                {
+                  'functionCall': {
+                    'name': 'read_file',
+                    'args': {'path': 'note'},
+                  },
+                }
               else
                 {'text': 'done'},
             ];
-            if (prompt == 'read' || prompt == 'inspect') {
+            if (prompt == 'bound' && contents.length > 1) {
+              final result =
+                  contents[2]['parts'].first['functionResponse']['response']
+                      as Json;
+              expect(result['content'], 'original');
+            }
+            if (const {'read', 'inspect', 'bound'}.contains(prompt)) {
               (recovering ? recoveryRequests : initialRequests).add(
                 '$prompt:$model',
               );
@@ -496,9 +612,7 @@ void main() {
               final response =
                   contents[2]['parts'].first['functionResponse']['response']
                       as Json;
-              (recovering ? recoveryReceipts : initialReceipts).add(
-                response['taskId'] as String,
-              );
+              (recovering ? recoveryReceipts : initialReceipts).add(response);
             }
             yield {
               'candidates': [
@@ -514,9 +628,10 @@ void main() {
         );
         TaskEnvironment environment(String? model, {required bool revoked}) =>
             TaskEnvironment(
+              workspace: workspaceLink?.path ?? '',
               model: () => client('parent'),
               permissionMode: 'default',
-              tools: taskToolNames,
+              tools: {...taskToolNames, if (linked) 'read_file'},
               outputReserve: 128,
               roles: [
                 if (model != null)
@@ -525,7 +640,9 @@ void main() {
                     model: model,
                     instructions: 'Inspect the fixture.',
                     prices: zeroPrices,
-                    tools: revoked ? const [] : const ['task_list'],
+                    tools: revoked
+                        ? const []
+                        : ['task_list', if (linked) 'read_file'],
                     createClient: (model, brief, _) =>
                         client(model)..instructions = brief,
                   ),
@@ -592,7 +709,9 @@ void main() {
         expect(runtime.statusFor(owner, waitingTask)['state'], 'succeeded');
         await initialSession.close();
         await initial.close();
-        final firstId = nested ? initialReceipts.single : waitingTask;
+        final firstId = nested
+            ? initialReceipts.single['taskId'] as String
+            : waitingTask;
         if (nested) {
           final key = taskStore.data.keys.single;
           final saved = taskStore.data[key]!;
@@ -618,12 +737,31 @@ void main() {
           );
           taskStore.data[key] = JournalData(retained, blobs: saved.blobs);
         }
-        expect(initialRequests, ['read:parent', if (nested) 'inspect:A']);
+        expect(
+          initialRequests,
+          linked
+              ? ['bound:A', 'bound:A']
+              : ['read:parent', if (nested) 'inspect:A'],
+        );
         recovering = true;
         final restored = await open();
         addTearDown(restored.close);
         final worker = restored.orchestrator!;
-        expect(worker.statusFor(owner, firstId)['output'], 'done');
+        Iterable<Json> auditEvents() => taskStore.data.values.single.rows.where(
+          (row) => row['childTask'] == firstId,
+        );
+        final originalAuditEvents = auditEvents().toList();
+        final firstReceipt = worker.statusFor(owner, firstId);
+        expect(firstReceipt['output'], 'done');
+        if (linked) {
+          expect(firstReceipt['subagentSessionId'], firstId);
+          expect(firstReceipt['progress'], {'completedTools': 1});
+          final outer = worker.statusFor(owner, waitingTask);
+          expect(outer['workspace'], workspaceLink!.path);
+          expect(outer['fileRoot'], workspace!.resolveSymbolicLinksSync());
+          expect(firstReceipt['fileRoot'], outer['fileRoot']);
+          File('${workspace.path}/note').writeAsStringSync('modified');
+        }
         final session = DurableSession.stored(repository, engine: restored);
         addTearDown(session.close);
         Future<void> resume(
@@ -703,6 +841,28 @@ void main() {
           );
           expect((await session.read()).pause!['sequence'], pause['sequence']);
         }
+        if (linked) {
+          final originalTaskRows = taskStore.data.values.single.rows.toList();
+          final other = Directory('${workspace!.parent.path}/other')
+            ..createSync();
+          workspaceLink!.updateSync(other.path);
+          await expectLater(
+            resume('A'),
+            throwsA(
+              isA<ToolFailure>().having(
+                (e) => e.reason,
+                'reason',
+                'workspaceChanged',
+              ),
+            ),
+          );
+          expect(await repository.history(), originalHistory);
+          expect((await session.read()).pause, pause);
+          expect(taskStore.data.values.single.rows, originalTaskRows);
+          expect(worker.statusFor(owner, firstId), firstReceipt);
+          expect(recoveryTraffic, 0);
+          workspaceLink.updateSync(workspace.path);
+        }
         await resume('A', extend: true);
         final extensions = (await repository.history())
             .where((row) => row['type'] == 'budgetExtended')
@@ -723,8 +883,14 @@ void main() {
         expect(extensions.map((row) => row['requestId']).toSet(), {
           extensionRequests.last,
         });
-        expect(recoveryRequests, ['inspect:A']);
-        expect(recoveryReceipts, [firstId]);
+        expect(recoveryRequests, linked ? isEmpty : ['inspect:A']);
+        expect(recoveryReceipts.single['taskId'], firstId);
+        expect(worker.statusFor(owner, firstId), firstReceipt);
+        if (linked) {
+          expect(recoveryReceipts.single, initialReceipts.single);
+          expect(auditEvents(), originalAuditEvents);
+          expect(recoveryTraffic, 2);
+        }
       },
     );
   }

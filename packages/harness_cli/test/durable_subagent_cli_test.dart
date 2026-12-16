@@ -1,0 +1,506 @@
+@Timeout(Duration(minutes: 2))
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_agent_harness/durable.dart';
+import 'package:flutter_agent_harness/engine.dart';
+import 'package:flutter_agent_harness/session.dart';
+import 'package:flutter_agent_harness/runtime.dart' show newId;
+import 'package:harness_cli/src/app/catalog.dart';
+import 'package:harness_cli/src/app/config.dart';
+import 'package:harness_cli/src/app/host.dart';
+import 'package:harness_cli/src/daemon/transport.dart';
+import 'package:path/path.dart' as p;
+import 'package:test/test.dart';
+
+void main() {
+  late String binary;
+  Directory? build;
+  setUpAll(() async {
+    final compiled = Platform.environment['HARNESS_ACCEPTANCE_BINARY'];
+    if (compiled != null) {
+      binary = compiled;
+      return;
+    }
+    build = Directory.systemTemp.createTempSync('harness-subagent-build-');
+    binary = p.join(
+      build!.path,
+      Platform.isWindows ? 'harness.exe' : 'harness',
+    );
+    final compile = await Process.run(Platform.resolvedExecutable, [
+      'compile',
+      'exe',
+      'bin/harness.dart',
+      '-o',
+      binary,
+    ]);
+    expect(compile.exitCode, 0, reason: '${compile.stdout}\n${compile.stderr}');
+  });
+  tearDownAll(() => build?.deleteSync(recursive: true));
+
+  test('fresh dispatch needs a second file read after restart', () async {
+    final fixture = await Fixture.start(binary);
+    final initial = await fixture.turn('fresh alpha');
+    expect(initial['output'], 'alpha=amber');
+    expect(initial, isNot(contains('subagentSessionId')));
+    await expectLater(
+      fixture.client.call('task.message', {
+        'sessionId': fixture.session,
+        'taskId': initial['taskId'],
+        'text': 'recall alpha',
+      }),
+      throwsA(predicate((error) => error.toString().contains('taskNotActive'))),
+    );
+    expect((await fixture.turn('fresh beta'))['output'], 'beta=blue');
+    await fixture.restart();
+    final fresh = await fixture.turn('fresh recall alpha');
+    expect(fresh['taskId'], isNot(initial['taskId']));
+    expect(fresh['output'], 'alpha=amber');
+    expect(fixture.counts['recall alpha'], [2, 1]);
+    expect(fixture.parentRequests['fresh recall alpha'], 2);
+    expect(fresh['progress'], {'completedTools': 1});
+    print('Fresh follow-up: 2 parent + 2 child requests, 1 child read_file');
+  });
+
+  test(
+    'compiled daemon preserves a durable wait when its role is removed',
+    () async {
+      late Json receipt;
+      final fixture = await Fixture.start(
+        binary,
+        prepare: (fixture) async {
+          fixture.dispatches['open alpha'] = {
+            ...Fixture.request('alpha/open', 'alpha'),
+            'openSession': true,
+          };
+          receipt = await fixture.seedPausedDispatch('open alpha');
+        },
+      );
+      expect(receipt, containsPair('output', 'alpha=amber'));
+      final journal = Directory(p.join(fixture.store.path, fixture.session));
+      final before = Session.history(journal).toList();
+      expect(before.last, containsPair('reason', 'awaitingTasks'));
+      final original = fixture.config.readAsStringSync();
+      final revoked = (jsonDecode(original) as Json)..remove('subagentRoles');
+      fixture.config.writeAsStringSync(jsonEncode(revoked));
+      await expectLater(
+        fixture.submitTurn('', resume: true),
+        throwsA(isA<DaemonError>()),
+      );
+      expect(Session.history(journal).toList(), before);
+      expect(fixture.parentRequests['open alpha'], 1);
+      expect(fixture.counts['alpha'], [2, 1]);
+      final observed = await fixture.client.call('task.status', {
+        'sessionId': fixture.session,
+        'taskId': receipt['taskId'],
+      });
+      expect(observed, receipt);
+
+      fixture.config.writeAsStringSync(original);
+      final outcome = await fixture.submitTurn('', resume: true);
+      expect(outcome, containsPair('status', 'completed'));
+      expect(jsonDecode(outcome['answer']), receipt);
+      expect(fixture.parentRequests['open alpha'], 2);
+      expect(fixture.counts['alpha'], [2, 1]);
+    },
+  );
+
+  test('durable follow-ups survive a compiled daemon restart', () async {
+    final fixture = await Fixture.start(binary);
+    fixture.dispatches.addAll({
+      'open alpha': {
+        ...Fixture.request('alpha/open', 'alpha'),
+        'openSession': true,
+      },
+      'open beta': {
+        ...Fixture.request('beta/open', 'beta'),
+        'openSession': true,
+      },
+    });
+    final alpha = await fixture.turn('open alpha');
+    final beta = await fixture.turn('open beta');
+    final a = alpha['subagentSessionId'] as String;
+    final b = beta['subagentSessionId'] as String;
+    expect(a, alpha['taskId']);
+    expect(b, beta['taskId']);
+    expect(a, isNot(b));
+    expect(alpha['output'], 'alpha=amber');
+    expect(beta['output'], 'beta=blue');
+    expect(fixture.counts['alpha'], [2, 1]);
+    expect(fixture.counts['beta'], [2, 1]);
+    await fixture.restart();
+    File(p.join(fixture.workspace.path, 'alpha')).writeAsStringSync('changed');
+    File(p.join(fixture.workspace.path, 'beta')).writeAsStringSync('changed');
+    fixture.dispatches.addAll({
+      'follow alpha': {
+        ...Fixture.request('alpha/follow', 'recall alpha'),
+        'subagentSessionId': a,
+      },
+      'follow beta': {
+        ...Fixture.request('beta/follow', 'recall beta'),
+        'subagentSessionId': b,
+      },
+    });
+    final nextAlpha = await fixture.turn('follow alpha');
+    final nextBeta = await fixture.turn('follow beta');
+    expect(nextAlpha, containsPair('output', 'alpha=amber'));
+    expect(nextBeta, containsPair('output', 'beta=blue'));
+    expect(nextAlpha, containsPair('state', 'succeeded'));
+    expect(nextBeta, containsPair('state', 'succeeded'));
+    expect(nextAlpha['taskId'], isNot(a));
+    expect(nextBeta['taskId'], isNot(b));
+    expect(nextAlpha['subagentSessionId'], a);
+    expect(nextBeta['subagentSessionId'], b);
+    expect(fixture.childContext['recall alpha'], contains('alpha=amber'));
+    expect(fixture.childContext['recall alpha'], isNot(contains('beta')));
+    expect(fixture.childContext['recall beta'], contains('beta=blue'));
+    expect(fixture.childContext['recall beta'], isNot(contains('alpha')));
+    for (final name in ['alpha', 'beta']) {
+      expect(
+        fixture.childContext['recall $name'],
+        isNot(contains('open $name')),
+      );
+      expect(fixture.counts['recall $name'], [1, 0]);
+      expect(fixture.parentRequests['follow $name'], 2);
+    }
+    expect(nextAlpha, isNot(contains('progress')));
+    expect(nextBeta, isNot(contains('progress')));
+    expect((await fixture.turn('follow alpha'))['taskId'], nextAlpha['taskId']);
+    expect(fixture.counts['recall alpha'], [1, 0]);
+
+    fixture.dispatches['conflict'] = {
+      ...fixture.dispatches['follow alpha']!,
+      'prompt': 'different request',
+    };
+    expect(
+      await fixture.turn('conflict'),
+      containsPair('reason', 'taskIdempotencyConflict'),
+    );
+
+    final other = p.basename(
+      SessionStore(fixture.store).create(fixture.workspace).path,
+    );
+    expect(
+      await fixture.turn('follow alpha', owner: other),
+      containsPair('reason', 'unknownSubagentSession'),
+    );
+
+    final original = fixture.config.readAsStringSync();
+    final changed = jsonDecode(original) as Json;
+    changed['subagentRoles']['recall']['tools'] = [];
+    fixture.config.writeAsStringSync(jsonEncode(changed));
+    fixture.dispatches['revoked'] = {
+      ...fixture.dispatches['follow alpha']!,
+      'idempotencyKey': 'new after revocation',
+    };
+    expect(
+      await fixture.turn('revoked'),
+      containsPair('reason', 'subagentSessionBindingChanged'),
+    );
+    expect(
+      await fixture.turn('follow alpha'),
+      containsPair('reason', 'taskRoleChanged'),
+    );
+    fixture.config.writeAsStringSync(original);
+
+    fixture.closures['close alpha'] = a;
+    expect(await fixture.turn('close alpha'), {
+      'subagentSessionId': a,
+      'closed': true,
+    });
+    await fixture.restart();
+    expect(
+      await fixture.turn('revoked'),
+      containsPair('reason', 'subagentSessionClosed'),
+    );
+    final tasks =
+        await fixture.client.call('task.list', {'sessionId': fixture.session})
+            as List;
+    expect(tasks, hasLength(4));
+    expect(
+      tasks.singleWhere((row) => row['taskId'] == a),
+      containsPair('state', 'succeeded'),
+    );
+    expect(fixture.counts, hasLength(4));
+    print(
+      'Durable follow-up per session: 2 parent + 1 child requests, 0 child read_file',
+    );
+  });
+}
+
+class Fixture {
+  Fixture(this.root, this.binary);
+  final String root, binary;
+  late final workspace = Directory(p.join(root, 'workspace'))..createSync();
+  late final store = Directory(p.join(root, 'store'));
+  late final String session;
+  late final config = File(p.join(root, 'config.json'));
+  late final endpoint = DaemonEndpoint(store.path);
+  late DaemonConnection client;
+  Process? daemon;
+
+  final counts = <String, List<int>>{};
+  final dispatches = <String, Json>{};
+  final closures = <String, String>{};
+  final parentRequests = <String, int>{};
+  final childContext = <String, String>{};
+
+  Future<void>? holdChild;
+  static const environment = {'SUBAGENT_FIXTURE': 'mock-provider-key'};
+
+  static Future<Fixture> start(
+    String binary, {
+    Future<void> Function(Fixture)? prepare,
+  }) async {
+    final temp = Directory.systemTemp.createTempSync('harness-subagent-');
+    addTearDown(() => temp.deleteSync(recursive: true));
+    final root = temp.resolveSymbolicLinksSync();
+    final f = Fixture(root, binary);
+    File(p.join(f.workspace.path, 'alpha')).writeAsStringSync('amber');
+    File(p.join(f.workspace.path, 'beta')).writeAsStringSync('blue');
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((request) async {
+      try {
+        final body =
+            jsonDecode(await utf8.decoder.bind(request).join()) as Json;
+        if (body['model'] == 'child') await f.holdChild;
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(jsonEncode(f.reply(body)));
+      } catch (error, stack) {
+        Zone.current.handleUncaughtError(error, stack);
+        request.response.statusCode = 500;
+      } finally {
+        await request.response.close();
+      }
+    });
+    f.config.writeAsStringSync(
+      jsonEncode({
+        'schemaVersion': 2,
+        'connections': {
+          'fixture': {
+            'protocol': 'openai',
+            'baseUrl': 'http://127.0.0.1:${server.port}/v1',
+            'apiKeyEnv': 'SUBAGENT_FIXTURE',
+            'stream': false,
+            'models': ['parent', 'child'],
+          },
+        },
+        'subagentRoles': {
+          'recall': {
+            'model': 'fixture/child',
+            'instructions': 'Report the requested fact.',
+            'tools': ['read_file'],
+          },
+        },
+      }),
+    );
+    final sessions = SessionStore(f.store);
+    final dir = sessions.create(f.workspace);
+    f.session = p.basename(dir.path);
+    final local = DurableSession(dir, store: sessions);
+    try {
+      await local.setBudget(newId(), 100000, null, null);
+    } finally {
+      await local.close();
+    }
+    addTearDown(f.stop);
+    await prepare?.call(f);
+    await f.restart();
+    return f;
+  }
+
+  // Seed a real paused turn without the daemon automatically resuming it.
+  // The daemon opens the same file journals after the child has settled.
+  Future<Json> seedPausedDispatch(String prompt) async {
+    final engine = HarnessEngine(taskDirectory: store);
+    final durable = DurableSession(
+      Directory(p.join(store.path, session)),
+      store: SessionStore(store),
+      engine: engine,
+    );
+    final release = Completer<void>();
+    holdChild = release.future;
+    try {
+      final catalog = Catalog(
+        Settings(
+          HarnessHost(
+            IoTerminal(),
+            Platform.operatingSystem,
+            environment,
+            workspace,
+          ),
+          {'--store': store.path, '--config': config.path},
+        ),
+      );
+      final model = catalog.build(catalog.resolve('fixture/parent'));
+      final result = await durable.submit(
+        newId(),
+        prompt,
+        null,
+        (_) async => false,
+        client: model,
+        taskEnvironment: (_, _, deadline) => TaskEnvironment(
+          workspace: workspace.path,
+          model: () => model,
+          permissionMode: 'default',
+          tools: {'read_file', ...taskToolNames},
+          privatePaths: [config.path],
+          roles: catalog.resolveSubagentRoles(),
+          deadline: deadline,
+        ),
+      );
+      expect(result.status, 'paused');
+      final wait = (await durable.read()).pause!['taskWait'] as Json;
+      final id = (wait['taskIds'] as List).single as String;
+      release.complete();
+      final runtime = engine.orchestrator!;
+      await runtime
+          .wait(session, wait, Cancellation())
+          .timeout(const Duration(seconds: 10));
+      return runtime.statusFor(session, id);
+    } finally {
+      if (!release.isCompleted) release.complete();
+      holdChild = null;
+      await durable.close();
+      await engine.close();
+    }
+  }
+
+  Future<void> stop() async {
+    final process = daemon;
+    if (process == null) return;
+    daemon = null;
+    process.kill();
+    await process.exitCode.timeout(const Duration(seconds: 10));
+  }
+
+  Future<void> restart() async {
+    if (daemon != null) {
+      await client.call('daemon.stop');
+      client.close();
+      await daemon!.exitCode.timeout(const Duration(seconds: 10));
+      daemon = null;
+    }
+    final output = StringBuffer();
+    final process = daemon = await Process.start(binary, [
+      'daemon',
+      'serve',
+      '--store',
+      store.path,
+    ], environment: environment);
+    process.stdout.transform(utf8.decoder).listen(output.write);
+    process.stderr.transform(utf8.decoder).listen(output.write);
+    final limit = DateTime.now().add(const Duration(seconds: 10));
+    while (!endpoint.file('daemon.json').existsSync()) {
+      if (DateTime.now().isAfter(limit)) fail(output.toString());
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+    }
+    client = await endpoint.ensureRunning(start: false);
+    expect((await client.call('daemon.ping'))['pid'], process.pid);
+    addTearDown(client.close);
+  }
+
+  Future<Json> turn(String text, {String? owner}) async {
+    final result = await submitTurn(text, owner: owner);
+    expect(result['answer'], isA<String>(), reason: result.toString());
+    return jsonDecode(result['answer']) as Json;
+  }
+
+  Future<Json> submitTurn(
+    String text, {
+    String? owner,
+    bool resume = false,
+  }) async =>
+      await client.call('session.turn', {
+            'sessionId': owner ?? session,
+            'requestId': newId(),
+            'text': text,
+            'cwd': workspace.path,
+            'config': config.path,
+            'model': 'fixture/parent',
+            'permissionMode': 'default',
+            'resume': resume,
+            'images': [],
+          })
+          as Json;
+
+  Json reply(Json body) {
+    final messages = (body['messages'] as List).cast<Json>();
+    final lastUser = messages.lastIndexWhere((row) => row['role'] == 'user');
+    final user = messages[lastUser]['content'] as String;
+    final results = messages
+        .skip(lastUser + 1)
+        .where((row) => row['role'] == 'tool');
+    if (body['model'] == 'parent') {
+      parentRequests.update(user, (value) => value + 1, ifAbsent: () => 1);
+      if (results.isNotEmpty)
+        return response(results.last['content'] as String);
+      if (closures[user] case final id?) {
+        return response(null, 'task_cancel', {'subagentSessionId': id});
+      }
+      return response(
+        null,
+        'task_dispatch',
+        dispatches[user] ?? request(user, user.substring(6)),
+      );
+    }
+    expect(body['model'], 'child');
+    final count = counts.putIfAbsent(user, () => [0, 0]);
+    count[0]++;
+    final file = user.split(' ').last;
+    if (results.isNotEmpty) {
+      final result = jsonDecode(results.single['content']) as Json;
+      return response('$file=${result['content']}');
+    }
+    final prior = messages
+        .take(lastUser)
+        .map((row) => row['content'])
+        .whereType<String>()
+        .join('\n');
+    expect(
+      messages.take(lastUser).map((row) => row['role']),
+      isNot(contains('tool')),
+    );
+    childContext[user] = prior;
+    if (prior.contains('$file=')) {
+      return response(RegExp('$file=[a-z]+').stringMatch(prior)!);
+    }
+    count[1]++;
+    return response(null, 'read_file', {'path': file});
+  }
+
+  static Json request(String key, String prompt) => {
+    'target': 'subagent:recall',
+    'title': 'Recall fact',
+    'prompt': prompt,
+    'workspaceMode': 'inherit_readonly',
+    'idempotencyKey': key,
+    'wait': true,
+  };
+
+  static Json response(String? answer, [String? name, Json? args]) => {
+    'choices': [
+      {
+        'index': 0,
+        'message': {
+          'role': 'assistant',
+          'content': answer,
+          if (name != null)
+            'tool_calls': [
+              {
+                'id': newId(),
+                'type': 'function',
+                'function': {'name': name, 'arguments': jsonEncode(args)},
+              },
+            ],
+        },
+        'finish_reason': name == null ? 'stop' : 'tool_calls',
+      },
+    ],
+    'usage': {'prompt_tokens': 128, 'completion_tokens': 16},
+  };
+}

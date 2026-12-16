@@ -74,7 +74,14 @@ final class TaskRequest {
       outputSchema = args['outputSchema'] == null
           ? null
           : jsonDecode(jsonEncode(args['outputSchema'])) as Json,
-      requestedPermissionMode = args['permissionMode'] as String? {
+      requestedPermissionMode = args['permissionMode'] as String?,
+      openSession = args['openSession'] as bool? ?? false,
+      subagentSessionId = args['subagentSessionId'] as String? {
+    final sessionId = subagentSessionId;
+    if (sessionId != null &&
+        (openSession || !RegExp(r'^[a-f0-9]{32}$').hasMatch(sessionId))) {
+      throw ToolFailure('invalidSubagentSession');
+    }
     if (!RegExp(
       '^(subagent:$subagentRoleNamePattern|(?:cli|acp|mcp):[a-zA-Z0-9_-]+)\$',
     ).hasMatch(target)) {
@@ -99,6 +106,10 @@ final class TaskRequest {
   final int? pollIntervalMs, deadlineMs, stallAfterMs;
   final Json? outputSchema;
   final String? requestedPermissionMode;
+  final bool openSession;
+  final String? subagentSessionId;
+
+  bool get usesSubagentSession => openSession || subagentSessionId != null;
 
   String get fingerprint => digest({
     'target': target,
@@ -110,6 +121,8 @@ final class TaskRequest {
     'stallAfterMs': stallAfterMs,
     'outputSchema': outputSchema,
     'permissionMode': requestedPermissionMode,
+    if (openSession) 'openSession': true,
+    if (subagentSessionId != null) 'subagentSessionId': subagentSessionId,
   });
 }
 
@@ -166,6 +179,15 @@ final class TaskRecord {
   String? get externalWatchId => _data['externalWatchId'] as String?;
   int get externalWakeSerial => _data['externalWakeSerial'] as int? ?? 0;
   String? get parentTaskId => _data['parentTaskId'] as String?;
+  String? get subagentSessionId => _data['subagentSessionId'] as String?;
+  int? get subagentSessionTurn => _data['subagentSessionTurn'] as int?;
+  String? get subagentSessionBinding =>
+      _data['subagentSessionBinding'] as String?;
+  bool get subagentSessionClosed => _data['subagentSessionClosed'] == true;
+  String? get textOutput => switch (_data['output']) {
+    final String output => output,
+    _ => null,
+  };
   DateTime? get deadlineAt => DateTime.tryParse(_data['deadlineAt'] ?? '');
   Json get _projection => {..._data, 'state': state.wire, 'sequence': sequence};
   Json toJson() => jsonDecode(jsonEncode(_projection)) as Json;
@@ -358,6 +380,7 @@ final class TaskStore {
     bool Function(Object?)? redactScalar,
     required DateTime? deadlineAt,
     String? roleBinding,
+    ({String binding, int turn})? subagentSession,
   }) {
     final previous = request.existing(this, owner, parentTaskId);
     if (previous != null) return previous;
@@ -399,6 +422,11 @@ final class TaskStore {
       'requestDigest': request.fingerprint,
       'target': request.target,
       if (roleBinding != null) 'roleBinding': roleBinding,
+      if (subagentSession != null) ...{
+        'subagentSessionId': request.subagentSessionId ?? id,
+        'subagentSessionTurn': subagentSession.turn,
+        'subagentSessionBinding': subagentSession.binding,
+      },
       'pollCount': 0,
       'watch': {
         if (request.pollIntervalMs != null)
