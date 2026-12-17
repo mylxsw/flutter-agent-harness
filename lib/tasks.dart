@@ -502,6 +502,30 @@ void validateWorkItemHistory(List<TaskRecord> records) {
 
 /// The ledger is authoritative. The index is a replaceable projection.
 /// One engine owns the store, including when several clients use its daemon.
+/// Current team projection, rebuilt once on journal open and updated by the
+/// exclusive writer. The orchestrator receives it through its writer token.
+final class TeamState {
+  final items = <String, Json>{};
+  final mail = <String, Json>{};
+  final acknowledgements = <String>{};
+  final processing = <String, Json>{};
+  final deliveryOwners = <String, String>{};
+
+  void _apply(Json event) {
+    if (event['item'] case final Json item) {
+      items[item['id'] as String] = item;
+    } else if (event['message'] case final Json message) {
+      mail[message['id'] as String] = message;
+    } else if (event['deliveries'] case final Json deliveries) {
+      deliveryOwners.addAll(deliveries.cast<String, String>());
+    } else if (event['processing'] case final Json receipt) {
+      processing[receipt['id'] as String] = receipt;
+    } else {
+      acknowledgements.add(event['ack'] as String);
+    }
+  }
+}
+
 final class TaskStore {
   // Keep all journals, budget files and the index under the same canonical
   // directory as the lock, even if the caller's store alias is redirected.
@@ -550,11 +574,16 @@ final class TaskStore {
   bool get hosted => _buffer != null;
   final childHeads = <String, Json>{};
   final budgets = <String, List<Json>>{};
-  final _teamEvents = <String, List<Json>>{};
+  final _teamPending = <String, TeamState>{};
+  final _teamCommitted = <String, TeamState>{};
   final _teamTaskIds = <String>{};
 
   void _indexTeamEvent(Json event) {
-    _teamEvents.putIfAbsent(event['session'] as String, () => []).add(event);
+    final session = event['session'] as String;
+    _teamPending.putIfAbsent(session, TeamState.new)._apply(event);
+    afterCommit(
+      () => _teamCommitted.putIfAbsent(session, TeamState.new)._apply(event),
+    );
     if (event['item'] case final Json item) {
       if (item['holder'] case final String id) _teamTaskIds.add(id);
       if (item['reviewTaskId'] case final String id) _teamTaskIds.add(id);
@@ -567,9 +596,13 @@ final class TaskStore {
     }
   }
 
-  Iterable<Json> teamEvents(String session, WorkItemWriter writer) {
+  TeamState teamState(
+    String session,
+    WorkItemWriter writer, {
+    required bool committed,
+  }) {
     _verifyTeamWriter(writer);
-    return List.unmodifiable(_teamEvents[session] ?? const <Json>[]);
+    return (committed ? _teamCommitted : _teamPending)[session] ?? TeamState();
   }
 
   void _verifyTeamWriter(WorkItemWriter writer) {

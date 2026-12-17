@@ -102,8 +102,19 @@ Dart hosts can publish and collect with `Orchestrator.teamWork` and show the
 queue with `Orchestrator.teamStatus` from
 `package:flutter_agent_harness/harness.dart`. The normal task runner
 supplies member identity to the model tool. Hosts that support live role
-changes can provide `TaskEnvironment.currentTeamRole` to recheck authority
-on team actions. The CLI checks the current configuration and provides
+changes install the latest trusted session configuration through
+`Orchestrator.setTeamAuthority`. Supply a live loader when the host can
+read fresh role registrations on demand. Return the authorized roles,
+including an empty list for complete revocation, or throw if the source
+is unavailable. The host scheduler independently calls
+`reconcileTeamAuthority` to stop revoked tasks; only a committed terminal
+receipt releases their leases. Discover reads the committed queue and
+does not reconcile other members. Team turns use a fixed prompt and do
+not accept steering or previous subagent-session history. Reviewers use
+`inspect` to retrieve a committed submission, then include its opaque
+`receipt` with the version when approving or returning it. The receipt
+belongs to that reviewer task and that exact submission.
+The CLI checks the current configuration and provides
 `/team` in both terminal modes. In the full-screen terminal, select a row and press
 Enter to read its full result. Authenticated daemon clients can call
 `task.team` with the parent `sessionId`.

@@ -99,7 +99,7 @@ void main() {
     expect(await fixture.turn('publish work'), containsPair('state', 'open'));
 
     Future<Json> member(String name, String label, List<Json> calls) async {
-      fixture.teamChild[label] = calls;
+      fixture.teamChild[name] = calls;
       fixture.dispatches[label] = {
         ...Fixture.request(label, label),
         'target': 'subagent:$name',
@@ -146,6 +146,8 @@ void main() {
     expect(same['output'], work['output']);
     final verdict = await member('teamreview', 'review fact', [
       {'action': 'discover'},
+      {'action': 'approve', 'id': 'fact', 'version': 1},
+      {'action': 'inspect', 'id': 'fact'},
       {'action': 'approve', 'id': 'fact', 'version': 1},
     ]);
     expect(jsonDecode(verdict['output']), containsPair('state', 'approved'));
@@ -779,7 +781,8 @@ class Fixture {
     expect(body['model'], 'child');
     final count = counts.putIfAbsent(user, () => [0, 0]);
     count[0]++;
-    if (teamChild[user] case final calls?) {
+    final member = RegExp(r'^You are subagent:([a-z-]+)\.').firstMatch(user);
+    if (teamChild[member?.group(1)] case final calls?) {
       expect((body['tools'] as List).map((tool) => tool['function']['name']), [
         'team_work',
       ]);
@@ -787,6 +790,19 @@ class Fixture {
         return response(results.last['content'] as String);
       }
       final args = {...calls[results.length]};
+      if (args['action'] == 'approve' && results.isNotEmpty) {
+        final prior = jsonDecode(results.last['content'] as String) as Json;
+        if (prior['receipt'] case final String receipt) {
+          expect(prior['output'], 'Alpha is amber.');
+          args['receipt'] = receipt;
+        }
+      }
+      if (args['action'] == 'inspect') {
+        expect(
+          jsonDecode(results.last['content'] as String)['reason'],
+          'teamReviewEvidenceRequired',
+        );
+      }
       if (args['action'] == 'ack') {
         final inbox = jsonDecode(results.last['content'] as String) as Json;
         final message = (inbox['messages'] as List).single as Json;

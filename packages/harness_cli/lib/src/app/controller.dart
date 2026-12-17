@@ -1630,44 +1630,62 @@ class AgentController {
             orchestrator: orchestrator,
             taskEnvironment: orchestrator == null
                 ? null
-                : (tools, gate, deadline) => TaskEnvironment(
-                    workspace: workspace.path,
-                    model: () => catalog.build(taskProfile),
-                    roles: roles,
-                    currentTeamRole: (target) =>
-                        Catalog(Settings(config.host, config.flags))
-                            .resolveSubagentRoles()
-                            .where((role) => role.target == target)
-                            .firstOrNull,
-                    permissionMode: permissionMode,
-                    tools: {
-                      ...tools,
-                      ...taskToolNames,
-                      if (roles.any(
-                        (role) =>
-                            role.tools?.contains(teamWorkToolName) == true,
-                      ))
-                        teamWorkToolName,
-                    },
-                    policy: gate,
-                    event: (event) => view.event(event),
-                    approve: execution == null ? view.approve : null,
-                    externalApprovals:
-                        engine?.externalApprovals == true && execution == null,
-                    approvalTtl:
-                        engine?.approvalTtl ?? const Duration(minutes: 15),
-                    outputReserve: profile['maxOutputTokens'] as int? ?? 8192,
-                    // Journal evidence includes prose such as denial feedback.
-                    // Preserve context while removing each known value.
-                    redact: (value) => s.redactInputCredentials(value, [
-                      ...config.secrets,
-                      ...capabilities.secrets,
-                    ]),
-                    redactScalar: isApprovalCredentialScalar,
-                    deadline: deadline,
-                    privatePaths: [config.file.absolute.path],
-                    resumeContext: taskResumeContext,
-                  ),
+                : (tools, gate, deadline) {
+                    final environment = TaskEnvironment(
+                      workspace: workspace.path,
+                      model: () => catalog.build(taskProfile),
+                      roles: roles,
+                      permissionMode: permissionMode,
+                      tools: {
+                        ...tools,
+                        ...taskToolNames,
+                        if (roles.any(
+                          (role) =>
+                              role.tools?.contains(teamWorkToolName) == true,
+                        ))
+                          teamWorkToolName,
+                      },
+                      policy: gate,
+                      event: (event) => view.event(event),
+                      approve: execution == null ? view.approve : null,
+                      externalApprovals:
+                          engine?.externalApprovals == true &&
+                          execution == null,
+                      approvalTtl:
+                          engine?.approvalTtl ?? const Duration(minutes: 15),
+                      outputReserve: profile['maxOutputTokens'] as int? ?? 8192,
+                      // Journal evidence includes prose such as denial feedback.
+                      // Preserve context while removing each known value.
+                      redact: (value) => s.redactInputCredentials(value, [
+                        ...config.secrets,
+                        ...capabilities.secrets,
+                      ]),
+                      redactScalar: isApprovalCredentialScalar,
+                      deadline: deadline,
+                      privatePaths: [config.file.absolute.path],
+                      resumeContext: taskResumeContext,
+                    );
+                    final sessionId = p.basename(s.directory.path);
+                    orchestrator.setTeamAuthority(
+                      sessionId,
+                      environment,
+                      currentRoles: () {
+                        final fresh = Settings(config.host, config.flags);
+                        if (!fresh.hasConfigSnapshot) {
+                          throw StateError('Team configuration unavailable');
+                        }
+                        return Catalog(fresh).resolveSubagentRoles();
+                      },
+                    );
+                    // Authority may be temporarily unavailable. Leave active
+                    // leases intact until a later scheduling pass can verify them.
+                    try {
+                      orchestrator.reconcileTeamAuthority(sessionId);
+                    } on ToolFailure catch (error) {
+                      if (error.reason != 'teamAuthorityUnavailable') rethrow;
+                    }
+                    return environment;
+                  },
             outputReserve: profile['maxOutputTokens'],
             contextWindow: profile['contextWindow'],
             compactionRatio: profile['contextCompactionRatio'] as num?,

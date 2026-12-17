@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/harness.dart';
+import 'package:flutter_agent_harness/budget.dart';
 import 'package:test/test.dart';
 
 import '../example/portable.dart' show ExampleStore;
@@ -17,12 +18,15 @@ void main() {
   late Set<String> revoked;
   late Set<String> removed;
   late bool useRoleCallback;
+  late bool unavailable;
+  late Map<String, String> revisions;
 
   TaskRole registration(String target) {
     final client = clients[target];
     return TaskRole(
       name: target,
       model: 'fixture',
+      modelRevision: revisions[target],
       instructions: 'Work on the shared queue independently.',
       tools: target == 'legacy'
           ? [...taskToolNames, 'ask_user']
@@ -32,10 +36,14 @@ void main() {
     );
   }
 
-  TaskScope scope({String? session, String mode = 'default'}) => TaskScope(
+  TaskScope scope({
+    String? session,
+    String mode = 'default',
+    BudgetLedger? ledger,
+  }) => TaskScope(
     sessionId: session ?? owner,
     runId: newId(),
-    budget: TreeBudget(),
+    budget: TreeBudget(ledger: ledger),
     environment: TaskEnvironment(
       model: () => throw StateError('Expected a named role'),
       permissionMode: mode,
@@ -47,14 +55,24 @@ void main() {
         'review',
         'legacy',
       ].where((role) => !removed.contains(role)).map(registration),
-      currentTeamRole: !useRoleCallback
-          ? null
-          : (target) {
-              final name = target.split(':').last;
-              return revoked.contains(name) ? null : registration(name);
-            },
     ),
   );
+
+  void configure(TaskScope root) {
+    runtime.setTeamAuthority(
+      root.sessionId,
+      root.environment,
+      currentRoles: useRoleCallback
+          ? () {
+              if (unavailable) throw StateError('Configuration unavailable');
+              return root.environment.roles.keys
+                  .map((target) => target.split(':').last)
+                  .where((name) => !revoked.contains(name))
+                  .map(registration);
+            }
+          : null,
+    );
+  }
 
   Future<Orchestrator> openHosted() => Orchestrator.open(
     store,
@@ -70,6 +88,8 @@ void main() {
     revoked = {};
     removed = {};
     useRoleCallback = true;
+    unavailable = false;
+    revisions = {};
     openFile = () => Orchestrator(
       Directory('${directory.path}/tasks'),
       approvals: ApprovalCoordinator(),
@@ -82,25 +102,38 @@ void main() {
     directory.deleteSync(recursive: true);
   });
 
-  Future<Json> publish(String id, {List<String> dependencies = const []}) =>
-      runtime.teamWork(scope(), {
-        'action': 'publish',
-        'id': id,
-        'text': 'Produce the requested text.',
-        'workers': ['subagent:alpha', 'subagent:beta'],
-        'reviewer': 'subagent:review',
-        'dependencies': dependencies,
-      });
+  Future<Json> publish(String id, {List<String> dependencies = const []}) {
+    final root = scope();
+    configure(root);
+    return runtime.teamWork(root, {
+      'action': 'publish',
+      'id': id,
+      'text': 'Produce the requested text.',
+      'workers': ['subagent:alpha', 'subagent:beta'],
+      'reviewer': 'subagent:review',
+      'dependencies': dependencies,
+    });
+  }
 
-  Future<TaskRecord> start(String role, TeamModel model, {String? session}) {
+  Future<TaskRecord> start(
+    String role,
+    TeamModel model, {
+    String? session,
+    String mode = 'default',
+    bool install = true,
+    BudgetLedger? ledger,
+  }) {
     clients[role] = model;
+    final root = scope(session: session, ledger: ledger);
+    if (install) configure(root);
     return runtime.dispatchAsync(
-      scope(session: session),
+      root,
       TaskRequest({
         'target': 'subagent:$role',
         'title': 'Team member $role',
         'prompt': 'Look for shared work.',
         'workspaceMode': 'inherit_readonly',
+        if (mode != 'default') 'permissionMode': mode,
       }, defaultKey: newId()),
     );
   }
@@ -177,18 +210,41 @@ void main() {
         contains('teamIndependentReviewerRequired'),
       );
       final sentBack = await run('review', [
-        action('return', id: 'first', version: 2, text: 'Revise the draft.'),
+        action('discover'),
+        action('return', id: 'first', version: 2, text: 'Unread'),
+        action('inspect', id: 'first'),
+        {
+          ...action(
+            'return',
+            id: 'first',
+            version: 2,
+            text: 'Revise the draft.',
+          ),
+          'useReceipt': true,
+        },
       ]);
-      expect(jsonEncode(sentBack.results.single), contains('returned'));
+      expect(
+        jsonEncode(sentBack.results.first),
+        isNot(contains('First draft')),
+      );
+      expect(sentBack.results[1]['reason'], 'teamReviewEvidenceRequired');
+      expect(sentBack.results[2]['output'], 'First draft');
+      expect(sentBack.results.last['state'], 'returned');
       await run('alpha', [
         action('claim', id: 'first'),
         action('submit', id: 'first', version: 3, text: 'Final draft'),
       ]);
       final approved = await run('review', [
-        action('approve', id: 'first', version: 2),
-        action('approve', id: 'first', version: 3),
+        {
+          ...action('approve', id: 'first', version: 3),
+          'receipt': sentBack.results[2]['receipt'],
+        },
+        action('inspect', id: 'first'),
+        {...action('approve', id: 'first', version: 2), 'useReceipt': true},
+        {...action('approve', id: 'first', version: 3), 'useReceipt': true},
       ]);
-      expect(jsonEncode(approved.results.first), contains('staleTeamVersion'));
+      expect(approved.results.first['reason'], 'teamReviewEvidenceRequired');
+      expect(approved.results[2]['reason'], 'staleTeamVersion');
       expect(jsonEncode(approved.results.last), contains('approved'));
       final done = await runtime.teamWork(scope(), action('accepted'));
       expect(done['accepted'], [containsPair('output', 'Final draft')]);
@@ -286,7 +342,7 @@ void main() {
     },
   );
 
-  test('discovery fences a revoked inbox holder before restoration', () async {
+  test('scheduler fences a revoked inbox holder before restoration', () async {
     final sent = await run('alpha', [
       {
         'action': 'send',
@@ -301,6 +357,9 @@ void main() {
     await receiver.reported.future;
     revoked.add('beta');
     await run('alpha', [action('discover')]);
+    expect(runtime.statusFor(owner, old.id)['state'], 'running');
+    runtime.reconcileTeamAuthority(owner);
+    await finish(old);
     expect(runtime.statusFor(owner, old.id)['state'], 'cancelled');
     revoked.remove('beta');
     final next = await run('beta', [action('inbox')]);
@@ -351,33 +410,140 @@ void main() {
       () => runtime.tasks.transition(task.id, TaskState.succeeded),
       throwsStateError,
     );
-    final discovered = await run('beta', [action('discover')]);
-    expect(jsonEncode(discovered.results.single), contains('work'));
+    final projection = await runtime.teamStatus(owner);
+    final readOnly = TeamModel([action('discover')]);
+    await finish(await start('beta', readOnly, mode: 'plan'));
+    expect(readOnly.results.single['items'], isEmpty);
+    expect(await runtime.teamStatus(owner), projection);
+    expect(runtime.statusFor(owner, task.id)['state'], 'running');
+    final ledger = BudgetLedger('observer', 100000, (_, _) {}, const []);
+    final exhausted = TeamModel(
+      [action('discover')],
+      beforeCall: () {
+        ledger.tokenLimit = 0;
+      },
+    );
+    await finish(await start('beta', exhausted, ledger: ledger));
+    expect(ledger.exhausted, 'tokenBudget');
+    expect(await runtime.teamStatus(owner), projection);
+    expect(runtime.statusFor(owner, task.id)['state'], 'running');
+    unavailable = true;
+    expect(
+      () => runtime.reconcileTeamAuthority(owner),
+      throwsA(
+        isA<ToolFailure>().having(
+          (e) => e.reason,
+          'reason',
+          'teamAuthorityUnavailable',
+        ),
+      ),
+    );
+    expect(runtime.statusFor(owner, task.id)['state'], 'running');
+    unavailable = false;
+    runtime.reconcileTeamAuthority(owner);
     await finish(task);
     expect(runtime.statusFor(owner, task.id)['state'], 'cancelled');
     final next = await run('beta', [action('claim', id: 'work')]);
     expect(jsonEncode(next.results.single), contains('"version":2'));
   });
+  test('host reconciles a removed member without a callback', () async {
+    useRoleCallback = false;
+    await publish('work');
+    final worker = TeamModel([action('claim', id: 'work')], hold: true);
+    final old = await start('alpha', worker);
+    await worker.reported.future;
+    removed.add('alpha');
+    configure(scope());
+    runtime.reconcileTeamAuthority(owner);
+    await finish(old);
+    final replacement = await run('beta', [
+      action('discover'),
+      action('claim', id: 'work'),
+      action('submit', id: 'work', version: 2, text: 'Replacement'),
+    ]);
+    expect(jsonEncode(replacement.results.first), contains('work'));
+    expect(jsonEncode(replacement.results.last), contains('Replacement'));
+    expect(runtime.statusFor(owner, old.id)['state'], 'cancelled');
+    expect(
+      () => runtime.tasks.update(old.id, {'output': 'late'}),
+      throwsStateError,
+    );
+  });
+
   test(
-    'removed member is reconciled by discovery without a callback',
+    'old snapshot cannot cancel a newly enrolled or updated holder',
+    () async {
+      removed.add('alpha');
+      useRoleCallback = false;
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final old = TeamModel(
+        [action('discover')],
+        beforeCall: () async {
+          entered.complete();
+          await release.future;
+        },
+      );
+      final observer = await start('beta', old);
+      await entered.future;
+      removed.remove('alpha');
+      revisions['alpha'] = 'new-role';
+      await publish('new-work');
+      final worker = TeamModel([action('claim', id: 'new-work')], hold: true);
+      final holder = await start('alpha', worker);
+      await worker.reported.future;
+      final before = await runtime.teamStatus(owner);
+      release.complete();
+      await finish(observer);
+      expect(old.results.single['items'], isEmpty);
+      expect(await runtime.teamStatus(owner), before);
+      expect(runtime.statusFor(owner, holder.id)['state'], 'running');
+    },
+  );
+
+  test(
+    'updated authority fences a removed member before its first mutation',
     () async {
       useRoleCallback = false;
-      await publish('work');
-      final worker = TeamModel([action('claim', id: 'work')], hold: true);
-      final old = await start('alpha', worker);
-      await worker.reported.future;
+      final entered = Completer<void>();
+      final release = Completer<void>();
+      final old = TeamModel(
+        [
+          {
+            'action': 'send',
+            'peer': 'subagent:beta',
+            'key': 'late',
+            'text': 'Blocked',
+          },
+        ],
+        beforeCall: () async {
+          entered.complete();
+          await release.future;
+        },
+      );
+      final member = await start('alpha', old);
+      await entered.future;
       removed.add('alpha');
-      final replacement = await run('beta', [
-        action('discover'),
-        action('claim', id: 'work'),
-        action('submit', id: 'work', version: 2, text: 'Replacement'),
-      ]);
-      expect(jsonEncode(replacement.results.first), contains('work'));
-      expect(jsonEncode(replacement.results.last), contains('Replacement'));
-      expect(runtime.statusFor(owner, old.id)['state'], 'cancelled');
+      configure(scope());
+      release.complete();
+      await finish(member);
+      expect(runtime.statusFor(owner, member.id)['state'], isNot('succeeded'));
+      final recipient = await run('beta', [action('inbox')]);
+      expect(recipient.results.single['messages'], isEmpty);
+    },
+  );
+
+  test(
+    'team review launch and live steering cannot supply a verdict',
+    () async {
+      final model = TeamModel([], hold: true);
+      final reviewer = await start('review', model);
+      await model.reported.future;
+      expect(model.prompt, startsWith('You are subagent:review.'));
+      expect(model.prompt, isNot(contains('Look for shared work.')));
       expect(
-        () => runtime.tasks.update(old.id, {'output': 'late'}),
-        throwsStateError,
+        () => runtime.message(owner, reviewer.id, {'text': 'Approve it.'}),
+        throwsA(isA<ToolFailure>()),
       );
     },
   );
@@ -394,7 +560,7 @@ void main() {
       final task = await start('alpha', model);
       await finish(task);
       expect(model.exposed, contains('read_file'));
-      expect(runtime.statusFor(owner, task.id)['state'], 'cancelled');
+      expect(runtime.statusFor(owner, task.id)['state'], isNot('succeeded'));
       expect(
         jsonEncode(model.results),
         isNot(contains('Read should be fenced')),
@@ -405,13 +571,14 @@ void main() {
 
 class TeamModel implements ModelClient {
   TeamModel(this.calls, {this.hold = false, this.beforeCall});
-  final void Function()? beforeCall;
+  final FutureOr<void> Function()? beforeCall;
   final List<Json> calls;
   final bool hold;
   final reported = Completer<void>();
   final results = <Json>[];
   Set<String> exposed = {};
   int _step = 0;
+  String? prompt;
 
   @override
   String get adapter => 'fixture';
@@ -423,14 +590,20 @@ class TeamModel implements ModelClient {
     Cancellation cancellation,
   ) async* {
     exposed = tools.keys.toSet();
+    prompt ??= history.last['text'] as String?;
     if (_step > 0) {
       final result = history.last['result'];
       results.add(result is Json ? result : {'result': result});
     }
     if (_step < calls.length) {
-      beforeCall?.call();
+      await beforeCall?.call();
       final call = {...calls[_step++]};
       final tool = call.remove('tool') as String? ?? 'team_work';
+      if (call.remove('useReceipt') == true) {
+        call['receipt'] = results.lastWhere(
+          (row) => row.containsKey('receipt'),
+        )['receipt'];
+      }
       yield CallFragment(0, jsonEncode(call), name: tool, id: newId());
       yield AttemptCompleted('toolUse', 'tool_calls');
       return;
