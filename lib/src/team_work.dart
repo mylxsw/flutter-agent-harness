@@ -11,8 +11,7 @@ extension TeamWork on Orchestrator {
   Future<List<Json>> teamStatus(String sessionId) async {
     _checkFailure();
     final states = <String, Json>{};
-    for (final event in tasks.teamEvents(_workItemWriter)) {
-      if (event['session'] != sessionId) continue;
+    for (final event in tasks.teamEvents(sessionId, _workItemWriter)) {
       if (event['item'] case final Json item) {
         states[item['id'] as String] = item;
       }
@@ -58,15 +57,17 @@ extension TeamWork on Orchestrator {
     final states = <String, Json>{};
     final mail = <String, Json>{};
     final acknowledgements = <String>{};
+    final processing = <String, Json>{};
     final deliveryOwners = <String, String>{};
-    for (final event in tasks.teamEvents(_workItemWriter)) {
-      if (event['session'] != owner) continue;
+    for (final event in tasks.teamEvents(owner, _workItemWriter)) {
       if (event['item'] case final Json row) {
         states[row['id'] as String] = row;
       } else if (event['message'] case final Json row) {
         mail[row['id'] as String] = row;
       } else if (event['deliveries'] case final Json deliveries) {
         deliveryOwners.addAll(deliveries.cast<String, String>());
+      } else if (event['processing'] case final Json receipt) {
+        processing[receipt['id'] as String] = receipt;
       } else {
         acknowledgements.add(event['ack'] as String);
       }
@@ -83,31 +84,12 @@ extension TeamWork on Orchestrator {
       return Orchestrator._safeWorkItemEvidence(value, env);
     }
 
-    final checkedRoles = <String, bool>{};
-    bool roleCurrent(String target) => checkedRoles.putIfAbsent(target, () {
-      final resolve = authority.currentTeamRole;
-      if (resolve == null) return true;
-      final original = authority.roles[target];
-      final allowed = original?.tools;
-      try {
-        final current = resolve(target);
-        final registered = current?.tools;
-        return original != null &&
-            current != null &&
-            current._binding == original._binding &&
-            registered?.length == allowed?.length &&
-            (allowed == null || registered!.containsAll(allowed));
-      } catch (_) {
-        return false;
-      }
-    });
-
     String roleBinding(String target) {
       final role = authority.roles[target];
       if (role == null ||
           role.tools?.contains(_teamTool) != true ||
           !authority.tools.contains(_teamTool) ||
-          !roleCurrent(target)) {
+          !_teamRoleCurrent(authority, target)) {
         throw ToolFailure('teamRoleUnavailable');
       }
       return authority._roleBinding(
@@ -145,30 +127,45 @@ extension TeamWork on Orchestrator {
         item['reviewer'] != member.target &&
         (item['workers'] as Json)[member.target] == roleBinding(member.target);
 
-    bool claimable(Json item, {bool reconcile = false}) {
+    bool claimable(Json item) {
       if (!eligible(item) || !ready(item)) return false;
       if (item['state'] == 'open' || item['state'] == 'returned') return true;
       if (item['state'] != 'claimed') return false;
-      // Missing or uncommitted receipts never establish the previous
-      // attempt's termination. A committed submission changes item state.
-      final holder = item['holder'] as String;
-      final receipt = tasks.committed(holder);
-      if (reconcile &&
-          receipt != null &&
-          receipt.owner == owner &&
-          !receipt.state.terminal &&
-          !roleCurrent(receipt.target)) {
-        _stop(holder, TaskState.cancelled);
-      }
+      final receipt = tasks.committed(item['holder'] as String);
       return receipt != null &&
           receipt.owner == owner &&
           receipt.state.terminal;
     }
 
-    Json view(Json item) => {
+    Future<Json>? reconcile(Iterable<String> holders) {
+      final revoked = <String>[];
+      for (final id in holders.toSet()) {
+        final old = tasks.committed(id);
+        if (old != null &&
+            old.owner == owner &&
+            !old.state.terminal &&
+            !_matchesTeamAdmission(old, authority)) {
+          revoked.add(id);
+        }
+      }
+      if (revoked.isEmpty) return null;
+      // Fence every invalid lease before awaiting any completion. Reload the
+      // queue afterwards because other members may have updated it meanwhile.
+      for (final id in revoked) {
+        _stop(id, TaskState.cancelled);
+      }
+      return Future.wait(revoked.map((id) => cancel(owner, id))).then((_) {
+        if (revoked.any((id) => tasks.committed(id)?.state.terminal != true)) {
+          throw ToolFailure('teamLeaseUnresolved');
+        }
+        return teamWork(scope, request);
+      });
+    }
+
+    Json view(Json item, {bool available = false}) => {
       'id': item['id'],
       'prompt': item['prompt'],
-      'state': item['state'],
+      'state': available ? 'available' : item['state'],
       'version': item['version'],
       if (item['feedback'] case final String text) 'feedback': text,
       if (item['output'] case final String text) 'output': text,
@@ -223,12 +220,16 @@ extension TeamWork on Orchestrator {
     }
 
     if (member == null) throw ToolFailure('teamWorkRequiresMember');
-    if (!roleCurrent(member.target)) {
-      _stop(member.id, TaskState.cancelled);
-      throw ToolFailure('teamMemberRevoked');
-    }
+    _verifyTeamAuthority(member, authority);
     final binding = roleBinding(member.target);
     if (action == 'discover') {
+      final recovered = reconcile([
+        for (final item in states.values)
+          if (item['state'] == 'claimed') item['holder'] as String,
+        for (final delivery in deliveryOwners.entries)
+          if (!acknowledgements.contains(delivery.key)) delivery.value,
+      ]);
+      if (recovered != null) return recovered;
       await tasks.flush();
       return {
         'items': [
@@ -236,7 +237,13 @@ extension TeamWork on Orchestrator {
             if (claimable(item) ||
                 (item['state'] == 'submitted' && reviewerOf(item)) ||
                 (item['state'] == 'claimed' && item['holder'] == member.id))
-              view(item),
+              view(
+                item,
+                available:
+                    item['state'] == 'claimed' &&
+                    claimable(item) &&
+                    item['holder'] != member.id,
+              ),
         ],
       };
     }
@@ -268,6 +275,13 @@ extension TeamWork on Orchestrator {
     bool addressed(Json row) =>
         row['peer'] == member.target && row['peerBinding'] == binding;
     if (action == 'inbox') {
+      final recovered = reconcile([
+        for (final row in mail.values)
+          if (row['peer'] == member.target &&
+              !acknowledgements.contains(row['id']))
+            if (deliveryOwners[row['id']] case final String holder) holder,
+      ]);
+      if (recovered != null) return recovered;
       final messages = <Json>[];
       final deliveries = <String, String>{};
       for (final row in mail.values) {
@@ -286,6 +300,7 @@ extension TeamWork on Orchestrator {
           'sender': row['sender'],
           'senderTaskId': row['senderTaskId'],
           'text': row['text'],
+          if (processing[id] case final Json receipt) 'processing': receipt,
         });
         if (messages.length == 32) break;
       }
@@ -295,6 +310,26 @@ extension TeamWork on Orchestrator {
       }
       await tasks.flush();
       return response;
+    }
+    if (action == 'process') {
+      final id = field('id', identifier: true);
+      final row = mail[id];
+      if (row == null ||
+          !addressed(row) ||
+          deliveryOwners[id] != member.id ||
+          acknowledgements.contains(id)) {
+        throw ToolFailure('unknownTeamMessage');
+      }
+      if (processing[id] case final Json receipt) {
+        await tasks.flush();
+        return {'processing': Map<String, dynamic>.of(receipt)};
+      }
+      final receipt = {
+        'id': id,
+        'taskId': member.id,
+        'output': field('text', max: 16384),
+      };
+      return commit({'processing': receipt}, {'processing': receipt});
     }
     if (action == 'ack') {
       final id = field('id', identifier: true);
@@ -317,8 +352,7 @@ extension TeamWork on Orchestrator {
         await tasks.flush();
         return view(item);
       }
-      if (!claimable(item, reconcile: true))
-        throw ToolFailure('teamItemUnavailable');
+      if (!claimable(item)) throw ToolFailure('teamItemUnavailable');
       if (states.values.any(
         (other) => other['holder'] == member.id && other['state'] == 'claimed',
       )) {
@@ -371,6 +405,43 @@ extension TeamWork on Orchestrator {
     throw ToolFailure('invalidTeamAction');
   }
 
+  bool _teamRoleCurrent(TaskEnvironment authority, String target) {
+    final original = authority.roles[target];
+    if (original?.tools?.contains(_teamTool) != true ||
+        !authority.tools.contains(_teamTool))
+      return false;
+    final resolve = authority.currentTeamRole;
+    if (resolve == null) return true;
+    try {
+      final current = resolve(target);
+      final allowed = original!.tools!;
+      return current != null &&
+          current._binding == original._binding &&
+          current.tools?.length == allowed.length &&
+          current.tools!.containsAll(allowed);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  bool _matchesTeamAdmission(TaskRecord receipt, TaskEnvironment authority) =>
+      _teamRoleCurrent(authority, receipt.target) &&
+      receipt.toJson()['roleBinding'] ==
+          authority._roleBinding(
+            receipt.target,
+            TaskWorkspaceMode.inheritReadonly.wire,
+          );
+
+  void _verifyTeamAuthority(TaskRecord task, TaskEnvironment authority) {
+    final live = _live[task.id];
+    if (live == null ||
+        live.token.cancelled ||
+        !_matchesTeamAdmission(task, authority)) {
+      _stop(task.id, TaskState.cancelled);
+      throw ToolFailure('teamMemberRevoked');
+    }
+  }
+
   TaskRecord? _teamMember(TaskScope scope) {
     final id = scope.parentTaskId;
     if (id == null) return null;
@@ -378,6 +449,13 @@ extension TeamWork on Orchestrator {
     final live = _live[id];
     if (receipt == null ||
         live == null ||
+        !receipt.teamMember ||
+        receipt.target != live.request.target ||
+        receipt.toJson()['roleBinding'] !=
+            live.parent.environment._roleBinding(
+              live.request.target,
+              live.request.workspaceMode.wire,
+            ) ||
         receipt.owner != scope.sessionId ||
         receipt.toJson()['childRunId'] != scope.runId ||
         receipt.parentTaskId != null ||

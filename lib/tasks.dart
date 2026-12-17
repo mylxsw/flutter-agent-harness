@@ -256,6 +256,8 @@ extension DispatchReceipt on DispatchIdentity {
 final class TaskRecord {
   TaskRecord._(this._data, this.state, this.sequence);
 
+  bool get teamMember => _data['teamMember'] == true;
+
   static TaskRecord read(Json row) => TaskRecord._(
     row['task'] as Json,
     TaskState.values.singleWhere((state) => state.wire == row['state']),
@@ -386,6 +388,26 @@ String _admissionDigest(TaskRecord task) => digest({
       entry.key: entry.value,
 });
 
+bool _validTeamTaskAppend(TaskRecord? previous, TaskRecord next) {
+  if (previous == null) return true;
+  if (previous.teamMember != next.teamMember) return false;
+  if (!previous.teamMember) return true;
+  return const [
+        'target',
+        'roleBinding',
+        'workspace',
+        'fileRoot',
+        'workspaceMode',
+        'sessionId',
+        'runId',
+        'rootRunId',
+        'parentTaskId',
+        'requestDigest',
+      ].every((key) => previous._data[key] == next._data[key]) &&
+      (previous._data['childRunId'] == null ||
+          previous._data['childRunId'] == next._data['childRunId']);
+}
+
 TaskRecord _restoreTaskRow(String id, TaskRecord? previous, Json row) {
   final task = TaskRecord.read(row);
   try {
@@ -396,7 +418,8 @@ TaskRecord _restoreTaskRow(String id, TaskRecord? previous, Json row) {
             ? task.state == TaskState.queued
             : previous.state == task.state ||
                   previous.state.permits(task.state)) &&
-        _validWorkItemAppend(previous, task)) {
+        _validWorkItemAppend(previous, task) &&
+        _validTeamTaskAppend(previous, task)) {
       return task;
     }
   } on ToolFailure {
@@ -508,9 +531,9 @@ final class TaskStore {
       }
       final team = _teamJournal;
       if (team.existsSync()) {
-        _teamEvents.addAll(
-          readTaskRows(team).map((row) => _teamEvent(row['teamEvent'])),
-        );
+        for (final row in readTaskRows(team)) {
+          _indexTeamEvent(_teamEvent(row['teamEvent']));
+        }
       }
       _validateRestoredWorkItems();
       _snapshot();
@@ -527,11 +550,26 @@ final class TaskStore {
   bool get hosted => _buffer != null;
   final childHeads = <String, Json>{};
   final budgets = <String, List<Json>>{};
-  final _teamEvents = <Json>[];
+  final _teamEvents = <String, List<Json>>{};
+  final _teamTaskIds = <String>{};
 
-  Iterable<Json> teamEvents(WorkItemWriter writer) {
+  void _indexTeamEvent(Json event) {
+    _teamEvents.putIfAbsent(event['session'] as String, () => []).add(event);
+    if (event['item'] case final Json item) {
+      if (item['holder'] case final String id) _teamTaskIds.add(id);
+      if (item['reviewTaskId'] case final String id) _teamTaskIds.add(id);
+    }
+    if (event['message'] case final Json message) {
+      if (message['senderTaskId'] case final String id) _teamTaskIds.add(id);
+    }
+    if (event['deliveries'] case final Json deliveries) {
+      _teamTaskIds.addAll(deliveries.values.cast<String>());
+    }
+  }
+
+  Iterable<Json> teamEvents(String session, WorkItemWriter writer) {
     _verifyTeamWriter(writer);
-    return List.unmodifiable(_teamEvents);
+    return List.unmodifiable(_teamEvents[session] ?? const <Json>[]);
   }
 
   void _verifyTeamWriter(WorkItemWriter writer) {
@@ -575,7 +613,7 @@ final class TaskStore {
         flush: true,
       );
     }
-    _teamEvents.add(snapshot);
+    _indexTeamEvent(snapshot);
   }
 
   TaskStore.stored(JournalBuffer journal, {WorkItemWriter? workItemWriter})
@@ -584,7 +622,7 @@ final class TaskStore {
       _buffer = journal {
     for (final row in journal.rows) {
       if (row['teamEvent'] case final Json event) {
-        _teamEvents.add(_teamEvent(event));
+        _indexTeamEvent(_teamEvent(event));
         continue;
       }
       if (row['childTask'] case final String id) {
@@ -709,6 +747,7 @@ final class TaskStore {
     bool Function(Object?)? redactScalar,
     required DateTime? deadlineAt,
     String? roleBinding,
+    bool teamMember = false,
     String? workItemReviewerBinding,
     WorkItemWriter? workItemWriter,
     ({String binding, int turn})? subagentSession,
@@ -753,6 +792,7 @@ final class TaskStore {
       'requestDigest': request.fingerprint,
       'target': request.target,
       if (roleBinding != null) 'roleBinding': roleBinding,
+      if (teamMember) 'teamMember': true,
       if (request.workItem case final item?) 'workItem': item.toJson(),
       if (workItemReviewerBinding != null)
         'workItemReviewerBinding': workItemReviewerBinding,
@@ -810,11 +850,16 @@ final class TaskStore {
     final previous = _records[id];
     final next = TaskRecord._(data, state, sequence);
     final item = next.workItem;
-    if ((item != null || previous?.workItem != null) &&
+    if ((item != null ||
+            previous?.workItem != null ||
+            next.teamMember ||
+            previous?.teamMember == true ||
+            _teamTaskIds.contains(id)) &&
         (writer == null || !identical(writer, _workItemWriter))) {
-      throw StateError('Controlled work items require the orchestrator writer');
+      throw StateError('Controlled tasks require the orchestrator writer');
     }
-    if (!_validWorkItemAppend(previous, next)) {
+    if (!_validWorkItemAppend(previous, next) ||
+        !_validTeamTaskAppend(previous, next)) {
       throw StateError('Invalid controlled task update');
     }
     if (previous == null && item != null) {

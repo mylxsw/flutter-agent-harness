@@ -56,6 +56,7 @@ Authenticated daemon clients can use `task.workItems` with the parent
 ## Shared work for team members
 
 Enable `team_work` in each participating `subagentRoles` tool allowlist.
+Dart hosts also add `teamWorkToolName` to the root task environment tools.
 Participating roles can use the team tool and the read-only file tools
 explicitly granted to them. They cannot delegate tasks, steer other tasks, or
 invoke filesystem writes, shell commands, external agents, or questions.
@@ -79,7 +80,11 @@ The member chooses and claims its own item during its turn.
   ID after processing. Concurrent turns for the same role cannot both lease
   the same message. If the receiving turn ends before acknowledgement, the
   next eligible turn can receive the same message ID. Use this ID when
-  deduplicating application processing. Retrying a send with the same key
+  deduplicating application processing. For text handling, use `process`
+  with the message ID and output text before acknowledging. The task ledger
+  records one processing receipt per message and returns it on replay.
+  A recipient that sees a processing receipt can acknowledge directly.
+  Retrying a send with the same key
   and content returns its original receipt, and acknowledged messages stay
   acknowledged across restart.
 

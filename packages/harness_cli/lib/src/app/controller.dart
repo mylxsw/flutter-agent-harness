@@ -1640,7 +1640,15 @@ class AgentController {
                             .where((role) => role.target == target)
                             .firstOrNull,
                     permissionMode: permissionMode,
-                    tools: {...tools, ...taskToolNames},
+                    tools: {
+                      ...tools,
+                      ...taskToolNames,
+                      if (roles.any(
+                        (role) =>
+                            role.tools?.contains(teamWorkToolName) == true,
+                      ))
+                        teamWorkToolName,
+                    },
                     policy: gate,
                     event: (event) => view.event(event),
                     approve: execution == null ? view.approve : null,

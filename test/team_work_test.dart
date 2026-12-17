@@ -15,6 +15,8 @@ void main() {
   late String owner;
   late Map<String, TeamModel> clients;
   late Set<String> revoked;
+  late Set<String> removed;
+  late bool useRoleCallback;
 
   TaskRole registration(String target) {
     final client = clients[target];
@@ -23,7 +25,7 @@ void main() {
       model: 'fixture',
       instructions: 'Work on the shared queue independently.',
       tools: target == 'legacy'
-          ? ['task_dispatch', 'ask_user']
+          ? [...taskToolNames, 'ask_user']
           : ['team_work', 'read_file', ...taskToolNames, 'ask_user'],
       outputReserve: 64,
       createClient: (_, _, _) => client!,
@@ -38,12 +40,19 @@ void main() {
       model: () => throw StateError('Expected a named role'),
       permissionMode: mode,
       workspace: directory.path,
-      tools: {...taskToolNames, 'read_file', 'ask_user'},
-      roles: ['alpha', 'beta', 'review', 'legacy'].map(registration),
-      currentTeamRole: (target) {
-        final name = target.split(':').last;
-        return revoked.contains(name) ? null : registration(name);
-      },
+      tools: {...taskToolNames, teamWorkToolName, 'read_file', 'ask_user'},
+      roles: [
+        'alpha',
+        'beta',
+        'review',
+        'legacy',
+      ].where((role) => !removed.contains(role)).map(registration),
+      currentTeamRole: !useRoleCallback
+          ? null
+          : (target) {
+              final name = target.split(':').last;
+              return revoked.contains(name) ? null : registration(name);
+            },
     ),
   );
 
@@ -59,6 +68,8 @@ void main() {
     owner = newId();
     clients = {};
     revoked = {};
+    removed = {};
+    useRoleCallback = true;
     openFile = () => Orchestrator(
       Directory('${directory.path}/tasks'),
       approvals: ApprovalCoordinator(),
@@ -218,6 +229,18 @@ void main() {
       final received = deliveries.single.results.single['messages'] as List;
       final id = (received.single as Json)['id'] as String;
 
+      // Reopen once for a receiver that persists its text processing receipt,
+      // then ends between recording that result and acknowledging delivery.
+      await runtime.close();
+      runtime = openFile();
+      final processed = await run('beta', [
+        action('inbox'),
+        action('process', id: id, text: 'The business result'),
+      ]);
+      expect(
+        jsonEncode(processed.results.last),
+        contains('The business result'),
+      );
       final other = await run('beta', [action('inbox')], session: newId());
       expect(other.results.single['messages'], isEmpty);
       await runtime.close();
@@ -227,14 +250,23 @@ void main() {
       final restarted = await run('beta', [
         action('ack', id: id),
         action('inbox'),
+        action(
+          'process',
+          id: id,
+          text: 'Duplicate should not replace the receipt',
+        ),
         action('ack', id: id),
         action('ack', id: id),
         action('inbox'),
       ]);
       expect(jsonEncode(restarted.results[0]), contains('unknownTeamMessage'));
-      expect(restarted.results[1]['messages'], received);
-      expect(restarted.results[2], restarted.results[3]);
-      expect(restarted.results[4]['messages'], isEmpty);
+      final redelivered =
+          (restarted.results[1]['messages'] as List).single as Json;
+      expect(redelivered['id'], id);
+      expect(redelivered['processing'], processed.results.last['processing']);
+      expect(restarted.results[2], processed.results.last);
+      expect(restarted.results[3], restarted.results[4]);
+      expect(restarted.results[5]['messages'], isEmpty);
       final journal = File('${runtime.tasks.directory.path}/team.jsonl')
           .readAsLinesSync()
           .map((line) => (jsonDecode(line) as Json)['teamEvent'] as Json);
@@ -244,15 +276,40 @@ void main() {
       );
       expect(
         journal.where((event) => event.containsKey('deliveries')),
-        hasLength(2),
+        hasLength(3),
+      );
+      expect(
+        journal.where((event) => event.containsKey('processing')),
+        hasLength(1),
       );
       expect(journal.where((event) => event.containsKey('ack')), hasLength(1));
     },
   );
 
+  test('discovery fences a revoked inbox holder before restoration', () async {
+    final sent = await run('alpha', [
+      {
+        'action': 'send',
+        'peer': 'subagent:beta',
+        'key': 'notice',
+        'text': 'Work ready',
+      },
+    ]);
+    final id = sent.results.single['messageId'];
+    final receiver = TeamModel([action('inbox')], hold: true);
+    final old = await start('beta', receiver);
+    await receiver.reported.future;
+    revoked.add('beta');
+    await run('alpha', [action('discover')]);
+    expect(runtime.statusFor(owner, old.id)['state'], 'cancelled');
+    revoked.remove('beta');
+    final next = await run('beta', [action('inbox')]);
+    expect((next.results.single['messages'] as List).single['id'], id);
+  });
+
   test('request and response objects cannot rewrite the ledger', () async {
     final legacy = await run('legacy', []);
-    expect(legacy.exposed, {'task_dispatch', 'ask_user'});
+    expect(legacy.exposed, {...taskToolNames, 'ask_user'});
     await publish('prerequisite');
     final dependencies = ['prerequisite'];
     final published = await publish('blocked', dependencies: dependencies);
@@ -283,20 +340,72 @@ void main() {
     final task = await start('alpha', model);
     await model.reported.future;
     revoked.add('alpha');
-    final attempted = await run('beta', [action('claim', id: 'work')]);
     expect(
-      jsonEncode(attempted.results.single),
-      contains('teamItemUnavailable'),
+      () => runtime.tasks.update(task.id, {
+        'target': 'subagent:review',
+        'roleBinding': 'forged',
+      }),
+      throwsStateError,
     );
+    expect(
+      () => runtime.tasks.transition(task.id, TaskState.succeeded),
+      throwsStateError,
+    );
+    final discovered = await run('beta', [action('discover')]);
+    expect(jsonEncode(discovered.results.single), contains('work'));
     await finish(task);
     expect(runtime.statusFor(owner, task.id)['state'], 'cancelled');
     final next = await run('beta', [action('claim', id: 'work')]);
     expect(jsonEncode(next.results.single), contains('"version":2'));
   });
+  test(
+    'removed member is reconciled by discovery without a callback',
+    () async {
+      useRoleCallback = false;
+      await publish('work');
+      final worker = TeamModel([action('claim', id: 'work')], hold: true);
+      final old = await start('alpha', worker);
+      await worker.reported.future;
+      removed.add('alpha');
+      final replacement = await run('beta', [
+        action('discover'),
+        action('claim', id: 'work'),
+        action('submit', id: 'work', version: 2, text: 'Replacement'),
+      ]);
+      expect(jsonEncode(replacement.results.first), contains('work'));
+      expect(jsonEncode(replacement.results.last), contains('Replacement'));
+      expect(runtime.statusFor(owner, old.id)['state'], 'cancelled');
+      expect(
+        () => runtime.tasks.update(old.id, {'output': 'late'}),
+        throwsStateError,
+      );
+    },
+  );
+
+  test(
+    'revoked registration cannot perform a previously exposed file read',
+    () async {
+      File(
+        '${directory.path}/example.txt',
+      ).writeAsStringSync('Read should be fenced');
+      final model = TeamModel([
+        {'tool': 'read_file', 'path': 'example.txt'},
+      ], beforeCall: () => revoked.add('alpha'));
+      final task = await start('alpha', model);
+      await finish(task);
+      expect(model.exposed, contains('read_file'));
+      expect(runtime.statusFor(owner, task.id)['state'], 'cancelled');
+      expect(
+        jsonEncode(model.results),
+        isNot(contains('Read should be fenced')),
+      );
+    },
+  );
 }
 
 class TeamModel implements ModelClient {
-  TeamModel(this.calls, {this.hold = false});
+  TeamModel(this.calls, {this.hold = false, this.beforeCall});
+  final void Function()? beforeCall;
   final List<Json> calls;
   final bool hold;
   final reported = Completer<void>();
@@ -319,12 +428,10 @@ class TeamModel implements ModelClient {
       results.add(result is Json ? result : {'result': result});
     }
     if (_step < calls.length) {
-      yield CallFragment(
-        0,
-        jsonEncode(calls[_step++]),
-        name: 'team_work',
-        id: newId(),
-      );
+      beforeCall?.call();
+      final call = {...calls[_step++]};
+      final tool = call.remove('tool') as String? ?? 'team_work';
+      yield CallFragment(0, jsonEncode(call), name: tool, id: newId());
       yield AttemptCompleted('toolUse', 'tool_calls');
       return;
     }

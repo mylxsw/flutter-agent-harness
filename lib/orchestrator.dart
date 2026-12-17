@@ -38,8 +38,9 @@ export 'worktree.dart';
 
 part 'src/team_work.dart';
 
+const teamWorkToolName = _teamTool;
+
 const taskToolNames = {
-  _teamTool,
   'task_dispatch',
   'task_status',
   'task_list',
@@ -235,6 +236,7 @@ final class TaskEnvironment {
     return {
       for (final name in {
         ...taskToolNames,
+        if (allowlist?.contains(_teamTool) == true) _teamTool,
         'ask_user',
         if (workspace.isNotEmpty) ...{
           'list_dir',
@@ -1327,7 +1329,9 @@ final class Orchestrator {
     final anchor = _sessionAnchor(scope, id);
     if (!anchor.subagentSessionClosed) {
       _requireSessionIdle(_sessionTurns(anchor).first);
-      tasks.update(id, {'subagentSessionClosed': true});
+      tasks.update(id, {
+        'subagentSessionClosed': true,
+      }, workItemWriter: _workItemWriter);
     }
     await tasks.flush();
     return {'subagentSessionId': id, 'closed': true};
@@ -1693,6 +1697,17 @@ final class Orchestrator {
         subagentSession: sessionAdmission,
         workItemReviewerBinding: reviewerBinding,
         workItemWriter: _workItemWriter,
+        teamMember:
+            scope.parentTaskId == null &&
+            request.workItem == null &&
+            request.workspaceMode == TaskWorkspaceMode.inheritReadonly &&
+            env
+                ._childTools(
+                  request.target,
+                  request.workspaceMode.wire,
+                  permissionMode,
+                )
+                .contains(_teamTool),
         roleBinding: env._roleBinding(
           request.target,
           request.workspaceMode.wire,
@@ -2161,11 +2176,17 @@ final class Orchestrator {
     );
     final reviewing = task.workItem?.action == WorkItemAction.review;
     final prompt = _workItemPrompt(task, live);
-    final available = {
-      if (workspace != null) ...workspace.tools(writable: writable),
-      'ask_user': askUser,
-      ...tools(scope),
-    }..removeWhere((name, _) => reviewing || !childEnv.tools.contains(name));
+    final available =
+        {
+          if (workspace != null) ...workspace.tools(writable: writable),
+          'ask_user': askUser,
+          ...tools(scope),
+        }..removeWhere(
+          (name, _) =>
+              reviewing ||
+              !childEnv.tools.contains(name) ||
+              name == _teamTool && !task.teamMember,
+        );
     final log = !tasks.hosted
         ? _TaskLog(parent.sessionId, _TaskContinuations(id, env.redact))
         : _StoredTaskLog(
@@ -2234,6 +2255,9 @@ final class Orchestrator {
               live.request.target,
               workspace,
             ),
+            checkAuthority: task.teamMember
+                ? () => _verifyTeamAuthority(task, env)
+                : null,
             parentRunId: parent.runId,
             approvalContext: {'taskId': id, 'taskTitle': task.title},
             cancellation: live.token,
@@ -3006,7 +3030,8 @@ final class Orchestrator {
           'discover eligible items, claim an ID, submit text against its '
           'version, or independently approve or return a submission. '
           'Send text to a peer role with a stable key, list the inbox, '
-          'and acknowledge a processed message by ID.',
+          'commit text handling with process and acknowledge by message ID. '
+          'Reuse any processing receipt returned by the inbox.',
           {
             'action': {
               ...string,
@@ -3018,6 +3043,7 @@ final class Orchestrator {
                 'submit',
                 'approve',
                 'return',
+                'process',
                 'send',
                 'inbox',
                 'ack',
