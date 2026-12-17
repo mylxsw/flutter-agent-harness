@@ -517,14 +517,7 @@ final class Orchestrator {
   final _externalBudgets = <String, TreeBudget>{};
   late final TaskStore _tasks;
   TaskStore get tasks => _tasks;
-  final _teamAuthorities =
-      <
-        String,
-        ({
-          TaskEnvironment environment,
-          Iterable<TaskRole> Function()? currentRoles,
-        })
-      >{};
+  final _teamAuthorities = <String, _TeamAuthority>{};
   final WorkItemWriter _workItemWriter;
   final JournalBuffer? _taskJournal;
   final WorktreeManager? _worktrees;
@@ -2150,6 +2143,7 @@ final class Orchestrator {
           if (terminalEvent != null) env.event?.call(terminalEvent);
         } finally {
           _live.remove(id);
+          _pruneTeamAuthority(task.owner);
           _live[live.parent.parentTaskId]?.descendants.remove(id);
           live.parent.budget._active--;
           _discardIdleBudget(live.parent.rootRunId);
@@ -2230,6 +2224,7 @@ final class Orchestrator {
             id,
             env.redact,
             provider.adapter,
+            _workItemWriter,
           );
     var steps = 0;
     final childLedger = parent.budget.ledger == null
@@ -2942,6 +2937,7 @@ final class Orchestrator {
     try {
       await Future.wait([..._admissions.values, ..._merges.values]);
     } finally {
+      _teamAuthorities.clear();
       await tasks.finish();
     }
     _checkFailure();
@@ -3307,10 +3303,12 @@ final class _StoredTaskLog extends _TaskLog
     this.taskId,
     this.redact,
     this.adapter,
+    this.writer,
   ) : super(owner, _TaskContinuations(taskId, redact, journal));
   final TaskStore store;
   final JournalBuffer journal;
   final String taskId, adapter;
+  final WorkItemWriter writer;
   final String Function(String) redact;
 
   @override
@@ -3351,8 +3349,7 @@ final class _StoredTaskLog extends _TaskLog
       ])
         if (event[key] case final String value) key: redact(value),
     };
-    journal.add(row);
-    store.childHeads[taskId] = row;
+    store.recordChildEvent(row, writer);
   }
 
   TaskRequest childRequest(TaskRecord child, List<Json> checkpoint) {

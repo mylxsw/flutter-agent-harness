@@ -11,6 +11,8 @@ import 'runtime.dart';
 import 'storage.dart';
 import 'src/graph_files.dart';
 
+part 'src/team_journal.dart';
+
 enum TaskState {
   queued,
   dispatching,
@@ -389,6 +391,13 @@ String _admissionDigest(TaskRecord task) => digest({
 });
 
 bool _validTeamTaskAppend(TaskRecord? previous, TaskRecord next) {
+  if (next.teamMember &&
+      (next._data.containsKey('executor') &&
+              next._data['executor'] != next.target ||
+          next._data.containsKey('childRunId') &&
+              next._data['childRunId'] is! String)) {
+    return false;
+  }
   if (previous == null) return true;
   if (previous.teamMember != next.teamMember) return false;
   if (!previous.teamMember) return true;
@@ -408,7 +417,20 @@ bool _validTeamTaskAppend(TaskRecord? previous, TaskRecord next) {
           previous._data['childRunId'] == next._data['childRunId']);
 }
 
+const _ledgerMarkers = {'task', 'teamEvent', 'childTask', 'budgetRun'};
+
+String _ledgerKind(Json row) {
+  final markers = row.keys.where(_ledgerMarkers.contains).toList();
+  if (markers.length != 1) {
+    throw const FormatException('Ambiguous task journal row');
+  }
+  return markers.single;
+}
+
 TaskRecord _restoreTaskRow(String id, TaskRecord? previous, Json row) {
+  if (_ledgerKind(row) != 'task' || row['task'] is! Json) {
+    throw const FormatException('Invalid task record');
+  }
   final task = TaskRecord.read(row);
   try {
     if (row['schemaVersion'] == 1 &&
@@ -556,7 +578,7 @@ final class TaskStore {
       final team = _teamJournal;
       if (team.existsSync()) {
         for (final row in readTaskRows(team)) {
-          _indexTeamEvent(_teamEvent(row['teamEvent']));
+          _restoreTeamRow(row);
         }
       }
       _validateRestoredWorkItems();
@@ -615,14 +637,77 @@ final class TaskStore {
     if (value is! Json || value['session'] is! String) {
       throw const FormatException('Invalid team event');
     }
-    Object? freeze(Object? value) => switch (value) {
-      Json object => Map<String, dynamic>.unmodifiable(
-        object.map((key, entry) => MapEntry(key, freeze(entry))),
-      ),
-      List array => List.unmodifiable(array.map(freeze)),
-      _ => value,
+    return _teamFreeze(value) as Json;
+  }
+
+  static Object? _teamFreeze(Object? value) => switch (value) {
+    Json object => Map<String, dynamic>.unmodifiable(
+      object.map((key, entry) => MapEntry(key, _teamFreeze(entry))),
+    ),
+    List array => List.unmodifiable(array.map(_teamFreeze)),
+    _ => value,
+  };
+
+  void _restoreTeamRow(Json row) {
+    if (_ledgerKind(row) != 'teamEvent' || row.length != 1) {
+      throw const FormatException('Invalid team journal row');
+    }
+    final event = _teamEvent(row['teamEvent']);
+    _validateTeamEvent(event);
+    _indexTeamEvent(event);
+  }
+
+  void _validateTeamEvent(Json event) {
+    final owner = event['session'] as String;
+    final state = _teamPending[owner] ?? TeamState();
+    _checkTeamEvent(event, state, committed);
+  }
+
+  void _validateChildRow(Json row) {
+    if (_ledgerKind(row) != 'childTask' ||
+        row['childTask'] is! String ||
+        row['type'] is! String) {
+      throw const FormatException('Invalid child journal row');
+    }
+    final id = row['childTask'] as String;
+    final task = _records[id];
+    if (task == null ||
+        task.state.terminal ||
+        row['sequence'] != (childHeads[id]?['sequence'] ?? 0) + 1 ||
+        row['runId'] is! String ||
+        row['runId'] != task._data['childRunId']) {
+      throw const FormatException('Invalid child journal binding');
+    }
+  }
+
+  void recordChildEvent(Json row, WorkItemWriter writer) {
+    _verifyTeamWriter(writer);
+    final snapshot = _teamFreeze(row) as Json;
+    _validateChildRow(snapshot);
+    _buffer!.add(snapshot);
+    childHeads[snapshot['childTask'] as String] = snapshot;
+  }
+
+  static void _validateBudgetRow(Json row) {
+    bool nonnegative(Object? value) => value is int && value >= 0;
+    final valid = switch (row['type']) {
+      'budgetReserved' =>
+        nonnegative(row['tokens']) &&
+            (!row.containsKey('costMicros') || nonnegative(row['costMicros'])),
+      'budgetSettled' =>
+        row['actual'] is Json &&
+            nonnegative(row['actual']['tokens']) &&
+            (!row['actual'].containsKey('costMicros') ||
+                nonnegative(row['actual']['costMicros'])),
+      'budgetReleased' => true,
+      _ => false,
     };
-    return freeze(value) as Json;
+    if (_ledgerKind(row) != 'budgetRun' ||
+        row['budgetRun'] is! String ||
+        row['reservationId'] is! String ||
+        !valid) {
+      throw const FormatException('Invalid budget journal row');
+    }
   }
 
   File get _teamJournal => File(p.join(directory.path, 'team.jsonl'));
@@ -630,6 +715,7 @@ final class TaskStore {
   void appendTeamEvent(Json data, WorkItemWriter writer) {
     _verifyTeamWriter(writer);
     final snapshot = _teamEvent(data);
+    _validateTeamEvent(snapshot);
     final event = {'teamEvent': snapshot};
     if (_buffer case final buffer?) {
       buffer.add(event);
@@ -654,25 +740,25 @@ final class TaskStore {
       _workItemWriter = workItemWriter,
       _buffer = journal {
     for (final row in journal.rows) {
-      if (row['teamEvent'] case final Json event) {
-        _indexTeamEvent(_teamEvent(event));
-        continue;
-      }
-      if (row['childTask'] case final String id) {
-        final task = _records[id];
-        if (task == null ||
-            task.state.terminal ||
-            row['sequence'] != (childHeads[id]?['sequence'] ?? 0) + 1 ||
-            row['runId'] != task.toJson()['childRunId']) {
-          throw const FormatException('Invalid child journal binding');
-        }
-        childHeads[id] = row;
-        continue;
-      }
-      if (row['budgetRun'] case final String run) {
-        budgets.putIfAbsent(run, () => []).add(row);
-      } else {
-        _restore(row['task']['taskId'], row);
+      switch (_ledgerKind(row)) {
+        case 'teamEvent':
+          _restoreTeamRow(row);
+        case 'childTask':
+          final snapshot = _teamFreeze(row) as Json;
+          _validateChildRow(snapshot);
+          childHeads[snapshot['childTask'] as String] = snapshot;
+        case 'budgetRun':
+          final snapshot = _teamFreeze(row) as Json;
+          _validateBudgetRow(snapshot);
+          budgets
+              .putIfAbsent(snapshot['budgetRun'] as String, () => [])
+              .add(snapshot);
+        case 'task':
+          final task = row['task'];
+          if (task is! Json || task['taskId'] is! String) {
+            throw const FormatException('Invalid task record');
+          }
+          _restore(task['taskId'] as String, row);
       }
     }
     _validateRestoredWorkItems();
@@ -723,8 +809,11 @@ final class TaskStore {
   }
 
   void recordBudget(String run, Json row) {
-    if (row.containsKey('childTask')) throw StateError('Invalid budget event');
-    final entry = {...row, 'budgetRun': run};
+    if (row.keys.any(_ledgerMarkers.contains)) {
+      throw const FormatException('Budget payload contains a journal marker');
+    }
+    final entry = _teamFreeze({...row, 'budgetRun': run}) as Json;
+    _validateBudgetRow(entry);
     _buffer!.add(entry);
     final rows = budgets.putIfAbsent(run, () => []);
     // Pending claims already consume capacity. Never release a claim or

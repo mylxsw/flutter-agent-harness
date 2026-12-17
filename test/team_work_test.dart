@@ -40,6 +40,7 @@ void main() {
     String? session,
     String mode = 'default',
     BudgetLedger? ledger,
+    PolicyGate? policy,
   }) => TaskScope(
     sessionId: session ?? owner,
     runId: newId(),
@@ -47,6 +48,7 @@ void main() {
     environment: TaskEnvironment(
       model: () => throw StateError('Expected a named role'),
       permissionMode: mode,
+      policy: policy,
       workspace: directory.path,
       tools: {...taskToolNames, teamWorkToolName, 'read_file', 'ask_user'},
       roles: [
@@ -122,9 +124,10 @@ void main() {
     String mode = 'default',
     bool install = true,
     BudgetLedger? ledger,
+    PolicyGate? policy,
   }) {
     clients[role] = model;
-    final root = scope(session: session, ledger: ledger);
+    final root = scope(session: session, ledger: ledger, policy: policy);
     if (install) configure(root);
     return runtime.dispatchAsync(
       root,
@@ -248,6 +251,11 @@ void main() {
       expect(jsonEncode(approved.results.last), contains('approved'));
       final done = await runtime.teamWork(scope(), action('accepted'));
       expect(done['accepted'], [containsPair('output', 'Final draft')]);
+      await runtime.close();
+      runtime = await openHosted();
+      final reopened = scope();
+      configure(reopened);
+      expect(await runtime.teamWork(reopened, action('accepted')), done);
       expect(
         jsonEncode(await runtime.teamStatus(owner)),
         isNot(contains('First draft')),
@@ -417,14 +425,14 @@ void main() {
     expect(await runtime.teamStatus(owner), projection);
     expect(runtime.statusFor(owner, task.id)['state'], 'running');
     final ledger = BudgetLedger('observer', 100000, (_, _) {}, const []);
-    final exhausted = TeamModel(
-      [action('discover')],
-      beforeCall: () {
-        ledger.tokenLimit = 0;
-      },
+    final limits = _DiscoveryBudget();
+    ledger.sessionRemaining = limits.remaining;
+    final exhausted = TeamModel([action('discover')]);
+    await finish(
+      await start('beta', exhausted, ledger: ledger, policy: limits),
     );
-    await finish(await start('beta', exhausted, ledger: ledger));
-    expect(ledger.exhausted, 'tokenBudget');
+    expect(limits.exhaustedReads, 1);
+    expect(exhausted.results.single['items'], isEmpty);
     expect(await runtime.teamStatus(owner), projection);
     expect(runtime.statusFor(owner, task.id)['state'], 'running');
     unavailable = true;
@@ -567,10 +575,210 @@ void main() {
       );
     },
   );
+  for (final hosted in [false, true]) {
+    test(
+      'validated team history survives reopen and rejects corrupt rows (hosted=$hosted)',
+      () async {
+        if (!hosted) {
+          await runtime.close();
+          runtime = openFile();
+        }
+        await publish('fact');
+        final failed = await start(
+          'alpha',
+          TeamModel([action('claim', id: 'fact')], failAfterCalls: true),
+        );
+        await finish(failed);
+        expect(runtime.statusFor(owner, failed.id)['state'], 'failed');
+        await run('beta', [
+          action('discover'),
+          action('claim', id: 'fact'),
+          action('submit', id: 'fact', version: 2, text: 'Result'),
+        ]);
+        await run('review', [
+          action('inspect', id: 'fact'),
+          {...action('approve', id: 'fact', version: 2), 'useReceipt': true},
+        ]);
+        final root = scope();
+        final expected = await runtime.teamWork(root, action('accepted'));
+        expect(expected['accepted'], hasLength(1));
+        const runId = 'budget';
+        final key = (collection: 'tasks', id: 'team-test');
+        File? file;
+        if (hosted) {
+          runtime.tasks.recordBudget(runId, {
+            'type': 'budgetReserved',
+            'reservationId': 'entry',
+            'tokens': 17,
+          });
+          await runtime.tasks.flush();
+          final before = store.data[key]!.rows.length;
+          expect(
+            () => runtime.tasks.recordBudget(runId, {
+              'type': 'budgetReserved',
+              'reservationId': 'invalid',
+              'tokens': 99,
+              'teamEvent': {'session': owner, 'ack': 'forged'},
+            }),
+            throwsFormatException,
+          );
+          await runtime.tasks.flush();
+          expect(store.data[key]!.rows.length, before);
+        } else {
+          file = File('${runtime.tasks.directory.path}/team.jsonl');
+        }
+        final beforeBudgets = jsonEncode(runtime.tasks.budgets);
+        await runtime.close();
+        final saved = hosted
+            ? store.data[key]!.rows
+            : file!
+                  .readAsLinesSync()
+                  .map((line) => jsonDecode(line) as Json)
+                  .toList();
+        Future<Orchestrator> reopen() async =>
+            hosted ? openHosted() : openFile();
+        runtime = await reopen();
+        configure(root);
+        expect(await runtime.teamWork(root, action('accepted')), expected);
+        expect(jsonEncode(runtime.tasks.budgets), beforeBudgets);
+        await runtime.close();
+
+        final approval = saved.lastWhere(
+          (row) => row['teamEvent']?['item']?['state'] == 'approved',
+        );
+        final approver = approval['teamEvent']['item']['reviewTaskId'];
+        final item = approval['teamEvent']['item'] as Json;
+        Json replaceApproval(Json fields, {String? session}) => {
+          'teamEvent': {
+            'session': session ?? owner,
+            'item': {...item, ...fields},
+          },
+        };
+        void install(List<Json> rows) {
+          if (hosted) {
+            store.data[key] = JournalData(rows);
+          } else {
+            file!.writeAsStringSync(rows.map(jsonEncode).join('\n') + '\n');
+          }
+        }
+
+        final tampered = [
+          replaceApproval({'version': 0}),
+          replaceApproval({'holder': approver}),
+          replaceApproval({'reviewTaskId': item['holder']}),
+          replaceApproval({}, session: newId()),
+          replaceApproval({'output': 'Changed after submission'}),
+          if (hosted)
+            {...approval, 'budgetRun': runId, 'type': 'budgetReserved'},
+          if (hosted) {...approval, 'childTask': approver},
+          {...approval, 'task': {}},
+        ];
+        for (final row in tampered) {
+          install([
+            for (final old in saved) identical(old, approval) ? row : old,
+          ]);
+          await expectLater(reopen(), throwsFormatException);
+        }
+        install(
+          saved
+              .where(
+                (row) => row['teamEvent'] == null || identical(row, approval),
+              )
+              .toList(),
+        );
+        await expectLater(reopen(), throwsFormatException);
+        install(saved);
+        runtime = await reopen();
+      },
+    );
+  }
+
+  test(
+    'closed and disabled authority is retired after the last member',
+    () async {
+      final enabled = scope();
+      for (var i = 0; i < 10; i++) {
+        final root = scope(session: newId());
+        final release = runtime.setTeamAuthority(
+          root.sessionId,
+          root.environment,
+        );
+        expect(await runtime.teamWork(root, action('accepted')), {
+          'accepted': [],
+        });
+        release();
+        await expectLater(
+          runtime.teamWork(root, action('accepted')),
+          throwsA(
+            isA<ToolFailure>().having(
+              (e) => e.reason,
+              'reason',
+              'teamAuthorityUnavailable',
+            ),
+          ),
+        );
+      }
+      await publish('retire');
+      final workers = [TeamModel([], hold: true), TeamModel([], hold: true)];
+      final first = await start('alpha', workers.first);
+      final last = await start('beta', workers.last);
+      await Future.wait(workers.map((worker) => worker.reported.future));
+      final release = runtime.setTeamAuthority(
+        owner,
+        enabled.environment,
+        currentRoles: () => enabled.environment.roles.values.where(
+          (role) => !revoked.contains(role.name),
+        ),
+      );
+      release();
+      revoked.add('alpha');
+      runtime.reconcileTeamAuthority(owner);
+      await finish(first);
+      expect(runtime.statusFor(owner, first.id)['state'], 'cancelled');
+      expect(runtime.statusFor(owner, last.id)['state'], 'running');
+      await runtime.cancel(owner, last.id);
+      await finish(last);
+      await expectLater(
+        runtime.teamWork(enabled, action('accepted')),
+        throwsA(
+          isA<ToolFailure>().having(
+            (e) => e.reason,
+            'reason',
+            'teamAuthorityUnavailable',
+          ),
+        ),
+      );
+      configure(enabled);
+      runtime.setTeamAuthority(
+        owner,
+        TaskEnvironment(
+          model: () => throw StateError('Unused'),
+          permissionMode: 'default',
+          tools: const {},
+        ),
+      );
+      await expectLater(
+        runtime.teamWork(enabled, action('accepted')),
+        throwsA(
+          isA<ToolFailure>().having(
+            (e) => e.reason,
+            'reason',
+            'teamAuthorityUnavailable',
+          ),
+        ),
+      );
+    },
+  );
 }
 
 class TeamModel implements ModelClient {
-  TeamModel(this.calls, {this.hold = false, this.beforeCall});
+  TeamModel(
+    this.calls, {
+    this.hold = false,
+    this.beforeCall,
+    this.failAfterCalls = false,
+  });
+  final bool failAfterCalls;
   final FutureOr<void> Function()? beforeCall;
   final List<Json> calls;
   final bool hold;
@@ -609,8 +817,40 @@ class TeamModel implements ModelClient {
       return;
     }
     reported.complete();
+    if (failAfterCalls) throw StateError('Fixture worker failed');
     if (hold) await cancellation.signal;
     yield TextDelta('Finished');
     yield AttemptCompleted('endTurn', 'stop');
   }
+}
+
+class _DiscoveryBudget implements PolicyGate {
+  bool armed = false;
+  int exhaustedReads = 0;
+
+  BudgetCeiling remaining() {
+    if (!armed) return (tokens: null, costMicros: null);
+    armed = false;
+    exhaustedReads++;
+    return (tokens: 0, costMicros: null);
+  }
+
+  @override
+  Future<void> beforeExecution(Json call) async {
+    if (call['name'] == 'team_work' &&
+        call['arguments']['action'] == 'discover') {
+      armed = true;
+    }
+  }
+
+  @override
+  Json decision(String name, Tool tool, Json args) => {'verdict': 'allow'};
+  @override
+  String get role => 'fixture';
+  @override
+  List<String> offers(Json decision) => const [];
+  @override
+  Json persist(String answer, String name, Json decision, Json call) => {};
+  @override
+  Json snapshot() => {};
 }

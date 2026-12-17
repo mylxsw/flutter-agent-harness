@@ -7,7 +7,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'host.dart' show IoTerminal;
+import 'host.dart' show HarnessHost, IoTerminal;
 
 import 'package:path/path.dart' as p;
 import 'package:flutter_agent_harness/credential_redaction.dart';
@@ -507,6 +507,7 @@ class AgentController {
       pendingImagePaths = const [];
       active?.cancel();
       final bound = session;
+      _retireTeamAuthority();
       session = null;
       final sources = capabilities;
       _stopExpertWatch();
@@ -670,12 +671,38 @@ class AgentController {
       session ??
       bind(store.create(workspace, schedule: schedule, agent: member));
 
+  void Function()? _releaseTeamAuthority;
+
+  void _retireTeamAuthority() {
+    _releaseTeamAuthority?.call();
+    _releaseTeamAuthority = null;
+  }
+
+  static Iterable<TaskRole> Function() _teamRolesLoader(Settings current) {
+    final flags = Map<String, String>.unmodifiable(current.flags);
+    final source = current.host;
+    final host = HarnessHost(
+      IoTerminal(),
+      source.os,
+      Map.unmodifiable(source.environment),
+      source.cwd,
+    );
+    return () {
+      final fresh = Settings(host, flags);
+      if (!fresh.hasConfigSnapshot) {
+        throw StateError('Team configuration unavailable');
+      }
+      return Catalog(fresh).resolveSubagentRoles();
+    };
+  }
+
   Future<void> closeSession() async {
     _detachRemote();
     _stopExpertWatch();
     try {
       await session?.close();
     } finally {
+      _retireTeamAuthority();
       session = null;
       _setExpertOwner(null);
       await _closeExpertConnections();
@@ -990,6 +1017,7 @@ class AgentController {
     _authorityRevoked = false;
     _memberRevocation = null;
     _revokedRelease = null;
+    _retireTeamAuthority();
     session = null;
     _setExpertOwner(null);
     deferredPause = false;
@@ -1666,16 +1694,11 @@ class AgentController {
                       resumeContext: taskResumeContext,
                     );
                     final sessionId = p.basename(s.directory.path);
-                    orchestrator.setTeamAuthority(
+                    _retireTeamAuthority();
+                    _releaseTeamAuthority = orchestrator.setTeamAuthority(
                       sessionId,
                       environment,
-                      currentRoles: () {
-                        final fresh = Settings(config.host, config.flags);
-                        if (!fresh.hasConfigSnapshot) {
-                          throw StateError('Team configuration unavailable');
-                        }
-                        return Catalog(fresh).resolveSubagentRoles();
-                      },
+                      currentRoles: _teamRolesLoader(config),
                     );
                     // Authority may be temporarily unavailable. Leave active
                     // leases intact until a later scheduling pass can verify them.

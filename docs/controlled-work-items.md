@@ -71,8 +71,9 @@ The member chooses and claims its own item during its turn.
 - Members use `discover`, then `claim` with the selected `id`. The claim
   returns a `version`. Use that version and the same ID to `submit` the text
   result. Only the live claim holder can submit that version.
-- The designated reviewer uses `discover`, then `approve` or `return` with
-  the current item ID and version. Supply feedback in `text` for a return.
+- The designated reviewer uses `discover`, then `inspect` with the item ID.
+  Use the returned evidence receipt and version with `approve` or `return`.
+  Supply feedback in `text` for a return.
   The queue allows one revision. Another return exhausts the item. The parent
   uses `accepted` to collect current approved results.
 - Use `send` with a `peer` role target, a stable request `key`, and `text`.
@@ -96,14 +97,18 @@ reviewable if the worker subsequently stops. The member tool surface permits
 no external action execution, so reclaiming an unfinished item cannot repeat
 an outside write. A failed or ambiguous storage commit fences the writer until
 the ledger can be reopened. Hosted adapters must provide the exclusive,
-fenced append contract of `JournalStore`.
+fenced append contract of `JournalStore`. The engine rebuilds the queue
+from validated transitions and admits each journal row as exactly one
+record type. An invalid chain prevents the task store from opening.
 
 Dart hosts can publish and collect with `Orchestrator.teamWork` and show the
 queue with `Orchestrator.teamStatus` from
 `package:flutter_agent_harness/harness.dart`. The normal task runner
-supplies member identity to the model tool. Hosts that support live role
-changes install the latest trusted session configuration through
-`Orchestrator.setTeamAuthority`. Supply a live loader when the host can
+supplies member identity to the model tool. Dart hosts install trusted
+session authority with `Orchestrator.setTeamAuthority` before publishing
+or launching a team member. Use its returned release callback when closing
+the session. Running team tasks retain the current authority until the last
+one reaches a terminal receipt. Supply a live loader when the host can
 read fresh role registrations on demand. Return the authorized roles,
 including an empty list for complete revocation, or throw if the source
 is unavailable. The host scheduler independently calls

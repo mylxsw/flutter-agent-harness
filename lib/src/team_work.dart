@@ -4,24 +4,96 @@ const _teamTool = 'team_work';
 const _teamReadActions = {'discover', 'accepted'};
 final _teamIdentifier = RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$');
 
+final class _TeamAuthority {
+  _TeamAuthority(this.load, {required this.retired});
+  final Map<String, String> Function() load;
+  bool retired;
+  final token = Object();
+
+  static Map<String, String> Function() snapshot(
+    TaskEnvironment environment,
+    Iterable<TaskRole> Function()? refresh,
+  ) {
+    final enabled = environment.tools.contains(_teamTool);
+    final tools = {
+      if (enabled) _teamTool,
+      if (environment.workspace.isNotEmpty)
+        for (final name in const ['read_file', 'list_dir'])
+          if (environment.tools.contains(name)) name,
+    };
+    if (refresh == null) {
+      final pinned = {
+        if (enabled)
+          for (final role in environment.roles.values)
+            if (role.tools?.contains(_teamTool) == true)
+              role.target: environment._roleBinding(
+                role.target,
+                TaskWorkspaceMode.inheritReadonly.wire,
+              )!,
+      };
+      return () => pinned;
+    }
+    return _liveBindings(enabled, tools, refresh);
+  }
+
+  // Keep the role loader and capability names only. No TaskEnvironment,
+  // model factory, policy, view or session callbacks belong in this entry.
+  static Map<String, String> Function() _liveBindings(
+    bool enabled,
+    Set<String> tools,
+    Iterable<TaskRole> Function() refresh,
+  ) => () {
+    final roles = TaskEnvironment._roleTargets(refresh());
+    return {
+      if (enabled)
+        for (final role in roles.values)
+          if (role.tools?.contains(_teamTool) == true)
+            role.target: digest({
+              'role': role._binding,
+              'tools': tools.intersection(role.tools!).toList()..sort(),
+            }),
+    };
+  };
+}
+
 /// Shared text work within one task session. Admissions use the task ledger's
 /// exclusive writer. A member's role is taken from its live task receipt.
 extension TeamWork on Orchestrator {
   /// Install the current authority for a session from trusted host code.
   /// Replace the snapshot when the host changes configuration. A live loader
   /// may return a fresh registration set or throw if authority is unavailable.
-  void setTeamAuthority(
+  /// The returned release callback retires this installation. If tasks are
+  /// still active, the last one releases it after committing its terminal row.
+  void Function() setTeamAuthority(
     String sessionId,
     TaskEnvironment environment, {
     Iterable<TaskRole> Function()? currentRoles,
   }) {
-    if (!environment.tools.contains(_teamTool)) {
-      if (!_teamAuthorities.containsKey(sessionId)) return;
-    }
-    _teamAuthorities[sessionId] = (
-      environment: environment,
-      currentRoles: currentRoles,
+    final enabled = environment.tools.contains(_teamTool);
+    final authority = _TeamAuthority(
+      _TeamAuthority.snapshot(environment, currentRoles),
+      retired: !enabled,
     );
+    _teamAuthorities[sessionId] = authority;
+    _pruneTeamAuthority(sessionId);
+    final token = authority.token;
+    return () {
+      final current = _teamAuthorities[sessionId];
+      if (current?.token != token) return;
+      current!.retired = true;
+      _pruneTeamAuthority(sessionId);
+    };
+  }
+
+  void _pruneTeamAuthority(String owner) {
+    if (_teamAuthorities[owner]?.retired != true) return;
+    if (_live.entries.any(
+      (entry) =>
+          entry.value.parent.sessionId == owner &&
+          tasks.lookup(entry.key)?.teamMember == true,
+    ))
+      return;
+    _teamAuthorities.remove(owner);
   }
 
   /// Fence revoked admissions independently of member tools. A terminal
@@ -421,19 +493,7 @@ extension TeamWork on Orchestrator {
     final source = _teamAuthorities[owner];
     if (source == null) throw ToolFailure('teamAuthorityUnavailable');
     try {
-      final env = source.environment;
-      final roles = source.currentRoles?.call() ?? env.roles.values;
-      if (!env.tools.contains(_teamTool)) return const {};
-      final current = TaskEnvironment._roleTargets(roles);
-      return {
-        for (final role in current.values)
-          if (role.tools?.contains(_teamTool) == true)
-            role.target: env._roleBinding(
-              role.target,
-              TaskWorkspaceMode.inheritReadonly.wire,
-              registration: role,
-            )!,
-      };
+      return source.load();
     } catch (_) {
       throw ToolFailure('teamAuthorityUnavailable');
     }
