@@ -163,9 +163,10 @@ void main() {
       },
     ]);
     final log = File(p.join(fixture.store.path, 'tasks', 'team.jsonl'));
-    final events = log.readAsLinesSync().map(
-      (line) => (jsonDecode(line) as Json)['teamEvent'] as Json,
-    );
+    final events = log
+        .readAsLinesSync()
+        .map((line) => (jsonDecode(line) as Json)['teamEvent'])
+        .whereType<Json>();
     expect(events.where((row) => row.containsKey('message')), hasLength(1));
     expect(events.where((row) => row.containsKey('deliveries')), hasLength(1));
     expect(events.where((row) => row.containsKey('ack')), hasLength(1));

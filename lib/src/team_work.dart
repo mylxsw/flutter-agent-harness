@@ -156,7 +156,10 @@ extension TeamWork on Orchestrator {
 
     final member = _teamMember(scope);
     final owner = scope.sessionId;
-    final bindings = _currentTeamBindings(owner);
+    final bindings = _currentTeamBindings(
+      owner,
+      admission: member == null && action == 'publish',
+    );
     if (member != null) _verifyTeamAuthority(member, bindings: bindings);
     final state = tasks.teamState(
       owner,
@@ -489,9 +492,13 @@ extension TeamWork on Orchestrator {
     throw ToolFailure('invalidTeamAction');
   }
 
-  Map<String, String> _currentTeamBindings(String owner) {
+  Map<String, String> _currentTeamBindings(
+    String owner, {
+    bool admission = false,
+  }) {
     final source = _teamAuthorities[owner];
     if (source == null) throw ToolFailure('teamAuthorityUnavailable');
+    if (admission && source.retired) throw ToolFailure('teamAuthorityRetired');
     try {
       return source.load();
     } catch (_) {

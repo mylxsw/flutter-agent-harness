@@ -398,7 +398,17 @@ bool _validTeamTaskAppend(TaskRecord? previous, TaskRecord next) {
               next._data['childRunId'] is! String)) {
     return false;
   }
+  if (next._data.containsKey('teamStopped') &&
+      (!next.teamMember ||
+          next._data['teamStopped'] != true ||
+          previous == null)) {
+    return false;
+  }
   if (previous == null) return true;
+  if (previous._data['teamStopped'] == true &&
+      next._data['teamStopped'] != true) {
+    return false;
+  }
   if (previous.teamMember != next.teamMember) return false;
   if (!previous.teamMember) return true;
   return const [
@@ -573,12 +583,27 @@ final class TaskStore {
         if (!file.existsSync()) continue;
         for (final row in readTaskRows(file)) {
           _restore(id, row);
+          if (_records[id]!.teamMember) _legacyTeamFiles.add(id);
         }
       }
       final team = _teamJournal;
       if (team.existsSync()) {
         for (final row in readTaskRows(team)) {
-          _restoreTeamRow(row);
+          switch (_ledgerKind(row)) {
+            case 'teamEvent':
+              _restoreTeamRow(row);
+            case 'task':
+              final task = row['task'];
+              if (task is! Json ||
+                  task['taskId'] is! String ||
+                  task['teamMember'] != true ||
+                  _legacyTeamFiles.contains(task['taskId'])) {
+                throw const FormatException('Invalid ordered team task');
+              }
+              _restore(task['taskId'] as String, row);
+            default:
+              throw const FormatException('Invalid ordered team row');
+          }
         }
       }
       _validateRestoredWorkItems();
@@ -596,9 +621,13 @@ final class TaskStore {
   bool get hosted => _buffer != null;
   final childHeads = <String, Json>{};
   final budgets = <String, List<Json>>{};
+  // The public projection defers settlements until commit. Ordering checks
+  // must also see rows already staged for append.
+  final _budgetRunsWithRows = <String>{};
   final _teamPending = <String, TeamState>{};
   final _teamCommitted = <String, TeamState>{};
   final _teamTaskIds = <String>{};
+  final _legacyTeamFiles = <String>{};
 
   void _indexTeamEvent(Json event) {
     final session = event['session'] as String;
@@ -660,7 +689,11 @@ final class TaskStore {
   void _validateTeamEvent(Json event) {
     final owner = event['session'] as String;
     final state = _teamPending[owner] ?? TeamState();
-    _checkTeamEvent(event, state, committed);
+    _checkTeamEvent(
+      event,
+      state,
+      (id) => _legacyTeamFiles.contains(id) ? null : lookup(id),
+    );
   }
 
   void _validateChildRow(Json row) {
@@ -688,23 +721,38 @@ final class TaskStore {
     childHeads[snapshot['childTask'] as String] = snapshot;
   }
 
-  static void _validateBudgetRow(Json row) {
+  static void _validateBudgetRow(Json row, {required bool first}) {
     bool nonnegative(Object? value) => value is int && value >= 0;
-    final valid = switch (row['type']) {
-      'budgetReserved' =>
-        nonnegative(row['tokens']) &&
-            (!row.containsKey('costMicros') || nonnegative(row['costMicros'])),
-      'budgetSettled' =>
-        row['actual'] is Json &&
-            nonnegative(row['actual']['tokens']) &&
-            (!row['actual'].containsKey('costMicros') ||
-                nonnegative(row['actual']['costMicros'])),
-      'budgetReleased' => true,
-      _ => false,
-    };
+    final actual = row['actual'];
+    final charge =
+        actual is Json &&
+        nonnegative(actual['tokens']) &&
+        (!actual.containsKey('costMicros') ||
+            nonnegative(actual['costMicros']));
+    final carry = row['carryForward'] == true;
+    final valid = carry
+        ? first &&
+              row.length == 5 &&
+              row['schemaVersion'] == 1 &&
+              row['type'] == 'budgetSettled' &&
+              !row.containsKey('reservationId') &&
+              charge &&
+              actual.length == 2 &&
+              nonnegative(actual['costMicros']) &&
+              (actual['tokens'] > 0 || actual['costMicros'] > 0)
+        : !row.containsKey('carryForward') &&
+              row['reservationId'] is String &&
+              switch (row['type']) {
+                'budgetReserved' =>
+                  nonnegative(row['tokens']) &&
+                      (!row.containsKey('costMicros') ||
+                          nonnegative(row['costMicros'])),
+                'budgetSettled' => charge,
+                'budgetReleased' => true,
+                _ => false,
+              };
     if (_ledgerKind(row) != 'budgetRun' ||
         row['budgetRun'] is! String ||
-        row['reservationId'] is! String ||
         !valid) {
       throw const FormatException('Invalid budget journal row');
     }
@@ -721,18 +769,18 @@ final class TaskStore {
       buffer.add(event);
     } else {
       if (_lock == null) throw StateError('Task store is closed');
-      final file = _teamJournal;
-      if (!file.existsSync()) {
-        file.createSync(exclusive: true);
-        restrictPrivateFile(file);
-      }
-      file.writeAsStringSync(
-        '${jsonEncode(event)}\n',
-        mode: FileMode.append,
-        flush: true,
-      );
+      _appendTeamLine(jsonEncode(event));
     }
     _indexTeamEvent(snapshot);
+  }
+
+  void _appendTeamLine(String encoded) {
+    final file = _teamJournal;
+    if (!file.existsSync()) {
+      file.createSync(exclusive: true);
+      restrictPrivateFile(file);
+    }
+    file.writeAsStringSync('$encoded\n', mode: FileMode.append, flush: true);
   }
 
   TaskStore.stored(JournalBuffer journal, {WorkItemWriter? workItemWriter})
@@ -749,10 +797,13 @@ final class TaskStore {
           childHeads[snapshot['childTask'] as String] = snapshot;
         case 'budgetRun':
           final snapshot = _teamFreeze(row) as Json;
-          _validateBudgetRow(snapshot);
-          budgets
-              .putIfAbsent(snapshot['budgetRun'] as String, () => [])
-              .add(snapshot);
+          final run = snapshot['budgetRun'];
+          _validateBudgetRow(
+            snapshot,
+            first: !_budgetRunsWithRows.contains(run),
+          );
+          _budgetRunsWithRows.add(run as String);
+          budgets.putIfAbsent(run, () => []).add(snapshot);
         case 'task':
           final task = row['task'];
           if (task is! Json || task['taskId'] is! String) {
@@ -813,8 +864,9 @@ final class TaskStore {
       throw const FormatException('Budget payload contains a journal marker');
     }
     final entry = _teamFreeze({...row, 'budgetRun': run}) as Json;
-    _validateBudgetRow(entry);
+    _validateBudgetRow(entry, first: !_budgetRunsWithRows.contains(run));
     _buffer!.add(entry);
+    _budgetRunsWithRows.add(run);
     final rows = budgets.putIfAbsent(run, () => []);
     // Pending claims already consume capacity. Never release a claim or
     // reduce its cost until the settlement is committed.
@@ -1003,6 +1055,8 @@ final class TaskStore {
     final file = _buffer == null ? _journal(id) : null;
     if (file == null) {
       _buffer!.add(event);
+    } else if (record.teamMember && !_legacyTeamFiles.contains(id)) {
+      _appendTeamLine(encoded);
     } else {
       if (sequence == 1) {
         file.parent.createSync();

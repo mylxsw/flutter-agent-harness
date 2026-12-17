@@ -10,8 +10,7 @@ const _teamSpecFields = [
 ];
 
 /// Validate before appending and against the same projection during replay.
-/// File stores restore the task journals first; hosted stores see task
-/// receipts in their original append order.
+/// Team actions and their task receipts share one durable append order.
 void _checkTeamEvent(
   Json event,
   TeamState state,
@@ -28,7 +27,7 @@ void _checkTeamEvent(
   final session = event['session'];
   if (!text(session, 256) || event.length != 2) invalid();
 
-  TaskRecord actor(Object? id) {
+  TaskRecord actor(Object? id, {bool terminal = false}) {
     final task = id is String ? taskFor(id) : null;
     if (task == null ||
         task.owner != session ||
@@ -38,7 +37,11 @@ void _checkTeamEvent(
         task._data['workspaceMode'] != TaskWorkspaceMode.inheritReadonly.wire ||
         task._data['executor'] != task.target ||
         task._data['childRunId'] is! String ||
-        !binding(task._data['roleBinding']))
+        !binding(task._data['roleBinding']) ||
+        (terminal
+            ? !task.state.terminal
+            : task.state != TaskState.running ||
+                  task._data['teamStopped'] == true))
       invalid();
     return task;
   }
@@ -89,11 +92,13 @@ void _checkTeamEvent(
         final holder = actor(item['holder']);
         final workers = previous['workers'] as Json;
         match(holder, holder.target, workers[holder.target]);
+        if (priorState == 'claimed') {
+          if (previous['holder'] == holder.id) invalid();
+          actor(previous['holder'], terminal: true);
+        }
         if (!(priorState == 'open' ||
                 priorState == 'returned' ||
-                priorState == 'claimed' &&
-                    previous['holder'] != holder.id &&
-                    actor(previous['holder']).state.terminal) ||
+                priorState == 'claimed') ||
             (previous['dependencies'] as List).any(
               (dep) => state.items[dep]?['state'] != 'approved',
             ) ||
@@ -162,7 +167,8 @@ void _checkTeamEvent(
       if (recipient != null && recipient != holder.id) invalid();
       recipient = holder.id;
       if (state.deliveryOwners[entry.key] case final String old) {
-        if (old == holder.id || !actor(old).state.terminal) invalid();
+        if (old == holder.id) invalid();
+        actor(old, terminal: true);
       }
     }
     return;

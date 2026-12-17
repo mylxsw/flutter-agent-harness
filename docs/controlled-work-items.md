@@ -99,7 +99,11 @@ an outside write. A failed or ambiguous storage commit fences the writer until
 the ledger can be reopened. Hosted adapters must provide the exclusive,
 fenced append contract of `JournalStore`. The engine rebuilds the queue
 from validated transitions and admits each journal row as exactly one
-record type. An invalid chain prevents the task store from opening.
+record type. In file storage, team actions and their task lifecycle
+receipts share `tasks/team.jsonl` so replay checks the actor at the
+action's position. Hosted storage uses its existing journal order.
+History without evidence of this ordering cannot authorize recovered
+team actions. Non-team file journals remain separate.
 
 Dart hosts can publish and collect with `Orchestrator.teamWork` and show the
 queue with `Orchestrator.teamStatus` from
@@ -107,8 +111,10 @@ queue with `Orchestrator.teamStatus` from
 supplies member identity to the model tool. Dart hosts install trusted
 session authority with `Orchestrator.setTeamAuthority` before publishing
 or launching a team member. Use its returned release callback when closing
-the session. Running team tasks retain the current authority until the last
-one reaches a terminal receipt. Supply a live loader when the host can
+the session. A released installation rejects new publication and admission.
+Running team tasks retain their current authority and can still be revoked
+until the last one reaches a terminal receipt. Install a fresh authority to
+resume publication and admissions. Supply a live loader when the host can
 read fresh role registrations on demand. Return the authorized roles,
 including an empty list for complete revocation, or throw if the source
 is unavailable. The host scheduler independently calls

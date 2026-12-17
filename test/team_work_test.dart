@@ -333,7 +333,8 @@ void main() {
       expect(restarted.results[5]['messages'], isEmpty);
       final journal = File('${runtime.tasks.directory.path}/team.jsonl')
           .readAsLinesSync()
-          .map((line) => (jsonDecode(line) as Json)['teamEvent'] as Json);
+          .map((line) => (jsonDecode(line) as Json)['teamEvent'])
+          .whereType<Json>();
       expect(
         journal.where((event) => event.containsKey('message')),
         hasLength(1),
@@ -590,15 +591,36 @@ void main() {
         );
         await finish(failed);
         expect(runtime.statusFor(owner, failed.id)['state'], 'failed');
-        await run('beta', [
+        final worker = TeamModel([
           action('discover'),
           action('claim', id: 'fact'),
           action('submit', id: 'fact', version: 2, text: 'Result'),
-        ]);
-        await run('review', [
+        ], hold: true);
+        final submitter = await start('beta', worker);
+        await worker.reported.future;
+        await runtime.cancel(owner, submitter.id);
+        await finish(submitter);
+        final reviewer = TeamModel([
           action('inspect', id: 'fact'),
           {...action('approve', id: 'fact', version: 2), 'useReceipt': true},
+        ], hold: true);
+        final review = await start('review', reviewer);
+        await reviewer.reported.future;
+        await runtime.cancel(owner, review.id);
+        await finish(review);
+        await run('alpha', [
+          {
+            'action': 'send',
+            'peer': 'subagent:beta',
+            'key': 'mail',
+            'text': 'Read me.',
+          },
         ]);
+        final reader = TeamModel([action('inbox')], hold: true);
+        final recipient = await start('beta', reader);
+        await reader.reported.future;
+        await runtime.cancel(owner, recipient.id);
+        await finish(recipient);
         final root = scope();
         final expected = await runtime.teamWork(root, action('accepted'));
         expect(expected['accepted'], hasLength(1));
@@ -687,11 +709,177 @@ void main() {
               .toList(),
         );
         await expectLater(reopen(), throwsFormatException);
+        // Both stores must check the state at each event's position, not
+        // use the actor's latest receipt or the wall clock.
+        final submission = saved.singleWhere(
+          (row) => row['teamEvent']?['item']?['state'] == 'submitted',
+        );
+        final lease = saved.singleWhere(
+          (row) => row['teamEvent']?['deliveries'] != null,
+        );
+        for (final (event, actorId) in [
+          (submission, submitter.id),
+          (approval, review.id),
+          (lease, recipient.id),
+        ]) {
+          for (final afterEnd in [false, true]) {
+            final moved = <Json>[];
+            for (final row in saved) {
+              if (identical(row, event)) continue;
+              moved.add(row);
+              if (row['task']?['taskId'] == actorId &&
+                  (afterEnd
+                      ? row['state'] == 'cancelled'
+                      : row['state'] == 'running' &&
+                            row['task']['teamStopped'] == true)) {
+                moved.add(event);
+              }
+            }
+            expect(moved.length, saved.length);
+            install(moved);
+            await expectLater(reopen(), throwsFormatException);
+          }
+        }
+        if (!hosted) {
+          // Pre-ordering file stores wrote task receipts in separate files;
+          // even a structurally valid action cannot be ordered against them.
+          final perTask = <String, List<Json>>{};
+          for (final row in saved) {
+            if (row['task'] case final Json task) {
+              perTask.putIfAbsent(task['taskId'] as String, () => []).add(row);
+            }
+          }
+          for (final task in perTask.entries) {
+            final journal = File(
+              '${file!.parent.path}/${task.key}/events.jsonl',
+            );
+            journal.parent.createSync();
+            journal.writeAsStringSync(
+              task.value.map(jsonEncode).join('\n') + '\n',
+            );
+          }
+          install(saved.where((row) => row.containsKey('teamEvent')).toList());
+          await expectLater(reopen(), throwsFormatException);
+          for (final id in perTask.keys) {
+            Directory('${file!.parent.path}/$id').deleteSync(recursive: true);
+          }
+        }
         install(saved);
         runtime = await reopen();
       },
     );
   }
+
+  test(
+    'hosted carry-forward is preserved, counted once, and shape checked',
+    () async {
+      const key = (collection: 'tasks', id: 'team-test');
+      final legacy = {
+        'budgetRun': 'b' * 32,
+        'schemaVersion': 1,
+        'type': 'budgetSettled',
+        'carryForward': true,
+        'actual': {'tokens': 31, 'costMicros': 19},
+      };
+      await runtime.close();
+      store.data[key] = JournalData([legacy]);
+      runtime = await openHosted();
+
+      BudgetLedger root() => BudgetLedger('root', 1000, (_, _) {}, [legacy]);
+      final freshId = 'a' * 32;
+      final written = runtime.budget(freshId, root()).ledger!;
+      final recovered = runtime
+          .budget(legacy['budgetRun'] as String, root())
+          .ledger!;
+      for (final budget in [written, recovered]) {
+        expect((budget.settled, budget.spent), (31, 19));
+      }
+      expect(written.reserve('new-request', 9), isTrue);
+      written.settle('new-request', 7, costMicros: 3);
+      await runtime.tasks.flush();
+      final before = store.data[key]!.rows;
+      expect(before.where((row) => row['carryForward'] == true), hasLength(2));
+
+      final malformed = [
+        {
+          'type': 'budgetSettled',
+          'actual': {'tokens': 1},
+        },
+        {
+          'schemaVersion': 1,
+          'type': 'budgetSettled',
+          'carryForward': 'true',
+          'actual': {'tokens': 1, 'costMicros': 2},
+        },
+        {
+          'schemaVersion': 1,
+          'type': 'budgetSettled',
+          'carryForward': true,
+          'reservationId': 'unexpected',
+          'actual': {'tokens': 1, 'costMicros': 2},
+        },
+        {
+          'schemaVersion': 1,
+          'type': 'budgetSettled',
+          'carryForward': true,
+          'actual': {'tokens': 1, 'costMicros': '2'},
+        },
+        {
+          'schemaVersion': 1,
+          'type': 'budgetReserved',
+          'carryForward': true,
+          'actual': {'tokens': 1, 'costMicros': 2},
+        },
+      ];
+      for (final row in malformed) {
+        expect(
+          () => runtime.tasks.recordBudget('c' * 32, row),
+          throwsFormatException,
+        );
+      }
+      expect(
+        () => runtime.tasks.recordBudget(
+          freshId,
+          {...legacy}..remove('budgetRun'),
+        ),
+        throwsFormatException,
+      );
+      await runtime.tasks.flush();
+      expect(store.data[key]!.rows, before);
+      await runtime.close();
+      for (final row in malformed) {
+        store.data[key] = JournalData([
+          ...before,
+          {...row, 'budgetRun': 'c' * 32},
+        ]);
+        await expectLater(openHosted(), throwsFormatException);
+      }
+      store.data[key] = JournalData(before);
+      runtime = await openHosted();
+      final reopened = runtime.budget(freshId, root()).ledger!;
+      expect((reopened.settled, reopened.spent), (38, 22));
+      final unchanged = runtime
+          .budget(legacy['budgetRun'] as String, root())
+          .ledger!;
+      expect((unchanged.settled, unchanged.spent), (31, 19));
+      final pendingId = 'd' * 32;
+      runtime.tasks.recordBudget(pendingId, {
+        'type': 'budgetSettled',
+        'reservationId': 'previous-request',
+        'actual': {'tokens': 0, 'costMicros': 0},
+      });
+      expect(runtime.tasks.budgets[pendingId], isEmpty);
+      expect(
+        () => runtime.tasks.recordBudget(
+          pendingId,
+          {...legacy}..remove('budgetRun'),
+        ),
+        throwsFormatException,
+      );
+      await runtime.tasks.flush();
+      expect(runtime.tasks.budgets[pendingId], hasLength(1));
+    },
+  );
 
   test(
     'closed and disabled authority is retired after the last member',
@@ -731,6 +919,39 @@ void main() {
         ),
       );
       release();
+      final retired = isA<ToolFailure>().having(
+        (e) => e.reason,
+        'reason',
+        'teamAuthorityRetired',
+      );
+      final count = runtime.tasks.records.length;
+      await expectLater(
+        runtime.teamWork(enabled, {
+          'action': 'publish',
+          'id': 'late',
+          'text': 'Late publication.',
+          'reviewer': 'subagent:review',
+          'workers': ['subagent:beta'],
+        }),
+        throwsA(retired),
+      );
+      await expectLater(
+        start('beta', TeamModel([]), install: false),
+        throwsA(retired),
+      );
+      expect(runtime.tasks.records.length, count);
+      final replacement = runtime.setTeamAuthority(
+        owner,
+        enabled.environment,
+        currentRoles: () => enabled.environment.roles.values.where(
+          (role) => !revoked.contains(role.name),
+        ),
+      );
+      release();
+      final newTask = await start('beta', TeamModel([]), install: false);
+      await finish(newTask);
+      expect(runtime.statusFor(owner, newTask.id)['state'], 'succeeded');
+      replacement();
       revoked.add('alpha');
       runtime.reconcileTeamAuthority(owner);
       await finish(first);

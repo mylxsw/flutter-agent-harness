@@ -1714,7 +1714,10 @@ final class Orchestrator {
             )
             .contains(_teamTool);
     if (teamMember &&
-        _currentTeamBindings(scope.sessionId)[request.target] !=
+        _currentTeamBindings(
+              scope.sessionId,
+              admission: true,
+            )[request.target] !=
             env._roleBinding(request.target, request.workspaceMode.wire)) {
       throw ToolFailure('teamMemberRevoked');
     }
@@ -2647,7 +2650,16 @@ final class Orchestrator {
     if (live == null || live.stopping != null) return;
     live.stopping = terminal;
     live.deadline?.cancel();
-    live.token.cancel();
+    try {
+      final task = tasks.lookup(id);
+      if (task != null && task.teamMember && !task.state.terminal) {
+        tasks.update(id, {
+          'teamStopped': true,
+        }, workItemWriter: _workItemWriter);
+      }
+    } finally {
+      live.token.cancel();
+    }
     for (final child in live.descendants.toList()) {
       _stop(child, TaskState.cancelled);
     }
