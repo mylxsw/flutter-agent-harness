@@ -333,12 +333,16 @@ extension _Blocks on _HarnessState {
         ],
       ]),
     );
+    if (w.member case final member?) {
+      rows.add(field('agent', [span(member)]));
+    }
     rows.add(
       field('model', [
         span(w.demo ? l('scripted (demo)', 'scripted（演示）') : ui.clean(w.model)),
         if (w.missingKey)
           span(l('   API key required', '   需要 API 密钥'), color: palette.red),
-        span(l('   /model to switch', '   /model 切换'), color: palette.dim),
+        if (w.member == null)
+          span(l('   /model to switch', '   /model 切换'), color: palette.dim),
       ]),
     );
     rows.add(
@@ -350,21 +354,25 @@ extension _Blocks on _HarnessState {
         ),
       ]),
     );
-    rows.add(
-      field('context', [
-        if (w.notes != null) ...[
-          span(w.notes!.name),
-          span(
-            l(' (${w.notes!.lines} lines) loaded', '（${w.notes!.lines} 行）已加载'),
-            color: palette.dim,
-          ),
-        ] else
-          span(
-            l('no AGENTS.md in this directory', '这个目录没有 AGENTS.md'),
-            color: palette.dim,
-          ),
-      ]),
-    );
+    if (w.member == null)
+      rows.add(
+        field('context', [
+          if (w.notes != null) ...[
+            span(w.notes!.name),
+            span(
+              l(
+                ' (${w.notes!.lines} lines) loaded',
+                '（${w.notes!.lines} 行）已加载',
+              ),
+              color: palette.dim,
+            ),
+          ] else
+            span(
+              l('no AGENTS.md in this directory', '这个目录没有 AGENTS.md'),
+              color: palette.dim,
+            ),
+        ]),
+      );
     if (w.resumed)
       rows.add(
         field('session', [

@@ -90,6 +90,9 @@ low-level `harness memory` commands continue to manage session-scoped records.
 
 See the [Flutter host integration guide](docs/flutter-host.md) for embedded sessions, provider options, live thinking, and MCP discovery.
 
+Use [named agents](docs/named-agents.md) to run separate member sessions with
+explicit model and capability settings.
+
 ## Durable CLI sessions
 
 Run these commands from the repository root with Dart 3.14.2 and a POSIX shell. Fetch dependencies once with `dart pub get --enforce-lockfile`. The session commands below then run offline. Point `--workspace` at an existing project or use the small fixture below.

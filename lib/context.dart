@@ -181,6 +181,7 @@ class ContextPlanner {
   final Emit emit;
   final Future<void> Function()? commit;
   final DateTime? deadline;
+  final void Function()? checkAuthority;
   final ModelClient? client;
   final Json modelIdentity;
   final BudgetLedger? ledger;
@@ -193,6 +194,7 @@ class ContextPlanner {
     this.ledger,
     this.commit,
     this.deadline,
+    this.checkAuthority,
     this.modelIdentity = const {},
     this.compactionRatio = 0.8,
   });
@@ -589,6 +591,7 @@ class ContextPlanner {
             }),
           );
           try {
+            checkAuthority?.call();
             await for (final delta in summarizer.stream(
               summaryRequest,
               {},

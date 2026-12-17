@@ -1,0 +1,137 @@
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+import 'package:flutter_agent_harness/rules.dart';
+
+import 'package:flutter_agent_harness/agent.dart';
+import 'package:flutter_agent_harness/configuration.dart';
+import 'package:flutter_agent_harness/model.dart';
+import 'package:flutter_agent_harness/policy_host.dart';
+import 'package:flutter_agent_harness/runtime.dart';
+
+import 'config.dart';
+import 'workspace_capabilities.dart';
+
+Map<String, AgentDefinition> agentDefinitions(Json data) {
+  final definitions = data['agents'] ?? <String, dynamic>{};
+  if (definitions is! Json) {
+    throw const FormatException('agents must be an object.');
+  }
+  return {
+    for (final entry in definitions.entries)
+      entry.key: _definition(entry.key, entry.value),
+  };
+}
+
+AgentDefinition _definition(String name, Object? input) {
+  if (input is! Json ||
+      input.keys.any(
+        (name) => !const {
+          'model',
+          'instructions',
+          'thinkingLevel',
+          'permissionMode',
+          'tools',
+          'skills',
+          'mcp',
+        }.contains(name),
+      ) ||
+      input['model'] is! String ||
+      input['instructions'] is! String ||
+      (input.containsKey('permissionMode') &&
+          input['permissionMode'] is! String) ||
+      (input.containsKey('thinkingLevel') &&
+          !ThinkingLevel.values.any(
+            (level) => level.name == input['thinkingLevel'],
+          ))) {
+    throw const FormatException('Invalid agents entry.');
+  }
+  List<String> names(String field) {
+    if (!input.containsKey(field)) return const [];
+    final list = input[field];
+    if (list is! List || list.any((value) => value is! String)) {
+      throw FormatException('agents.$field must be a list of names.');
+    }
+    return list.cast<String>();
+  }
+
+  final level = input['thinkingLevel'];
+  return AgentDefinition(
+    name: name,
+    model: input['model'],
+    instructions: input['instructions'],
+    thinkingLevel: level == null ? null : ThinkingLevel.values.byName(level),
+    permissionMode: input['permissionMode'] ?? 'default',
+    tools: names('tools'),
+    skills: names('skills'),
+    mcp: names('mcp'),
+  );
+}
+
+AgentBinding? configuredAgent(Settings config, String workspace) {
+  final name = config.flags['--agent'];
+  if (name == null) return null;
+  final definition = config.agents[name];
+  if (definition == null)
+    throw const FormatException(
+      'Unknown agent. Use harness agents to list names.',
+    );
+  if (config.flags.containsKey('--model') ||
+      config.flags.containsKey('--profile')) {
+    throw const FormatException('The selected agent supplies the model.');
+  }
+
+  String revision(Json data) {
+    if (data['schemaVersion'] != 2) throw const FormatException();
+    final capabilities = workspaceCapabilities(data, workspace);
+    return digest({
+      'definition': data['agents']?[name],
+      'connections': data['connections'] ?? const {},
+      'aliases': data['aliases'] ?? const {},
+      'models': data['models'] ?? const {},
+      'policy': data['policy'],
+      'denyRules': RuleStore(
+        Directory(p.join(config.store.path, 'policy')),
+        workspace,
+      ).list().where((rule) => rule['effect'] == 'deny').toList(),
+      'sandbox': data['sandbox'],
+      for (final (key, allowed) in [
+        ('skills', definition.skills),
+        ('trustedSkills', definition.skills),
+        ('mcp', definition.mcp),
+      ])
+        key: {
+          for (final entry in (capabilities[key] as Json? ?? const {}).entries)
+            if (allowed.contains(entry.key)) entry.key: entry.value,
+        },
+    });
+  }
+
+  final path = privateMcpFile(config, workspace);
+  final initial = revision(config.data);
+  void check() {
+    try {
+      final current = privateMcpFile(config, workspace);
+      if (current.path == path.path &&
+          revision(JsonFileSource(current).read()) == initial)
+        return;
+    } on FormatException {
+      // The operator can inspect or correct the configuration between runs.
+    } on FileSystemException {
+      // A removed settings file also revokes the agent.
+    } on TypeError {
+      // An incomplete settings edit cannot supply authority.
+    }
+    throw const FormatException(
+      'Agent authority changed. Release this session and start a new one.',
+    );
+  }
+
+  final binding = definition.bindDirectory(
+    Directory(workspace),
+    authorityRevision: initial,
+    checkAuthority: check,
+  );
+  binding.checkAuthority();
+  return binding;
+}

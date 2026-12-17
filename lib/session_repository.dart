@@ -1,3 +1,4 @@
+import 'agent.dart';
 import 'dart:io';
 import 'continuations.dart';
 import 'runtime.dart';
@@ -82,17 +83,28 @@ class Sessions {
   Future<String> create({
     String? workspace,
     ({String id, int occurrence})? schedule,
-  }) => _publish([
-    {
-      'type': 'sessionCreated',
-      if (workspace != null) 'workspace': workspace,
-      if (schedule != null)
-        'schedule': {'id': schedule.id, 'occurrence': schedule.occurrence},
-    },
-  ], const {});
+    AgentBinding? agent,
+  }) {
+    if (agent != null && agent.identity['workspace'] != workspace) {
+      throw ArgumentError('Agent workspace differs from session.');
+    }
+    agent?.checkAuthority();
+    return _publish([
+      {
+        'type': 'sessionCreated',
+        if (workspace != null) 'workspace': workspace,
+        if (agent != null) 'agent': agent.identity,
+        if (schedule != null)
+          'schedule': {'id': schedule.id, 'occurrence': schedule.occurrence},
+      },
+    ], const {});
+  }
 
   Future<String> branch(String id, int sequence) async {
     final source = await store.read(_key(id));
+    if (source.rows.firstOrNull?['agent'] != null) {
+      throw StateError('Named agent sessions cannot be branched.');
+    }
     final rows = branchPrefix(
       source.rows,
       id,

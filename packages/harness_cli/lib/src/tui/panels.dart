@@ -277,6 +277,8 @@ extension _Panels on _HarnessState {
     final permissionMode = agent.permissionMode;
     final picker = ui.picker;
     final left = <TextSpan>[
+      if (agent.member case final member?)
+        span('${member.definition.name}  ', color: palette.dim),
       span('● ', color: palette.permissionMode(permissionMode)),
       span(
         permissionMode,

@@ -138,6 +138,7 @@ class Picker {
   final String title, detail;
   final List<Option> entries;
   final bool filterable;
+  final bool releaseInputOnAnswer;
   final PickerKind kind;
   bool get runtimePrompt =>
       kind == PickerKind.approval ||
@@ -239,6 +240,7 @@ class Picker {
     this.title,
     this.entries, {
     this.filterable = false,
+    this.releaseInputOnAnswer = false,
     this.kind = PickerKind.list,
     this.detail = '',
     this.textInput = false,
@@ -277,7 +279,18 @@ class ConversationScreen implements AgentView, RemotePromptView {
   int? compactionBefore;
   void Function()? changed;
   final overlays = <Picker>[];
-  Picker? get picker => overlays.lastOrNull;
+  Picker? get picker {
+    final top = overlays.lastOrNull;
+    // Only a standalone member picker can hand type-ahead to the composer.
+    // An answered overlay still shields the picker below it until removal.
+    if (overlays.length == 1 &&
+        top?.releaseInputOnAnswer == true &&
+        top!.answer.isCompleted) {
+      return null;
+    }
+    return top;
+  }
+
   StreamingBlock? partial;
   FailureBlock? failure;
   int lineCount = 0;

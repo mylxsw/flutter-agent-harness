@@ -31,6 +31,8 @@ import 'package:flutter_agent_harness/configuration.dart';
 import 'usage.dart';
 import 'workspace_info.dart';
 import 'workspace_capabilities.dart';
+import 'agent_settings.dart';
+import 'package:flutter_agent_harness/agent.dart';
 import 'mcp_command.dart';
 import 'hook_commands.dart';
 import 'remote_session.dart';
@@ -100,6 +102,7 @@ Json? executionPrices(Json profile, int? cliBudget) {
 }
 
 String? configuredModelSpec(Settings config) =>
+    config.agents[config.flags['--agent']]?.model ??
     config.flags['--profile'] ??
     config.flags['--model'] ??
     config.defaultModel ??
@@ -175,7 +178,8 @@ class AgentController {
   );
   bool _openedLocalTasks = false;
   Orchestrator? get taskRuntime {
-    if (Platform.isWindows || connectSession != null) return null;
+    if (member != null || Platform.isWindows || connectSession != null)
+      return null;
     try {
       if (engine != null) return engine!.orchestrator;
       final runtime = _localEngine.orchestrator;
@@ -224,8 +228,19 @@ class AgentController {
   }
 
   final Directory workspace;
-  late final store = SessionStore(config.store);
-  late final LocalCapabilities capabilities;
+  SessionStore get store => SessionStore(
+    member == null ? config.store : scopedAgentDirectory('agent-sessions'),
+  );
+
+  Directory scopedAgentDirectory(String directory) {
+    config.store.createSync(recursive: true);
+    return Directory(
+      Workspace(config.store).resolve('$directory/${digest(member!.identity)}'),
+    );
+  }
+
+  late LocalCapabilities capabilities;
+  AgentBinding? member;
   final SandboxVerification Function(SandboxPolicy)? sandboxVerifier;
   late bool sandboxEnabled = config.sandboxEnabled;
   SandboxVerification? _sandbox;
@@ -303,7 +318,18 @@ class AgentController {
 
   DurableSession? session;
   late Json profile;
-  late String permissionMode;
+  late String _permissionMode;
+  String get permissionMode => _permissionMode;
+  set permissionMode(String value) {
+    final agent = member;
+    if (agent != null &&
+        permissionModeRank(config.defaultPermissionMode) <
+            permissionModeRank(value)) {
+      value = config.defaultPermissionMode;
+    }
+    _permissionMode = agent?.capMode(value) ?? value;
+  }
+
   ModelClient? client;
   Cancellation? active;
   Cancellation? get interruptibleTurn => active ?? _submittingCancellation;
@@ -329,8 +355,8 @@ class AgentController {
   String? startupNote;
 
   late final catalog = Catalog(config);
-  late final projectMemory = ProjectMemory(
-    config.store,
+  ProjectMemory get projectMemory => ProjectMemory(
+    member == null ? config.store : scopedAgentDirectory('agent-memory'),
     projectRoot(workspace),
   );
   String? _memoryText;
@@ -342,7 +368,7 @@ class AgentController {
 
   late AgentView view;
   List<String> pendingImagePaths = const [];
-  get _hooks => permissionMode == 'plan'
+  get _hooks => member != null || permissionMode == 'plan'
       ? null
       : configuredHooks(
           config: config,
@@ -360,11 +386,8 @@ class AgentController {
     this.connectSession,
     this.sandboxVerifier,
   }) : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
-    capabilities = workspaceLocalCapabilities(
-      config,
-      this.workspace.path,
-      discoverSkills: true,
-    );
+    member = configuredAgent(config, this.workspace.path);
+    _loadCapabilities();
     // Session identity requires the canonical path to be recorded verbatim.
     if (config.redact(this.workspace.path) != this.workspace.path) {
       throw const FormatException(
@@ -372,6 +395,15 @@ class AgentController {
       );
     }
   }
+
+  void _loadCapabilities() {
+    capabilities = workspaceLocalCapabilities(
+      config,
+      this.workspace.path,
+      discoverSkills: true,
+    );
+  }
+
   String redactApprovalValue(String value) =>
       capabilities.secrets.any(value.contains) ||
           session?.hasInputCredential(value) == true
@@ -444,20 +476,26 @@ class AgentController {
   UsageModel get selectedUsageModel => usageModel(profile);
   UsageRate get usageRate =>
       (model: selectedUsageModel, prices: profile['prices']);
-  List<Directory> get sessions => store
-      .list()
-      .where((dir) => Session.history(dir).first['workspace'] == workspace.path)
-      .toList();
+  List<Directory> get sessions => store.list().where((dir) {
+    final rows = Session.history(dir).toList();
+    if (rows.firstOrNull?['workspace'] != workspace.path) return false;
+    if (digest({'agent': rows.first['agent']}) !=
+        digest({'agent': member?.identity}))
+      return false;
+    return !rows.any((row) => row['type'] == 'agentArchived');
+  }).toList();
   DurableSession bind(
     Directory d, {
     String Function(String)? journalRedactor,
     InputPolicySource Function()? readOfflineInputPolicy,
   }) {
+    AgentBinding.verify(Session.history(d).toList(), member);
     deferredPause = false;
     final bound = session = DurableSession(
       d,
       engine: execution == null ? engine : null,
       store: store,
+      agent: member,
       suppliedWorkspace: workspace,
       redactJournal: journalRedactor ?? config.redact,
       offlineInputPolicy: readOfflineInputPolicy ?? offlineInputPolicy,
@@ -467,12 +505,17 @@ class AgentController {
   }
 
   DurableSession ensure({({String id, int occurrence})? schedule}) =>
-      session ?? bind(store.create(workspace, schedule: schedule));
+      session ??
+      bind(store.create(workspace, schedule: schedule, agent: member));
 
   Future<void> closeSession() async {
     _detachRemote();
     await session?.close();
     session = null;
+    if (member != null) {
+      await capabilities.close();
+      _loadCapabilities();
+    }
     _remoteSandbox = null;
     _reportedSandboxFallback = false;
   }
@@ -506,12 +549,23 @@ class AgentController {
   /// against the known models, and an ID nothing knows is used as a custom
   /// ID on the current connection.
   void select(String spec, {bool startup = false}) {
+    if (member != null && !startup) {
+      throw const FormatException(
+        'Start a new agent to choose a different model.',
+      );
+    }
     final chosen = resolveModelSelection(
       config,
       catalog,
       spec,
       current: startup ? null : profile,
     );
+    if (member case final agent?) {
+      chosen.remove('instructionsFile');
+      chosen['instructions'] = agent.definition.instructions;
+      if (agent.definition.thinkingLevel case final level?)
+        chosen['thinkingLevel'] = level;
+    }
     if (chosen['instructionsFile'] != null)
       chosen['instructionsFile'] = config.paths.absolute(
         chosen['instructionsFile'],
@@ -529,6 +583,7 @@ class AgentController {
   /// The favorite after the current model, or before it when [step] is -1,
   /// for Ctrl+P and Shift+Ctrl+P.
   String? nextFavorite([int step = 1]) {
+    if (member != null) return null;
     final list = config.favorites;
     if (list.isEmpty) return null;
     final current = profile['profile'] ?? modelName;
@@ -542,6 +597,9 @@ class AgentController {
   /// brief adds no workflow of its own, so approvals come up as often as
   /// they did without it.
   String instructions(String? configured) {
+    if (member case final agent?) {
+      return appendProjectMemory(agent.definition.instructions, _memoryText)!;
+    }
     final parts = <String>[
       configured ??
           'You are harness, a coding agent working in the user\'s terminal. '
@@ -574,7 +632,7 @@ class AgentController {
     final matches = sessions
         .where((d) => p.basename(d.path).startsWith(id))
         .toList();
-    if (matches.isEmpty) {
+    if (matches.isEmpty && member == null) {
       final other = store
           .list()
           .where((d) => p.basename(d.path) == id)
@@ -609,6 +667,7 @@ class AgentController {
   }
 
   void initialize({bool banner = true, bool sessionNotices = true}) {
+    member?.checkAuthority();
     final flags = config.flags;
     for (final warning in config.warnings) line(warning);
     final spec = configuredModelSpec(config);
@@ -622,6 +681,7 @@ class AgentController {
     permissionMode = parsePermissionMode(
       flags['--permission-mode'] ?? profile['permissionMode'],
     );
+
     if (flags['--session'] != null) {
       bind(findSession(flags['--session']!));
       recoveryNotice();
@@ -649,6 +709,7 @@ class AgentController {
       line(
         'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${session!.transcript.starts.length} turns)'}\n  model      $modelName\n  permissions $permissionMode\n  store      ${store.directory.path}\n  note       ${_sandboxTransitionNotice() ?? sandboxStatus}\nType a message, or /help.',
       );
+    if (banner && member != null) line(memberStatus);
     if (client == null && banner) line(catalog.keyRequired(using));
     if (!sessionNotices) return;
     for (final d in sessions) {
@@ -687,10 +748,72 @@ class AgentController {
       ).kind,
     },
   };
+  Future<void> switchMember(String name) async {
+    if (connectSession != null) {
+      throw const FormatException(
+        'Start with --agent NAME or --standalone to select an agent.',
+      );
+    }
+    if (interruptibleTurn != null) {
+      throw const FormatException(
+        'Stop the active turn before switching agents.',
+      );
+    }
+    final previous = config.flags['--agent'];
+    config.flags['--agent'] = name;
+    final AgentBinding next;
+    try {
+      next = configuredAgent(config, workspace.path)!;
+      resolveModelSelection(config, catalog, next.definition.model);
+    } finally {
+      if (previous == null) {
+        config.flags.remove('--agent');
+      } else {
+        config.flags['--agent'] = previous;
+      }
+    }
+    await closeSession();
+    await capabilities.close();
+    member = next;
+    config.flags['--agent'] = name;
+    _loadCapabilities();
+    select(next.definition.model, startup: true);
+    permissionMode =
+        config.flags['--permission-mode'] ?? profile['permissionMode'];
+    loadProjectMemory();
+  }
+
+  Future<void> archiveMember() async {
+    final current = session;
+    if (member == null || current == null || interruptibleTurn != null) {
+      throw const FormatException('Open an idle agent session to archive it.');
+    }
+    await current.archiveAgent();
+    await closeSession();
+  }
+
+  String get memberStatus {
+    final agent = member?.definition;
+    if (agent == null) return 'Default session';
+    String names(Set<String> values) =>
+        values.isEmpty ? 'none' : (values.toList()..sort()).join(', ');
+    return [
+      'Agent: ${agent.name}',
+      'Tools: ${names(agent.tools)}',
+      'Skills: ${names(agent.skills)}',
+      'MCP: ${names(agent.mcp)}',
+      'Session: ${session == null ? 'new' : p.basename(session!.directory.path)}',
+    ].join('\n');
+  }
+
   PolicyOptions get policy => PolicyOptions(
+    agent: member,
     permissionMode: permissionMode,
     sandbox: sandbox,
-    privatePaths: [config.file.path],
+    policyHome: member == null
+        ? null
+        : Directory(p.join(config.store.path, 'policy')),
+    privatePaths: [config.file.path, if (member != null) config.store.path],
     capabilities: capabilities.tools,
     decideWithReason: execution == null ? view.approve : null,
     filterOutput: config.secrets.isEmpty
@@ -822,7 +945,10 @@ class AgentController {
     }
     final cliBudget = execution?.budgetMicros;
     final prices = executionPrices(profile, cliBudget);
-    final roles = catalog.resolveSubagentRoles();
+    member?.checkAuthority();
+    final roles = member == null
+        ? catalog.resolveSubagentRoles()
+        : const <Never>[];
     final s = ensure();
     final rate = usageRate;
     final turnConnection = using;

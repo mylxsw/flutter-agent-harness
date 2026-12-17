@@ -67,10 +67,8 @@ class _HarnessState extends State<HarnessApp> {
     }
   }
 
-  late final archive = PromptHistory(
-    ui.agent.store.directory,
-    ui.agent.workspace,
-  );
+  PromptHistory get archive =>
+      PromptHistory(ui.agent.store.directory, ui.agent.workspace);
   late final palette = Palette(monochrome);
   late final demo = DemoPlayer(ui, refresh);
   final history = <String>[];
@@ -81,6 +79,7 @@ class _HarnessState extends State<HarnessApp> {
   String historyDraft = '';
   int historyIndex = 0, paletteIndex = 0;
   bool busy = false, expanded = false;
+  bool selectingMember = false;
   DateTime? idleInterrupt;
   String hint = '', queued = '';
 
@@ -177,6 +176,7 @@ class _HarnessState extends State<HarnessApp> {
   }
 
   Future<void> submit(String raw, {bool followUp = false}) async {
+    if (selectingMember) return;
     final message = ui.clean(raw).trim();
     final isCommand =
         message.startsWith('/') && !message.startsWith('//') || message == '?';
@@ -287,10 +287,28 @@ class _HarnessState extends State<HarnessApp> {
   /// belongs to the session it was run in, so a switch drops it.
   Future<void> command(String message) async {
     final before = ui.agent.session?.directory.path;
-    await ui.command(message);
-    if (ui.agent.session?.directory.path != before) {
-      shared.clear();
-      await recoverSession();
+    final member = ui.agent.member;
+    final selecting =
+        ui.agent.active == null &&
+        message.startsWith('/') &&
+        parseSlash(message).first == '/agents';
+    if (selecting) selectingMember = true;
+    try {
+      await ui.command(message);
+      if (ui.agent.member != member) {
+        shared.clear();
+        history
+          ..clear()
+          ..addAll(archive.read().map(ui.clean));
+        historyIndex = history.length;
+        historyDraft = '';
+      }
+      if (ui.agent.session?.directory.path != before) {
+        shared.clear();
+        await recoverSession();
+      }
+    } finally {
+      if (selecting) selectingMember = false;
     }
   }
 
@@ -572,7 +590,7 @@ class _HarnessState extends State<HarnessApp> {
               constraints: BoxConstraints(maxHeight: c.maxHeight - 4),
               child: Focusable(
                 focused: true,
-                onKeyEvent: key,
+                onKeyEvent: (event) => inlinePickerKey(event, picker),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 1),
                   child: pickerPanel(

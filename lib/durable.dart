@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
+import 'agent.dart';
 import 'engine.dart' show HarnessEngine;
 import 'orchestrator.dart';
 import 'tasks.dart'
@@ -232,9 +233,42 @@ class DurableSession {
   Directory get directory =>
       _directory ?? (throw StateError('File session required'));
   final SessionRepository repository;
-  Future<Transcript> read() async =>
-      Transcript.fold(await repository.history());
-  Future<SessionJournal> _open() => repository.open(redact: redactJournal);
+  final AgentBinding? agent;
+
+  Future<Transcript> read() async {
+    final rows = await repository.history();
+    AgentBinding.verify(rows, agent);
+    return Transcript.fold(rows);
+  }
+
+  Future<SessionJournal> _open() async {
+    final writer = await repository.open(redact: redactJournal);
+    try {
+      AgentBinding.verify(writer.rows, agent);
+      return writer;
+    } catch (_) {
+      await writer.close();
+      rethrow;
+    }
+  }
+
+  /// Archive an idle named session under its exclusive writer lease.
+  Future<void> archiveAgent() async {
+    if (agent == null || _closing != null || _turnToken != null) {
+      throw StateError('Archiving requires an idle named agent session.');
+    }
+    final writer = await _open();
+    try {
+      if (Transcript.fold(writer.rows).unresolved.isNotEmpty) {
+        throw StateError(
+          'Resolve the agent session’s outstanding effects before archiving.',
+        );
+      }
+      writer.record({'type': 'agentArchived'});
+    } finally {
+      await writer.close();
+    }
+  }
 
   /// No file tools or workspace access unless explicitly supplied by the host.
   DurableSession.stored(
@@ -242,6 +276,7 @@ class DurableSession {
     this.engine,
     this.redactJournal,
     this.suppliedWorkspace,
+    this.agent,
   }) : _directory = null,
        store = null,
        offlineInputPolicy = null;
@@ -257,6 +292,7 @@ class DurableSession {
     this.suppliedWorkspace,
     this.redactJournal,
     this.offlineInputPolicy,
+    this.agent,
   }) : _directory = directory,
        repository = FileSessionRepository(directory);
   final _jobs = CommandJobs();
@@ -519,7 +555,12 @@ class DurableSession {
     });
   }
 
-  Transcript get transcript => Transcript.fold(Session.history(directory));
+  Transcript get transcript {
+    final rows = Session.history(directory).toList();
+    AgentBinding.verify(rows, agent);
+    return Transcript.fold(rows);
+  }
+
   bool _hasFileHistory(Transcript state) {
     if (state.events.any(
       (e) =>
@@ -1181,6 +1222,9 @@ class DurableSession {
       final planningEvents = [...state.events];
       if (options != null && hostPolicy != null)
         throw ArgumentError('Supply one policy');
+      if (agent != null && (options?.agent != agent || hostPolicy != null)) {
+        throw ArgumentError('Wrong agent policy scope');
+      }
       final workspace = _directory != null || suppliedWorkspace != null
           ? files(state)
           : null;
@@ -1193,6 +1237,7 @@ class DurableSession {
               options,
               _scope(state, workspace),
               files: workspace,
+              sessionScope: state.events.first['sessionId'],
               history: state.events,
             )
           : createPolicy(
@@ -1212,6 +1257,9 @@ class DurableSession {
         disabled,
         () => state.events,
       );
+      if (agent case final binding?) {
+        registry.removeWhere((name, tool) => !binding.allowsTool(name, tool));
+      }
       if (policy case final ConnectedToolRegistry connected
           when registry.containsKey('mcp_invoke') ||
               registry.containsKey('capability_discover')) {
@@ -1242,6 +1290,7 @@ class DurableSession {
           writer?.record(event);
         },
         dryRun ? null : summarizer,
+        checkAuthority: agent?.checkAuthority,
         commit: writer is BufferedEventLog
             ? (writer as BufferedEventLog).flush
             : null,
@@ -2068,6 +2117,8 @@ class DurableSession {
     int outputReserve = 8192,
     Json? prices,
   }) {
+    if (agent != null)
+      throw StateError('Send a new turn to revise an agent reply.');
     int? standaloneBudgetLock;
     return _editReply(
       expectedSequence,
@@ -2356,6 +2407,17 @@ class DurableSession {
       );
     }
 
+    if (agent != null) {
+      agent!.checkAuthority();
+      if (model != null)
+        throw ArgumentError('Named agents require a model client.');
+      client ??= agent!.definition.buildClient();
+      if (hostPolicy != null || taskEnvironment != null || hooks != null) {
+        throw ArgumentError('Named agents require scoped host policy.');
+      }
+      policy ??= PolicyOptions(agent: agent);
+    }
+    if (policy?.agent != agent) throw ArgumentError('Wrong agent policy scope');
     if (policy != null && hostPolicy != null)
       throw ArgumentError('Supply one policy');
     if (_idleJobFlush case final flush?) await flush;
@@ -2730,6 +2792,7 @@ class DurableSession {
           policy,
           _scope(state, workspace),
           files: workspace,
+          sessionScope: writer.sessionId,
           history: state.events,
           record: (e) => writer.record({'runId': turn, ...e}),
         );
@@ -2793,6 +2856,9 @@ class DurableSession {
         disabled,
         client == null ? null : () => writer.rows,
       );
+      if (agent case final binding?) {
+        baseTools.removeWhere((name, tool) => !binding.allowsTool(name, tool));
+      }
       for (final call in checkpointCalls) {
         final tool = baseTools[call['name']];
         if (!fileToolNames.contains(call['name'])) continue;
@@ -3108,6 +3174,7 @@ class DurableSession {
       }
 
       final run = Run(
+        checkAuthority: agent?.checkAuthority,
         commitDependencies: dependencies,
         hooks: hooks,
         validateAnswer: validateAnswer,
@@ -3252,6 +3319,7 @@ class DurableSession {
                 commit: writer is BufferedEventLog || dependencies != null
                     ? commitContext
                     : null,
+                checkAuthority: agent?.checkAuthority,
                 modelIdentity: _attemptModel(policy),
                 compactionRatio: compactionRatio?.toDouble() ?? 0.8,
               ),

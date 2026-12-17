@@ -1,6 +1,7 @@
 /// Embedded host API. File-based CLI adapters are optional.
 library;
 
+export 'agent.dart';
 export 'engine.dart';
 export 'durable.dart'
     show DurableSession, TurnOutcome, UnknownEffect, GrantRecoveryRequired;

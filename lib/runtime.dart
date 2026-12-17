@@ -415,6 +415,7 @@ class Run {
   final int? stallRepeat;
   final ContextPlanner? planner;
   final Future<void> Function()? commitDependencies;
+  final void Function()? checkAuthority;
   final BudgetLedger? ledger;
   final int outputReserve;
 
@@ -486,6 +487,7 @@ class Run {
     this.stallRepeat,
     this.planner,
     this.commitDependencies,
+    this.checkAuthority,
     this.ledger,
     this.outputReserve = 8192,
     this.instructionTokenEstimate = 0,
@@ -1672,6 +1674,7 @@ class Run {
     }
 
     Future<void> refreshInventory() async {
+      checkAuthority?.call();
       if (policy case final ConnectedToolRegistry registry
           when mcp != null || _tools.containsKey('capability_discover')) {
         final connected = await registry.connectedTools();
@@ -1800,6 +1803,7 @@ class Run {
           continue;
         }
         try {
+          checkAuthority?.call();
           counted = await (native as TokenCounter).countInput(
             view,
             _schemas,
@@ -1979,6 +1983,7 @@ class Run {
       }
 
       Future<Reply> request() async {
+        checkAuthority?.call();
         if (native == null) return model!(List.unmodifiable(history), _schemas);
         await for (final event in native.stream(
           List.unmodifiable(view),

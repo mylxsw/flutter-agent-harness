@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'agent_settings.dart';
+import 'package:flutter_agent_harness/agent.dart';
 import 'package:flutter_agent_harness/configuration.dart';
 import 'dart:io';
 import 'paths.dart';
@@ -49,6 +51,7 @@ class Settings {
       : data.containsKey('store')
       ? 'config'
       : 'default';
+  late final Map<String, AgentDefinition> agents;
   Json get connections => data['connections'];
   Json get aliases => data['aliases'];
   Json get subagentRoles => data['subagentRoles'] as Json? ?? const {};
@@ -212,6 +215,7 @@ class Settings {
         throw const FormatException('Invalid subagentRoles entry.');
       }
     }
+    agents = agentDefinitions(data);
     store = Directory(paths.store(data['store']));
     for (final c in connections.values) {
       final key = host.environment[c['apiKeyEnv']];

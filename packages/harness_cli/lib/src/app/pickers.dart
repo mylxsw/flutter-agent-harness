@@ -123,7 +123,34 @@ extension ConversationActions on ConversationScreen {
       case '/tasks':
         await showTasks();
         return;
+      case '/agents':
+        if (agent.connectSession != null) {
+          notice('Start with --agent NAME or --standalone to select an agent.');
+          return;
+        }
+        title = 'Named agents';
+        hint = 'Enter select · Esc cancel';
+        for (final member in agent.config.agents.values) {
+          options.add(
+            Option('${member.name}  ${member.model}', '/agents ${member.name}'),
+          );
+        }
+      case '/agent':
+        await choose(
+          Picker(
+            'Active agent',
+            [Option('Close', 'close')],
+            kind: PickerKind.help,
+            detail: agent.memberStatus,
+            hint: 'Esc close',
+          ),
+        );
+        return;
       case '/model':
+        if (agent.member != null) {
+          notice('Use /agents to choose another member.');
+          return;
+        }
         await modelPicker();
         return;
       case '/connect':
@@ -266,7 +293,14 @@ extension ConversationActions on ConversationScreen {
           await modelPicker(filter: parseSlash(message)[1]);
           return;
         }
-        if (message == '/new' || message.startsWith('/resume ')) replay();
+        if (words.first == '/agents' || words.first == '/archive') {
+          intro
+            ..clear()
+            ..add(WelcomeBlock.of(agent));
+          replay();
+        } else if (message == '/new' || message.startsWith('/resume ')) {
+          replay();
+        }
         return;
     }
     final selected = await choose(
@@ -274,6 +308,7 @@ extension ConversationActions on ConversationScreen {
         title,
         options,
         kind: message.startsWith('/rules') ? PickerKind.rules : PickerKind.list,
+        releaseInputOnAnswer: message == '/agents',
         filterable: [
           '/model',
           '/provider',
@@ -297,6 +332,10 @@ extension ConversationActions on ConversationScreen {
       return;
     }
     if (selected.startsWith('/rules revoke ') && !await confirmRevoke()) return;
+    if (selected.startsWith('/agents ')) {
+      await command(selected);
+      return;
+    }
     await agent.slash(selected);
     if (selected.startsWith('/resume ')) replay();
   }

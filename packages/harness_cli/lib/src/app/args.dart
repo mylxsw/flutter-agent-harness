@@ -31,6 +31,7 @@
     '--workspace',
     '--store',
     '--model',
+    '--agent',
     '--permission-mode',
     '--schema',
     '--max-turns',

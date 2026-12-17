@@ -6,6 +6,7 @@ import 'workspace_info.dart';
 /// The startup card. It is drawn once and scrolls away with the conversation.
 class WelcomeBlock extends Block {
   final String workspace, model, permissionMode;
+  final String? member;
   final GitStatus? git;
   final ProjectNotes? notes;
   final bool missingKey;
@@ -14,6 +15,7 @@ class WelcomeBlock extends Block {
   final List<SessionSummary> recent;
   WelcomeBlock({
     required this.workspace,
+    this.member,
     required this.model,
     required this.permissionMode,
     required this.git,
@@ -45,11 +47,12 @@ class WelcomeBlock extends Block {
       }
     }
     return WelcomeBlock(
+      member: agent.member?.definition.name,
       workspace: homePath(agent.workspace.path, agent.env),
       model: agent.demo ? 'scripted' : agent.modelName,
       permissionMode: agent.permissionMode,
       git: GitStatus.read(agent.workspace),
-      notes: agent.notes,
+      notes: agent.member == null ? agent.notes : null,
       missingKey: agent.client == null,
       resumed: session != null,
       resumedTurns: session?.transcript.starts.length ?? 0,

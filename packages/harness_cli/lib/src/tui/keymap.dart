@@ -177,7 +177,31 @@ extension _Keyboard on _HarnessState {
     return false;
   }
 
+  bool inlinePickerKey(KeyboardEvent event, Picker rendered) {
+    if (!rendered.releaseInputOnAnswer ||
+        !rendered.answer.isCompleted ||
+        ui.picker != null) {
+      return key(event);
+    }
+
+    // The old panel can keep focus until the next frame. Treat keys in
+    // that frame as draft input and require a fresh Enter to submit it.
+    // Nocterm also represents an input burst as an internal paste event.
+    final text = event.matches(LogicalKey.keyV, ctrl: true)
+        ? ClipboardManager.paste()
+        : !event.isControlPressed && !event.isAltPressed && !event.isMetaPressed
+        ? event.character
+        : null;
+    if (text != null &&
+        text.runes.every((rune) => rune >= 0x20 && rune != 0x7f)) {
+      composer.text = ui.clean(composer.text + text);
+      refresh();
+    }
+    return true;
+  }
+
   bool pickerKey(KeyboardEvent e, Picker picker) {
+    if (picker.answer.isCompleted) return true;
     final k = e.logicalKey;
     if (k == LogicalKey.escape) {
       if (picker.kind == PickerKind.approval && picker.showDetail) {
@@ -360,8 +384,11 @@ extension _Keyboard on _HarnessState {
   void cyclePermissionMode() {
     final agent = ui.agent;
     final index = permissionModes.indexOf(agent.permissionMode);
-    agent.permissionMode =
-        permissionModes[(index + 1) % permissionModes.length];
+    for (var offset = 1; offset <= permissionModes.length; offset++) {
+      final next = permissionModes[(index + offset) % permissionModes.length];
+      agent.permissionMode = next;
+      if (agent.permissionMode == next) break;
+    }
     refresh();
   }
 

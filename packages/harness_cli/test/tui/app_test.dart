@@ -145,6 +145,43 @@ void main() {
     expect(ready(), isTrue, reason: t.terminalState.getText());
   }
 
+  test('answered picker releases input synchronously', () async {
+    final completed = screen.choose(
+      Picker('Named agents', [
+        Option('Copywriter', '/agents copywriter'),
+      ], releaseInputOnAnswer: true),
+    );
+    expect(screen.picker?.title, 'Named agents');
+    screen.resolve('/agents copywriter');
+    expect(screen.picker, isNull);
+    expect(await completed, '/agents copywriter');
+  });
+
+  test(
+    'answered stacked picker shields an armed approval in the same input batch',
+    () async {
+      for (final answer in ['select', null]) {
+        final approval = Picker('Approve', [
+          Option('Allow once', 'once', key: '1'),
+        ], kind: PickerKind.approval);
+        final approvalResult = screen.choose(approval);
+        final top = Picker('Select', [
+          Option('Select', 'select'),
+        ], releaseInputOnAnswer: true);
+        final topResult = screen.choose(top);
+        expect(DateTime.now().isBefore(approval.armed), isFalse);
+        screen.resolve(answer);
+        expect(screen.picker, same(top));
+        screen.resolve('once');
+        expect(approval.answer.isCompleted, isFalse);
+        expect(await topResult, answer);
+        expect(screen.picker, same(approval));
+        screen.resolve(null);
+        expect(await approvalResult, isNull);
+      }
+    },
+  );
+
   test('live tasks show approvals, results and one-click cancel', () async {
     await testNocterm('tasks', (t) async {
       final feed = _TaskFeed();
