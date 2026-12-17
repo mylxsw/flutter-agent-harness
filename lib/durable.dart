@@ -36,6 +36,7 @@ export 'transcript.dart' show GrantRecoveryRequired;
 export 'session_repository.dart' show UnknownEffect, WorkspaceEffectConflict;
 
 part 'src/agent_binding.dart';
+part 'src/expert_handoff.dart';
 
 Json _attemptModel(PolicyOptions? options) => {
   for (final field in ['connection', 'provider', 'model'])
@@ -230,10 +231,29 @@ class DurableSession {
       _directory ?? (throw StateError('File session required'));
   final SessionRepository repository;
   final AgentBinding? agent;
+  String? _handoffParent;
+  BudgetCeiling Function(List<Json>)? _handoffBudget;
+  String? _handoffCurrency;
+
+  ({
+    String request,
+    String input,
+    bool resume,
+    ExpertLimits limits,
+    Cancellation? cancel,
+  })?
+  _expertAdmission;
+
+  void _verifyScope(List<Json> rows) {
+    AgentBinding.verify(rows, agent);
+    if (rows.firstOrNull?['handoffParent'] != _handoffParent) {
+      throw StateError('Open the logical conversation to use its expert.');
+    }
+  }
 
   Future<List<Json>> _authorizedHistory() async {
     final rows = await repository.history();
-    AgentBinding.verify(rows, agent);
+    _verifyScope(rows);
     return rows;
   }
 
@@ -244,11 +264,11 @@ class DurableSession {
     return SessionWriter.open(
       file.directory,
       redact: redactJournal,
-      onVerifiedHistory: (rows) => AgentBinding.verify(rows, agent),
+      onVerifiedHistory: _verifyScope,
     );
   }
 
-  Future<SessionJournal> _open() async {
+  Future<SessionJournal> _open({bool controlHandoff = false}) async {
     agent?.checkAuthority();
     final SessionJournal writer;
     try {
@@ -261,7 +281,10 @@ class DurableSession {
       rethrow;
     }
     try {
-      AgentBinding.verify(writer.rows, agent);
+      _verifyScope(writer.rows);
+      if (!controlHandoff && _activeExpert(writer.rows) != null) {
+        throw StateError('An expert owns this conversation. Return first.');
+      }
       return writer;
     } catch (_) {
       await writer.close();
@@ -595,7 +618,7 @@ class DurableSession {
 
   Transcript get transcript {
     final rows = Session.history(directory).toList();
-    AgentBinding.verify(rows, agent);
+    _verifyScope(rows);
     return Transcript.fold(rows);
   }
 
@@ -2507,6 +2530,23 @@ class DurableSession {
     if (_closing != null) throw StateError('Session is closed');
     final parent = agent?.parentAuthority;
     images = List.unmodifiable(images);
+    if (_expertAdmission case final admission?) {
+      if (admission.request != request ||
+          admission.resume != resume ||
+          admission.input != requestInputDigest(task, images) ||
+          addTokens != null ||
+          addCost != null) {
+        throw StateError('The expert submission differs from its admission.');
+      }
+      final limits = admission.limits;
+      tokenBudget = limits.tokenBudget;
+      costLimit = limits.costLimit;
+      deadline = limits.deadline;
+      maxTurns = limits.maxTurns;
+      cancel = admission.cancel ?? cancel;
+      if (!resume)
+        ExpertHandoff.validatePricing(costLimit, _handoffCurrency, prices);
+    }
     if (resume && images.isNotEmpty) {
       throw const FormatException('Attach images to a new turn');
     }
@@ -2724,6 +2764,10 @@ class DurableSession {
           duplicateResume(state, false) ??
           duplicate(state, request, task, active: false, images: images);
       if (prior != null) return prior;
+      if (_handoffParent == null &&
+          _expertRequest(writer.rows, request) != null) {
+        throw StateError('This request already belongs to an expert.');
+      }
       final inputReceipt = state.events
           .where(
             (e) => e['type'] == 'inputReceived' && e['requestId'] == request,
@@ -2798,8 +2842,48 @@ class DurableSession {
           pause['reason'] == 'awaitingAnswer' ? 8 : 7,
           answer: 'Resume or cancel the paused turn',
         );
+      DateTime? expertDeadlineUpdate;
       if (resume) {
         turn = pause!['runId'];
+        if (_expertAdmission != null) {
+          final history = state.events.where((e) => e['runId'] == turn);
+          final original = history
+              .where((e) => e['type'] == 'constraintsDeclared')
+              .lastOrNull;
+          ExpertHandoff.validatePricing(
+            original?['costMicros'],
+            _handoffCurrency,
+            original?['prices'],
+          );
+          final requested = deadline;
+          DateTime? savedDeadline;
+          for (final row in history) {
+            if (row['deadline'] case final String saved) {
+              final bound = DateTime.parse(saved);
+              if (savedDeadline == null || bound.isBefore(savedDeadline)) {
+                savedDeadline = bound;
+              }
+            }
+          }
+          if (savedDeadline != null &&
+              (requested == null || !requested.isBefore(savedDeadline))) {
+            deadline = savedDeadline;
+          } else {
+            expertDeadlineUpdate = requested;
+          }
+          if (deadline case final bound?
+              when !(clock ?? wallClock)().isBefore(bound)) {
+            if (expertDeadlineUpdate != null) {
+              writer.record({
+                'type': 'budgetExtended',
+                'runId': turn,
+                'deadline': bound.toIso8601String(),
+                'requestId': request,
+              });
+            }
+            return TurnOutcome(turn, 'paused', 7, answer: 'Deadline reached.');
+          }
+        }
         // Check before consuming the checkpoint or extending any limits,
         // even when this turn does not expose task tools.
         if (client != null) {
@@ -2891,30 +2975,42 @@ class DurableSession {
       final limits = previousRows
           .where((e) => e['type'] == 'constraintsDeclared')
           .lastOrNull;
-      final requestedDeadline = resume ? deadline : null;
+      final requestedDeadline = _expertAdmission == null
+          ? (resume ? deadline : null)
+          : expertDeadlineUpdate;
       if (resume) {
         tokenBudget = limits?['tokenBudget'];
         costLimit = limits?['costMicros'];
         prices = limits?['prices'];
         stallRepeat = limits?['stallRepeat'];
-        final previousDeadline = previousRows
-            .where((e) => e['deadline'] != null)
-            .lastOrNull?['deadline'];
-        deadline ??= previousDeadline == null
-            ? null
-            : DateTime.parse(previousDeadline);
+        if (_expertAdmission != null) {
+          maxTurns = limits?['maxTurns'];
+        } else {
+          final previousDeadline =
+              previousRows
+                      .where((e) => e['deadline'] != null)
+                      .lastOrNull?['deadline']
+                  as String?;
+          deadline ??= previousDeadline == null
+              ? null
+              : DateTime.parse(previousDeadline);
+        }
         outputReserve ??= limits?['outputReserve'];
       }
       if ((tokenBudget != null ||
               costLimit != null ||
               deadline != null ||
-              stallRepeat != null) &&
+              stallRepeat != null ||
+              _expertAdmission != null) &&
           !resume)
         writer.record({
           'type': 'constraintsDeclared',
           'runId': turn,
           if (tokenBudget != null) 'tokenBudget': tokenBudget,
-          if (costLimit != null) ...{'costMicros': costLimit, 'prices': prices},
+          if (costLimit != null) 'costMicros': costLimit,
+          if (costLimit != null || _handoffCurrency != null) 'prices': prices,
+          if (_expertAdmission != null && maxTurns != null)
+            'maxTurns': maxTurns,
           if (deadline != null) 'deadline': deadline.toIso8601String(),
           if (stallRepeat != null) 'stallRepeat': stallRepeat,
           'outputReserve': outputReserve ?? 8192,
@@ -3189,13 +3285,16 @@ class DurableSession {
           e['taskWait'] != null ||
           e['type'] == 'toolFinished' && e['name'] == 'task_dispatch';
       final history = [
-        if (sessionLimit != null || accounting != null)
+        if (sessionLimit != null ||
+            accounting != null ||
+            _handoffBudget != null)
           for (final e in writer.rows)
             if (budgetEvent(e)) e,
         if (!resume) {'type': 'runStarted', 'runId': turn},
       ];
       var caps = sessionLimit;
       BudgetCeiling sessionRemaining() =>
+          _handoffBudget?.call(history) ??
           _remaining(taskDirectory, accounting, history, caps);
 
       // Only detached children need another read. Use the session lease so
@@ -3302,6 +3401,7 @@ class DurableSession {
                   extendedCost == null &&
                   sessionLimit == null &&
                   taskRuntime == null &&
+                  _handoffBudget == null &&
                   parent == null
           ? null
           : BudgetLedger(
@@ -3316,7 +3416,10 @@ class DurableSession {
               costLimit: extendedCost,
               shared: parent?._ledger,
               independentPrices: parent != null,
-              sessionRemaining: sessionLimit != null || taskRuntime != null
+              sessionRemaining:
+                  sessionLimit != null ||
+                      taskRuntime != null ||
+                      _handoffBudget != null
                   ? sessionRemaining
                   : null,
             );
@@ -3373,6 +3476,19 @@ class DurableSession {
             }
           },
         );
+      }
+
+      void Function(Json)? scopedOutput(void Function(Json)? output) {
+        if (output == null || agent == null) return output;
+        return (event) {
+          try {
+            agent!.checkAuthority();
+          } catch (_) {
+            token.cancel();
+            return;
+          }
+          output(event);
+        };
       }
 
       final run = Run(
@@ -3460,8 +3576,8 @@ class DurableSession {
             : null,
         batchCheckpointAudit: expectedPauseSequence != null,
         logDeltas: logDeltas,
-        onDelta: onDelta,
-        onThinkingDelta: onThinkingDelta,
+        onDelta: scopedOutput(onDelta),
+        onThinkingDelta: scopedOutput(onThinkingDelta),
         respond: promptQuestion == null
             ? null
             : (q) async {

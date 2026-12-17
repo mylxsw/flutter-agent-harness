@@ -231,6 +231,7 @@ class Sessions {
     String? workspace,
     ({String id, int occurrence})? schedule,
     AgentBinding? agent,
+    String? handoffParent,
   }) {
     if (agent != null && agent.identity['workspace'] != workspace) {
       throw ArgumentError('Agent workspace differs from session.');
@@ -241,6 +242,7 @@ class Sessions {
         'type': 'sessionCreated',
         if (workspace != null) 'workspace': workspace,
         if (agent != null) 'agent': agent.identity,
+        if (handoffParent != null) 'handoffParent': handoffParent,
         if (schedule != null)
           'schedule': {'id': schedule.id, 'occurrence': schedule.occurrence},
       },
@@ -249,7 +251,8 @@ class Sessions {
 
   Future<String> branch(String id, int sequence) async {
     final source = await store.read(_key(id));
-    if (source.rows.firstOrNull?['agent'] != null) {
+    if (source.rows.firstOrNull?['agent'] != null ||
+        source.rows.any((row) => row['type'] == 'expertHandoff')) {
       throw StateError('Named agent sessions cannot be branched.');
     }
     final rows = branchPrefix(

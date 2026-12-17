@@ -127,9 +127,9 @@ Future<int> runExec(
           : (answer) => _validatedOutput(schema, config, answer),
     );
     outcomeReceived = true;
+    final transcript = controller.lastTurnTranscript ?? session.transcript;
     await controller.close();
     controller = null;
-    final transcript = session.transcript;
     final end = transcript.finishes[outcome.turnId];
     final pause = transcript.pause;
     final reason = end?['reason'] ?? pause?['reason'];

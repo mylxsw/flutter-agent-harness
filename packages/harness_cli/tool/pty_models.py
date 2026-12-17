@@ -129,10 +129,11 @@ class Screen:
 
 
 class ScreenTerminal(Terminal):
-    def __init__(self, args, env=None):
-        super().__init__(args, env)
-        self.screen = Screen()
-        self.resize(self.screen.cols)
+    def __init__(self, args, env=None, *, columns=110):
+        # Set the dimensions before the child starts. Resizing during terminal
+        # initialization can race the TUI's initial layout and signal handler.
+        super().__init__(args, env, columns=columns)
+        self.screen = Screen(cols=columns)
 
     def drain(self, timeout):
         if select.select([self.master], [], [], timeout)[0]:

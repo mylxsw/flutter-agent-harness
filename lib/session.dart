@@ -141,6 +141,8 @@ abstract class SessionJournal
         'runId',
         'turnId',
         'requestId',
+        'handoffParent',
+        'expertSession',
         'cancelReceipt',
         'toolCallId',
         'parentToolCallId',
@@ -176,6 +178,7 @@ abstract class SessionJournal
           'taskWait',
           'taskReceipt',
           'taskInvocation',
+          'expert',
         ]) {
           if (!identical(original[field], saved[field]) &&
               jsonEncode(original[field]) != jsonEncode(saved[field]))
@@ -217,6 +220,10 @@ abstract class SessionJournal
       }
 
       check(evidence, row);
+      if (const {'expertHandoff', 'expertRequest'}.contains(event['type']) &&
+          event['input'] != row['input']) {
+        invalid();
+      }
     }
     if (event['requestInputSha256'] case final String identity
         when event['type'] == 'runStarted' &&
@@ -462,6 +469,7 @@ class SessionStore {
     Directory workspace, {
     ({String id, int occurrence})? schedule,
     AgentBinding? agent,
+    String? handoffParent,
   }) {
     final path = workspace.resolveSymbolicLinksSync();
     if (!Directory(path).existsSync())
@@ -479,6 +487,7 @@ class SessionStore {
         'type': 'sessionCreated',
         'workspace': path,
         if (agent != null) 'agent': agent.identity,
+        if (handoffParent != null) 'handoffParent': handoffParent,
         if (schedule != null)
           'schedule': {'id': schedule.id, 'occurrence': schedule.occurrence},
       },
@@ -508,7 +517,11 @@ class SessionStore {
   Directory branch(Directory workspace, String sourceId, int sequence) {
     final path = workspace.resolveSymbolicLinksSync();
     final source = resolveId(sourceId);
-    if (Session.history(source).first['agent'] != null) {
+    if (Session.history(source).any(
+      (row) =>
+          row['agent'] != null && row['type'] == 'sessionCreated' ||
+          row['type'] == 'expertHandoff',
+    )) {
       throw const FormatException('Named agent sessions cannot be branched.');
     }
     final prefix = branchPrefix(
@@ -579,7 +592,7 @@ class SessionStore {
             FileSystemEntityType.directory &&
         FileSystemEntity.typeSync(journal, followLinks: false) ==
             FileSystemEntityType.file) {
-      final first = Session.history(direct).firstOrNull;
+      final first = Session.header(direct);
       if (first?['type'] == 'sessionCreated' && first?['sessionId'] == id) {
         return direct;
       }

@@ -172,7 +172,16 @@ extension AgentCommands on AgentController {
     await checkCommand(cmd);
     switch (cmd) {
       case '/agent':
-        line(memberStatus);
+        line(memberDetails);
+      case '/return':
+        await returnFromExpert();
+      case '/resume-expert':
+        if (expertOwner == null || interruptibleTurn != null) {
+          throw const FormatException(
+            'Open an idle conversation owned by an expert.',
+          );
+        }
+        await turn('', resume: true);
       case '/agents':
         if (arg == null) {
           if (config.agents.isEmpty) line('No named agents configured.');
@@ -192,6 +201,13 @@ extension AgentCommands on AgentController {
         line(
           member == null
               ? commands
+                    .split('\n')
+                    .where(
+                      (line) =>
+                          !line.startsWith('/resume-expert ') ||
+                          commandAvailable('/resume-expert'),
+                    )
+                    .join('\n')
               : slashUsage.entries
                     .where((entry) => commandAvailable(entry.key))
                     .map(
@@ -335,13 +351,20 @@ extension AgentCommands on AgentController {
       case '/usage':
         await showSessionUsage();
       case '/status':
+        final owner = ownerStatus;
+        if (owner.expert) line(memberStatus);
+        final settings = owner.settings ?? const <String, dynamic>{};
+        final selected = _describeModel(settings, owner.expert ? null : client);
         final compaction =
             rows
                 .where((e) => e['type'] == 'compactionCommitted')
                 .lastOrNull?['compactionId'] ??
             'none';
-        final endpoint = description['endpointOrigin'] ?? 'offline';
-        final rate = usageRate;
+        final endpoint = selected['endpointOrigin'] ?? 'offline';
+        final rate = (
+          model: usageModel(settings),
+          prices: settings['prices'] as Json?,
+        );
         final totals = reportedUsage();
         final tokens = totals.tokens == null
             ? 'n/a'
@@ -353,7 +376,7 @@ extension AgentCommands on AgentController {
             ? 'n/a (mixed models or missing usage)'
             : '$estimate (estimate)';
         line(
-          "workspace: ${workspace.path}\nstore: ${store.directory.path}\nsession: ${session == null ? 'none yet' : p.basename(session!.directory.path)}\nprofile: ${profile['profile'] ?? 'ad hoc'}\nmodel: $modelName\nconnection: ${using ?? 'none'} (${protocolNames[profile['provider']] ?? profile['provider']})\nendpoint: $endpoint ${description['endpointKind'] ?? ''}\ncompaction: $compaction\ncost: $cost\nstreaming: ${profile['stream']}\npermission mode: $permissionMode\nrules: ${rules.file.path} (${rules.list().length})\ngrants: ${sessionGrants(rows).length}\ntokens: $tokens\n$sandboxStatus",
+          "workspace: ${workspace.path}\nstore: ${store.directory.path}\nsession: ${session == null ? 'none yet' : p.basename(session!.directory.path)}\nprofile: ${settings['profile'] ?? 'ad hoc'}\nmodel: ${owner.model}\nconnection: ${owner.connection ?? 'none'} (${protocolNames[settings['provider']] ?? settings['provider']})\nendpoint: $endpoint ${selected['endpointKind'] ?? ''}\ncompaction: $compaction\ncost: $cost\nstreaming: ${settings['stream']}\npermission mode: ${owner.mode}\nrules: ${rules.file.path} (${rules.list().length})\ngrants: ${sessionGrants(rows).length}\ntokens: $tokens\n$sandboxStatus",
         );
       case '/rules':
         final grants = sessionGrants(rows), saved = rules.list();
@@ -403,6 +426,23 @@ extension AgentCommands on AgentController {
             );
           }
         }
+      case '/resolve-expert':
+        if (arg == null) {
+          await showExpertEffects();
+          return;
+        }
+        final primary = session;
+        if (primary == null || interruptibleTurn != null) {
+          throw const FormatException(
+            'Open an idle conversation owned by an expert.',
+          );
+        }
+        await _handoff(primary).acknowledgeEffect(
+          words[1],
+          words[2],
+          (workspace, _, _, _, _) => workspace == this.workspace.path,
+        );
+        line('Verified outcome recorded.');
       case '/resolve':
         if (arg == null)
           throw const FormatException('Use /resolve CALL [--terminate].');

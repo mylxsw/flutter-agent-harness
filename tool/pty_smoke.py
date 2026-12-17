@@ -58,9 +58,9 @@ def verify_cleanup(job, sleep_pid):
 
 
 class Terminal:
-    def __init__(self, args, env=None, stdout_path=None):
+    def __init__(self, args, env=None, stdout_path=None, *, columns=80):
         self.master, self.slave = pty.openpty()
-        self.resize(80)
+        self.resize(columns)
         self.before = termios.tcgetattr(self.slave)
         self.output = bytearray()
         # Darwin revokes the slave when the session leader exits. Keep the

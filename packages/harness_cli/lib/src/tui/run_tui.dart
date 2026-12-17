@@ -215,7 +215,7 @@ Future<int> runTui(AgentController agent) async {
   }
   final session = agent.session;
   final l = agent.l;
-  final totals = agent.reportedUsage();
+  final (:turns, usage: totals) = agent.logicalSummary;
   final tokens = totals.tokens == null
       ? l('usage unavailable', '用量暂无数据')
       : '${totals.complete ? '' : '≥'}${totals.tokens} ${l('tokens', 'token')}';
@@ -227,8 +227,8 @@ Future<int> runTui(AgentController agent) async {
       : session == null
       ? l('Bye.', '再见。')
       : l(
-          'Session ${path.basename(session.directory.path).substring(0, 8)} saved (${session.transcript.starts.length} turns, $tokens). Resume with: harness -c, or pick one with harness --resume',
-          '会话 ${path.basename(session.directory.path).substring(0, 8)} 已保存（${session.transcript.starts.length} 轮，$tokens）。接着干：harness -c；选择会话：harness --resume',
+          'Session ${path.basename(session.directory.path).substring(0, 8)} saved ($turns turns, $tokens). Resume with: harness -c, or pick one with harness --resume',
+          '会话 ${path.basename(session.directory.path).substring(0, 8)} 已保存（$turns 轮，$tokens）。接着干：harness -c；选择会话：harness --resume',
         );
   agent.config.host.terminal.write('${ui.clean(summary)}\n');
   return code;

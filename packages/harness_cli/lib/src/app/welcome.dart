@@ -11,11 +11,15 @@ class WelcomeBlock extends Block {
   final ProjectNotes? notes;
   final bool missingKey;
   final int resumedTurns;
-  final bool resumed, demo;
+  final bool resumed, demo, expert, authorizationChanged;
   final List<SessionSummary> recent;
+  final AgentController? controller;
   WelcomeBlock({
     required this.workspace,
     this.member,
+    this.expert = false,
+    this.authorizationChanged = false,
+    this.controller,
     required this.model,
     required this.permissionMode,
     required this.git,
@@ -46,17 +50,21 @@ class WelcomeBlock extends Block {
         if (recent.length == 2) break;
       }
     }
+    final owner = agent.ownerStatus;
     return WelcomeBlock(
-      member: agent.member?.definition.name,
+      controller: agent,
+      member: owner.member,
+      expert: owner.expert,
+      authorizationChanged: owner.authorizationChanged,
       workspace: homePath(agent.workspace.path, agent.env),
-      model: agent.demo ? 'scripted' : agent.modelName,
-      permissionMode: agent.permissionMode,
+      model: agent.demo && !owner.expert ? 'scripted' : owner.model,
+      permissionMode: owner.mode,
       git: GitStatus.read(agent.workspace),
-      notes: agent.member == null ? agent.notes : null,
-      missingKey: agent.client == null,
+      notes: owner.member == null ? agent.notes : null,
+      missingKey: owner.missingKey,
       resumed: session != null,
-      resumedTurns: session?.transcript.starts.length ?? 0,
-      demo: agent.demo,
+      resumedTurns: agent.logicalTurns,
+      demo: !owner.expert && agent.demo,
       recent: recent,
     );
   }

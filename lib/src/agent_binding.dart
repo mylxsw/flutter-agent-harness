@@ -245,9 +245,11 @@ final class AgentBinding {
     this._checkAuthority,
     this._modelFactory,
     this._memorySource,
-    this.parentAuthority,
-  );
+    this.parentAuthority, {
+    String? permissionCeiling,
+  }) : _permissionCeiling = permissionCeiling;
   final AgentParentAuthority? parentAuthority;
+  final String? _permissionCeiling;
   static final _issuedClients = Expando<AgentBinding>();
   final ModelClient Function(String? memory)? _modelFactory;
   final String? Function(Json scope)? _memorySource;
@@ -294,6 +296,10 @@ final class AgentBinding {
   }
 
   String capMode(String requested) {
+    if (_permissionCeiling case final ceiling?
+        when permissionModeRank(ceiling) < permissionModeRank(requested)) {
+      requested = ceiling;
+    }
     final parentMode = parentAuthority?._permissionMode();
     if (parentMode != null &&
         permissionModeRank(parentMode) < permissionModeRank(requested)) {

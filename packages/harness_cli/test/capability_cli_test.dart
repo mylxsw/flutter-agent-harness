@@ -1244,9 +1244,48 @@ void main() {
         send('mcpOutcomeUnknown', '/exit'),
       ]);
       expect(log('unknown'), ['launch', 'call']);
+      final started = events().singleWhere(
+        (row) => row['type'] == 'toolStarted' && row['name'] == 'mcp_invoke',
+      );
+      final call = started['toolCallId'] as String;
       await drive(
-        [send('> ', 'read note.txt'), send('original', '/exit')],
+        [
+          send('> ', 'read note.txt'),
+          (
+            'resolve the interrupted effect with /resolve $call.',
+            () {
+              expect(
+                events().where(
+                  (row) =>
+                      row['type'] == 'runStarted' &&
+                      row['message'] == 'read note.txt',
+                ),
+                isEmpty,
+              );
+              expect(
+                events().where((row) => row['type'] == 'toolReconciled'),
+                isEmpty,
+              );
+              expect(log('unknown'), ['launch', 'call']);
+              return '/resolve $call';
+            },
+          ),
+          send('"reconciliation":"unknown"', 'read note.txt'),
+          send('original', '/exit'),
+        ],
         extra: ['--resume'],
+      );
+      final reconciled = events()
+          .where((row) => row['type'] == 'toolReconciled')
+          .single;
+      expect(reconciled['toolCallId'], call);
+      expect(reconciled['result']['status'], 'unknown');
+      expect(
+        events().where(
+          (row) =>
+              row['type'] == 'runStarted' && row['message'] == 'read note.txt',
+        ),
+        hasLength(1),
       );
       expect(log('unknown'), ['launch', 'call']);
     },
@@ -1304,6 +1343,137 @@ void main() {
         'unknown',
       );
       expect(log('interrupt'), ['launch', 'launch', 'call']);
+    },
+  );
+
+  test('the host block list applies before and after expert handoff', () async {
+    final settings = jsonDecode(config.readAsStringSync()) as Json;
+    settings['agents'] = {
+      'editor': {
+        'model': 'scripted:test',
+        'instructions': 'Inspect the supplied source.',
+        'tools': ['capability_discover', 'mcp_discover', 'mcp_invoke'],
+        'mcp': ['echo'],
+      },
+    };
+    settings['expertRoutes'] = {
+      'editor': ['mcp list echo'],
+    };
+    settings['policy'] = {
+      'block': [p.basenameWithoutExtension(fixture)],
+    };
+    config.writeAsStringSync(jsonEncode(settings));
+    await drive([
+      send('you> ', 'mcp list unknown'),
+      send('"code":"blocklisted"', 'mcp list echo'),
+      send('Owner: editor', ''),
+      send('"code":"blocklisted"', '/exit'),
+    ]);
+    await drive(
+      [
+        send('owner      editor', ''),
+        send('you> ', 'mcp list echo'),
+        send('"code":"blocklisted"', '/exit'),
+      ],
+      extra: ['--resume'],
+    );
+    expect(log('unknown'), isEmpty);
+    expect(log('echo'), isEmpty);
+
+    // Explicitly remove the block in a new conversation as a positive control.
+    settings.remove('policy');
+    config.writeAsStringSync(jsonEncode(settings));
+    await drive([
+      send('you> ', 'mcp list echo'),
+      send('approve> ', 'y'),
+      send('"id":"mcp:echo:echo"', 'mcp call echo echo {"text":"fixture"}'),
+      send('approve> ', 'y'),
+      send('"content":["fixture","[redacted]"]', '/exit'),
+    ]);
+    expect(log('echo'), ['launch', 'call']);
+    settings['policy'] = {
+      'block': [p.basenameWithoutExtension(fixture)],
+    };
+    (settings['agents']['editor'] as Json)['permissionMode'] = 'plan';
+    config.writeAsStringSync(jsonEncode(settings));
+    await drive(
+      [
+        send('permissions revoked', ''),
+        send('you> ', 'mcp list echo'),
+        send('authority has changed.', '/return'),
+        send('Owner: primary', 'mcp list unknown'),
+        send('"code":"blocklisted"', 'mcp list echo'),
+        send('Owner: editor', ''),
+        send('"code":"blocklisted"', '/exit'),
+      ],
+      extra: ['--resume'],
+    );
+    expect(log('echo'), ['launch', 'call']);
+    expect(log('unknown'), isEmpty);
+  });
+
+  test(
+    'revoked expert reconciliation is discoverable from the primary CLI',
+    () async {
+      final settings = jsonDecode(config.readAsStringSync()) as Json;
+      settings['agents'] = {
+        'editor': {
+          'model': 'scripted:test',
+          'instructions': 'Handle the inspection.',
+          'tools': ['capability_discover', 'mcp_discover', 'mcp_invoke'],
+          'mcp': ['unknown'],
+        },
+      };
+      settings['expertRoutes'] = {
+        'editor': ['mcp list unknown'],
+      };
+      config.writeAsStringSync(jsonEncode(settings));
+      await drive([
+        send('you> ', 'mcp list unknown'),
+        send('approve> ', 'y'),
+        send(
+          '"id":"mcp:unknown:echo"',
+          'mcp call unknown echo {"text":"once"}',
+        ),
+        send('approve> ', 'y'),
+        send('mcpOutcomeUnknown', '/exit'),
+      ]);
+      expect(log('unknown'), ['launch', 'call']);
+      settings.remove('agents');
+      config.writeAsStringSync(jsonEncode(settings));
+      final listing = await drive(
+        [send('you> ', '/resolve-expert'), send('RECEIPT.', '/exit')],
+        extra: ['--resume'],
+      );
+      final call = RegExp(
+        r'/resolve-expert ([a-zA-Z0-9_-]+) RECEIPT',
+      ).firstMatch(listing)!.group(1)!;
+      expect(listing, isNot(contains('{"text":"once"}')));
+      await drive(
+        [
+          send('you> ', '/return'),
+          send(
+            'RECEIPT after checking',
+            '/resolve-expert $call verified-fixture',
+          ),
+          send(
+            'Verified outcome recorded.',
+            '/resolve-expert $call verified-fixture',
+          ),
+          send('Verified outcome recorded.', '/return'),
+          send('Owner: primary', 'read note.txt'),
+          send('original', '/exit'),
+        ],
+        extra: ['--resume'],
+      );
+      final journal = Directory(
+        p.join(store.path, 'agent-sessions', 'handoffs'),
+      ).listSync().whereType<Directory>().single;
+      final reconciled = Session.history(
+        journal,
+      ).where((row) => row['type'] == 'toolReconciled').single;
+      expect(reconciled['toolCallId'], call);
+      expect(log('unknown'), ['launch', 'call']);
     },
   );
 

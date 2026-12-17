@@ -144,7 +144,7 @@ extension ConversationActions on ConversationScreen {
             'Active agent',
             [Option('Close', 'close')],
             kind: PickerKind.help,
-            detail: agent.memberStatus,
+            detail: agent.memberDetails,
             hint: 'Esc close',
           ),
         );

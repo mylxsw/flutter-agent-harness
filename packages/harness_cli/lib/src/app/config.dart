@@ -1,3 +1,4 @@
+import 'package:flutter_agent_harness/durable.dart' show ExpertRoutes;
 import 'dart:convert';
 import 'agent_settings.dart';
 import 'package:flutter_agent_harness/agent.dart';
@@ -52,6 +53,7 @@ class Settings {
       ? 'config'
       : 'default';
   late final Map<String, AgentDefinition> agents;
+  late final ExpertRoutes expertRoutes;
   Json get connections => data['connections'];
   Json get aliases => data['aliases'];
   Json get subagentRoles => data['subagentRoles'] as Json? ?? const {};
@@ -216,6 +218,21 @@ class Settings {
       }
     }
     agents = agentDefinitions(data);
+    final routes = data['expertRoutes'] ?? <String, dynamic>{};
+    if (routes is! Json ||
+        routes.entries.any(
+          (entry) =>
+              entry.value is! List ||
+              (entry.value as List).any((prefix) => prefix is! String),
+        )) {
+      throw const FormatException(
+        'expertRoutes must map agent names to request prefixes.',
+      );
+    }
+    expertRoutes = ExpertRoutes({
+      for (final entry in routes.entries)
+        entry.key: (entry.value as List).cast<String>(),
+    });
     store = Directory(paths.store(data['store']));
     for (final c in connections.values) {
       final key = host.environment[c['apiKeyEnv']];

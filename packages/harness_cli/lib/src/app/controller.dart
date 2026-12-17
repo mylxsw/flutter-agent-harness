@@ -2,10 +2,13 @@ import 'scripted_client.dart';
 import 'interactions.dart';
 import 'slash.dart';
 import 'redaction.dart';
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'host.dart' show IoTerminal;
+
 import 'package:path/path.dart' as p;
 import 'package:flutter_agent_harness/credential_redaction.dart';
 import 'package:flutter_agent_harness/durable.dart';
@@ -21,13 +24,16 @@ import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:flutter_agent_harness/transcript.dart';
 import 'package:flutter_agent_harness/workspace.dart';
 import 'package:flutter_agent_harness/http_transport.dart';
+
 import 'catalog.dart';
 import 'config.dart';
 import 'init.dart';
 import 'l10n.dart';
 import 'providers.dart';
 import 'project_memory.dart';
+
 import 'package:flutter_agent_harness/configuration.dart';
+
 import 'usage.dart';
 import 'workspace_info.dart';
 import 'workspace_capabilities.dart';
@@ -57,6 +63,10 @@ const commands = '''/help                         Show commands.
 /rules [list|revoke ID]       Inspect or revoke permissions.
 /sessions                     List workspace sessions.
 /tasks                        Show current and completed tasks.
+/agent                        Show the conversation owner.
+/return                       Cancel any paused expert turn and return.
+/resume-expert                Resume a paused expert turn.
+/resolve-expert CALL RECEIPT  Record an independently verified outcome.
 /new                          Start a fresh conversation.
 /resume [ID]                  Open a workspace session.
 /branch                       Branch from a message in the full-screen UI.
@@ -113,8 +123,10 @@ Json resolveModelSelection(
   Catalog catalog,
   String spec, {
   Json? current,
+  bool expert = false,
 }) {
-  if (current == null &&
+  if (!expert &&
+      current == null &&
       config.flags.containsKey('--profile') &&
       !config.aliases.containsKey(spec))
     throw FormatException('Unknown profile $spec.');
@@ -328,7 +340,12 @@ class AgentController {
             permissionModeRank(value)) {
       value = config.defaultPermissionMode;
     }
-    _permissionMode = agent?.capMode(value) ?? value;
+    final next = agent?.capMode(value) ?? value;
+    if (_executingExpert != null &&
+        permissionModeRank(next) < permissionModeRank(_permissionMode)) {
+      active?.cancel();
+    }
+    _permissionMode = next;
   }
 
   ModelClient? client;
@@ -407,12 +424,14 @@ class AgentController {
 
   AgentBinding? _bindMember({
     String? name,
+    bool expert = false,
     required LocalCapabilities sources,
   }) {
     return configuredAgent(
       config,
       workspace.path,
       selection: name,
+      expert: expert,
       memorySource: (scope) {
         final memory = ProjectMemory(
           scopedAgentDirectory('agent-memory', scope),
@@ -421,7 +440,7 @@ class AgentController {
         return memory == null ? null : _redactMemory(memory, sources);
       },
       modelFactory: (definition, memory) {
-        final chosen = _memberProfile(definition);
+        final chosen = _memberProfile(definition, expert: expert);
         chosen['instructions'] = appendProjectMemory(
           definition.instructions,
           memory,
@@ -431,8 +450,8 @@ class AgentController {
     );
   }
 
-  Json _memberProfile(AgentDefinition definition) =>
-      resolveModelSelection(config, catalog, definition.model)
+  Json _memberProfile(AgentDefinition definition, {bool expert = false}) =>
+      resolveModelSelection(config, catalog, definition.model, expert: expert)
         ..remove('instructionsFile')
         ..['instructions'] = definition.instructions
         ..addAll({
@@ -484,6 +503,9 @@ class AgentController {
       final bound = session;
       session = null;
       final sources = capabilities;
+      _stopExpertWatch();
+      final expertSources = _expertSources;
+      _expertSources = null;
       scheduleMicrotask(() {
         if (_authorityRevoked) onMemberRevoked?.call();
       });
@@ -491,7 +513,11 @@ class AgentController {
         try {
           await bound?.close();
         } finally {
-          await sources.close();
+          try {
+            await sources.close();
+          } finally {
+            await expertSources?.close();
+          }
         }
       });
       // A synchronous paint cannot await cleanup. Command and turn entry
@@ -629,6 +655,7 @@ class AgentController {
       redactJournal: journalRedactor ?? config.redact,
       offlineInputPolicy: readOfflineInputPolicy ?? offlineInputPolicy,
     );
+    _setExpertOwner(_handoff(bound).fileOwnershipDetails);
     _attachRemote(bound);
     return bound;
   }
@@ -639,8 +666,14 @@ class AgentController {
 
   Future<void> closeSession() async {
     _detachRemote();
-    await session?.close();
-    session = null;
+    _stopExpertWatch();
+    try {
+      await session?.close();
+    } finally {
+      session = null;
+      _setExpertOwner(null);
+      await _closeExpertConnections();
+    }
     if (member != null && !_authorityRevoked) {
       await capabilities.close();
       _loadCapabilities();
@@ -687,7 +720,9 @@ class AgentController {
     }
     if (member case final agent?) {
       final chosen = _memberProfile(agent.definition);
-      final prepared = catalog.keyFor(chosen) == null
+      final prepared =
+          catalog.keyFor(chosen) == null ||
+              (startup && !config.expertRoutes.isEmpty)
           ? null
           : agent.prepareModel();
       profile = chosen;
@@ -706,7 +741,8 @@ class AgentController {
         chosen['instructionsFile'],
       );
     ModelClient? next;
-    if (!startup || catalog.keyFor(chosen) != null)
+    if (!startup ||
+        (config.expertRoutes.isEmpty && catalog.keyFor(chosen) != null))
       next = catalog.build(chosen);
     _modelInstructions = next is WireClient ? next.instructions : null;
     if (next is WireClient)
@@ -851,12 +887,14 @@ class AgentController {
       if (_sandboxTransitionNotice() case final warning?) line(warning);
     }
     if (execution != null) return;
-    if (banner)
+    if (banner) {
+      final owner = ownerStatus;
       line(
-        'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${session!.transcript.starts.length} turns)'}\n  model      $modelName\n  permissions $permissionMode\n  store      ${store.directory.path}\n  note       ${_sandboxTransitionNotice() ?? sandboxStatus}\nType a message, or /help.',
+        'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${logicalTurns} turns)'}\n  owner      ${owner.member ?? 'primary'}\n  model      ${owner.model}\n  permissions ${owner.mode}\n  store      ${store.directory.path}\n  note       ${_sandboxTransitionNotice() ?? sandboxStatus}\nType a message, or /help.',
       );
-    if (banner && member != null) line(memberStatus);
-    if (client == null && banner) line(catalog.keyRequired(using));
+      if (owner.expert || member != null) line(memberStatus);
+      if (owner.missingKey) line(catalog.keyRequired(owner.connection));
+    }
     if (!sessionNotices) return;
     for (final d in sessions) {
       final state = Transcript.fold(Session.history(d));
@@ -871,24 +909,26 @@ class AgentController {
     }
   }
 
-  Json get description => {
-    'mode': profile['provider'] == 'scripted' ? 'scripted' : 'live',
-    'provider': profile['provider'],
-    'model': profile['model'],
-    'profile': profile['profile'],
-    if (profile['connection'] != null) 'connection': profile['connection'],
-    'adapter': client?.adapter,
-    'apiKeyVariable': profile['apiKeyEnv'],
-    'stream': profile['stream'],
-    'contextWindow': profile['contextWindow'] ?? 128000,
-    'contextCompactionRatio': profile['contextCompactionRatio'] ?? 0.8,
-    'maxOutputTokens': profile['maxOutputTokens'] ?? 8192,
-    if (profile['baseUrl'] != null) ...{
-      'endpointOrigin': Uri.parse(profile['baseUrl']).origin,
+  Json get description => _describeModel(profile, client);
+
+  Json _describeModel(Json settings, ModelClient? selected) => {
+    'mode': settings['provider'] == 'scripted' ? 'scripted' : 'live',
+    'provider': settings['provider'],
+    'model': settings['model'],
+    'profile': settings['profile'],
+    if (settings['connection'] != null) 'connection': settings['connection'],
+    'adapter': selected?.adapter,
+    'apiKeyVariable': settings['apiKeyEnv'],
+    'stream': settings['stream'],
+    'contextWindow': settings['contextWindow'] ?? 128000,
+    'contextCompactionRatio': settings['contextCompactionRatio'] ?? 0.8,
+    'maxOutputTokens': settings['maxOutputTokens'] ?? 8192,
+    if (settings['baseUrl'] != null) ...{
+      'endpointOrigin': Uri.parse(settings['baseUrl']).origin,
       'endpointKind': Connection(
         name: '',
-        protocol: profile['provider'],
-        baseUrl: profile['baseUrl'],
+        protocol: settings['provider'],
+        baseUrl: settings['baseUrl'],
         apiKeyEnv: null,
         stream: false,
       ).kind,
@@ -930,6 +970,7 @@ class AgentController {
       rethrow;
     }
 
+    await _releaseExpertSources();
     final previousSession = session;
     final previousSources = capabilities;
     final release = _revokedRelease;
@@ -944,6 +985,7 @@ class AgentController {
     _memberRevocation = null;
     _revokedRelease = null;
     session = null;
+    _setExpertOwner(null);
     deferredPause = false;
     profile = chosen;
     client = model;
@@ -969,19 +1011,258 @@ class AgentController {
     await closeSession();
   }
 
-  bool commandAvailable(String name) =>
-      member == null ||
-      !const {
-        '/model',
-        '/connect',
-        '/provider',
-        '/sandbox',
-        '/branch',
-      }.contains(name);
+  bool commandAvailable(String name) {
+    if (name == '/resume-expert' &&
+        (expertOwner == null || _expertAuthorizationChanged)) {
+      return false;
+    }
+    return member == null ||
+        !const {
+          '/model',
+          '/connect',
+          '/provider',
+          '/sandbox',
+          '/branch',
+        }.contains(name);
+  }
+
+  ExpertHandoff _handoff(
+    DurableSession primary, [
+    LocalCapabilities Function()? isolatedSources,
+  ]) => ExpertHandoff.file(
+    primary,
+    config.expertRoutes,
+    (name) => _bindMember(
+      name: name,
+      expert: true,
+      sources: isolatedSources?.call() ?? capabilities,
+    )!,
+  );
+
+  ExpertOwnership? _expertOwnership;
+  Json? _expertDisplayProfile;
+  bool _expertAuthorizationChanged = false;
+
+  void _setExpertOwner(
+    ExpertOwnership? ownership, {
+    AgentBinding? prepared,
+    Json? settings,
+  }) {
+    if (_expertOwnership == ownership && prepared == null) return;
+    final sameAuthority =
+        _expertOwnership?.name == ownership?.name &&
+        _expertOwnership?.revision == ownership?.revision;
+    _expertOwnership = ownership;
+    if (sameAuthority && prepared == null && ownership != null) return;
+    _stopExpertWatch();
+    _expertDisplayProfile = null;
+    _expertAuthorizationChanged = false;
+    if (ownership == null) return;
+    try {
+      final binding =
+          prepared ??
+          _bindMember(
+            name: ownership.name,
+            expert: true,
+            sources: capabilities,
+          )!;
+      if (binding.identity['revision'] != ownership.revision) {
+        throw const AgentAuthorityChanged();
+      }
+      binding.checkAuthority();
+      _expertDisplayProfile =
+          settings ?? _memberProfile(binding.definition, expert: true);
+      _retainExpertAuthority(binding);
+    } on FormatException {
+      _expertAuthorizationChanged = true;
+    }
+  }
+
+  String? get expertOwner => session == null ? null : _expertOwnership?.name;
+
+  String get effectivePermissionMode {
+    if (expertOwner != null && _expertAuthorizationChanged) return 'revoked';
+    final live = _executingExpert?.agent;
+    if (live != null) return live.capMode(permissionMode);
+    if (expertOwner case final name?) {
+      final recorded =
+          _expertOwnership?.permissionMode ??
+          config.agents[name]?.permissionMode ??
+          'plan';
+      return permissionModeRank(recorded) < permissionModeRank(permissionMode)
+          ? recorded
+          : permissionMode;
+    }
+    return permissionMode;
+  }
+
+  ({
+    String? member,
+    String model,
+    Json? settings,
+    String mode,
+    bool missingKey,
+    String? connection,
+    bool expert,
+    bool authorizationChanged,
+  })
+  get ownerStatus {
+    final expert = expertOwner;
+    final changed = expert != null
+        ? _expertAuthorizationChanged
+        : memberRevoked;
+    final settings = changed
+        ? null
+        : (expert == null ? profile : _expertDisplayProfile);
+    final connection = settings?['connection'] as String?;
+    final model = settings == null
+        ? 'Unavailable'
+        : "${connection ?? settings['provider']}/${settings['model']}";
+    return (
+      member: expert ?? member?.definition.name,
+      model: model,
+      settings: settings,
+      mode: changed ? 'revoked' : effectivePermissionMode,
+      missingKey: settings != null && catalog.keyFor(settings) == null,
+      connection: connection,
+      expert: expert != null,
+      authorizationChanged: changed,
+    );
+  }
+
+  Iterable<Json> get logicalUsageRows sync* {
+    if (!_memberAuthorized()) return;
+    if (session case final primary?) {
+      yield* primary.transcript.events;
+      yield* _handoff(primary).fileUsageRows();
+    }
+  }
+
+  int get logicalTurns =>
+      logicalUsageRows.where((row) => row['type'] == 'runStarted').length;
+
+  ({int turns, UsageTotals usage}) get logicalSummary {
+    final evidence = logicalUsageRows.toList();
+    return (
+      turns: evidence.where((row) => row['type'] == 'runStarted').length,
+      usage: UsageTotals(modelUsage(evidence)),
+    );
+  }
+
+  Future<void> showExpertEffects() async {
+    final primary = session;
+    final pending = primary == null
+        ? const <PendingExpertEffect>[]
+        : await _handoff(primary).pendingEffects();
+    if (pending.isEmpty) {
+      line('No unresolved expert effects.');
+      return;
+    }
+    for (final effect in pending) {
+      line('${effect.call}  ${effect.capability}  ${effect.sideEffect.name}');
+      line(
+        'Verify the external outcome, then use /resolve-expert ${effect.call} RECEIPT.',
+      );
+    }
+  }
+
+  LocalCapabilities? _expertSources;
+  Future<void>? _expertConnectionsClosing;
+  AgentBinding? _expertAuthority;
+  Timer? _expertWatch;
+
+  LocalCapabilities _openExpertSources() => _expertSources ??=
+      workspaceLocalCapabilities(config, workspace.path, discoverSkills: true);
+
+  void _retainExpertAuthority(AgentBinding binding) {
+    _expertAuthority = binding;
+    _expertWatch ??= Timer.periodic(const Duration(milliseconds: 250), (_) {
+      try {
+        _expertAuthority?.checkAuthority();
+      } on AgentAuthorityChanged {
+        _markExpertRevoked();
+        // Effects still in flight must finish their normal cancellation audit.
+        if (_executingExpert == null) {
+          unawaited(
+            _closeExpertConnections().catchError((Object error) {
+              line('Could not close expert connections: $error');
+            }),
+          );
+        }
+      }
+    });
+  }
+
+  void _markExpertRevoked() {
+    _stopExpertWatch();
+    final changed = _expertAuthorizationChanged;
+    _expertAuthorizationChanged = true;
+    active?.cancel();
+    if (!changed) {
+      line('Expert authorization changed. Use /resolve-expert or /return.');
+    }
+  }
+
+  void _stopExpertWatch() {
+    _expertWatch?.cancel();
+    _expertWatch = null;
+    _expertAuthority = null;
+  }
+
+  Future<void> _closeExpertConnections() {
+    final sources = _expertSources;
+    final previous = _expertConnectionsClosing;
+    if (sources == null) return previous ?? Future<void>.value();
+    _expertSources = null;
+
+    // Return and shutdown also join cleanup already started by the timer.
+    Future<void> close() async {
+      try {
+        await sources.close();
+      } finally {
+        await previous;
+      }
+    }
+
+    late final Future<void> closing;
+    closing = close().whenComplete(() {
+      if (identical(_expertConnectionsClosing, closing)) {
+        _expertConnectionsClosing = null;
+      }
+    });
+    return _expertConnectionsClosing = closing;
+  }
+
+  Future<void> _releaseExpertSources() {
+    _stopExpertWatch();
+    return _closeExpertConnections();
+  }
+
+  DurableSession? _executingExpert;
+  Transcript? lastTurnTranscript;
+
+  Future<void> returnFromExpert() async {
+    final primary = session;
+    if (primary == null || expertOwner == null) {
+      throw const FormatException('No expert owns this conversation.');
+    }
+    if (interruptibleTurn != null) {
+      throw const FormatException('Stop the active turn before returning.');
+    }
+    await _handoff(primary).returnToPrimary();
+    _setExpertOwner(null);
+    await _closeExpertConnections();
+    line('Owner: ${member?.definition.name ?? 'primary'}');
+  }
 
   String get memberStatus {
+    if (expertOwner case final name?) {
+      final status = ownerStatus;
+      return 'Owner: $name · ${status.mode} · /return · '
+          '${status.authorizationChanged ? '' : '/resume-expert · '}/resolve-expert';
+    }
     final agent = member?.definition;
-    if (agent == null) return 'Default session';
+    if (agent == null) return 'Owner: primary';
     String names(Set<String> values) =>
         values.isEmpty ? 'none' : (values.toList()..sort()).join(', ');
     return [
@@ -993,28 +1274,40 @@ class AgentController {
     ].join('\n');
   }
 
-  PolicyOptions get policy => PolicyOptions(
-    agent: member,
+  String get memberDetails => expertOwner == null
+      ? memberStatus
+      : '$memberStatus\nModel: ${ownerStatus.model}';
+
+  PolicyOptions get policy =>
+      _policyFor(scope: member, sources: capabilities, model: description);
+
+  PolicyOptions _policyFor({
+    required AgentBinding? scope,
+    required LocalCapabilities sources,
+    required Json model,
+  }) => PolicyOptions(
+    agent: scope,
     permissionMode: permissionMode,
     sandbox: sandbox,
-    policyHome: member == null
+    policyHome: scope == null
         ? null
         : Directory(p.join(config.store.path, 'policy')),
-    privatePaths: [config.file.path, if (member != null) config.store.path],
-    capabilities: capabilities.tools,
+    privatePaths: [config.file.path, if (scope != null) config.store.path],
+    capabilities: sources.tools,
     decideWithReason: execution == null ? view.approve : null,
     filterOutput: config.secrets.isEmpty
         ? null
         : (stream) => redactCommandOutput(stream, config.secrets),
-    model: description,
+    model: model,
     passEnv: Set<String>.from(config.data['policy']?['passEnv'] ?? []),
     block: Set<String>.from(config.data['policy']?['block'] ?? []),
   );
   Iterable<Json> _turnUsageRows(String turn) =>
       rows.where((e) => e['runId'] == turn && e['standalone'] != true);
 
-  UsageTotals reportedUsage([String? turn]) =>
-      UsageTotals(modelUsage(turn == null ? rows : _turnUsageRows(turn)));
+  UsageTotals reportedUsage([String? turn]) => UsageTotals(
+    modelUsage(turn == null ? logicalUsageRows : _turnUsageRows(turn)),
+  );
 
   (int, int) usage([String? turn]) {
     final totals = reportedUsage(turn);
@@ -1041,7 +1334,7 @@ class AgentController {
       );
       return;
     }
-    final evidence = modelUsage(s.transcript.events);
+    final evidence = modelUsage(logicalUsageRows);
     final groups = usageByModel(evidence);
     final showModels =
         groups.length > 1 ||
@@ -1081,7 +1374,7 @@ class AgentController {
   }
 
   Future<void> steer(String message) async {
-    final s = session;
+    final s = _executingExpert ?? session;
     if (s == null || active == null || active!.cancelled) {
       throw StateError('No active turn to steer');
     }
@@ -1110,6 +1403,7 @@ class AgentController {
   }) async {
     await requireMemberAuthority();
     lastTurnStatus = null;
+    lastTurnTranscript = null;
     final id = requestId ?? newId();
     if (connectSession != null) {
       final bound = ensure();
@@ -1123,23 +1417,10 @@ class AgentController {
         addCost: addCost,
       );
     }
-    if (client == null) {
-      final built = member?.buildClient() ?? catalog.build(profile);
-      if (member == null && built is WireClient) {
-        _modelInstructions = built.instructions;
-        built.instructions = instructions(_modelInstructions);
-      }
-      client = built;
-    }
     final cliBudget = execution?.budgetMicros;
-    final prices = executionPrices(profile, cliBudget);
-    member?.checkAuthority();
-    final roles = member == null
-        ? catalog.resolveSubagentRoles()
-        : const <Never>[];
-    final s = ensure();
-    final rate = usageRate;
-    final turnConnection = using;
+    var s = ensure();
+    var rate = usageRate;
+    var turnConnection = using;
     final token = active = cancellation ?? Cancellation();
     var streamed = false, detachedExternal = false;
     late TurnOutcome outcome;
@@ -1167,111 +1448,248 @@ class AgentController {
           }
         }
       }
-      final orchestrator = taskRuntime;
-      final taskProfile = Map<String, dynamic>.of(profile);
+      void showDelta(Json event) {
+        view.delta(event['text']);
+        streamed = true;
+      }
+
+      void showEvent(Json event) {
+        if (_authorityRevoked) return;
+        if (event['type'] == 'runStarted' && images.isNotEmpty) {
+          pendingImagePaths = const [];
+        }
+        if (event['type'] == 'modelAttemptFailed' ||
+            event['type'] == 'modelAttemptAborted') {
+          streamed = false;
+        }
+        view.event(event);
+      }
+
+      final primary = s;
+      Json? chosen;
+      AgentBinding? preparedScope;
+      Json? expertPrices;
+      ModelClient? expertClient;
+      TurnOutcome? routed;
+      try {
+        routed = await _handoff(primary, _openExpertSources).dispatch(
+          id,
+          message,
+          limits: (
+            maxTurns: execution?.maxTurns,
+            tokenBudget: profile['limits']?['turnTokens'] as int?,
+            costLimit: cliBudget ?? micros(profile['limits']?['turnCost']),
+            deadline: null,
+          ),
+          resume: resume,
+          permissionMode: permissionMode,
+          images: images,
+          cancel: token,
+          knownExpert: expertOwner != null,
+          onOwnershipDetails: (owner) =>
+              _setExpertOwner(owner, prepared: preparedScope, settings: chosen),
+          prepare: (scope, limits, currency) {
+            if (addTokens != null || addCost != null) {
+              throw const FormatException(
+                'Expert turns retain their original limits.',
+              );
+            }
+            final settings = chosen = _memberProfile(
+              scope.definition,
+              expert: true,
+            );
+            expertPrices = executionPrices(settings, limits.costLimit);
+            if (!resume)
+              ExpertHandoff.validatePricing(
+                limits.costLimit,
+                currency,
+                expertPrices,
+              );
+            expertClient = scope.buildClient();
+            preparedScope = scope;
+          },
+          run: (expert, limits) async {
+            s = _executingExpert = expert;
+            final scope = expert.agent!;
+            _retainExpertAuthority(scope);
+            final settings = chosen!;
+            rate = (model: usageModel(settings), prices: settings['prices']);
+            turnConnection = settings['connection'] ?? settings['provider'];
+            line('Owner: ${scope.definition.name} · /return');
+            return expert.submit(
+              id,
+              message,
+              null,
+              (_) async => false,
+              client: expertClient,
+              redactInputEvidence: expertClient is ScriptedClient
+                  ? (text, found) => redactScriptedMcpInput(
+                      text,
+                      found,
+                      (value) => redactApprovalValue(value) != value,
+                      knownScalar: isApprovalCredentialScalar,
+                    )
+                  : null,
+              policy: _policyFor(
+                scope: scope,
+                sources: _openExpertSources(),
+                model: _describeModel(settings, expertClient),
+              ),
+              images: images,
+              resume: resume,
+              expectedPauseSequence: expectedPauseSequence,
+              cancel: token,
+              maxTurns: limits.maxTurns,
+              tokenBudget: limits.tokenBudget,
+              costLimit: limits.costLimit,
+              deadline: limits.deadline,
+              prices: expertPrices == null
+                  ? null
+                  : {...expertPrices!, 'key': modelLabel(rate.model, l)},
+              outputReserve: settings['maxOutputTokens'],
+              contextWindow: settings['contextWindow'],
+              compactionRatio: settings['contextCompactionRatio'] as num?,
+              strictLimits: strictLimits || execution != null,
+              nonInteractive: execution != null,
+              pauseOnUnansweredQuestion: pauseOnUnansweredQuestion,
+              promptQuestion: execution == null ? view.ask : null,
+              validateAnswer: validateAnswer,
+              logDeltas: config.secrets.isEmpty && validateAnswer == null,
+              onDelta: showDelta,
+              onEvent: showEvent,
+            );
+          },
+        );
+      } on AgentAuthorityChanged {
+        if (expertOwner != null) _markExpertRevoked();
+        await _releaseExpertSources();
+        rethrow;
+      } finally {
+        _executingExpert = null;
+        if (routed?.status == 'cancelled') {
+          try {
+            _expertAuthority?.checkAuthority();
+          } on AgentAuthorityChanged {
+            _markExpertRevoked();
+          }
+        }
+        if (expertOwner == null) {
+          await _releaseExpertSources();
+        } else if (_expertAuthorizationChanged ||
+            routed?.status == 'cancelled') {
+          await _closeExpertConnections();
+        }
+      }
+
+      if (routed != null) outcome = routed;
+      final orchestrator = routed == null ? taskRuntime : null;
       var request = id;
       var resuming = resume;
-      while (true) {
-        outcome = await s.submit(
-          request,
-          message,
-          null,
-          (_) async => false,
-          client: client,
-          images: resuming ? const [] : images,
-          redactInputEvidence: client is ScriptedClient
-              ? (text, found) => redactScriptedMcpInput(
-                  text,
-                  found,
-                  (value) => redactApprovalValue(value) != value,
-                  knownScalar: isApprovalCredentialScalar,
-                )
-              : null,
-          logDeltas: config.secrets.isEmpty && validateAnswer == null,
-          cancel: token,
-          policy: policy,
-          resume: resuming,
-          expectedPauseSequence: expectedPauseSequence,
-          orchestrator: orchestrator,
-          taskEnvironment: orchestrator == null
-              ? null
-              : (tools, gate, deadline) => TaskEnvironment(
-                  workspace: workspace.path,
-                  model: () => catalog.build(taskProfile),
-                  roles: roles,
-                  permissionMode: permissionMode,
-                  tools: {...tools, ...taskToolNames},
-                  policy: gate,
-                  event: (event) => view.event(event),
-                  approve: execution == null ? view.approve : null,
-                  externalApprovals:
-                      engine?.externalApprovals == true && execution == null,
-                  approvalTtl:
-                      engine?.approvalTtl ?? const Duration(minutes: 15),
-                  outputReserve: profile['maxOutputTokens'] as int? ?? 8192,
-                  // Journal evidence includes prose such as denial feedback.
-                  // Preserve context while removing each known value.
-                  redact: (value) => s.redactInputCredentials(value, [
-                    ...config.secrets,
-                    ...capabilities.secrets,
-                  ]),
-                  redactScalar: isApprovalCredentialScalar,
-                  deadline: deadline,
-                  privatePaths: [config.file.absolute.path],
-                  resumeContext: taskResumeContext,
-                ),
-          outputReserve: profile['maxOutputTokens'],
-          contextWindow: profile['contextWindow'],
-          compactionRatio: profile['contextCompactionRatio'] as num?,
-          tokenBudget: profile['limits']?['turnTokens'],
-          costLimit: cliBudget ?? micros(profile['limits']?['turnCost']),
-          prices: prices == null ? null : {...prices, 'key': modelName},
-          hooks: _hooks,
-          validateAnswer: validateAnswer,
-          maxTurns: execution?.maxTurns,
-          nonInteractive: execution != null,
-          strictLimits: strictLimits || execution != null,
-          pauseOnUnansweredQuestion: pauseOnUnansweredQuestion,
-          addTokens: request == id ? addTokens : null,
-          addCost: request == id ? addCost : null,
-          promptQuestion: execution == null ? view.ask : null,
-          onDelta: (e) {
-            view.delta(e['text']);
-            streamed = true;
-          },
-          onEvent: (e) {
-            if (_authorityRevoked) return;
-            if (e['type'] == 'runStarted' && images.isNotEmpty) {
-              pendingImagePaths = const [];
-            }
-            if (e['type'] == 'modelAttemptFailed' ||
-                e['type'] == 'modelAttemptAborted')
-              streamed = false;
-            view.event(e);
-          },
-        );
-        await requireMemberAuthority();
-        final pause = s.transcript.pause;
-        if (outcome.status != 'paused' ||
-            outcome.duplicate ||
-            orchestrator == null ||
-            pause?['reason'] != 'awaitingTasks')
-          break;
-        await orchestrator.wait(
-          p.basename(s.directory.path),
-          pause!['taskWait'] as Json,
-          token,
-        );
-        final spec = pause['taskWait'] as Json;
-        if (spec['hostResume'] != null && detaching?.call() == true) {
-          detachedExternal = true;
-          break;
+      if (routed == null) {
+        if (client == null) {
+          final built = member?.buildClient() ?? catalog.build(profile);
+          if (member == null && built is WireClient) {
+            _modelInstructions = built.instructions;
+            built.instructions = instructions(_modelInstructions);
+          }
+          client = built;
         }
-        expectedPauseSequence = pause['sequence'] as int;
-        request = spec['hostResume'] != null
-            ? externalResumeRequest(pause)
-            : newId();
-        resuming = true;
+        final prices = executionPrices(profile, cliBudget);
+        member?.checkAuthority();
+        final roles = member == null
+            ? catalog.resolveSubagentRoles()
+            : const <Never>[];
+        final taskProfile = Map<String, dynamic>.of(profile);
+        while (routed == null) {
+          outcome = await s.submit(
+            request,
+            message,
+            null,
+            (_) async => false,
+            client: client,
+            images: resuming ? const [] : images,
+            redactInputEvidence: client is ScriptedClient
+                ? (text, found) => redactScriptedMcpInput(
+                    text,
+                    found,
+                    (value) => redactApprovalValue(value) != value,
+                    knownScalar: isApprovalCredentialScalar,
+                  )
+                : null,
+            logDeltas: config.secrets.isEmpty && validateAnswer == null,
+            cancel: token,
+            policy: policy,
+            resume: resuming,
+            expectedPauseSequence: expectedPauseSequence,
+            orchestrator: orchestrator,
+            taskEnvironment: orchestrator == null
+                ? null
+                : (tools, gate, deadline) => TaskEnvironment(
+                    workspace: workspace.path,
+                    model: () => catalog.build(taskProfile),
+                    roles: roles,
+                    permissionMode: permissionMode,
+                    tools: {...tools, ...taskToolNames},
+                    policy: gate,
+                    event: (event) => view.event(event),
+                    approve: execution == null ? view.approve : null,
+                    externalApprovals:
+                        engine?.externalApprovals == true && execution == null,
+                    approvalTtl:
+                        engine?.approvalTtl ?? const Duration(minutes: 15),
+                    outputReserve: profile['maxOutputTokens'] as int? ?? 8192,
+                    // Journal evidence includes prose such as denial feedback.
+                    // Preserve context while removing each known value.
+                    redact: (value) => s.redactInputCredentials(value, [
+                      ...config.secrets,
+                      ...capabilities.secrets,
+                    ]),
+                    redactScalar: isApprovalCredentialScalar,
+                    deadline: deadline,
+                    privatePaths: [config.file.absolute.path],
+                    resumeContext: taskResumeContext,
+                  ),
+            outputReserve: profile['maxOutputTokens'],
+            contextWindow: profile['contextWindow'],
+            compactionRatio: profile['contextCompactionRatio'] as num?,
+            tokenBudget: profile['limits']?['turnTokens'],
+            costLimit: cliBudget ?? micros(profile['limits']?['turnCost']),
+            prices: prices == null ? null : {...prices, 'key': modelName},
+            hooks: _hooks,
+            validateAnswer: validateAnswer,
+            maxTurns: execution?.maxTurns,
+            nonInteractive: execution != null,
+            strictLimits: strictLimits || execution != null,
+            pauseOnUnansweredQuestion: pauseOnUnansweredQuestion,
+            addTokens: request == id ? addTokens : null,
+            addCost: request == id ? addCost : null,
+            promptQuestion: execution == null ? view.ask : null,
+            onDelta: showDelta,
+            onEvent: showEvent,
+          );
+          await requireMemberAuthority();
+          final pause = s.transcript.pause;
+          if (outcome.status != 'paused' ||
+              outcome.duplicate ||
+              orchestrator == null ||
+              pause?['reason'] != 'awaitingTasks')
+            break;
+          await orchestrator.wait(
+            p.basename(s.directory.path),
+            pause!['taskWait'] as Json,
+            token,
+          );
+          final spec = pause['taskWait'] as Json;
+          if (spec['hostResume'] != null && detaching?.call() == true) {
+            detachedExternal = true;
+            break;
+          }
+          expectedPauseSequence = pause['sequence'] as int;
+          request = spec['hostResume'] != null
+              ? externalResumeRequest(pause)
+              : newId();
+          resuming = true;
+        }
       }
       if (token.cancelled && !detachedExternal) {
         await orchestrator?.cancelRun(
@@ -1281,21 +1699,30 @@ class AgentController {
       }
       lastTurnStatus = outcome.status;
       view.finishStream();
+      if (routed?.status == 'paused' && !_expertAuthorizationChanged) {
+        line('Expert turn paused. Use /resume-expert or /return.');
+      }
+      final transcript = identical(s, primary) || outcome.status != 'cancelled'
+          ? s.transcript
+          : null;
+      lastTurnTranscript = transcript;
       if (execution != null ||
           outcome.duplicate ||
           outcome.status == 'paused') {
         return outcome;
       }
       if (outcome.status == 'cancelled') {
-        view.cancelled(completedSteps(s.transcript.events, outcome.turnId));
+        view.cancelled(
+          completedSteps(transcript?.events ?? const [], outcome.turnId),
+        );
       } else if (outcome.status != 'completed') {
         final reason =
-            s.transcript.finishes[outcome.turnId]?['reason'] ??
+            transcript?.finishes[outcome.turnId]?['reason'] ??
             outcome.answer ??
             'unknown reason';
         line('error: turn ${outcome.status}: $reason');
         if (turnConnection != null &&
-            s.transcript.events.any(
+            (transcript?.events ?? const []).any(
               (e) =>
                   e['runId'] == outcome.turnId &&
                   e['type'] == 'modelAttemptFailed' &&
@@ -1312,8 +1739,13 @@ class AgentController {
       } else if (!streamed && outcome.answer != null) {
         view.nonStreamedAnswer(outcome.answer!);
       }
-      if (outcome.code == 0) queued = s.queuedInput;
-      showTurnUsageFooter(outcome.turnId, rate: rate);
+      if (outcome.code == 0 && identical(s, primary)) queued = s.queuedInput;
+      showUsageFooter(
+        (transcript?.events ?? const []).where(
+          (row) => row['runId'] == outcome.turnId,
+        ),
+        rate: rate,
+      );
     } finally {
       active = null;
       try {

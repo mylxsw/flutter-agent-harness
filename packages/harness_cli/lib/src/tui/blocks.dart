@@ -299,6 +299,14 @@ extension _Blocks on _HarnessState {
 
   Component welcomeCard(WelcomeBlock w, int width) {
     final l = ui.l;
+    final owner = w.controller?.ownerStatus;
+    final member = owner == null ? w.member : owner.member;
+    final expert = owner?.expert ?? w.expert;
+    final authorizationChanged =
+        owner?.authorizationChanged ?? w.authorizationChanged;
+    final mode = owner?.mode ?? w.permissionMode;
+    final missingKey = owner?.missingKey ?? w.missingKey;
+    final demo = !expert && w.demo;
     final compact = width + 2 < _compactTerminalWidth;
     final rows = <Component>[
       line([
@@ -337,35 +345,33 @@ extension _Blocks on _HarnessState {
         ],
       ]),
     );
-    if (!compact && w.member != null) {
-      rows.add(field('agent', [span(w.member!)]));
+    if ((!compact || expert) && member != null) {
+      rows.add(field('agent', [span(fitCells(member, width - 17))]));
     }
-    final model = w.demo
+    final model = demo
         ? l('scripted (demo)', 'scripted（演示）')
-        : ui.clean(w.model);
+        : ui.clean(owner?.model ?? w.model);
     rows.add(
       field('model', [
         span(compact ? fitCells(model, width - 17) : model),
-        if (w.missingKey && !compact)
+        if (missingKey && !compact)
           span(l('   API key required', '   需要 API 密钥'), color: palette.red),
-        if (w.member == null && !compact)
+        if (member == null && !compact)
           span(l('   /model to switch', '   /model 切换'), color: palette.dim),
       ]),
     );
-    if (!compact)
+    if (!compact || expert)
       rows.add(
         field('mode', [
-          span(
-            w.permissionMode,
-            color: palette.permissionMode(w.permissionMode),
-          ),
-          span(
-            '  ${permissionModeSummary(w.permissionMode, l)} · ${l('⇧Tab to change', '⇧Tab 切换')}',
-            color: palette.dim,
-          ),
+          span(mode, color: palette.permissionMode(mode)),
+          if (!compact && !authorizationChanged)
+            span(
+              '  ${permissionModeSummary(mode, l)} · ${l('⇧Tab to change', '⇧Tab 切换')}',
+              color: palette.dim,
+            ),
         ]),
       );
-    if (w.member == null && !compact)
+    if (member == null && !compact)
       rows.add(
         field('context', [
           if (w.notes != null) ...[
@@ -407,7 +413,15 @@ extension _Blocks on _HarnessState {
         ),
       ),
     ];
-    if (w.missingKey) {
+    if (expert && authorizationChanged) {
+      children.add(
+        Text(
+          'Expert authorization changed. Use /resolve-expert or /return.',
+          style: TextStyle(color: palette.amber),
+        ),
+      );
+    }
+    if (missingKey) {
       children.add(
         Text(
           l(
@@ -418,16 +432,16 @@ extension _Blocks on _HarnessState {
         ),
       );
     }
-    if (!w.resumed && (!compact || w.demo)) {
+    if (!w.resumed && (!compact || demo)) {
       children
         ..add(Text(''))
         ..add(
           Text(
-            w.demo ? l('Try it', '试一试') : l('You could start with', '可以这样开始'),
+            demo ? l('Try it', '试一试') : l('You could start with', '可以这样开始'),
             style: TextStyle(color: palette.dim),
           ),
         );
-      final examples = w.demo
+      final examples = demo
           ? [
               l('Type anything to begin', '输入任意内容开始'),
               l('Or type 1–4 to pick a flow directly', '或者直接输入 1–4 选择一段演示'),

@@ -285,8 +285,15 @@ extension _Panels on _HarnessState {
         span('Agent revoked · /agents to reselect', color: palette.amber),
       ]);
     }
-    final permissionMode = agent.permissionMode;
-    final member = agent.member?.definition.name;
+    final owner = agent.ownerStatus;
+    final permissionMode = owner.mode;
+    final member = owner.member;
+    if (owner.expert && owner.authorizationChanged) {
+      return footer([
+        span(fitCells(member!, (width - 37).clamp(3, 18)), color: palette.dim),
+        span(' revoked /return /resolve-expert', color: palette.amber),
+      ]);
+    }
     final compact = width < _compactTerminalWidth;
     final approving = ui.picker?.kind == PickerKind.approval;
     final fullDecision = l('waiting for your decision', '等待你的决定');
@@ -311,13 +318,14 @@ extension _Panels on _HarnessState {
       mode,
       if (!compact && !approving && !agent.sandboxAvailable)
         span(l('  no sandbox', '  无沙箱'), color: palette.dim),
-      if (!approving) span(' ⇧Tab', color: palette.faint),
+      if (!approving)
+        span(owner.expert ? ' /return' : ' ⇧Tab', color: palette.faint),
     ];
     final lastContext = contextAttempt?.context;
-    final window = (agent.profile['contextWindow'] as int?) ?? 128000;
+    final window = (owner.settings?['contextWindow'] as int?) ?? 128000;
+    final model = usageModel(owner.settings);
     final context =
-        contextAttempt?.model == agent.selectedUsageModel &&
-            lastContext?.window == window
+        contextAttempt?.model == model && lastContext?.window == window
         ? lastContext
         : null;
     final percent = context?.percent;
@@ -325,7 +333,10 @@ extension _Panels on _HarnessState {
         ? null
         : 'ctx ${context!.method == 'heuristic' ? '~' : ''}${percent == 0 && context.tokens > 0 ? '<1' : percent}%';
     final tokens = totals.tokens;
-    final cost = totals.estimatedCost(agent.usageRate, symbol: true);
+    final cost = totals.estimatedCost((
+      model: model,
+      prices: owner.settings?['prices'],
+    ), symbol: true);
     final right = <TextSpan>[];
     if (approving) {
       right.add(span(decision, color: palette.amber));
@@ -333,7 +344,9 @@ extension _Panels on _HarnessState {
       right.add(span(ui.flash!, color: palette.amber));
     } else if (agent.setupPending) {
       right.add(span(l('no model configured', '未配置模型'), color: palette.amber));
-    } else if (agent.demo) {
+    } else if (owner.missingKey) {
+      right.add(span('API key required', color: palette.amber));
+    } else if (agent.demo && !owner.expert) {
       right.add(
         span(
           l('scripted · demo · free', 'scripted · 演示 · 不计费'),
@@ -360,13 +373,12 @@ extension _Panels on _HarnessState {
         );
     } else {
       for (final field in [
+        if (owner.expert || tokens != null) owner.model,
         if (contextLabel != null) contextLabel,
         if (tokens case final int count)
           '${totals.complete ? '' : '≥'}${compactCount(count)} tok',
         if (cost != null) l('$cost est.', '$cost 估算'),
         if (tokens == null) l('? for keys', '? 快捷键'),
-        if (tokens != null && agent.profile['model'] != member)
-          '${agent.profile['model']}',
       ]) {
         right.add(span(field, color: palette.dim));
       }
