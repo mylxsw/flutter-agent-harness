@@ -490,8 +490,12 @@ extension _Panels on _HarnessState {
         Text('  $subtitle', style: TextStyle(color: palette.dim)),
     ];
     if (picker.kind == PickerKind.help) {
-      final lines = picker.detail.split('\n');
-      for (final d in lines.skip(picker.detailOffset).take(18)) {
+      final lines = picker.wrapDetail
+          ? wrapCells(picker.detail, width > 2 ? width - 2 : 1)
+          : picker.detail.split('\n');
+      picker.detailLineCount = lines.length;
+      final offset = picker.detailOffset.clamp(0, lines.length - 1);
+      for (final d in lines.skip(offset).take(18)) {
         rows.add(Text('  $d', style: TextStyle(color: palette.body)));
       }
       rows.add(

@@ -142,6 +142,11 @@ ToolOutcome describeTool(
             commandOutput(),
           );
   }
+  if (name == 'task_dispatch' &&
+      status == 'completed' &&
+      result['state'] == 'succeeded') {
+    return const ToolOutcome(true, 'completed');
+  }
   if (status != 'ok') {
     final reason = (result['reason'] ?? status).toString();
     return ToolOutcome(false, failureLabel(reason, l));

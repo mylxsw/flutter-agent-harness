@@ -63,6 +63,7 @@ const commands = '''/help                         Show commands.
 /rules [list|revoke ID]       Inspect or revoke permissions.
 /sessions                     List workspace sessions.
 /tasks                        Show current and completed tasks.
+/team                         Show shared work and accepted results.
 /agent                        Show the conversation owner.
 /return                       Cancel any paused expert turn and return.
 /resume-expert                Resume a paused expert turn.
@@ -215,6 +216,9 @@ class AgentController {
   Future<List<Json>> listTasks() async =>
       (await _taskCommand('task.list') as List).cast<Json>();
 
+  Future<List<Json>> listTeamWork() async =>
+      (await _taskCommand('task.team') as List).cast<Json>();
+
   Future<void> cancelTask(String id) async {
     await _taskCommand('task.cancel', {'taskId': id});
   }
@@ -233,9 +237,11 @@ class AgentController {
       throw FormatException(l('Task ledger unavailable.', '任务记录不可用。'));
     }
     final owner = p.basename(bound.directory.path);
-    return method == 'task.list'
-        ? tasks.listSession(owner)
-        : await tasks.cancel(owner, params['taskId'] as String);
+    return switch (method) {
+      'task.list' => tasks.listSession(owner),
+      'task.team' => await tasks.teamStatus(owner),
+      _ => await tasks.cancel(owner, params['taskId'] as String),
+    };
   }
 
   final Directory workspace;
@@ -1628,6 +1634,11 @@ class AgentController {
                     workspace: workspace.path,
                     model: () => catalog.build(taskProfile),
                     roles: roles,
+                    currentTeamRole: (target) =>
+                        Catalog(Settings(config.host, config.flags))
+                            .resolveSubagentRoles()
+                            .where((role) => role.target == target)
+                            .firstOrNull,
                     permissionMode: permissionMode,
                     tools: {...tools, ...taskToolNames},
                     policy: gate,

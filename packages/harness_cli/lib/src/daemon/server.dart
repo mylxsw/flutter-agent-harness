@@ -817,6 +817,7 @@ final class _Daemon {
         };
       case 'task.list' ||
           'task.workItems' ||
+          'task.team' ||
           'task.status' ||
           'task.message' ||
           'task.cancel' ||
@@ -828,6 +829,7 @@ final class _Daemon {
         _session(owner);
         final id = params['taskId'] as String?;
         if (method == 'task.list') return tasks.listSession(owner);
+        if (method == 'task.team') return tasks.teamStatus(owner);
         if (method == 'task.workItems') return tasks.workItemsFor(owner);
         if (id == null) throw const DaemonError('Expected task ID.', -32602);
         return switch (method) {

@@ -36,7 +36,10 @@ export 'tasks.dart'
         validateWorkItemHistory;
 export 'worktree.dart';
 
+part 'src/team_work.dart';
+
 const taskToolNames = {
+  _teamTool,
   'task_dispatch',
   'task_status',
   'task_list',
@@ -152,6 +155,7 @@ final class TaskEnvironment {
     this.deadline,
     this.privatePaths = const [],
     this.resumeContext,
+    this.currentTeamRole,
     Iterable<TaskRole> roles = const [],
   }) : tools = Set.unmodifiable(tools),
        roles = Map.unmodifiable(_roleTargets(roles));
@@ -189,6 +193,10 @@ final class TaskEnvironment {
   final Iterable<String> privatePaths;
   final Json? resumeContext;
 
+  /// Resolve a role from current host authority before a team action. A
+  /// missing or changed registration fences the running member.
+  final TaskRole? Function(String target)? currentTeamRole;
+
   /// Apply session protection to task evidence without editing the prompt
   /// or changing the host's environment shared by other sessions.
   TaskEnvironment protectEvidence(
@@ -213,6 +221,7 @@ final class TaskEnvironment {
     deadline: deadline,
     privatePaths: privatePaths,
     resumeContext: resumeContext,
+    currentTeamRole: currentTeamRole,
   );
 
   Set<String> _childTools(
@@ -239,7 +248,11 @@ final class TaskEnvironment {
           },
         },
       })
-        if (tools.contains(name) && (allowlist?.contains(name) ?? true)) name,
+        if (tools.contains(name) &&
+            (allowlist?.contains(name) ?? name != _teamTool) &&
+            (allowlist?.contains(_teamTool) != true ||
+                const {_teamTool, 'read_file', 'list_dir'}.contains(name)))
+          name,
     };
   }
 
@@ -282,6 +295,7 @@ final class TaskEnvironment {
     redact: redact,
     redactScalar: redactScalar,
     deadline: childDeadline,
+    currentTeamRole: currentTeamRole,
     privatePaths: privatePaths,
   );
 }
@@ -2904,7 +2918,7 @@ final class Orchestrator {
         name,
         '1.0.0',
         SideEffect.read,
-        idempotent: name != 'task_message',
+        idempotent: name != 'task_message' && name != _teamTool,
       ),
       schema: {
         'type': 'object',
@@ -2981,6 +2995,46 @@ final class Orchestrator {
     }
 
     return {
+      if (env.roles.values.any(
+        (role) => role.tools?.contains(_teamTool) == true,
+      ))
+        _teamTool: tool(
+          _teamTool,
+          'Share text work within this session. Parent: publish items with '
+          'an ID, text, eligible worker roles, a distinct reviewer and '
+          'optional dependency IDs, or read accepted results. Member: '
+          'discover eligible items, claim an ID, submit text against its '
+          'version, or independently approve or return a submission. '
+          'Send text to a peer role with a stable key, list the inbox, '
+          'and acknowledge a processed message by ID.',
+          {
+            'action': {
+              ...string,
+              'enum': [
+                'publish',
+                'accepted',
+                'discover',
+                'claim',
+                'submit',
+                'approve',
+                'return',
+                'send',
+                'inbox',
+                'ack',
+              ],
+            },
+            'id': string,
+            'version': integer,
+            'text': string,
+            'reviewer': string,
+            'peer': string,
+            'key': string,
+            'workers': {'type': 'array', 'items': string},
+            'dependencies': {'type': 'array', 'items': string},
+          },
+          ['action'],
+          (args, _) => teamWork(scope, args),
+        ),
       'task_dispatch': tool(
         'task_dispatch',
         'Start a delegated task. For a named local role in inherit_readonly '

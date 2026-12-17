@@ -196,6 +196,7 @@ class HarnessPolicy
   Json resource(String name, Json args) {
     if (name == 'ask_user') return {'kind': 'question'};
     if (const {
+      'team_work',
       'task_dispatch',
       'task_status',
       'task_list',

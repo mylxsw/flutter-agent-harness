@@ -52,3 +52,53 @@ Dart hosts can use `TaskRequest`, `Orchestrator.dispatchAsync` and
 `Orchestrator.workItems(scope)` from `package:flutter_agent_harness/harness.dart`.
 Authenticated daemon clients can use `task.workItems` with the parent
 `sessionId` to get the same audit and accepted-result view.
+
+## Shared work for team members
+
+Enable `team_work` in each participating `subagentRoles` tool allowlist.
+Participating roles can use the team tool and the read-only file tools
+explicitly granted to them. They cannot delegate tasks, steer other tasks, or
+invoke filesystem writes, shell commands, external agents, or questions.
+A single team belongs to one parent task session. Dispatch a named member in
+`inherit_readonly` mode with a general instruction to check the shared queue.
+The member chooses and claims its own item during its turn.
+
+- The parent publishes an item using `action: "publish"`, an `id`, the work
+  description in `text`, a list of eligible role targets in `workers`, and a
+  different target in `reviewer`. Optional `dependencies` refer to existing
+  items and must be approved before the item is available.
+- Members use `discover`, then `claim` with the selected `id`. The claim
+  returns a `version`. Use that version and the same ID to `submit` the text
+  result. Only the live claim holder can submit that version.
+- The designated reviewer uses `discover`, then `approve` or `return` with
+  the current item ID and version. Supply feedback in `text` for a return.
+  The queue allows one revision. Another return exhausts the item. The parent
+  uses `accepted` to collect current approved results.
+- Use `send` with a `peer` role target, a stable request `key`, and `text`.
+  The recipient uses `inbox` to receive messages and `ack` with the message
+  ID after processing. Concurrent turns for the same role cannot both lease
+  the same message. If the receiving turn ends before acknowledgement, the
+  next eligible turn can receive the same message ID. Use this ID when
+  deduplicating application processing. Retrying a send with the same key
+  and content returns its original receipt, and acknowledged messages stay
+  acknowledged across restart.
+
+Publication, claims, submissions, verdicts and message transitions use the
+same exclusive writer as task receipts. A new member can claim an abandoned
+item only after the former holder has a committed terminal task receipt.
+A committed text submission is itself the result receipt and remains
+reviewable if the worker subsequently stops. The member tool surface permits
+no external action execution, so reclaiming an unfinished item cannot repeat
+an outside write. A failed or ambiguous storage commit fences the writer until
+the ledger can be reopened. Hosted adapters must provide the exclusive,
+fenced append contract of `JournalStore`.
+
+Dart hosts can publish and collect with `Orchestrator.teamWork` and show the
+queue with `Orchestrator.teamStatus` from
+`package:flutter_agent_harness/harness.dart`. The normal task runner
+supplies member identity to the model tool. Hosts that support live role
+changes can provide `TaskEnvironment.currentTeamRole` to recheck authority
+on team actions. The CLI checks the current configuration and provides
+`/team` in both terminal modes. In the full-screen terminal, select a row and press
+Enter to read its full result. Authenticated daemon clients can call
+`task.team` with the parent `sessionId`.

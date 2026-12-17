@@ -146,6 +146,8 @@ class Picker {
       kind == PickerKind.question;
   String filter = '';
   int detailOffset = 0;
+  int? detailLineCount;
+  final bool wrapDetail;
   bool showDetail = false;
 
   /// Shown beside the title, dimmed.
@@ -243,6 +245,7 @@ class Picker {
     this.releaseInputOnAnswer = false,
     this.kind = PickerKind.list,
     this.detail = '',
+    this.wrapDetail = false,
     this.textInput = false,
     this.secret = false,
     this.subtitle = '',

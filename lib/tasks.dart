@@ -506,6 +506,12 @@ final class TaskStore {
           _restore(id, row);
         }
       }
+      final team = _teamJournal;
+      if (team.existsSync()) {
+        _teamEvents.addAll(
+          readTaskRows(team).map((row) => _teamEvent(row['teamEvent'])),
+        );
+      }
       _validateRestoredWorkItems();
       _snapshot();
     } catch (_) {
@@ -521,12 +527,66 @@ final class TaskStore {
   bool get hosted => _buffer != null;
   final childHeads = <String, Json>{};
   final budgets = <String, List<Json>>{};
+  final _teamEvents = <Json>[];
+
+  Iterable<Json> teamEvents(WorkItemWriter writer) {
+    _verifyTeamWriter(writer);
+    return List.unmodifiable(_teamEvents);
+  }
+
+  void _verifyTeamWriter(WorkItemWriter writer) {
+    if (!identical(writer, _workItemWriter)) {
+      throw StateError('Team events require the orchestrator writer');
+    }
+  }
+
+  static Json _teamEvent(Object? value) {
+    if (value is! Json || value['session'] is! String) {
+      throw const FormatException('Invalid team event');
+    }
+    Object? freeze(Object? value) => switch (value) {
+      Json object => Map<String, dynamic>.unmodifiable(
+        object.map((key, entry) => MapEntry(key, freeze(entry))),
+      ),
+      List array => List.unmodifiable(array.map(freeze)),
+      _ => value,
+    };
+    return freeze(value) as Json;
+  }
+
+  File get _teamJournal => File(p.join(directory.path, 'team.jsonl'));
+
+  void appendTeamEvent(Json data, WorkItemWriter writer) {
+    _verifyTeamWriter(writer);
+    final snapshot = _teamEvent(data);
+    final event = {'teamEvent': snapshot};
+    if (_buffer case final buffer?) {
+      buffer.add(event);
+    } else {
+      if (_lock == null) throw StateError('Task store is closed');
+      final file = _teamJournal;
+      if (!file.existsSync()) {
+        file.createSync(exclusive: true);
+        restrictPrivateFile(file);
+      }
+      file.writeAsStringSync(
+        '${jsonEncode(event)}\n',
+        mode: FileMode.append,
+        flush: true,
+      );
+    }
+    _teamEvents.add(snapshot);
+  }
 
   TaskStore.stored(JournalBuffer journal, {WorkItemWriter? workItemWriter})
     : _directory = null,
       _workItemWriter = workItemWriter,
       _buffer = journal {
     for (final row in journal.rows) {
+      if (row['teamEvent'] case final Json event) {
+        _teamEvents.add(_teamEvent(event));
+        continue;
+      }
       if (row['childTask'] case final String id) {
         final task = _records[id];
         if (task == null ||

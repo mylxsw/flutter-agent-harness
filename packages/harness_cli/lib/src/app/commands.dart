@@ -232,6 +232,13 @@ extension AgentCommands on AgentController {
         line('Resumed session ${p.basename(session!.directory.path)}.');
       case '/branch':
         line('Use /branch in the full-screen terminal UI to select a message.');
+      case '/team':
+        final rows = await listTeamWork();
+        line(
+          rows.isEmpty
+              ? 'No shared work.'
+              : const JsonEncoder.withIndent('  ').convert(rows),
+        );
       case '/tasks':
         line(const JsonEncoder.withIndent('  ').convert(await listTasks()));
       case '/sessions':

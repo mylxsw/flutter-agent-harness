@@ -12,6 +12,9 @@ import 'package:flutter_agent_harness/runtime.dart' show newId;
 import 'package:harness_cli/src/app/catalog.dart';
 import 'package:harness_cli/src/app/config.dart';
 import 'package:harness_cli/src/app/host.dart';
+import 'package:harness_cli/src/app/l10n.dart';
+import 'package:harness_cli/src/app/text_width.dart';
+import 'package:harness_cli/src/app/tool_summary.dart';
 import 'package:harness_cli/src/daemon/transport.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
@@ -40,6 +43,132 @@ void main() {
     expect(compile.exitCode, 0, reason: '${compile.stdout}\n${compile.stderr}');
   });
   tearDownAll(() => build?.deleteSync(recursive: true));
+
+  test(
+    'autonomous work terminal presentation preserves results and status',
+    () {
+      const result = 'First line with a long value.\nSecond line.';
+      final lines = wrapCells(result, 12);
+      expect(lines.every((line) => cells(line) <= 12), isTrue);
+      expect(lines.join(), result.replaceAll('\n', ''));
+      expect(
+        describeTool('task_dispatch', {}, {
+          'status': 'completed',
+          'state': 'succeeded',
+        }, Lang.en).ok,
+        isTrue,
+      );
+      expect(
+        describeTool('task_dispatch', {}, {
+          'status': 'completed',
+          'state': 'failed',
+        }, Lang.en).ok,
+        isFalse,
+      );
+      expect(
+        describeTool('task_dispatch', {}, {'status': 'denied'}, Lang.en).ok,
+        isFalse,
+      );
+    },
+  );
+
+  test('autonomous work and peer mail through the compiled daemon', () async {
+    final fixture = await Fixture.start(
+      binary,
+      prepare: (fixture) async {
+        final config = jsonDecode(fixture.config.readAsStringSync()) as Json;
+        final roles = config['subagentRoles'] as Json;
+        for (final name in ['alpha', 'beta', 'teamreview']) {
+          roles[name] = {
+            'model': 'fixture/child',
+            'instructions': 'Use the team work tool for your role.',
+            'tools': ['team_work', 'task_dispatch', 'task_message', 'ask_user'],
+          };
+        }
+        fixture.config.writeAsStringSync(jsonEncode(config));
+      },
+    );
+    final watch = Stopwatch()..start();
+    fixture.teamParent['publish work'] = {
+      'action': 'publish',
+      'id': 'fact',
+      'text': 'Produce a fact.',
+      'workers': ['subagent:alpha', 'subagent:beta'],
+      'reviewer': 'subagent:teamreview',
+    };
+    expect(await fixture.turn('publish work'), containsPair('state', 'open'));
+
+    Future<Json> member(String name, String label, List<Json> calls) async {
+      fixture.teamChild[label] = calls;
+      fixture.dispatches[label] = {
+        ...Fixture.request(label, label),
+        'target': 'subagent:$name',
+      };
+      return fixture.turn(label);
+    }
+
+    final work = await member('alpha', 'discover a fact', [
+      {'action': 'discover'},
+      {'action': 'claim', 'id': 'fact'},
+      {
+        'action': 'submit',
+        'id': 'fact',
+        'version': 1,
+        'text': 'Alpha is amber.',
+      },
+      {
+        'action': 'send',
+        'peer': 'subagent:beta',
+        'key': 'fact',
+        'text': 'Fact ready.',
+      },
+    ]);
+    expect(work['state'], 'succeeded');
+    expect(
+      jsonDecode(work['output']),
+      containsPair('messageId', isA<String>()),
+    );
+    await fixture.restart();
+    final mail = await member('beta', 'read inbox', [
+      {'action': 'inbox'},
+      {'action': 'ack'},
+      {'action': 'inbox'},
+    ]);
+    expect(jsonDecode(mail['output']), {'messages': []});
+    final same = await member('alpha', 'repeat send', [
+      {
+        'action': 'send',
+        'peer': 'subagent:beta',
+        'key': 'fact',
+        'text': 'Fact ready.',
+      },
+    ]);
+    expect(same['output'], work['output']);
+    final verdict = await member('teamreview', 'review fact', [
+      {'action': 'discover'},
+      {'action': 'approve', 'id': 'fact', 'version': 1},
+    ]);
+    expect(jsonDecode(verdict['output']), containsPair('state', 'approved'));
+    final items = await fixture.client.call('task.team', {
+      'sessionId': fixture.session,
+    });
+    expect(items, [
+      {
+        'id': 'fact',
+        'state': 'approved',
+        'version': 1,
+        'output': 'Alpha is amber.',
+      },
+    ]);
+    final log = File(p.join(fixture.store.path, 'tasks', 'team.jsonl'));
+    final events = log.readAsLinesSync().map(
+      (line) => (jsonDecode(line) as Json)['teamEvent'] as Json,
+    );
+    expect(events.where((row) => row.containsKey('message')), hasLength(1));
+    expect(events.where((row) => row.containsKey('deliveries')), hasLength(1));
+    expect(events.where((row) => row.containsKey('ack')), hasLength(1));
+    fixture.reportTeamMetrics('autonomous', watch, accepted: 1, duplicates: 0);
+  });
 
   test('ordinary dispatch baseline for independent acceptance', () async {
     final fixture = await Fixture.start(binary);
@@ -429,6 +558,8 @@ class Fixture {
 
   final counts = <String, List<int>>{};
   final dispatches = <String, Json>{};
+  final teamParent = <String, Json>{};
+  final teamChild = <String, List<Json>>{};
   final closures = <String, String>{};
   final workItemLists = <String>{};
   final parentRequests = <String, int>{};
@@ -630,6 +761,9 @@ class Fixture {
       parentRequests.update(user, (value) => value + 1, ifAbsent: () => 1);
       if (results.isNotEmpty)
         return response(results.last['content'] as String);
+      if (teamParent[user] case final args?) {
+        return response(null, 'team_work', args);
+      }
       if (workItemLists.contains(user)) {
         return response(null, 'task_list', {'workItems': true});
       }
@@ -645,6 +779,22 @@ class Fixture {
     expect(body['model'], 'child');
     final count = counts.putIfAbsent(user, () => [0, 0]);
     count[0]++;
+    if (teamChild[user] case final calls?) {
+      expect((body['tools'] as List).map((tool) => tool['function']['name']), [
+        'team_work',
+      ]);
+      if (results.length >= calls.length) {
+        return response(results.last['content'] as String);
+      }
+      final args = {...calls[results.length]};
+      if (args['action'] == 'ack') {
+        final inbox = jsonDecode(results.last['content'] as String) as Json;
+        final message = (inbox['messages'] as List).single as Json;
+        expect(message['text'], 'Fact ready.');
+        args['id'] = message['id'];
+      }
+      return response(null, 'team_work', args);
+    }
     if (user.startsWith('team produce ')) {
       if (user.contains('\n')) {
         final evidence = jsonDecode(user.split('\n').last) as Json;
