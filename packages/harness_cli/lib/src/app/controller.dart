@@ -32,7 +32,6 @@ import 'usage.dart';
 import 'workspace_info.dart';
 import 'workspace_capabilities.dart';
 import 'agent_settings.dart';
-import 'package:flutter_agent_harness/agent.dart';
 import 'mcp_command.dart';
 import 'hook_commands.dart';
 import 'remote_session.dart';
@@ -232,10 +231,12 @@ class AgentController {
     member == null ? config.store : scopedAgentDirectory('agent-sessions'),
   );
 
-  Directory scopedAgentDirectory(String directory) {
+  Directory scopedAgentDirectory(String directory, [Json? scope]) {
     config.store.createSync(recursive: true);
     return Directory(
-      Workspace(config.store).resolve('$directory/${digest(member!.identity)}'),
+      Workspace(
+        config.store,
+      ).resolve('$directory/${digest(scope ?? member!.identity)}'),
     );
   }
 
@@ -386,8 +387,8 @@ class AgentController {
     this.connectSession,
     this.sandboxVerifier,
   }) : workspace = Directory(workspace.resolveSymbolicLinksSync()) {
-    member = configuredAgent(config, this.workspace.path);
     _loadCapabilities();
+    member = _bindMember(sources: capabilities);
     // Session identity requires the canonical path to be recorded verbatim.
     if (config.redact(this.workspace.path) != this.workspace.path) {
       throw const FormatException(
@@ -401,6 +402,103 @@ class AgentController {
       config,
       this.workspace.path,
       discoverSkills: true,
+    );
+  }
+
+  AgentBinding? _bindMember({
+    String? name,
+    required LocalCapabilities sources,
+  }) {
+    return configuredAgent(
+      config,
+      workspace.path,
+      selection: name,
+      memorySource: (scope) {
+        final memory = ProjectMemory(
+          scopedAgentDirectory('agent-memory', scope),
+          projectRoot(workspace),
+        ).read();
+        return memory == null ? null : _redactMemory(memory, sources);
+      },
+      modelFactory: (definition, memory) {
+        final chosen = _memberProfile(definition);
+        chosen['instructions'] = appendProjectMemory(
+          definition.instructions,
+          memory,
+        );
+        return catalog.build(chosen);
+      },
+    );
+  }
+
+  Json _memberProfile(AgentDefinition definition) =>
+      resolveModelSelection(config, catalog, definition.model)
+        ..remove('instructionsFile')
+        ..['instructions'] = definition.instructions
+        ..addAll({
+          if (definition.thinkingLevel case final level?)
+            'thinkingLevel': level,
+        });
+
+  String _redactMemory(String text, LocalCapabilities sources) =>
+      sources.secrets.fold<String>(
+        config.redact(text),
+        (value, secret) => value.replaceAll(secret, redactedCredential),
+      );
+
+  Future<void>? _revokedRelease;
+  bool _authorityRevoked = false;
+  Timer? _authorityWatch;
+  void Function()? onMemberRevoked;
+  final _memberAttachments = <String, List<String>>{};
+
+  void _watchAuthority() {
+    _authorityWatch?.cancel();
+    if (member != null) {
+      _authorityWatch = Timer.periodic(
+        const Duration(milliseconds: 250),
+        (_) => _memberAuthorized(),
+      );
+    }
+  }
+
+  bool _memberAuthorized() {
+    if (_authorityRevoked) return false;
+    try {
+      member?.checkAuthority();
+      return true;
+    } on FormatException {
+      _authorityRevoked = true;
+      _authorityWatch?.cancel();
+      _memoryText = null;
+      client = null;
+      pendingImagePaths = const [];
+      active?.cancel();
+      final bound = session;
+      session = null;
+      final sources = capabilities;
+      scheduleMicrotask(() {
+        if (_authorityRevoked) onMemberRevoked?.call();
+      });
+      _revokedRelease = Future<void>(() async {
+        try {
+          await bound?.close();
+        } finally {
+          await sources.close();
+        }
+      });
+      // A synchronous paint cannot await cleanup. Command and turn entry
+      // points join the same future and report any cleanup failure.
+      unawaited(_revokedRelease!.then<void>((_) {}, onError: (Object _) {}));
+      return false;
+    }
+  }
+
+  Future<void> requireMemberAuthority() async {
+    if (_memberAuthorized()) return;
+    await _revokedRelease;
+    throw const FormatException(
+      'Agent authority changed. Select an authorized agent.',
     );
   }
 
@@ -468,7 +566,8 @@ class AgentController {
   }
 
   Map<String, String> get env => config.host.environment;
-  List<Json> get rows => session?.transcript.events ?? [];
+  List<Json> get rows =>
+      _memberAuthorized() ? session?.transcript.events ?? [] : [];
   void write(String text) => view.notice(text);
   void line(String s) => write('$s\n');
   String get modelName =>
@@ -476,25 +575,30 @@ class AgentController {
   UsageModel get selectedUsageModel => usageModel(profile);
   UsageRate get usageRate =>
       (model: selectedUsageModel, prices: profile['prices']);
-  List<Directory> get sessions => store.list().where((dir) {
-    final rows = Session.history(dir).toList();
-    if (rows.firstOrNull?['workspace'] != workspace.path) return false;
-    if (digest({'agent': rows.first['agent']}) !=
-        digest({'agent': member?.identity}))
-      return false;
-    return !rows.any((row) => row['type'] == 'agentArchived');
-  }).toList();
+  List<Directory> get sessions => !_memberAuthorized()
+      ? []
+      : store.list().where((dir) {
+          final rows = Session.history(dir).toList();
+          if (rows.firstOrNull?['workspace'] != workspace.path) return false;
+          if (digest({'agent': rows.first['agent']}) !=
+              digest({'agent': member?.identity}))
+            return false;
+          return !rows.any((row) => row['type'] == 'agentArchived');
+        }).toList();
   DurableSession bind(
     Directory d, {
     String Function(String)? journalRedactor,
     InputPolicySource Function()? readOfflineInputPolicy,
   }) {
+    if (!_memberAuthorized())
+      throw const FormatException('Agent authority changed.');
     AgentBinding.verify(Session.history(d).toList(), member);
     deferredPause = false;
     final bound = session = DurableSession(
       d,
       engine: execution == null ? engine : null,
       store: store,
+      effectDirectory: config.store,
       agent: member,
       suppliedWorkspace: workspace,
       redactJournal: journalRedactor ?? config.redact,
@@ -512,7 +616,7 @@ class AgentController {
     _detachRemote();
     await session?.close();
     session = null;
-    if (member != null) {
+    if (member != null && !_authorityRevoked) {
       await capabilities.close();
       _loadCapabilities();
     }
@@ -521,10 +625,12 @@ class AgentController {
   }
 
   Future<void> close() async {
+    _authorityWatch?.cancel();
     try {
       await closeSession();
     } finally {
       try {
+        await _revokedRelease;
         await capabilities.close();
       } finally {
         if (_openedLocalTasks) await _localEngine.close();
@@ -554,18 +660,22 @@ class AgentController {
         'Start a new agent to choose a different model.',
       );
     }
+    if (member case final agent?) {
+      final chosen = _memberProfile(agent.definition);
+      final prepared = catalog.keyFor(chosen) == null
+          ? null
+          : agent.prepareModel();
+      profile = chosen;
+      client = prepared?.client;
+      _memoryText = prepared?.memory;
+      return;
+    }
     final chosen = resolveModelSelection(
       config,
       catalog,
       spec,
       current: startup ? null : profile,
     );
-    if (member case final agent?) {
-      chosen.remove('instructionsFile');
-      chosen['instructions'] = agent.definition.instructions;
-      if (agent.definition.thinkingLevel case final level?)
-        chosen['thinkingLevel'] = level;
-    }
     if (chosen['instructionsFile'] != null)
       chosen['instructionsFile'] = config.paths.absolute(
         chosen['instructionsFile'],
@@ -612,6 +722,14 @@ class AgentController {
   }
 
   void loadProjectMemory() {
+    if (member case final agent?) {
+      final prepared = catalog.keyFor(profile) == null
+          ? null
+          : agent.prepareModel();
+      _memoryText = prepared?.memory;
+      client = prepared?.client;
+      return;
+    }
     _memoryText = null;
     try {
       final text = projectMemory.read();
@@ -672,12 +790,15 @@ class AgentController {
     for (final warning in config.warnings) line(warning);
     final spec = configuredModelSpec(config);
     if (spec == null) throw FormatException(noModelMessage(l));
-    try {
-      loadProjectMemory();
-    } on FormatException catch (e) {
-      line(e.message);
+    if (member == null) {
+      try {
+        loadProjectMemory();
+      } on FormatException catch (e) {
+        line(e.message);
+      }
     }
     select(spec, startup: true);
+    _watchAuthority();
     permissionMode = parsePermissionMode(
       flags['--permission-mode'] ?? profile['permissionMode'],
     );
@@ -759,31 +880,61 @@ class AgentController {
         'Stop the active turn before switching agents.',
       );
     }
-    final previous = config.flags['--agent'];
-    config.flags['--agent'] = name;
+    final sources = workspaceLocalCapabilities(
+      config,
+      workspace.path,
+      discoverSkills: true,
+    );
     final AgentBinding next;
+    final Json chosen;
+    final ModelClient model;
+    final String mode;
+    final String? memory;
     try {
-      next = configuredAgent(config, workspace.path)!;
-      resolveModelSelection(config, catalog, next.definition.model);
-    } finally {
-      if (previous == null) {
-        config.flags.remove('--agent');
-      } else {
-        config.flags['--agent'] = previous;
-      }
+      next = _bindMember(name: name, sources: sources)!;
+      chosen = _memberProfile(next.definition);
+      mode = parsePermissionMode(
+        config.flags['--permission-mode'] ?? chosen['permissionMode'],
+      );
+      final prepared = next.prepareModel();
+      memory = prepared.memory;
+      model = prepared.client;
+      next.checkAuthority();
+    } catch (_) {
+      await sources.close();
+      rethrow;
     }
-    await closeSession();
-    await capabilities.close();
+
+    final previousSession = session;
+    final previousSources = capabilities;
+    final release = _revokedRelease;
+    final previousScope = digest({'agent': member?.identity});
+    _memberAttachments[previousScope] = pendingImagePaths;
+    pendingImagePaths =
+        _memberAttachments.remove(digest({'agent': next.identity})) ?? const [];
     member = next;
+    capabilities = sources;
     config.flags['--agent'] = name;
-    _loadCapabilities();
-    select(next.definition.model, startup: true);
-    permissionMode =
-        config.flags['--permission-mode'] ?? profile['permissionMode'];
-    loadProjectMemory();
+    _authorityRevoked = false;
+    _revokedRelease = null;
+    session = null;
+    deferredPause = false;
+    profile = chosen;
+    client = model;
+    _modelInstructions = null;
+    _memoryText = memory;
+    permissionMode = mode;
+    _watchAuthority();
+    try {
+      await release;
+      await previousSession?.close();
+    } finally {
+      await previousSources.close();
+    }
   }
 
   Future<void> archiveMember() async {
+    await requireMemberAuthority();
     final current = session;
     if (member == null || current == null || interruptibleTurn != null) {
       throw const FormatException('Open an idle agent session to archive it.');
@@ -791,6 +942,16 @@ class AgentController {
     await current.archiveAgent();
     await closeSession();
   }
+
+  bool commandAvailable(String name) =>
+      member == null ||
+      !const {
+        '/model',
+        '/connect',
+        '/provider',
+        '/sandbox',
+        '/branch',
+      }.contains(name);
 
   String get memberStatus {
     final agent = member?.definition;
@@ -921,6 +1082,7 @@ class AgentController {
     int? addTokens,
     int? addCost,
   }) async {
+    await requireMemberAuthority();
     lastTurnStatus = null;
     final id = requestId ?? newId();
     if (connectSession != null) {
@@ -936,8 +1098,8 @@ class AgentController {
       );
     }
     if (client == null) {
-      final built = catalog.build(profile);
-      if (built is WireClient) {
+      final built = member?.buildClient() ?? catalog.build(profile);
+      if (member == null && built is WireClient) {
         _modelInstructions = built.instructions;
         built.instructions = instructions(_modelInstructions);
       }
@@ -1048,10 +1210,12 @@ class AgentController {
           addCost: request == id ? addCost : null,
           promptQuestion: execution == null ? view.ask : null,
           onDelta: (e) {
+            if (!_memberAuthorized()) return;
             view.delta(e['text']);
             streamed = true;
           },
           onEvent: (e) {
+            if (!_memberAuthorized()) return;
             if (e['type'] == 'runStarted' && images.isNotEmpty) {
               pendingImagePaths = const [];
             }
@@ -1061,6 +1225,7 @@ class AgentController {
             view.event(e);
           },
         );
+        await requireMemberAuthority();
         final pause = s.transcript.pause;
         if (outcome.status != 'paused' ||
             outcome.duplicate ||
@@ -1126,6 +1291,7 @@ class AgentController {
       showTurnUsageFooter(outcome.turnId, rate: rate);
     } finally {
       active = null;
+      if (!_memberAuthorized()) await _revokedRelease;
       view.turnEnded();
     }
     if (queued != null) {

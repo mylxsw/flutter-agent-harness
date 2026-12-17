@@ -130,7 +130,8 @@ class HarnessPolicy
   final Future<void> Function(Json)? check;
   late String _permissionMode = options.permissionMode;
   int tighteningRevision = 0;
-  String get permissionMode => _permissionMode;
+  String get permissionMode =>
+      options.agent?.capMode(_permissionMode) ?? _permissionMode;
   set permissionMode(String value) {
     value = options.agent?.capMode(value) ?? value;
     if (permissionModeRank(value) < permissionModeRank(_permissionMode)) {
@@ -243,6 +244,7 @@ class HarnessPolicy
     if (capability != null && !capability.roles.contains(role)) {
       throw ToolFailure('roleDenied');
     }
+    final parent = options.agent?.parentAuthority?.decision(name, tool, args);
     final path = capability?.readPath;
     if (path != null) {
       try {
@@ -300,6 +302,11 @@ class HarnessPolicy
       decision['verdict'] = 'allow';
       decision['deciding'] = {'code': 'ownJob'};
     }
+    if (parent?['verdict'] == 'deny' ||
+        parent?['verdict'] == 'ask' && decision['verdict'] == 'allow') {
+      decision['verdict'] = parent!['verdict'];
+      decision['deciding'] = {'code': 'parentAuthority'};
+    }
     return {
       ...decision,
       if (capability?.launchPreview != null)
@@ -324,6 +331,7 @@ class HarnessPolicy
       'fingerprint': digest({
         'workspace': workspaceId,
         'role': role,
+        if (parent != null) 'parentFingerprint': parent['fingerprint'],
         'tool': name,
         'toolVersion': tool.metaFor(name).version,
         'resource': Map.of(target)..remove('isolation'),
@@ -358,6 +366,9 @@ class HarnessPolicy
               resource.id.startsWith('mcp:') &&
               agent.definition.tools.contains('mcp_invoke'));
       if (!admittedTool || !agent.allowsCapability(resource)) return false;
+    }
+    if (options.agent?.parentAuthority?.canDiscover(name, resource) == false) {
+      return false;
     }
     if (!resource.roles.contains(role)) return false;
     return ![...RuleStore.fold(_history), ...grants].any(

@@ -95,8 +95,10 @@ extension _Panels on _HarnessState {
       minLines: 1,
       obscureText: secret,
       showCursor: !monochrome,
-      onKeyEvent: key,
-      onSubmitted: submit,
+      onKeyEvent: (event) => identical(picker, ui.picker) ? key(event) : true,
+      onSubmitted: (value) {
+        if (identical(picker, ui.picker)) unawaited(submit(value));
+      },
       onChanged: (s) {
         final edit = ui.picker?.textInput == true ? answer : composer;
         final safe = secret ? s : ui.clean(s);
@@ -105,7 +107,7 @@ extension _Panels on _HarnessState {
         refresh();
       },
       onPaste: (s) {
-        final picker = ui.picker;
+        if (!identical(picker, ui.picker)) return true;
         if (picker?.kind == PickerKind.approvalReason &&
             DateTime.now().isBefore(picker!.armed)) {
           return true;
@@ -276,18 +278,31 @@ extension _Panels on _HarnessState {
     final agent = ui.agent;
     final permissionMode = agent.permissionMode;
     final picker = ui.picker;
+    final member = agent.member?.definition.name;
+    final compact = width < _compactTerminalWidth;
+    final approving = picker?.kind == PickerKind.approval;
+    final decision = l('waiting for your decision', '等待你的决定');
     final left = <TextSpan>[
-      if (agent.member case final member?)
-        span('${member.definition.name}  ', color: palette.dim),
-      span('● ', color: palette.permissionMode(permissionMode)),
-      span(
-        permissionMode,
-        color: palette.permissionMode(permissionMode),
-        bold: permissionMode == 'bypassPermissions',
-      ),
-      if (!agent.sandboxAvailable)
-        span(l('  no sandbox', '  无沙箱'), color: palette.dim),
-      span(' ⇧Tab', color: palette.faint),
+      if (member != null)
+        span(
+          '${fitCells(member, compact && approving
+              ? width - cells(decision) - 6
+              : compact
+              ? 16
+              : width)}  ',
+          color: palette.dim,
+        ),
+      if (!compact || !approving || member == null) ...[
+        span('● ', color: palette.permissionMode(permissionMode)),
+        span(
+          permissionMode,
+          color: palette.permissionMode(permissionMode),
+          bold: permissionMode == 'bypassPermissions',
+        ),
+        if (!agent.sandboxAvailable && !compact)
+          span(l('  no sandbox', '  无沙箱'), color: palette.dim),
+        span(' ⇧Tab', color: palette.faint),
+      ],
     ];
     final lastContext = contextAttempt?.context;
     final window = (agent.profile['contextWindow'] as int?) ?? 128000;
@@ -304,9 +319,7 @@ extension _Panels on _HarnessState {
     final cost = totals.estimatedCost(agent.usageRate, symbol: true);
     final right = <TextSpan>[];
     if (picker?.kind == PickerKind.approval) {
-      right.add(
-        span(l('waiting for your decision', '等待你的决定'), color: palette.amber),
-      );
+      right.add(span(decision, color: palette.amber));
     } else if (ui.flash != null) {
       right.add(span(ui.flash!, color: palette.amber));
     } else if (agent.setupPending) {

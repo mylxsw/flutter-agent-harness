@@ -178,6 +178,7 @@ extension _Keyboard on _HarnessState {
   }
 
   bool inlinePickerKey(KeyboardEvent event, Picker rendered) {
+    if (!identical(rendered, ui.picker) && ui.picker != null) return true;
     if (!rendered.releaseInputOnAnswer ||
         !rendered.answer.isCompleted ||
         ui.picker != null) {

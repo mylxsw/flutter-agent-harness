@@ -154,22 +154,22 @@ extension AgentCommands on AgentController {
     );
   }
 
-  Future<void> slash(String message) async {
-    final interactive = config.host.terminal.inputIsTerminal;
-    final words = parseSlash(message);
-    final cmd = words.first, arg = words.skip(1).firstOrNull;
-    if (member != null &&
-        const {
-          '/model',
-          '/connect',
-          '/provider',
-          '/sandbox',
-          '/branch',
-        }.contains(cmd)) {
+  Future<void> checkCommand(String cmd) async {
+    if (!commandAvailable(cmd)) {
       throw const FormatException(
         'This command is unavailable in an agent session.',
       );
     }
+    if (!const {'/exit', '/quit', '/help', '/agents', '/new'}.contains(cmd)) {
+      await requireMemberAuthority();
+    }
+  }
+
+  Future<void> slash(String message) async {
+    final interactive = config.host.terminal.inputIsTerminal;
+    final words = parseSlash(message);
+    final cmd = words.first, arg = words.skip(1).firstOrNull;
+    await checkCommand(cmd);
     switch (cmd) {
       case '/agent':
         line(memberStatus);
@@ -189,7 +189,16 @@ extension AgentCommands on AgentController {
       case '/exit' || '/quit':
         exiting = true;
       case '/help':
-        line(commands);
+        line(
+          member == null
+              ? commands
+              : slashUsage.entries
+                    .where((entry) => commandAvailable(entry.key))
+                    .map(
+                      (entry) => '${entry.value}  ${slashHelp(entry.key, l)}',
+                    )
+                    .join('\n'),
+        );
       case '/new':
         await closeSession();
         try {
@@ -395,10 +404,10 @@ extension AgentCommands on AgentController {
           }
         }
       case '/resolve':
-        if (session == null || arg == null)
-          throw const FormatException(
-            'Open the session and use /resolve CALL [--terminate].',
-          );
+        if (arg == null)
+          throw const FormatException('Use /resolve CALL [--terminate].');
+        if (session == null)
+          throw const FormatException('Open the session first.');
         view.info(
           'Reconciliation',
           await session!.reconcile(

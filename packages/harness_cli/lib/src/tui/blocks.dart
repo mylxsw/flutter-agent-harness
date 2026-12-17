@@ -299,17 +299,19 @@ extension _Blocks on _HarnessState {
 
   Component welcomeCard(WelcomeBlock w, int width) {
     final l = ui.l;
+    final compact = width + 2 < _compactTerminalWidth;
     final rows = <Component>[
       line([
         span('● ', color: palette.amber),
         span('harness', color: palette.bright, bold: true),
         span(' $harnessVersion', color: palette.dim),
-        span(
-          l(' · terminal coding agent', ' · 终端编程 Agent'),
-          color: palette.dim,
-        ),
+        if (!compact)
+          span(
+            l(' · terminal coding agent', ' · 终端编程 Agent'),
+            color: palette.dim,
+          ),
       ]),
-      Text(''),
+      if (!compact) Text(''),
     ];
     Component field(String key, List<TextSpan> value) =>
         line([span(padCells(key, 11), color: palette.dim), ...value]);
@@ -318,11 +320,13 @@ extension _Blocks on _HarnessState {
         span(
           fitTail(
             ui.clean(w.workspace),
-            (width - 20 - (w.git == null ? 0 : cells(w.git!.branch) + 20))
+            (width -
+                    20 -
+                    (compact || w.git == null ? 0 : cells(w.git!.branch) + 20))
                 .clamp(16, 400),
           ),
         ),
-        if (w.git != null) ...[
+        if (!compact && w.git != null) ...[
           span('   git ', color: palette.dim),
           span(ui.clean(w.git!.branch)),
           if (w.git!.changed > 0)
@@ -333,28 +337,35 @@ extension _Blocks on _HarnessState {
         ],
       ]),
     );
-    if (w.member case final member?) {
-      rows.add(field('agent', [span(member)]));
+    if (!compact && w.member != null) {
+      rows.add(field('agent', [span(w.member!)]));
     }
+    final model = w.demo
+        ? l('scripted (demo)', 'scripted（演示）')
+        : ui.clean(w.model);
     rows.add(
       field('model', [
-        span(w.demo ? l('scripted (demo)', 'scripted（演示）') : ui.clean(w.model)),
-        if (w.missingKey)
+        span(compact ? fitCells(model, width - 17) : model),
+        if (w.missingKey && !compact)
           span(l('   API key required', '   需要 API 密钥'), color: palette.red),
-        if (w.member == null)
+        if (w.member == null && !compact)
           span(l('   /model to switch', '   /model 切换'), color: palette.dim),
       ]),
     );
-    rows.add(
-      field('mode', [
-        span(w.permissionMode, color: palette.permissionMode(w.permissionMode)),
-        span(
-          '  ${permissionModeSummary(w.permissionMode, l)} · ${l('⇧Tab to change', '⇧Tab 切换')}',
-          color: palette.dim,
-        ),
-      ]),
-    );
-    if (w.member == null)
+    if (!compact)
+      rows.add(
+        field('mode', [
+          span(
+            w.permissionMode,
+            color: palette.permissionMode(w.permissionMode),
+          ),
+          span(
+            '  ${permissionModeSummary(w.permissionMode, l)} · ${l('⇧Tab to change', '⇧Tab 切换')}',
+            color: palette.dim,
+          ),
+        ]),
+      );
+    if (w.member == null && !compact)
       rows.add(
         field('context', [
           if (w.notes != null) ...[
@@ -407,7 +418,7 @@ extension _Blocks on _HarnessState {
         ),
       );
     }
-    if (!w.resumed) {
+    if (!w.resumed && (!compact || w.demo)) {
       children
         ..add(Text(''))
         ..add(
@@ -442,8 +453,17 @@ extension _Blocks on _HarnessState {
       final whenW = w.recent
           .map((s) => cells(ago(s.updated, l)))
           .fold(0, (a, b) => a > b ? a : b);
-      final titleW = (width - whenW - 28).clamp(10, 34);
-      final rowW = 2 + whenW + 2 + titleW + 2 + 20;
+      String activity(SessionSummary s) => l(
+        '${s.turns} turn${s.turns == 1 ? '' : 's'} · ${s.files} file${s.files == 1 ? '' : 's'}${compact ? '' : ' changed'}',
+        compact
+            ? '${s.turns} 轮 · ${s.files} 文件'
+            : '${s.turns} 轮 · ${s.files} 文件改动',
+      );
+      final activityW = w.recent
+          .map((s) => cells(activity(s)))
+          .reduce((a, b) => a > b ? a : b);
+      final titleW = (width - whenW - activityW - 6).clamp(1, 34);
+      final rowW = (whenW + titleW + activityW + 6).clamp(0, width);
       children
         ..add(Text(''))
         ..add(
@@ -467,7 +487,7 @@ extension _Blocks on _HarnessState {
             ),
             span(padCells(fitCells(ui.clean(s.title), titleW), titleW)),
             span(
-              '  ${l('${s.turns} turn${s.turns == 1 ? '' : 's'} · ${s.files} file${s.files == 1 ? '' : 's'} changed', '${s.turns} 轮 · ${s.files} 文件改动')}',
+              '  ${fitCells(activity(s), width - whenW - titleW - 6)}',
               color: palette.dim,
             ),
           ]),

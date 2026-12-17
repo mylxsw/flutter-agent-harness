@@ -68,8 +68,14 @@ AgentDefinition _definition(String name, Object? input) {
   );
 }
 
-AgentBinding? configuredAgent(Settings config, String workspace) {
-  final name = config.flags['--agent'];
+AgentBinding? configuredAgent(
+  Settings config,
+  String workspace, {
+  String? selection,
+  ModelClient Function(AgentDefinition, String?)? modelFactory,
+  String? Function(Json)? memorySource,
+}) {
+  final name = selection ?? config.flags['--agent'];
   if (name == null) return null;
   final definition = config.agents[name];
   if (definition == null)
@@ -87,6 +93,7 @@ AgentBinding? configuredAgent(Settings config, String workspace) {
     return digest({
       'definition': data['agents']?[name],
       'connections': data['connections'] ?? const {},
+      'defaultModel': data['defaultModel'],
       'aliases': data['aliases'] ?? const {},
       'models': data['models'] ?? const {},
       'policy': data['policy'],
@@ -131,6 +138,10 @@ AgentBinding? configuredAgent(Settings config, String workspace) {
     Directory(workspace),
     authorityRevision: initial,
     checkAuthority: check,
+    modelFactory: modelFactory == null
+        ? null
+        : (memory) => modelFactory(definition, memory),
+    memorySource: memorySource,
   );
   binding.checkAuthority();
   return binding;

@@ -1506,6 +1506,7 @@ class Run {
                 }
 
                 void verifyAuthority() {
+                  checkAuthority?.call();
                   final latest = decidePhase('dispatch')!;
                   final stale = _stale(proposal!, latest, saved, human: ask);
                   if (stale != null)
@@ -1548,6 +1549,7 @@ class Run {
                   }
                   if (cancellation.cancelled) throw ToolFailure('cancelled');
                   if (expired()) return await pauseCalls('deadline');
+                  checkAuthority?.call();
                   final preparing = prepare(arguments, context());
                   if (preparing is Future<void>) await preparing;
                 }
@@ -1581,6 +1583,7 @@ class Run {
                   emit('toolAttemptAborted', {...call, 'reason': 'deadline'});
                   return await pauseCalls('deadline');
                 }
+                checkAuthority?.call();
                 result =
                     answer ??
                     (tool.start == null

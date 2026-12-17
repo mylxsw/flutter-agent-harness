@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'assistant_markdown.dart';
+import 'composer_context.dart';
 import 'demo.dart';
 import 'theme.dart';
 import 'package:nocterm/nocterm.dart';
@@ -12,6 +13,7 @@ import '../app/conversation.dart';
 import '../app/pickers.dart';
 import '../app/history.dart';
 import '../app/slash.dart';
+import '../app/sessions.dart' show SessionSummary;
 import '../app/text_width.dart';
 import '../app/tool_summary.dart';
 import '../app/usage.dart';
@@ -21,6 +23,8 @@ import '../app/workspace_info.dart';
 part 'keymap.dart';
 part 'blocks.dart';
 part 'panels.dart';
+
+const _compactTerminalWidth = 60;
 
 class HarnessApp extends StatefulComponent {
   final ConversationScreen screen;
@@ -81,10 +85,10 @@ class _HarnessState extends State<HarnessApp> {
   bool busy = false, expanded = false;
   bool selectingMember = false;
   DateTime? idleInterrupt;
-  String hint = '', queued = '';
-
-  /// `!` command output waiting to go with the next message.
-  final shared = <String>[];
+  String hint = '';
+  final pending = ComposerContext();
+  String get queued => pending.queued;
+  set queued(String value) => pending.queued = value;
   Process? shell;
   List<String>? files;
   int streamedChars = 0;
@@ -92,6 +96,21 @@ class _HarnessState extends State<HarnessApp> {
   void initState() {
     super.initState();
     ui.changed = refresh;
+    ui.agent.onMemberRevoked = () {
+      pending.reset();
+      history.clear();
+      historyDraft = '';
+      historyIndex = 0;
+      composer.clear();
+      answer.clear();
+      for (final picker in ui.overlays.toList()) {
+        if (!picker.answer.isCompleted) picker.answer.complete(null);
+      }
+      ui.overlays.clear();
+      ui.intro.clear();
+      ui.replay();
+      ui.notice('Agent authority changed. Select an authorized agent.');
+    };
     scroll.addListener(trackScroll);
     history.addAll(archive.read().map(ui.clean));
     historyIndex = history.length;
@@ -121,6 +140,7 @@ class _HarnessState extends State<HarnessApp> {
 
   @override
   void dispose() {
+    ui.agent.onMemberRevoked = null;
     animation?.cancel();
     final process = shell;
     if (process != null) {
@@ -245,8 +265,7 @@ class _HarnessState extends State<HarnessApp> {
         await demo.handle(message);
       } else if (message.isNotEmpty) {
         final text = message.startsWith('//') ? message.substring(1) : message;
-        final context = shared.join();
-        shared.clear();
+        final context = pending.takeOutput();
         await ui.agent.turn('$context$text');
       }
       if (!ui.agent.deferredPause && ui.agent.session?.transcript.pause != null)
@@ -289,14 +308,15 @@ class _HarnessState extends State<HarnessApp> {
     final before = ui.agent.session?.directory.path;
     final member = ui.agent.member;
     final selecting =
-        ui.agent.active == null &&
-        message.startsWith('/') &&
-        parseSlash(message).first == '/agents';
+        message.startsWith('/') && parseSlash(message).first == '/agents';
+    if (selecting) pending.checkMemberSwitch();
     if (selecting) selectingMember = true;
     try {
       await ui.command(message);
+    } finally {
+      if (selecting) selectingMember = false;
       if (ui.agent.member != member) {
-        shared.clear();
+        pending.reset();
         history
           ..clear()
           ..addAll(archive.read().map(ui.clean));
@@ -304,11 +324,9 @@ class _HarnessState extends State<HarnessApp> {
         historyDraft = '';
       }
       if (ui.agent.session?.directory.path != before) {
-        shared.clear();
+        pending.reset();
         await recoverSession();
       }
-    } finally {
-      if (selecting) selectingMember = false;
     }
   }
 
@@ -331,6 +349,8 @@ class _HarnessState extends State<HarnessApp> {
   /// `!command`: runs in the workspace through the user's shell. The output
   /// is shown here and sent along with the next message.
   Future<void> runShell(String command) async {
+    final task = pending.startLocalTask();
+    String? output;
     final l = ui.l;
     final b = ToolBlock('!', ui.clean(command));
     ui.push(b);
@@ -338,6 +358,7 @@ class _HarnessState extends State<HarnessApp> {
     final out = <String>[];
     final subscriptions = <StreamSubscription<String>>[];
     try {
+      await ui.agent.requireMemberAuthority();
       final process = await Process.start(
         Platform.isWindows ? 'cmd' : '/bin/sh',
         [Platform.isWindows ? '/c' : '-c', command],
@@ -396,9 +417,9 @@ class _HarnessState extends State<HarnessApp> {
         );
       b.output.addAll(out);
       final tail = out.length > 200 ? out.sublist(out.length - 200) : out;
-      shared.add(
-        '<terminal-output command="${command.replaceAll('"', "'")}" exit="$code">\n${ui.agent.config.redact(tail.join('\n'))}\n</terminal-output>\n',
-      );
+      await ui.agent.requireMemberAuthority();
+      output =
+          '<terminal-output command="${command.replaceAll('"', "'")}" exit="$code">\n${ui.agent.config.redact(tail.join('\n'))}\n</terminal-output>\n';
     } catch (e) {
       b
         ..state = ToolState.failed
@@ -410,6 +431,7 @@ class _HarnessState extends State<HarnessApp> {
         unawaited(s.cancel());
       }
       shell = null;
+      pending.finishLocalTask(task, output: output);
     }
   }
 
@@ -492,10 +514,15 @@ class _HarnessState extends State<HarnessApp> {
       return [];
     }
     final prefix = slashUsage.keys
-        .where((k) => k.startsWith(q) && k != '/quit')
+        .where(
+          (k) =>
+              ui.agent.commandAvailable(k) && k.startsWith(q) && k != '/quit',
+        )
         .toList();
     return prefix.isEmpty
-        ? slashUsage.keys.where((k) => distance(k, q) <= 2).toList()
+        ? slashUsage.keys
+              .where((k) => ui.agent.commandAvailable(k) && distance(k, q) <= 2)
+              .toList()
         : prefix;
   }
 

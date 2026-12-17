@@ -56,6 +56,10 @@ harness --config /path/to/config.json --agent proofreader --session SESSION_ID
 - Model budgets, approval checks, cancellation, and normal turn limits
   still apply. The optional `permissionMode` caps the member's mode and
   defaults to `default`. The host's mode and deny rules can narrow it further.
+- If an MCP write loses its response, the workspace blocks new turns until
+  the effect is reconciled. Reopen the original session with its authorized
+  definition and use `/resolve CALL` after checking the external system.
+  This records the unknown outcome without calling the MCP tool again.
 
 Named runs use the local runtime. Workspace and shell tools, project hooks,
 and task delegation are outside the named tool surface. Definitions and
@@ -87,9 +91,15 @@ try {
 ```
 
 For portable storage pass a binding from `bind(workspace: logicalId)` to
-`Sessions.create` and `DurableSession.stored`. Include the parent session ID
-when your host opens a member on behalf of a parent. Use the same binding on
-reopen. A dynamic host can supply an opaque authority revision and a synchronous
-authority check. For Skills or MCP, pass `PolicyOptions(agent: binding,
+`Sessions.create` and `DurableSession.stored`. A child uses a live grant from a budgeted parent turn. Call
+`parentSession.authorizeChild()` while that turn is active and pass the grant
+as `parentAuthority` when binding the child in the same workspace. The child
+uses the parent's remaining budget and inherits its deadline, permission mode
+and capability restrictions. The grant expires when the parent turn ends.
+Reopen with a fresh valid grant from the same parent session and revision.
+Keep the same `authorityRevision` only while the model factory and authority
+remain equivalent. Supply `memorySource` to load trusted memory using the
+immutable binding identity. Use `binding.buildClient()` when passing an explicit
+model client for a turn or compaction. For Skills or MCP, pass `PolicyOptions(agent: binding,
 capabilities: sources.tools)` to the turn and close the host-owned
 `LocalCapabilities` when releasing its session.

@@ -5,7 +5,8 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'runtime.dart';
-import 'agent.dart';
+import 'capability.dart';
+import 'policy.dart' show parsePermissionMode, permissionModeRank;
 import 'engine.dart' show HarnessEngine;
 import 'orchestrator.dart';
 import 'tasks.dart'
@@ -32,6 +33,8 @@ import 'src/graph_files.dart' show lockGraphDirectory, closeGraphLock;
 import 'workspace.dart';
 import 'src/workspace/search.dart' show verifyWorkspaceRoot;
 export 'transcript.dart' show GrantRecoveryRequired;
+
+part 'src/agent_binding.dart';
 
 Json _attemptModel(PolicyOptions? options) => {
   for (final field in ['connection', 'provider', 'model'])
@@ -235,13 +238,17 @@ class DurableSession {
   final SessionRepository repository;
   final AgentBinding? agent;
 
-  Future<Transcript> read() async {
+  Future<List<Json>> _authorizedHistory() async {
     final rows = await repository.history();
     AgentBinding.verify(rows, agent);
-    return Transcript.fold(rows);
+    return rows;
   }
 
+  Future<Transcript> read() async =>
+      Transcript.fold(await _authorizedHistory());
+
   Future<SessionJournal> _open() async {
+    await _authorizedHistory();
     final writer = await repository.open(redact: redactJournal);
     try {
       AgentBinding.verify(writer.rows, agent);
@@ -279,9 +286,11 @@ class DurableSession {
     this.agent,
   }) : _directory = null,
        store = null,
+       effectDirectory = null,
        offlineInputPolicy = null;
   final HarnessEngine? engine;
   final SessionStore? store;
+  final Directory? effectDirectory;
   final Directory? suppliedWorkspace;
   final String Function(String)? redactJournal;
   final InputPolicySource Function()? offlineInputPolicy;
@@ -289,6 +298,7 @@ class DurableSession {
     Directory directory, {
     this.engine,
     this.store,
+    this.effectDirectory,
     this.suppliedWorkspace,
     this.redactJournal,
     this.offlineInputPolicy,
@@ -392,6 +402,18 @@ class DurableSession {
   Iterable<Json> unresolvedEffects(Transcript state) =>
       state.unresolved.where((row) => !_jobs.owns(row['result']?['jobId']));
 
+  AgentParentAuthority? _delegation;
+
+  /// Issue a child grant from this session's live policy and shared budget.
+  AgentParentAuthority authorizeChild() {
+    final grant = _delegation;
+    if (grant == null) {
+      throw StateError('A budgeted live parent agent turn is required.');
+    }
+    grant.check();
+    return grant;
+  }
+
   Json Function(Json)? _liveInput;
   String? Function(String)? _liveCancel;
 
@@ -401,6 +423,7 @@ class DurableSession {
     final writer = _jobWriter;
     final callback = _liveCancel;
     if (writer != null && callback != null) {
+      AgentBinding.verify(writer.rows, agent);
       final turn = callback(request);
       if (writer case final BufferedEventLog journal) await journal.flush();
       return turn;
@@ -425,6 +448,7 @@ class DurableSession {
       );
       await for (final line in feed) {
         final e = jsonDecode(line) as Json;
+        agent?.checkAuthority();
         if (e['runId'] != target) continue;
         if (e['type'] == 'cancelRequested' && e['requestId'] == request)
           return target;
@@ -432,7 +456,7 @@ class DurableSession {
       }
       return null;
     }
-    return _cancelledTurn(await repository.history(), request);
+    return _cancelledTurn(await _authorizedHistory(), request);
   }
 
   String? _cancelledTurn(List<Json> rows, String request) => rows
@@ -452,7 +476,8 @@ class DurableSession {
     };
     final receive = _liveInput;
     if (receive != null) {
-      final writer = _jobWriter;
+      final writer = _jobWriter!;
+      AgentBinding.verify(writer.rows, agent);
       final receipt = receive(input);
       if (writer case final BufferedEventLog journal) await journal.flush();
       return receipt;
@@ -461,7 +486,9 @@ class DurableSession {
         hasInputCredential(value) ||
         (redactJournal != null && redactJournal!(value) != value);
     if (_directory != null) {
-      return InputInbox(directory).send(input, requiresLiveReceiver: protected);
+      return InputInbox(
+        directory,
+      ).send(input, requiresLiveReceiver: protected, agent: agent);
     }
     final SessionJournal writer;
     try {
@@ -470,7 +497,7 @@ class DurableSession {
       // Another receiver may already be consuming the committed receipt.
       final prior = InputInbox(
         null,
-      ).received(await repository.history(), input);
+      ).received(await _authorizedHistory(), input);
       if (prior != null) return prior;
       rethrow;
     }
@@ -516,9 +543,10 @@ class DurableSession {
       _queued(Session.history(directory).toList());
 
   Future<({String text, String evidence, String requestId})?>
-  queuedInputAsync() async => _queued(await repository.history());
+  queuedInputAsync() async => _queued(await _authorizedHistory());
 
   ({String text, String evidence, String requestId})? _queued(List<Json> rows) {
+    AgentBinding.verify(rows, agent);
     final inbox = InputInbox(_directory, liveText: _protectedInputs);
     final row = inbox.queuedFrom(rows);
     if (row == null) return null;
@@ -702,6 +730,9 @@ class DurableSession {
   }
 
   Directory? _effectRoot(Transcript state) {
+    if (effectDirectory case final root?) {
+      return Directory(root.resolveSymbolicLinksSync());
+    }
     if (repository case final FileSessionRepository file) {
       final session = Directory(file.directory.resolveSymbolicLinksSync());
       // Standard SessionStore layout is self-describing, including --session.
@@ -725,8 +756,7 @@ class DurableSession {
     if (root == null) return;
     final sessionPath = (repository as FileSessionRepository).directory
         .resolveSymbolicLinksSync();
-    for (final dir
-        in root.listSync(followLinks: false).whereType<Directory>()) {
+    for (final dir in _effectJournals(root)) {
       if (p.equals(dir.path, sessionPath)) continue;
       final journal = File(p.join(dir.path, 'events.jsonl'));
       if (!journal.existsSync()) continue;
@@ -736,7 +766,31 @@ class DurableSession {
       final sibling = Transcript.fold(
         Session.history(dir, onCommittedLength: (n) => checked[dir.path] = n),
       );
-      if (sibling.effectWorkspace == scope) check(sibling.unresolved);
+      if (sibling.effectWorkspace != scope) continue;
+      if (sibling.events.firstOrNull?['agent'] is Json &&
+          sibling.unresolved.isNotEmpty) {
+        throw StateError(
+          'An unresolved agent effect blocks this workspace. '
+          'Reopen its original session to reconcile it.',
+        );
+      }
+      check(sibling.unresolved);
+    }
+  }
+
+  static Iterable<Directory> _effectJournals(Directory root) sync* {
+    for (final directory
+        in root.listSync(followLinks: false).whereType<Directory>()) {
+      if (p.basename(directory.path) != 'agent-sessions') {
+        yield directory;
+        continue;
+      }
+      // The controller stores named transcripts in revision directories.
+      // These directories never own the workspace effect lock.
+      for (final scope
+          in directory.listSync(followLinks: false).whereType<Directory>()) {
+        yield* scope.listSync(followLinks: false).whereType<Directory>();
+      }
     }
   }
 
@@ -800,7 +854,14 @@ class DurableSession {
     final key = sha256.convert(utf8.encode(request));
     final file = File('${controls.path}/cancel-$turn-$phase-$key.json');
     final tmp = File('${controls.path}/${newId()}.tmp');
-    tmp.writeAsStringSync(jsonEncode(request), flush: true);
+    tmp.writeAsStringSync(
+      jsonEncode(
+        agent == null
+            ? request
+            : {'request': request, 'agent': agent!.identity},
+      ),
+      flush: true,
+    );
     try {
       if (!file.existsSync()) tmp.renameSync(file.path);
     } finally {
@@ -1215,13 +1276,20 @@ class DurableSession {
     ModelClient? summarizer,
   }) async {
     final writer = compact && !dryRun ? await _open() : null;
+    final parent = agent?.parentAuthority;
+    final token = Cancellation();
+    void Function()? releaseParent;
     try {
+      if (parent != null && writer != null && summarizer != null) {
+        releaseParent = parent._retain(token);
+      }
       final state = writer == null
           ? await read()
           : Transcript.fold(writer.rows);
       final planningEvents = [...state.events];
       if (options != null && hostPolicy != null)
         throw ArgumentError('Supply one policy');
+      if (agent case final binding?) binding.verifyClient(summarizer);
       if (agent != null && (options?.agent != agent || hostPolicy != null)) {
         throw ArgumentError('Wrong agent policy scope');
       }
@@ -1291,9 +1359,25 @@ class DurableSession {
         },
         dryRun ? null : summarizer,
         checkAuthority: agent?.checkAuthority,
-        commit: writer is BufferedEventLog
-            ? (writer as BufferedEventLog).flush
-            : null,
+        deadline: parent?._deadline,
+        ledger: releaseParent == null
+            ? null
+            : BudgetLedger(
+                'inspect:${writer!.sessionId}',
+                null,
+                (type, data) => writer.record({'type': type, ...data}),
+                const [],
+                prices: options?.model['prices'] as Json?,
+                independentPrices: true,
+                shared: parent!._ledger,
+              ),
+        commit: parent == null && writer is! BufferedEventLog
+            ? null
+            : () async {
+                await parent?._flush();
+                if (writer is BufferedEventLog)
+                  await (writer as BufferedEventLog).flush();
+              },
         modelIdentity: _attemptModel(options),
         compactionRatio: compactionRatio?.toDouble() ?? 0.8,
       );
@@ -1301,7 +1385,7 @@ class DurableSession {
       Future<List<Json>> inspectCurrent() => planner.prepare(
         original,
         schemas,
-        Cancellation(),
+        token,
         inspect: true,
         protectEvidence: (document) => protectMcpCompaction(
           document,
@@ -1322,7 +1406,7 @@ class DurableSession {
         history = await planner.prepare(
           original,
           schemas,
-          Cancellation(),
+          token,
           force: compact,
           inspect: !compact,
           protectEvidence: (document) => protectMcpCompaction(
@@ -1388,7 +1472,11 @@ class DurableSession {
                 .lastOrNull?['compactionId'],
       };
     } finally {
-      await writer?.close();
+      try {
+        await writer?.close();
+      } finally {
+        releaseParent?.call();
+      }
     }
   }
 
@@ -1847,7 +1935,7 @@ class DurableSession {
     try {
       writer = await _open();
     } on SessionBusy {
-      final prior = _cancelledTurn(await repository.history(), request);
+      final prior = _cancelledTurn(await _authorizedHistory(), request);
       if (prior != null) return prior;
       rethrow;
     }
@@ -2380,6 +2468,7 @@ class DurableSession {
     taskEnvironment,
   }) async {
     if (_closing != null) throw StateError('Session is closed');
+    final parent = agent?.parentAuthority;
     images = List.unmodifiable(images);
     if (resume && images.isNotEmpty) {
       throw const FormatException('Attach images to a new turn');
@@ -2411,7 +2500,11 @@ class DurableSession {
       agent!.checkAuthority();
       if (model != null)
         throw ArgumentError('Named agents require a model client.');
-      client ??= agent!.definition.buildClient();
+      if (client == null) {
+        client = agent!.buildClient();
+      } else {
+        agent!.verifyClient(client);
+      }
       if (hostPolicy != null || taskEnvironment != null || hooks != null) {
         throw ArgumentError('Named agents require scoped host policy.');
       }
@@ -2443,6 +2536,7 @@ class DurableSession {
     var ownsBudgetView = true;
     int? standaloneBudgetLock;
     final token = _turnToken = cancel ?? Cancellation();
+    void Function()? releaseParent;
     Timer? timer;
     InputChannel? inputChannel;
     HarnessPolicy? gate;
@@ -2509,6 +2603,13 @@ class DurableSession {
       },
     );
     void poll() {
+      try {
+        agent?.checkAuthority();
+      } on Object {
+        token.cancel();
+        timer?.cancel();
+        return;
+      }
       if (_directory == null || !controls.existsSync()) return;
       for (final f in controls.listSync().whereType<File>()) {
         if (p.basename(f.path).startsWith('answer-')) {
@@ -2560,7 +2661,16 @@ class DurableSession {
           final phase = _activePhase(writer.rows, turn);
           if (phase != null &&
               p.basename(f.path).startsWith('cancel-$turn-$phase-')) {
-            _liveCancel?.call(jsonDecode(f.readAsStringSync()) as String);
+            final data = jsonDecode(f.readAsStringSync());
+            if (agent == null && data is String) {
+              _liveCancel?.call(data);
+            } else if (agent != null &&
+                data is Json &&
+                data['request'] is String &&
+                digest({'agent': data['agent']}) ==
+                    digest({'agent': agent!.identity})) {
+              _liveCancel?.call(data['request']);
+            }
           }
           f.deleteSync();
         }
@@ -2568,6 +2678,7 @@ class DurableSession {
     }
 
     try {
+      releaseParent = parent?._retain(token);
       _flushJobEvents(writer);
       await _reconcileGrants(writer, policy);
       var state = _recoverCancellation(writer, onEvent);
@@ -2768,6 +2879,10 @@ class DurableSession {
               addTokens != null && (tokenBudget == null || addTokens <= 0) ||
               addCost != null && costLimit == null))
         throw FormatException('Expected a positive top-up on a budgeted turn');
+      if (parent?._deadline case final inherited?
+          when deadline == null || inherited.isBefore(deadline)) {
+        deadline = inherited;
+      }
       if (state.events.length != writer.length)
         state = Transcript.fold(writer.rows);
       active = true;
@@ -2782,11 +2897,12 @@ class DurableSession {
       token.signal.then((_) {
         if (active && seen.isEmpty) recordCancel(newId());
       });
-      if (_directory != null)
+      if (_directory != null || agent != null) {
         timer = Timer.periodic(
           const Duration(milliseconds: 100),
           (_) => poll(),
         );
+      }
       if (policy != null && _directory == null) {
         gate = HarnessPolicy.hosted(
           policy,
@@ -2845,9 +2961,15 @@ class DurableSession {
           ? orchestrator ?? engine?.orchestrator
           : null;
       final taskRuntime = taskEnvironment == null ? null : accounting;
-      final dependencies = accounting?.tasks.hosted != true
-          ? null
-          : accounting!.tasks.flush;
+      final taskDependencies = accounting?.tasks.hosted == true
+          ? accounting!.tasks.flush
+          : null;
+      final dependencies = parent == null
+          ? taskDependencies
+          : () async {
+              await parent._flush();
+              if (taskDependencies != null) await taskDependencies();
+            };
       if (dependencies != null) await dependencies();
       final baseTools = _sessionTools(
         gate,
@@ -2919,6 +3041,7 @@ class DurableSession {
         );
       if (client != null) {
         _liveInput = (input) {
+          AgentBinding.verify(writer.rows, agent);
           if (!active || token.cancelled) {
             throw StateError('No active turn to steer');
           }
@@ -2940,6 +3063,12 @@ class DurableSession {
                 input['target'] != null && input['target'] != turn) {
               throw const FormatException(
                 'Input addressed to an inactive turn',
+              );
+            }
+            if (digest({'agent': input['agent']}) !=
+                digest({'agent': agent?.identity})) {
+              throw const FormatException(
+                'Input belongs to another agent scope',
               );
             }
             _liveInput!(input);
@@ -3126,7 +3255,8 @@ class DurableSession {
               tokenLimit == null &&
                   extendedCost == null &&
                   sessionLimit == null &&
-                  taskRuntime == null
+                  taskRuntime == null &&
+                  parent == null
           ? null
           : BudgetLedger(
               'turn:$turn',
@@ -3138,6 +3268,8 @@ class DurableSession {
                   : 'session:${writer.sessionId}',
               prices: prices ?? sessionLimit?['prices'],
               costLimit: extendedCost,
+              shared: parent?._ledger,
+              independentPrices: parent != null,
               sessionRemaining: sessionLimit != null || taskRuntime != null
                   ? sessionRemaining
                   : null,
@@ -3171,6 +3303,28 @@ class DurableSession {
       Future<void> commitContext() async {
         if (dependencies != null) await dependencies();
         if (writer case final BufferedEventLog journal) await journal.flush();
+      }
+
+      if (agent case final bound? when ledger != null && gate != null) {
+        final parentGate = gate;
+        _delegation = AgentParentAuthority._live(
+          sessionId: writer.sessionId,
+          binding: bound,
+          policy: parentGate,
+          permissionMode: () => parentGate.permissionMode,
+          ledger: ledger,
+          deadline: deadline,
+          flush: commitContext,
+          verifyLive: () {
+            if (!active ||
+                token.cancelled ||
+                _activePhase(writer.rows, turn) == null ||
+                deadline != null &&
+                    !(clock ?? wallClock)().isBefore(deadline)) {
+              throw StateError('Parent agent turn is no longer active.');
+            }
+          },
+        );
       }
 
       final run = Run(
@@ -3378,6 +3532,8 @@ class DurableSession {
       active = false;
       timer?.cancel();
       try {
+        await _delegation?._close();
+        _delegation = null;
         if (inputChannel != null) await closeInputs();
         if (_directory != null && controls.existsSync()) {
           for (final f in controls.listSync()) {
@@ -3390,6 +3546,7 @@ class DurableSession {
         try {
           await writer.close();
         } finally {
+          releaseParent?.call();
           ownsBudgetView = false;
           _turnEnded = null;
           turnEnded.complete();

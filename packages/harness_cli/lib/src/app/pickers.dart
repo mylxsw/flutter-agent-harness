@@ -31,7 +31,7 @@ String pauseLabel(String reason, [Lang l = Lang.en]) => switch (reason) {
 };
 
 /// Keys shown by `?` and `/help`.
-String keyHelp(Lang l) {
+String keyHelp(Lang l, {bool Function(String)? available}) {
   final rows = [
     ('Enter', l('Send or steer a running turn', '发送或引导当前轮')),
     ('Alt+Enter', l('Queue a follow-up during a turn', '本轮结束后发送')),
@@ -69,7 +69,9 @@ String keyHelp(Lang l) {
   return [
     for (final (k, v) in rows) '${padCells(k, width)}  $v',
     '',
-    for (final c in slashUsage.keys.where((c) => c != '/quit'))
+    for (final c in slashUsage.keys.where(
+      (c) => c != '/quit' && (available?.call(c) ?? true),
+    ))
       '${padCells(slashUsage[c]!, usage + 2)}${slashHelp(c, l)}',
     '',
     l('default asks before file writes and commands.', 'default：写文件和执行命令前需确认。'),
@@ -83,6 +85,7 @@ String keyHelp(Lang l) {
 extension ConversationActions on ConversationScreen {
   Future<void> command(String message) async {
     final words = message == '?' ? const ['?'] : parseSlash(message);
+    if (words.first != '?') await agent.checkCommand(words.first);
     if (agent.active != null) {
       if (![
             '/permissions',
@@ -266,7 +269,7 @@ extension ConversationActions on ConversationScreen {
             l('Commands and keys', '命令与快捷键'),
             [Option(l('Close', '关闭'), 'close')],
             kind: PickerKind.help,
-            detail: keyHelp(l),
+            detail: keyHelp(l, available: agent.commandAvailable),
             hint: l('↑↓ scroll · Esc close', '↑↓ 滚动 · Esc 关闭'),
           ),
         );
@@ -286,14 +289,22 @@ extension ConversationActions on ConversationScreen {
         await providerPicker(parseSlash(m)[1]);
         return;
       default:
+        final previousMember = agent.member;
         try {
           await agent.slash(message);
         } on AmbiguousModel {
           // Several models match: let the user pick among them.
           await modelPicker(filter: parseSlash(message)[1]);
           return;
+        } finally {
+          if (!identical(previousMember, agent.member)) {
+            intro
+              ..clear()
+              ..add(WelcomeBlock.of(agent));
+            replay();
+          }
         }
-        if (words.first == '/agents' || words.first == '/archive') {
+        if (words.first == '/archive') {
           intro
             ..clear()
             ..add(WelcomeBlock.of(agent));

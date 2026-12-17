@@ -187,7 +187,9 @@ class _Repository implements SessionRepository, WorkspaceEffectIndex {
           rows.first['workspace'] as String? ??
           rows.map(Transcript.binding).nonNulls.firstOrNull;
       final guarded =
-          store is WorkspaceEffectIndex || lease is WorkspaceEffectLease;
+          rows.first['agent'] != null ||
+          store is WorkspaceEffectIndex ||
+          lease is WorkspaceEffectLease;
       return StoredJournal(
         id,
         JournalBuffer(

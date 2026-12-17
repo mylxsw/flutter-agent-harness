@@ -359,13 +359,27 @@ class Transcript {
                 'toolReconciled',
               }.contains(calls[e['toolCallId']]?['type']))
             continue;
-          calls[e['toolCallId']] = e;
+          final id = e['toolCallId'];
+          final start = calls[id];
+          // Unknown results are terminal for the turn, but an effect that may
+          // have run stays unresolved until the operator reconciles it.
+          calls[id] =
+              e['type'] == 'toolFinished' &&
+                  e['result']?['status'] == 'unknown' &&
+                  start?['type'] == 'toolStarted' &&
+                  start?['runId'] == e['runId'] &&
+                  isEffect(start!)
+              ? {...start, ...e}
+              : e;
       }
     }
   }
   Iterable<Json> get unresolved => calls.values.where(
     (e) =>
         e['type'] == 'toolStarted' && isEffect(e) ||
+        e['type'] == 'toolFinished' &&
+            e['result']?['status'] == 'unknown' &&
+            isEffect(e) ||
         e['type'] == 'toolFinished' &&
             e['result']?['status'] == 'running' &&
             jobs[e['result']['jobId']]?['type'] == 'jobSpawned',

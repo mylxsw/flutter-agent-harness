@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
+import 'agent.dart';
 import 'credential_redaction.dart';
 import 'input_channel.dart';
 import 'input_policy.dart';
@@ -147,14 +148,22 @@ class InputInbox {
   Future<Json> send(
     Json input, {
     bool Function(String)? requiresLiveReceiver,
+    AgentBinding? agent,
   }) async {
     if (utf8.encode(input['text'] as String).length > 65536)
       throw FormatException('Input too large (limit 65536 bytes)');
-    final previous = received(rows, input);
+    List<Json> authorizedRows() {
+      final events = rows;
+      AgentBinding.verify(events, agent);
+      return events;
+    }
+
+    final previous = received(authorizedRows(), input);
     if (previous != null) return previous;
     try {
       final writer = await SessionWriter.open(session);
       try {
+        AgentBinding.verify(writer.rows, agent);
         if (input['kind'] == 'steer')
           throw StateError('No active turn to steer');
         final retry = received(writer.rows, input);
@@ -181,12 +190,12 @@ class InputInbox {
         writer.close();
       }
     } on SessionBusy {
-      final turn = rows
+      final turn = authorizedRows()
           .where((r) => r['type'] == 'runStarted')
           .lastOrNull?['runId'];
       final watch = Stopwatch()..start();
       while (true) {
-        final result = received(rows, input);
+        final result = received(authorizedRows(), input);
         if (result != null) return result;
         if (watch.elapsed > const Duration(seconds: 10) ||
             !SessionWriter.active(session)) {
@@ -195,6 +204,7 @@ class InputInbox {
         try {
           await InputChannel.send(_endpoint, {
             ...input,
+            if (agent != null) 'agent': agent.identity,
             if (input['kind'] == 'steer' && turn != null) 'target': turn,
           });
         } on Exception {
@@ -296,6 +306,7 @@ class InputInbox {
   Future<Json> discard(String inputId, String request) async {
     final writer = await SessionWriter.open(session);
     try {
+      AgentBinding.verify(writer.rows, null);
       return discardFrom(writer, inputId, request);
     } finally {
       writer.close();
