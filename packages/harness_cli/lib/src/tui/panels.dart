@@ -359,20 +359,17 @@ extension _Panels on _HarnessState {
           ),
         );
     } else {
-      right.add(
-        span(
-          [
-            if (contextLabel != null) contextLabel,
-            if (tokens case final int count)
-              '${totals.complete ? '' : '≥'}${compactCount(count)} tok',
-            if (cost != null) l('$cost est.', '$cost 估算'),
-            if (tokens == null) l('? for keys', '? 快捷键'),
-            if (tokens != null && agent.profile['model'] != member)
-              '${agent.profile['model']}',
-          ].join(' · '),
-          color: palette.dim,
-        ),
-      );
+      for (final field in [
+        if (contextLabel != null) contextLabel,
+        if (tokens case final int count)
+          '${totals.complete ? '' : '≥'}${compactCount(count)} tok',
+        if (cost != null) l('$cost est.', '$cost 估算'),
+        if (tokens == null) l('? for keys', '? 快捷键'),
+        if (tokens != null && agent.profile['model'] != member)
+          '${agent.profile['model']}',
+      ]) {
+        right.add(span(field, color: palette.dim));
+      }
     }
     final used = left.fold(0, (sum, item) => sum + cells(item.text ?? ''));
     final available = width - 4 - used;
@@ -380,11 +377,14 @@ extension _Panels on _HarnessState {
     var remaining = available;
     for (final item in right) {
       final value = item.text ?? '';
-      if (remaining <= 1) break;
-      trailing.add(
-        TextSpan(text: fitCells(value, remaining), style: item.style),
-      );
-      remaining -= cells(value);
+      final separator =
+          trailing.isEmpty || percent != null && percent >= 80 && !approving
+          ? ''
+          : ' · ';
+      final required = cells(separator) + cells(value);
+      if (required > remaining) continue;
+      trailing.add(TextSpan(text: '$separator$value', style: item.style));
+      remaining -= required;
     }
     return footer(trailing.isEmpty ? left : spread(left, trailing, width - 2));
   }

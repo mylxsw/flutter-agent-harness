@@ -368,9 +368,13 @@ void main() {
   }
 
   for (final portable in [true, false]) {
-    for (final mcp in [false, true]) {
+    for (final fixture in [
+      (id: 'publish', type: SideEffect.write),
+      (id: 'publish', type: SideEffect.exec),
+      (id: 'mcp:fixture', type: SideEffect.exec),
+    ]) {
       test(
-        'operator acknowledges a permanently revoked effect (portable: $portable, mcp: $mcp)',
+        'operator acknowledges a permanently revoked effect (portable: $portable, ${fixture.id}/${fixture.type.name})',
         () async {
           final directory = Directory.systemTemp.createTempSync();
           addTearDown(() => directory.deleteSync(recursive: true));
@@ -379,11 +383,10 @@ void main() {
           final native = SessionStore(Directory('${directory.path}/sessions'));
           var allowed = true;
           final effect = (
-            id: mcp ? 'mcp:fixture' : 'publish',
+            id: fixture.id,
             revision: '1',
-            sideEffect: mcp ? SideEffect.exec : SideEffect.write,
+            sideEffect: fixture.type,
           );
-          final output = File('${directory.path}/external-output');
           final member =
               AgentDefinition(
                 name: 'proofreader',
@@ -427,11 +430,6 @@ void main() {
               'publish': Tool(
                 (_) {
                   writes++;
-                  output.writeAsStringSync(
-                    'one\n',
-                    mode: FileMode.append,
-                    flush: true,
-                  );
                   throw const EffectOutcomeUnknown('fixtureLostResponse');
                 },
                 meta: ToolMeta(
@@ -543,7 +541,6 @@ void main() {
             throwsStateError,
           );
           await Future.wait([acknowledge(true), acknowledge(true)]);
-          expect(output.readAsLinesSync(), ['one']);
           expect(
             (await repository.history()).where(
               (row) => row['type'] == 'toolReconciled',
@@ -560,6 +557,79 @@ void main() {
       );
     }
   }
+
+  test(
+    'operator receipts cannot reconcile non-external or running work',
+    () async {
+      final store = ExampleStore();
+      final sessions = Sessions(store);
+      const workspace = 'tenant/receipt-scope';
+      final binding = AgentDefinition(
+        name: 'proofreader',
+        model: 'local/fixture',
+        instructions: 'Review.',
+      ).bind(workspace: workspace);
+      final id = await sessions.create(workspace: workspace, agent: binding);
+      final repo = sessions.session(id);
+      final writer = await repo.open();
+      final effect = (
+        id: 'publish',
+        revision: '1',
+        sideEffect: SideEffect.write,
+      );
+      const capability = {
+        'kind': 'capability',
+        'id': 'publish',
+        'revision': '1',
+      };
+      writer.record({
+        'type': 'toolStarted',
+        'runId': 'turn',
+        'toolCallId': 'local',
+        'name': 'write_file',
+        'localFile': true,
+        'sideEffect': 'write',
+        'capability': capability,
+      });
+      writer.record({
+        'type': 'jobSpawned',
+        'runId': 'turn',
+        'toolCallId': 'running',
+        'jobId': 'active',
+      });
+      writer.record({
+        'type': 'toolFinished',
+        'runId': 'turn',
+        'toolCallId': 'running',
+        'name': 'publish',
+        'sideEffect': 'write',
+        'capability': capability,
+        'result': {'status': 'running', 'jobId': 'active'},
+      });
+      await writer.close();
+      final host = SessionEffectRecovery.stored(
+        store,
+        id,
+        (_, _, _, _, _) => true,
+      );
+      for (final call in ['local', 'running', 'missing']) {
+        await expectLater(
+          host.acknowledge(
+            workspace: workspace,
+            session: id,
+            call: call,
+            receipt: 'verified',
+            effect: effect,
+          ),
+          throwsStateError,
+        );
+      }
+      expect(
+        (await repo.history()).where((e) => e['type'] == 'toolReconciled'),
+        isEmpty,
+      );
+    },
+  );
 
   test(
     'a finished MCP call with an unknown effect still needs reconciliation',

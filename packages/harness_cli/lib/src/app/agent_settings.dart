@@ -68,6 +68,13 @@ AgentDefinition _definition(String name, Object? input) {
   );
 }
 
+/// A configured binding can no longer authorize new work.
+final class AgentAuthorityChanged extends FormatException {
+  const AgentAuthorityChanged({this.diagnostic})
+    : super('Agent authority changed. Select an authorized agent.');
+  final String? diagnostic;
+}
+
 AgentBinding? configuredAgent(
   Settings config,
   String workspace, {
@@ -158,15 +165,21 @@ AgentBinding? configuredAgent(
         }
       }
     } on FormatException {
-      // The operator can inspect or correct the configuration between runs.
-    } on FileSystemException {
-      // A removed settings file also revokes the agent.
+      throw const AgentAuthorityChanged(
+        diagnostic: 'Agent configuration is invalid.',
+      );
+    } on FileSystemException catch (error) {
+      if (error.osError?.errorCode != 2) {
+        throw const AgentAuthorityChanged(
+          diagnostic: 'Agent configuration could not be read.',
+        );
+      }
     } on TypeError {
-      // An incomplete settings edit cannot supply authority.
+      throw const AgentAuthorityChanged(
+        diagnostic: 'Agent configuration is invalid.',
+      );
     }
-    throw const FormatException(
-      'Agent authority changed. Release this session and start a new one.',
-    );
+    throw const AgentAuthorityChanged();
   }
 
   final binding = definition.bindDirectory(

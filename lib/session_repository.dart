@@ -4,7 +4,7 @@ import 'continuations.dart';
 import 'runtime.dart';
 import 'session.dart';
 import 'storage.dart';
-import 'transcript.dart' show isEffect, Transcript;
+import 'transcript.dart' show externalEffectCapability, isEffect, Transcript;
 
 /// Per-session access. [open] owns the writer until its awaited close.
 abstract interface class SessionRepository {
@@ -169,33 +169,43 @@ final class SessionEffectRecovery {
       }
       final state = Transcript.fold(writer.rows);
       final entry = state.calls[call];
-      final capability = entry?['capability'];
-      final sameEffect =
+      if (entry == null) {
+        throw StateError('No matching external effect for this receipt.');
+      }
+      final duplicate =
+          entry['type'] == 'toolReconciled' &&
+          entry['operatorReceipt'] == receipt;
+      // Earlier operator receipts lacked the capability kind. Accept only
+      // an identical receipt for those already reconciled journal rows.
+      final capability = duplicate
+          ? entry['capability']
+          : externalEffectCapability(entry);
+      final matches =
           capability is Json &&
           capability['id'] == effect.id &&
           capability['revision'] == effect.revision &&
-          entry?['sideEffect'] == effect.sideEffect.name;
-      if (entry == null ||
-          !sameEffect ||
-          !(effect.sideEffect == SideEffect.write ||
-              effect.sideEffect == SideEffect.exec &&
-                  effect.id.startsWith('mcp:'))) {
+          entry['sideEffect'] == effect.sideEffect.name;
+      final spawn = state.spawnFor(call);
+      if (!matches ||
+          !duplicate &&
+              (!state.unresolved.contains(entry) ||
+                  entry['result']?['status'] == 'running' ||
+                  spawn != null &&
+                      state.jobs[spawn['jobId']]?['type'] == 'jobSpawned')) {
         throw StateError('No matching external effect for this receipt.');
       }
-      if (entry['type'] == 'toolReconciled' &&
-          entry['operatorReceipt'] == receipt) {
-        return;
-      }
-      if (!state.unresolved.contains(entry)) {
-        throw StateError('No matching external effect for this receipt.');
-      }
+      if (duplicate) return;
       writer.record({
         'type': 'toolReconciled',
         'runId': entry['runId'],
         'toolCallId': call,
         'name': entry['name'],
         'operatorReceipt': receipt,
-        'capability': {'id': effect.id, 'revision': effect.revision},
+        'capability': {
+          'kind': 'capability',
+          'id': effect.id,
+          'revision': effect.revision,
+        },
         'sideEffect': effect.sideEffect.name,
         'result': {'status': 'unknown', 'reconciliation': 'operatorVerified'},
       });

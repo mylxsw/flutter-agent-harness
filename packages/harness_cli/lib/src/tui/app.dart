@@ -8,6 +8,7 @@ import 'theme.dart';
 import 'package:nocterm/nocterm.dart';
 import 'package:flutter_agent_harness/policy.dart' show permissionModes;
 import '../app/approval_preview.dart';
+import '../app/agent_settings.dart' show AgentAuthorityChanged;
 import '../app/controller.dart' show harnessVersion, permissionModeSummary;
 import '../app/conversation.dart';
 import '../app/pickers.dart';
@@ -111,7 +112,10 @@ class _HarnessState extends State<HarnessApp> {
       ui.overlays.clear();
       ui.intro.clear();
       ui.replay();
-      ui.notice('Agent authority changed. Select an authorized agent.');
+      ui.notice(
+        ui.agent.memberRevocationDiagnostic ??
+            'Agent authority changed. Select an authorized agent.',
+      );
     };
     scroll.addListener(trackScroll);
     if (ui.agent.memberAuthorized) history.addAll(archive.read().map(ui.clean));
@@ -167,6 +171,22 @@ class _HarnessState extends State<HarnessApp> {
     super.dispose();
   }
 
+  Future<void> reportOperationError(Object error) async {
+    if (error is AgentAuthorityChanged) {
+      try {
+        await ui.agent.requireMemberAuthority();
+      } on AgentAuthorityChanged {
+        // The revocation observer owns the notice and the status bar.
+        return;
+      } catch (releaseError) {
+        error = releaseError;
+      }
+    }
+    if (!ui.agent.reportedReleaseError(error)) {
+      ui.notice('${ui.l('Error', '错误')}: $error');
+    }
+  }
+
   /// Runs [work] as the active task: progress line, spinner and Esc.
   Future<void> run(Future<void> Function() work) async {
     busy = true;
@@ -183,7 +203,7 @@ class _HarnessState extends State<HarnessApp> {
     try {
       await work();
     } catch (e) {
-      ui.notice('${ui.l('Error', '错误')}: $e');
+      await reportOperationError(e);
     } finally {
       animation?.cancel();
       elapsed.stop();
@@ -216,7 +236,7 @@ class _HarnessState extends State<HarnessApp> {
       try {
         await command(message);
       } catch (e) {
-        ui.notice('${ui.l('Error', '错误')}: $e');
+        await reportOperationError(e);
       }
       if (ui.agent.exiting) {
         // /exit while something runs: stop it, then leave once it settles.
@@ -352,7 +372,7 @@ class _HarnessState extends State<HarnessApp> {
     try {
       if (!await session.recover(onInputStatus: ui.event)) return false;
     } on Object catch (e) {
-      ui.notice('${ui.l('Error', '错误')}: $e');
+      await reportOperationError(e);
       return false;
     }
     ui.replay();
@@ -434,6 +454,8 @@ class _HarnessState extends State<HarnessApp> {
       await ui.agent.requireMemberAuthority();
       output =
           '<terminal-output command="${command.replaceAll('"', "'")}" exit="$code">\n${ui.agent.config.redact(tail.join('\n'))}\n</terminal-output>\n';
+    } on AgentAuthorityChanged {
+      rethrow;
     } catch (e) {
       b
         ..state = ToolState.failed

@@ -462,12 +462,19 @@ class AgentController {
     }
   }
 
+  AgentAuthorityChanged? _memberRevocation;
+  Object? _reportedReleaseError;
+  bool reportedReleaseError(Object error) =>
+      identical(error, _reportedReleaseError);
+  String? get memberRevocationDiagnostic => _memberRevocation?.diagnostic;
+
   bool _memberAuthorized() {
     if (_authorityRevoked) return false;
     try {
       member?.checkAuthority();
       return true;
-    } on FormatException {
+    } on AgentAuthorityChanged catch (error) {
+      _memberRevocation = error;
       _authorityRevoked = true;
       _authorityWatch?.cancel();
       _memoryText = null;
@@ -489,7 +496,15 @@ class AgentController {
       });
       // A synchronous paint cannot await cleanup. Command and turn entry
       // points join the same future and report any cleanup failure.
-      unawaited(_revokedRelease!.then<void>((_) {}, onError: (Object _) {}));
+      unawaited(
+        _revokedRelease!.then<void>(
+          (_) {},
+          onError: (Object error) {
+            _reportedReleaseError = error;
+            line('Agent cleanup failed: ${config.redact(error.toString())}');
+          },
+        ),
+      );
       return false;
     }
   }
@@ -500,9 +515,7 @@ class AgentController {
   Future<void> requireMemberAuthority() async {
     if (_memberAuthorized()) return;
     await _revokedRelease;
-    throw const FormatException(
-      'Agent authority changed. Select an authorized agent.',
-    );
+    throw _memberRevocation ?? const AgentAuthorityChanged();
   }
 
   String redactApprovalValue(String value) =>
@@ -597,7 +610,7 @@ class AgentController {
     InputPolicySource Function()? readOfflineInputPolicy,
   }) {
     if (!_memberAuthorized())
-      throw const FormatException('Agent authority changed.');
+      throw _memberRevocation ?? const AgentAuthorityChanged();
     final header = Session.header(d);
     AgentBinding.verify(
       member == null
@@ -928,6 +941,7 @@ class AgentController {
     capabilities = sources;
     config.flags['--agent'] = name;
     _authorityRevoked = false;
+    _memberRevocation = null;
     _revokedRelease = null;
     session = null;
     deferredPause = false;
@@ -1302,8 +1316,11 @@ class AgentController {
       showTurnUsageFooter(outcome.turnId, rate: rate);
     } finally {
       active = null;
-      if (!_memberAuthorized()) await _revokedRelease;
-      view.turnEnded();
+      try {
+        if (!_memberAuthorized()) await _revokedRelease;
+      } finally {
+        view.turnEnded();
+      }
     }
     if (queued != null) {
       line("you (queued)> ${queued.evidence}");

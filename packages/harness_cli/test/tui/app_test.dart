@@ -8,6 +8,7 @@ import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:harness_cli/src/app/providers.dart';
 import 'package:harness_cli/src/app/config.dart';
+import 'package:harness_cli/src/app/agent_settings.dart';
 import 'package:harness_cli/src/app/conversation.dart';
 import 'package:harness_cli/src/app/host.dart';
 import 'package:harness_cli/src/app/controller.dart';
@@ -259,7 +260,7 @@ void main() {
           ).bindDirectory(
             project,
             checkAuthority: () {
-              if (!allowed) throw const FormatException('Revoked');
+              if (!allowed) throw const AgentAuthorityChanged();
             },
           );
       final history = PromptHistory(agent.store.directory, project);
@@ -280,6 +281,14 @@ void main() {
           t,
           () => t.terminalState.getText().contains('unsubmitted draft'),
         );
+        await t.sendEnter();
+        await t.sendEnter();
+        final revokedFrame = t.terminalState.getText();
+        expect(
+          'Agent authority changed.'.allMatches(revokedFrame),
+          hasLength(1),
+        );
+        expect(revokedFrame, isNot(contains('FormatException')));
         expect(history.file.readAsBytesSync(), original);
         final footer = t.terminalState.getText().split('\n').last.trim();
         expect(footer, 'Agent revoked · /agents to reselect');
