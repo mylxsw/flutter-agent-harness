@@ -665,7 +665,7 @@ Future<void> main(List<String> args) async {
     }
   } catch (e) {
     stderr.writeln(e);
-    exitCode = e is UnknownEffect
+    exitCode = e is UnknownEffect || e is WorkspaceEffectConflict
         ? 5
         : e is SessionBusy
         ? 6

@@ -8,6 +8,7 @@ import 'package:flutter_agent_harness/policy.dart' show parsePermissionMode;
 import 'package:json_schema/json_schema.dart';
 import 'package:path/path.dart' as p;
 
+import 'agent_settings.dart';
 import 'catalog.dart';
 import 'config.dart';
 import 'controller.dart';
@@ -51,13 +52,15 @@ validateExecOptions(Settings config) {
       ? null
       : _schema(File(config.paths.absolute(schemaPath)));
   final budgetMicros = _budgetMicros(flags['--budget-usd']);
+  final workspace = commandWorkspace(config);
+  configuredAgent(config, workspace.path);
   final spec = configuredModelSpec(config);
   if (spec == null) throw FormatException(noModelMessage(config.lang));
   final profile = resolveModelSelection(config, Catalog(config), spec);
   parsePermissionMode(flags['--permission-mode'] ?? profile['permissionMode']);
   executionPrices(profile, budgetMicros);
   return (
-    workspace: commandWorkspace(config),
+    workspace: workspace,
     execution: (maxTurns: maxTurns, budgetMicros: budgetMicros),
     schema: schema,
   );
@@ -112,7 +115,10 @@ Future<int> runExec(
     );
     view.sessionId = p.basename(session.directory.path);
     schedule?.sessionStarted(view.sessionId!);
-    view.emit('session_started', {'model': controller.modelName});
+    view.emit('session_started', {
+      'model': controller.modelName,
+      if (controller.member case final agent?) 'agent': agent.definition.name,
+    });
     final outcome = await controller.turn(
       prompt,
       cancellation: cancel,

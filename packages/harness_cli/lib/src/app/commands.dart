@@ -54,10 +54,8 @@ extension AgentCommands on AgentController {
     }
   }
 
-  RuleStore get rules => RuleStore(
-    Directory(p.join(store.directory.path, 'policy')),
-    workspace.path,
-  );
+  RuleStore get rules =>
+      RuleStore(Directory(p.join(config.store.path, 'policy')), workspace.path);
   void applyPermissionMode(String value) {
     permissionMode = parsePermissionMode(value);
     line(l('Permission mode: $permissionMode', '权限模式：$permissionMode'));
@@ -88,7 +86,11 @@ extension AgentCommands on AgentController {
 
   void showSkills() {
     final gate = createPolicy(
-      PolicyOptions(permissionMode: permissionMode, sandbox: sandbox),
+      PolicyOptions(
+        permissionMode: permissionMode,
+        sandbox: sandbox,
+        agent: member,
+      ),
       Workspace(workspace),
       config.store,
       session?.directory ?? config.store,
@@ -152,15 +154,51 @@ extension AgentCommands on AgentController {
     );
   }
 
+  Future<void> checkCommand(String cmd) async {
+    if (!commandAvailable(cmd)) {
+      throw const FormatException(
+        'This command is unavailable in an agent session.',
+      );
+    }
+    if (!const {'/exit', '/quit', '/help', '/agents', '/new'}.contains(cmd)) {
+      await requireMemberAuthority();
+    }
+  }
+
   Future<void> slash(String message) async {
     final interactive = config.host.terminal.inputIsTerminal;
     final words = parseSlash(message);
     final cmd = words.first, arg = words.skip(1).firstOrNull;
+    await checkCommand(cmd);
     switch (cmd) {
+      case '/agent':
+        line(memberStatus);
+      case '/agents':
+        if (arg == null) {
+          if (config.agents.isEmpty) line('No named agents configured.');
+          for (final agent in config.agents.values) {
+            line('${agent.name}  ${agent.model}');
+          }
+        } else {
+          await switchMember(arg);
+          line(memberStatus);
+        }
+      case '/archive':
+        await archiveMember();
+        line('Agent session archived.');
       case '/exit' || '/quit':
         exiting = true;
       case '/help':
-        line(commands);
+        line(
+          member == null
+              ? commands
+              : slashUsage.entries
+                    .where((entry) => commandAvailable(entry.key))
+                    .map(
+                      (entry) => '${entry.value}  ${slashHelp(entry.key, l)}',
+                    )
+                    .join('\n'),
+        );
       case '/new':
         await closeSession();
         try {
@@ -268,6 +306,15 @@ extension AgentCommands on AgentController {
       case '/sandbox':
         toggleSandbox();
       case '/mcp':
+        if (member != null) {
+          if (arg != null)
+            throw const FormatException(
+              'Use the agent turn to discover or invoke MCP tools.',
+            );
+          final sources = member!.definition.mcp;
+          line('MCP: ${sources.isEmpty ? 'none' : sources.join(', ')}');
+          return;
+        }
         await mcpCommand(
           config,
           workspace.path,
@@ -357,10 +404,10 @@ extension AgentCommands on AgentController {
           }
         }
       case '/resolve':
-        if (session == null || arg == null)
-          throw const FormatException(
-            'Open the session and use /resolve CALL [--terminate].',
-          );
+        if (arg == null)
+          throw const FormatException('Use /resolve CALL [--terminate].');
+        if (session == null)
+          throw const FormatException('Open the session first.');
         view.info(
           'Reconciliation',
           await session!.reconcile(

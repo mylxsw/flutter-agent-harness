@@ -2,16 +2,19 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'assistant_markdown.dart';
+import 'composer_context.dart';
 import 'demo.dart';
 import 'theme.dart';
 import 'package:nocterm/nocterm.dart';
 import 'package:flutter_agent_harness/policy.dart' show permissionModes;
 import '../app/approval_preview.dart';
+import '../app/agent_settings.dart' show AgentAuthorityChanged;
 import '../app/controller.dart' show harnessVersion, permissionModeSummary;
 import '../app/conversation.dart';
 import '../app/pickers.dart';
 import '../app/history.dart';
 import '../app/slash.dart';
+import '../app/sessions.dart' show SessionSummary;
 import '../app/text_width.dart';
 import '../app/tool_summary.dart';
 import '../app/usage.dart';
@@ -21,6 +24,8 @@ import '../app/workspace_info.dart';
 part 'keymap.dart';
 part 'blocks.dart';
 part 'panels.dart';
+
+const _compactTerminalWidth = 60;
 
 class HarnessApp extends StatefulComponent {
   final ConversationScreen screen;
@@ -67,10 +72,8 @@ class _HarnessState extends State<HarnessApp> {
     }
   }
 
-  late final archive = PromptHistory(
-    ui.agent.store.directory,
-    ui.agent.workspace,
-  );
+  PromptHistory get archive =>
+      PromptHistory(ui.agent.store.directory, ui.agent.workspace);
   late final palette = Palette(monochrome);
   late final demo = DemoPlayer(ui, refresh);
   final history = <String>[];
@@ -81,11 +84,13 @@ class _HarnessState extends State<HarnessApp> {
   String historyDraft = '';
   int historyIndex = 0, paletteIndex = 0;
   bool busy = false, expanded = false;
+  bool selectingMember = false;
+  bool keepRejectedDraft = false;
   DateTime? idleInterrupt;
-  String hint = '', queued = '';
-
-  /// `!` command output waiting to go with the next message.
-  final shared = <String>[];
+  String hint = '';
+  final pending = ComposerContext();
+  String get queued => pending.queued;
+  set queued(String value) => pending.queued = value;
   Process? shell;
   List<String>? files;
   int streamedChars = 0;
@@ -93,8 +98,27 @@ class _HarnessState extends State<HarnessApp> {
   void initState() {
     super.initState();
     ui.changed = refresh;
+    ui.agent.onMemberRevoked = () {
+      pending.reset();
+      history.clear();
+      historyDraft = '';
+      historyIndex = 0;
+      if (!keepRejectedDraft) composer.clear();
+      keepRejectedDraft = false;
+      answer.clear();
+      for (final picker in ui.overlays.toList()) {
+        if (!picker.answer.isCompleted) picker.answer.complete(null);
+      }
+      ui.overlays.clear();
+      ui.intro.clear();
+      ui.replay();
+      ui.notice(
+        ui.agent.memberRevocationDiagnostic ??
+            'Agent authority changed. Select an authorized agent.',
+      );
+    };
     scroll.addListener(trackScroll);
-    history.addAll(archive.read().map(ui.clean));
+    if (ui.agent.memberAuthorized) history.addAll(archive.read().map(ui.clean));
     historyIndex = history.length;
     readStatus();
     // A session that crashed mid-turn is recovered now, so an approval
@@ -122,6 +146,7 @@ class _HarnessState extends State<HarnessApp> {
 
   @override
   void dispose() {
+    ui.agent.onMemberRevoked = null;
     animation?.cancel();
     final process = shell;
     if (process != null) {
@@ -146,6 +171,22 @@ class _HarnessState extends State<HarnessApp> {
     super.dispose();
   }
 
+  Future<void> reportOperationError(Object error) async {
+    if (error is AgentAuthorityChanged) {
+      try {
+        await ui.agent.requireMemberAuthority();
+      } on AgentAuthorityChanged {
+        // The revocation observer owns the notice and the status bar.
+        return;
+      } catch (releaseError) {
+        error = releaseError;
+      }
+    }
+    if (!ui.agent.reportedReleaseError(error)) {
+      ui.notice('${ui.l('Error', '错误')}: $error');
+    }
+  }
+
   /// Runs [work] as the active task: progress line, spinner and Esc.
   Future<void> run(Future<void> Function() work) async {
     busy = true;
@@ -162,7 +203,7 @@ class _HarnessState extends State<HarnessApp> {
     try {
       await work();
     } catch (e) {
-      ui.notice('${ui.l('Error', '错误')}: $e');
+      await reportOperationError(e);
     } finally {
       animation?.cancel();
       elapsed.stop();
@@ -177,16 +218,25 @@ class _HarnessState extends State<HarnessApp> {
   }
 
   Future<void> submit(String raw, {bool followUp = false}) async {
+    if (selectingMember) return;
     final message = ui.clean(raw).trim();
     final isCommand =
         message.startsWith('/') && !message.startsWith('//') || message == '?';
     final isShell = message.startsWith('!') && message.length > 1;
+    final wasRevoked = ui.agent.memberRevoked;
+    if (!isCommand && message.isNotEmpty && !ui.agent.memberAuthorized) {
+      // Keep the text already in the editor. Never restore a captured value
+      // after cleanup, which could overwrite subsequent input or Ctrl+C.
+      if (!wasRevoked && composer.text == raw) keepRejectedDraft = true;
+      refresh();
+      return;
+    }
     if (busy && isCommand) {
       composer.clear();
       try {
         await command(message);
       } catch (e) {
-        ui.notice('${ui.l('Error', '错误')}: $e');
+        await reportOperationError(e);
       }
       if (ui.agent.exiting) {
         // /exit while something runs: stop it, then leave once it settles.
@@ -225,6 +275,7 @@ class _HarnessState extends State<HarnessApp> {
     ui.agent.deferredPause = false;
     hint = '';
     if (message.isNotEmpty &&
+        ui.agent.memberAuthorized &&
         !raw.startsWith(' ') &&
         ui.agent.canRecallPrompt(message)) {
       archive.add(message);
@@ -232,6 +283,7 @@ class _HarnessState extends State<HarnessApp> {
       historyIndex = history.length;
       historyDraft = '';
     }
+    final owner = ui.agent.member;
     await run(() async {
       if (isCommand) {
         await command(message);
@@ -245,8 +297,7 @@ class _HarnessState extends State<HarnessApp> {
         await demo.handle(message);
       } else if (message.isNotEmpty) {
         final text = message.startsWith('//') ? message.substring(1) : message;
-        final context = shared.join();
-        shared.clear();
+        final context = pending.takeOutput();
         await ui.agent.turn('$context$text');
       }
       if (!ui.agent.deferredPause && ui.agent.session?.transcript.pause != null)
@@ -254,6 +305,7 @@ class _HarnessState extends State<HarnessApp> {
     });
     final drafts = [...ui.steeringDrafts];
     ui.steeringDrafts.clear();
+    if (ui.agent.memberRevoked || !identical(owner, ui.agent.member)) return;
     if (queued.isNotEmpty) {
       final next = queued;
       queued = '';
@@ -274,6 +326,7 @@ class _HarnessState extends State<HarnessApp> {
   }
 
   void restoreSteering(List<String> drafts) {
+    if (ui.agent.memberRevoked) return;
     composer.text = [
       ...drafts,
       if (composer.text.isNotEmpty) composer.text,
@@ -287,10 +340,27 @@ class _HarnessState extends State<HarnessApp> {
   /// belongs to the session it was run in, so a switch drops it.
   Future<void> command(String message) async {
     final before = ui.agent.session?.directory.path;
-    await ui.command(message);
-    if (ui.agent.session?.directory.path != before) {
-      shared.clear();
-      await recoverSession();
+    final member = ui.agent.member;
+    final selecting =
+        message.startsWith('/') && parseSlash(message).first == '/agents';
+    if (selecting) pending.checkMemberSwitch();
+    if (selecting) selectingMember = true;
+    try {
+      await ui.command(message);
+    } finally {
+      if (selecting) selectingMember = false;
+      if (ui.agent.member != member) {
+        pending.reset();
+        history
+          ..clear()
+          ..addAll(archive.read().map(ui.clean));
+        historyIndex = history.length;
+        historyDraft = '';
+      }
+      if (ui.agent.session?.directory.path != before) {
+        pending.reset();
+        await recoverSession();
+      }
     }
   }
 
@@ -302,7 +372,7 @@ class _HarnessState extends State<HarnessApp> {
     try {
       if (!await session.recover(onInputStatus: ui.event)) return false;
     } on Object catch (e) {
-      ui.notice('${ui.l('Error', '错误')}: $e');
+      await reportOperationError(e);
       return false;
     }
     ui.replay();
@@ -313,6 +383,8 @@ class _HarnessState extends State<HarnessApp> {
   /// `!command`: runs in the workspace through the user's shell. The output
   /// is shown here and sent along with the next message.
   Future<void> runShell(String command) async {
+    final task = pending.startLocalTask();
+    String? output;
     final l = ui.l;
     final b = ToolBlock('!', ui.clean(command));
     ui.push(b);
@@ -320,6 +392,7 @@ class _HarnessState extends State<HarnessApp> {
     final out = <String>[];
     final subscriptions = <StreamSubscription<String>>[];
     try {
+      await ui.agent.requireMemberAuthority();
       final process = await Process.start(
         Platform.isWindows ? 'cmd' : '/bin/sh',
         [Platform.isWindows ? '/c' : '-c', command],
@@ -378,9 +451,11 @@ class _HarnessState extends State<HarnessApp> {
         );
       b.output.addAll(out);
       final tail = out.length > 200 ? out.sublist(out.length - 200) : out;
-      shared.add(
-        '<terminal-output command="${command.replaceAll('"', "'")}" exit="$code">\n${ui.agent.config.redact(tail.join('\n'))}\n</terminal-output>\n',
-      );
+      await ui.agent.requireMemberAuthority();
+      output =
+          '<terminal-output command="${command.replaceAll('"', "'")}" exit="$code">\n${ui.agent.config.redact(tail.join('\n'))}\n</terminal-output>\n';
+    } on AgentAuthorityChanged {
+      rethrow;
     } catch (e) {
       b
         ..state = ToolState.failed
@@ -392,6 +467,7 @@ class _HarnessState extends State<HarnessApp> {
         unawaited(s.cancel());
       }
       shell = null;
+      pending.finishLocalTask(task, output: output);
     }
   }
 
@@ -474,10 +550,15 @@ class _HarnessState extends State<HarnessApp> {
       return [];
     }
     final prefix = slashUsage.keys
-        .where((k) => k.startsWith(q) && k != '/quit')
+        .where(
+          (k) =>
+              ui.agent.commandAvailable(k) && k.startsWith(q) && k != '/quit',
+        )
         .toList();
     return prefix.isEmpty
-        ? slashUsage.keys.where((k) => distance(k, q) <= 2).toList()
+        ? slashUsage.keys
+              .where((k) => ui.agent.commandAvailable(k) && distance(k, q) <= 2)
+              .toList()
         : prefix;
   }
 
@@ -572,7 +653,7 @@ class _HarnessState extends State<HarnessApp> {
               constraints: BoxConstraints(maxHeight: c.maxHeight - 4),
               child: Focusable(
                 focused: true,
-                onKeyEvent: key,
+                onKeyEvent: (event) => inlinePickerKey(event, picker),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 1),
                   child: pickerPanel(

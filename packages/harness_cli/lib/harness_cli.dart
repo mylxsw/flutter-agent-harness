@@ -51,9 +51,10 @@ class Harness {
       }
       if (flags.containsKey('--help') || flags.containsKey('-h')) {
         host.terminal.write(
-          'harness [--plain] [--standalone] [--workspace DIR] [--store DIR] [--config FILE] [--model CONNECTION/MODEL | --model ALIAS | --profile ALIAS] [--permission-mode MODE] [--sandbox | --no-sandbox] [--image FILE] [-c | --resume [ID] | --session ID]\n'
+          'harness [--plain] [--standalone] [--workspace DIR] [--store DIR] [--config FILE] [--agent NAME] [--model CONNECTION/MODEL | --model ALIAS | --profile ALIAS] [--permission-mode MODE] [--sandbox | --no-sandbox] [--image FILE] [-c | --resume [ID] | --session ID]\n'
           'harness exec | -p [--local] [--json] [--schema FILE] [--sandbox | --no-sandbox] [--max-turns N] [--budget-usd USD] [--permission-mode MODE] [--session ID | -c] [PROMPT]\n'
           '$acpUsage\n'
+          'harness agents\n'
           'harness daemon serve|status|stop [--store DIR]\n'
           'harness tasks [list]|status ID|cancel ID|approve ID REQUEST [OPTION]|merge ID REVIEWED_TREE --session ID [--store DIR]\n'
           'harness schedule list|add --every SECONDS --max-runs N PROMPT|pause ID|delete ID [--workspace DIR] [--store DIR]\n'
@@ -77,7 +78,8 @@ class Harness {
           'Use --every and --max-runs with schedule add.',
         );
       }
-      final standalone = flags.containsKey('--standalone');
+      final standalone =
+          flags.containsKey('--standalone') || flags.containsKey('--agent');
       if (positional.firstOrNull == 'exec' || flags.containsKey('-p')) {
         final words =
             positional.firstOrNull == 'exec' && !flags.containsKey('-p')
@@ -172,6 +174,12 @@ class Harness {
           positional.take(2).join(' ') == 'config set')
         return await manage(config, positional);
       switch (positional.join(' ')) {
+        case 'agents':
+          for (final agent in config.agents.values) {
+            host.terminal.write(
+              config.redact('${agent.name}  ${agent.model}\n'),
+            );
+          }
         case 'providers':
           for (final name in providers.keys) {
             host.terminal.write(
@@ -309,6 +317,7 @@ class Harness {
 /// Whether a model is chosen already: by a flag or the configuration.
 /// Without either, the terminal starts with setup.
 bool hasModel(Settings config) =>
+    config.flags.containsKey('--agent') ||
     config.flags.containsKey('--model') ||
     config.flags.containsKey('--profile') ||
     config.defaultModel != null ||

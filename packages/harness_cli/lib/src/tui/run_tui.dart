@@ -22,13 +22,28 @@ class _Backend extends StdioBackend {
   int _markerIndex = 0;
 
   // Nocterm batches every character in a single read as a paste, including
-  // Enter and Tab. Deliver those keys independently outside bracketed paste.
+  // Enter and Tab. The CSI parser also expects unmodified arrows in their
+  // own packets. Deliver these independently outside bracketed paste.
   Iterable<List<int>> _keyPackets(List<int> bytes) sync* {
     const startPaste = [27, 91, 50, 48, 48, 126];
     const endPaste = [27, 91, 50, 48, 49, 126];
     var start = 0;
     for (var i = 0; i < bytes.length; i++) {
       final byte = bytes[i];
+      if (!_pasting &&
+          byte == 27 &&
+          i + 2 < bytes.length &&
+          bytes[i + 1] == 91 &&
+          bytes[i + 2] >= 65 &&
+          bytes[i + 2] <= 68 &&
+          (i == start || bytes[i - 1] != 27)) {
+        if (start < i) yield bytes.sublist(start, i);
+        yield bytes.sublist(i, i + 3);
+        i += 2;
+        start = i + 1;
+        _markerIndex = 0;
+        continue;
+      }
       final marker = _pasting ? endPaste : startPaste;
       if (byte == marker[_markerIndex]) {
         if (++_markerIndex == marker.length) {

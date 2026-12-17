@@ -1,21 +1,25 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter_agent_harness/agent.dart';
 import 'package:flutter_agent_harness/inputs.dart';
 import 'package:flutter_agent_harness/runtime.dart' show Json;
 import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:flutter_agent_harness/session.dart';
 import 'package:harness_cli/src/app/providers.dart';
 import 'package:harness_cli/src/app/config.dart';
+import 'package:harness_cli/src/app/agent_settings.dart';
 import 'package:harness_cli/src/app/conversation.dart';
 import 'package:harness_cli/src/app/host.dart';
 import 'package:harness_cli/src/app/controller.dart';
 import 'package:harness_cli/src/app/remote_session.dart';
 import 'package:harness_cli/src/tui/app.dart';
+import 'package:harness_cli/src/tui/composer_context.dart';
 import 'package:harness_cli/src/app/text_width.dart';
 import 'package:harness_cli/src/app/welcome.dart';
 import 'package:harness_cli/src/app/sessions.dart';
 import 'package:harness_cli/src/app/l10n.dart';
+import 'package:harness_cli/src/app/history.dart';
 import 'package:nocterm/nocterm_test.dart';
 import 'package:nocterm/nocterm.dart' show Color, FontWeight, Size, TextStyle;
 import 'package:test/test.dart';
@@ -144,6 +148,251 @@ void main() {
     await t.pump();
     expect(ready(), isTrue, reason: t.terminalState.getText());
   }
+
+  test(
+    'local task events keep queued text and output in the originating scope',
+    () {
+      final pending = ComposerContext();
+      final first = pending.startLocalTask();
+      pending.queued = 'old queued message';
+      expect(pending.checkMemberSwitch, throwsFormatException);
+      pending.finishLocalTask(first, output: 'old output');
+      expect(pending.checkMemberSwitch, returnsNormally);
+      expect(pending.queued, 'old queued message');
+
+      final late = pending.startLocalTask();
+      pending.reset(); // The old member's authority was revoked.
+      expect(pending.checkMemberSwitch, throwsFormatException);
+      pending.finishLocalTask(late, output: 'late output');
+      expect(pending.checkMemberSwitch, returnsNormally);
+      expect(pending.queued, '');
+      expect(pending.takeOutput(), '');
+
+      final next = pending.startLocalTask();
+      pending.finishLocalTask(late, output: 'stale completion');
+      expect(pending.checkMemberSwitch, throwsFormatException);
+      pending.finishLocalTask(next, output: 'new output');
+      expect(pending.takeOutput(), 'new output');
+      expect(pending.takeOutput(), '');
+    },
+  );
+
+  for (final language in ['en', 'zh']) {
+    test('narrow welcome and approval fit in $language', () async {
+      agent.config.data['ui'] = {'language': language};
+      agent.member = AgentDefinition(
+        name: 'proofreader',
+        model: 'scripted:test',
+        instructions: 'Proofread.',
+      ).bindDirectory(project);
+      final journal = await SessionWriter.open(agent.ensure().directory);
+      journal.record({
+        'type': 'runStarted',
+        'runId': 'width-test',
+        'message': 'A long previous session title with 字符 at the end',
+      });
+      journal.record({
+        'type': 'runFinished',
+        'runId': 'width-test',
+        'status': 'completed',
+      });
+      journal.close();
+      final summary = SessionSummary.read(agent.session!.directory, agent.l);
+      await agent.closeSession();
+      screen.intro.add(
+        WelcomeBlock(
+          workspace: project.path,
+          member: 'proofreader',
+          model: 'scripted/test',
+          permissionMode: agent.permissionMode,
+          git: null,
+          notes: null,
+          missingKey: false,
+          resumed: false,
+          resumedTurns: 0,
+          demo: false,
+          recent: [summary],
+        ),
+      );
+      screen.replay();
+      await testNocterm('narrow screen', (t) async {
+        await t.pumpComponent(HarnessApp(screen, (_) {}));
+        final frame = t.terminalState.getText();
+        expect(RegExp('proofreader').allMatches(frame), hasLength(1));
+        expect(frame, isNot(contains('You could start with')));
+        expect(frame, isNot(contains('可以这样开始')));
+        final row = frame
+            .split('\n')
+            .singleWhere((line) => line.contains('A long'));
+        expect(
+          row,
+          contains(language == 'en' ? '1 turn · 0 files' : '1 轮 · 0 文件'),
+        );
+        final approval = screen.choose(
+          Picker('Approve', [
+            Option('Allow once', 'once'),
+          ], kind: PickerKind.approval),
+        );
+        await t.pump();
+        final footer = t.terminalState
+            .getText()
+            .split('\n')
+            .lastWhere((line) => line.contains('proofreader'));
+        expect(
+          footer,
+          contains(language == 'en' ? 'Approval pending' : '等待你的决定'),
+        );
+        screen.resolve(null);
+        await approval;
+      }, size: const Size(46, 28));
+    });
+  }
+
+  test(
+    'revoked member input remains a draft and stays out of history',
+    () async {
+      var allowed = true;
+      agent.member =
+          AgentDefinition(
+            name: 'proofreader',
+            model: 'scripted:test',
+            instructions: 'Proofread.',
+          ).bindDirectory(
+            project,
+            checkAuthority: () {
+              if (!allowed) throw const AgentAuthorityChanged();
+            },
+          );
+      final history = PromptHistory(agent.store.directory, project);
+      history.add('old prompt');
+      final original = history.file.readAsBytesSync();
+      await testNocterm('revoked history', (t) async {
+        var exited = false;
+        await t.pumpComponent(HarnessApp(screen, (_) => exited = true));
+        allowed = false;
+        await t.enterText('unsubmitted draft');
+        await t.sendEnter();
+        await waitFor(
+          t,
+          () =>
+              t.terminalState.getText().contains('Select an authorized agent'),
+        );
+        await waitFor(
+          t,
+          () => t.terminalState.getText().contains('unsubmitted draft'),
+        );
+        await t.sendEnter();
+        await t.sendEnter();
+        final revokedFrame = t.terminalState.getText();
+        expect(
+          'Agent authority changed.'.allMatches(revokedFrame),
+          hasLength(1),
+        );
+        expect(revokedFrame, isNot(contains('FormatException')));
+        expect(history.file.readAsBytesSync(), original);
+        final footer = t.terminalState.getText().split('\n').last.trim();
+        expect(footer, 'Agent revoked · /agents to reselect');
+        await t.sendKey(LogicalKey.arrowUp);
+        expect(t.terminalState.getText(), isNot(contains('old prompt')));
+        await t.sendKeyEvent(
+          KeyboardEvent(
+            logicalKey: LogicalKey.keyC,
+            modifiers: ModifierKeys(ctrl: true),
+          ),
+        );
+        await t.pump();
+        expect(t.terminalState.getText(), isNot(contains('unsubmitted draft')));
+        await t.enterText('later draft');
+        await t.pump();
+        expect(t.terminalState.getText(), contains('later draft'));
+        expect(t.terminalState.getText(), isNot(contains('unsubmitted draft')));
+        await t.sendKeyEvent(
+          KeyboardEvent(
+            logicalKey: LogicalKey.keyC,
+            modifiers: ModifierKeys(ctrl: true),
+          ),
+        );
+        await t.enterText('/exit');
+        await t.sendEnter();
+        await waitFor(t, () => exited);
+      }, size: const Size(100, 28));
+    },
+  );
+
+  test('answered picker releases input synchronously', () async {
+    final completed = screen.choose(
+      Picker('Named agents', [
+        Option('Copywriter', '/agents copywriter'),
+      ], releaseInputOnAnswer: true),
+    );
+    expect(screen.picker?.title, 'Named agents');
+    screen.resolve('/agents copywriter');
+    expect(screen.picker, isNull);
+    expect(await completed, '/agents copywriter');
+  });
+
+  test(
+    'answered stacked picker shields an armed approval in the same input batch',
+    () async {
+      for (final answer in ['select', null]) {
+        final approval = Picker('Approve', [
+          Option('Allow once', 'once', key: '1'),
+        ], kind: PickerKind.approval);
+        final approvalResult = screen.choose(approval);
+        final top = Picker('Select', [
+          Option('Select', 'select'),
+        ], releaseInputOnAnswer: true);
+        final topResult = screen.choose(top);
+        expect(DateTime.now().isBefore(approval.armed), isFalse);
+        screen.resolve(answer);
+        expect(screen.picker, same(top));
+        screen.resolve('once');
+        expect(approval.answer.isCompleted, isFalse);
+        expect(await topResult, answer);
+        expect(screen.picker, same(approval));
+        screen.resolve(null);
+        expect(await approvalResult, isNull);
+      }
+    },
+  );
+
+  test(
+    'stale rendered overlay cannot approve the newly exposed lower picker',
+    () async {
+      await testNocterm('stale frame approval', (t) async {
+        await t.pumpComponent(HarnessApp(screen, (_) {}));
+        for (final result in ['selection', null]) {
+          final approval = Picker('Approval', [
+            Option('Allow once', 'once', key: '1'),
+          ], kind: PickerKind.approval);
+          final pending = screen.choose(approval);
+          final top = screen.choose(
+            Picker('Overflow', [Option('Close', 'selection')]),
+          );
+          await t.pump();
+          expect(t.terminalState.getText(), contains('Overflow'));
+          screen.resolve(result);
+          await top;
+          expect(screen.picker, same(approval));
+          expect(t.terminalState.getText(), contains('Overflow'));
+          await t.sendKeyEvent(
+            KeyboardEvent(logicalKey: LogicalKey.digit1, character: '1'),
+          );
+          expect(approval.answer.isCompleted, isFalse);
+          expect(t.terminalState.getText(), isNot(contains('Overflow')));
+          expect(t.terminalState.getText(), contains('1  Allow once'));
+          expect(
+            t.terminalState.getText(),
+            contains('waiting for your decision'),
+          );
+          await t.sendKeyEvent(
+            KeyboardEvent(logicalKey: LogicalKey.digit1, character: '1'),
+          );
+          expect(await pending, 'once');
+        }
+      });
+    },
+  );
 
   test('live tasks show approvals, results and one-click cancel', () async {
     await testNocterm('tasks', (t) async {

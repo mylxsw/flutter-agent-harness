@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'capability.dart';
+import 'agent.dart';
 import 'command.dart';
 import 'policy.dart';
 import 'rules.dart';
@@ -13,6 +14,7 @@ import 'src/digest.dart';
 export 'src/digest.dart';
 
 class PolicyOptions {
+  final AgentBinding? agent;
   final CommandOutputFilter? filterOutput;
   final Map<String, Tool> Function(HarnessPolicy)? capabilities;
   final String permissionMode, role, decisionSource;
@@ -26,6 +28,7 @@ class PolicyOptions {
   final Future<String> Function(Json)? decide;
   final Future<ApprovalDecision> Function(Json)? decideWithReason;
   PolicyOptions({
+    this.agent,
     this.filterOutput,
     this.capabilities,
     String permissionMode = 'default',
@@ -40,7 +43,9 @@ class PolicyOptions {
     this.decisionSource = 'prompt',
     this.decide,
     this.decideWithReason,
-  }) : permissionMode = parsePermissionMode(permissionMode);
+  }) : permissionMode =
+           agent?.capMode(permissionMode) ??
+           parsePermissionMode(permissionMode);
 }
 
 class HarnessPolicy
@@ -48,13 +53,18 @@ class HarnessPolicy
         PolicyGate,
         ConnectedToolRegistry,
         RefreshablePolicy,
-        WorkspaceGrantPolicy {
+        WorkspaceGrantPolicy,
+        ModelToolPolicy {
   Future<Map<String, Tool>> Function()? refreshConnectedTools;
   @override
   Future<Map<String, Tool>> connectedTools() async {
+    if (options.agent?.parentAuthority != null) await refreshRules();
     final connected = await refreshConnectedTools?.call() ?? {};
     tools.removeWhere((_, tool) => tool is ConnectedTool);
     connected.removeWhere((name, _) => tools.containsKey(name));
+    if (options.agent case final agent?) {
+      connected.removeWhere((name, tool) => !agent.allowsTool(name, tool));
+    }
     tools.addAll(connected);
     return connected;
   }
@@ -62,6 +72,7 @@ class HarnessPolicy
   final PolicyOptions options;
   final Workspace? _workspace;
   final String workspaceId;
+  final String? sessionScope;
   String? get fileRoot => _workspace?.root;
   Workspace get workspace =>
       _workspace ?? (throw ToolFailure('workspaceUnavailable'));
@@ -70,6 +81,7 @@ class HarnessPolicy
   CommandTools get commands =>
       _commands ?? (throw ToolFailure('commandsUnavailable'));
   List<Json>? _loaded;
+  Future<void> _rulesRefresh = Future.value();
   List<Json> get _storedRows =>
       _loaded ??
       (options.storedRules == null
@@ -90,10 +102,20 @@ class HarnessPolicy
 
   @override
   Future<void> refreshRules() async {
+    await options.agent?.parentAuthority?.refreshRules();
     if (options.storedRules case final stored?) {
       if (stored.workspaceId != workspaceId || rules != null)
         throw StateError('Conflicting rule scope');
-      _loaded = await stored.history();
+      Future<void> readLatest() async {
+        _loaded = await stored.history();
+      }
+
+      final next = _rulesRefresh.then(
+        (_) => readLatest(),
+        onError: (Object _, StackTrace _) => readLatest(),
+      );
+      _rulesRefresh = next;
+      await next;
     }
   }
 
@@ -121,8 +143,10 @@ class HarnessPolicy
   final Future<void> Function(Json)? check;
   late String _permissionMode = options.permissionMode;
   int tighteningRevision = 0;
-  String get permissionMode => _permissionMode;
+  String get permissionMode =>
+      options.agent?.capMode(_permissionMode) ?? _permissionMode;
   set permissionMode(String value) {
+    value = options.agent?.capMode(value) ?? value;
     if (permissionModeRank(value) < permissionModeRank(_permissionMode)) {
       tighteningRevision++;
     }
@@ -138,6 +162,7 @@ class HarnessPolicy
     this.grants,
     this.record, {
     this.check,
+    this.sessionScope,
   }) : _workspace = workspace,
        workspaceId = workspace.root,
        _commands = commands;
@@ -146,6 +171,7 @@ class HarnessPolicy
     this.options,
     this.workspaceId, {
     Workspace? files,
+    this.sessionScope,
     List<Json> history = const [],
     void Function(Json)? record,
   }) : _workspace = files,
@@ -220,10 +246,18 @@ class HarnessPolicy
   Json decision(String name, Tool tool, Json args) =>
       simulate(name, tool, args);
   Json simulate(String name, Tool tool, Json args, {Json? hypothetical}) {
+    if (options.agent?.allowsTool(name, tool) == false) {
+      throw ToolFailure('agentToolDenied');
+    }
     final capability = tool.resolveCapability?.call(args);
+    if (capability != null &&
+        options.agent?.allowsCapability(capability) == false) {
+      throw ToolFailure('agentCapabilityDenied');
+    }
     if (capability != null && !capability.roles.contains(role)) {
       throw ToolFailure('roleDenied');
     }
+    final parent = options.agent?.parentAuthority?.decision(name, tool, args);
     final path = capability?.readPath;
     if (path != null) {
       try {
@@ -281,6 +315,11 @@ class HarnessPolicy
       decision['verdict'] = 'allow';
       decision['deciding'] = {'code': 'ownJob'};
     }
+    if (parent?['verdict'] == 'deny' ||
+        parent?['verdict'] == 'ask' && decision['verdict'] == 'allow') {
+      decision['verdict'] = parent!['verdict'];
+      decision['deciding'] = {'code': 'parentAuthority'};
+    }
     return {
       ...decision,
       if (capability?.launchPreview != null)
@@ -305,6 +344,7 @@ class HarnessPolicy
       'fingerprint': digest({
         'workspace': workspaceId,
         'role': role,
+        if (parent != null) 'parentFingerprint': parent['fingerprint'],
         'tool': name,
         'toolVersion': tool.metaFor(name).version,
         'resource': Map.of(target)..remove('isolation'),
@@ -330,8 +370,37 @@ class HarnessPolicy
         matches(rule, target, role, name, fold);
   }
 
+  @override
+  bool get filterModelTools => options.agent != null;
+
+  @override
+  Future<void> refreshModelToolRules() => refreshRules();
+
+  @override
+  bool mayAdvertise(String name, Tool tool) {
+    if (options.agent?.parentAuthority?.mayAdvertise(name, tool) == false)
+      return false;
+    return ![...RuleStore.fold(_history), ...grants].any(
+      (rule) =>
+          rule['effect'] == 'deny' &&
+          rule['scope']['kind'] == 'any' &&
+          matches(rule, const {}, role, name, fold, tool.metaFor(name).major),
+    );
+  }
+
   /// Metadata visibility respects the same role and explicit deny rules.
   bool canDiscover(String name, CapabilityResource resource) {
+    if (options.agent case final agent?) {
+      final admittedTool =
+          agent.definition.tools.contains(name) ||
+          (name.startsWith('mcp__') &&
+              resource.id.startsWith('mcp:') &&
+              agent.definition.tools.contains('mcp_invoke'));
+      if (!admittedTool || !agent.allowsCapability(resource)) return false;
+    }
+    if (options.agent?.parentAuthority?.canDiscover(name, resource) == false) {
+      return false;
+    }
     if (!resource.roles.contains(role)) return false;
     return ![...RuleStore.fold(_history), ...grants].any(
       (rule) =>
@@ -346,7 +415,9 @@ class HarnessPolicy
     'once',
     if (bounded(decision['resource'])) ...[
       'session',
-      if (rules != null || options.storedRules != null) 'workspace',
+      if (options.agent == null &&
+          (rules != null || options.storedRules != null))
+        'workspace',
     ],
   ];
   Json _grant(String name, Json decision, Json call) => {
@@ -392,6 +463,7 @@ class HarnessPolicy
 
   @override
   Future<void> beforeExecution(Json call) async {
+    options.agent?.checkAuthority();
     await check?.call(call);
     await refresh(call['name'] ?? '', call['arguments'] ?? const {});
   }
@@ -537,14 +609,20 @@ HarnessPolicy createPolicy(
     sessionGrants(history),
     record,
     check: check,
+    sessionScope: session.path,
   );
   _registerCapabilities(gate);
   return gate;
 }
 
 void _registerCapabilities(HarnessPolicy gate) {
+  if (gate.options.agent case final agent?) {
+    gate.tools.removeWhere((name, tool) => !agent.allowsTool(name, tool));
+  }
   for (final entry
       in (gate.options.capabilities?.call(gate) ?? <String, Tool>{}).entries) {
+    if (gate.options.agent?.allowsTool(entry.key, entry.value) == false)
+      continue;
     if (gate.tools.containsKey(entry.key) ||
         const {'ask_user', 'history_search'}.contains(entry.key)) {
       throw StateError('Capability collides with a built-in tool');

@@ -1,14 +1,31 @@
+import 'agent.dart';
 import 'dart:io';
 import 'continuations.dart';
 import 'runtime.dart';
 import 'session.dart';
 import 'storage.dart';
-import 'transcript.dart' show isEffect, Transcript;
+import 'transcript.dart' show externalEffectCapability, isEffect, Transcript;
 
 /// Per-session access. [open] owns the writer until its awaited close.
 abstract interface class SessionRepository {
   Future<List<Json>> history();
   Future<SessionJournal> open({String Function(String)? redact});
+}
+
+class UnknownEffect implements Exception {
+  final String session, call;
+  UnknownEffect(this.session, this.call);
+  @override
+  String toString() =>
+      'Unresolved effect $call blocks session $session; run resolve';
+}
+
+/// A sibling holds the workspace claim. No sibling identity is disclosed.
+final class WorkspaceEffectConflict implements Exception {
+  const WorkspaceEffectConflict();
+  @override
+  String toString() =>
+      'An unresolved external effect blocks this workspace. Contact the workspace operator.';
 }
 
 /// Optional bulk lookup across sibling sessions, scoped by a logical workspace.
@@ -18,6 +35,15 @@ abstract interface class WorkspaceEffectIndex {
     String workspace, {
     required String excluding,
   });
+}
+
+/// Adapters can preserve legacy conflict details when both sessions are ordinary.
+abstract interface class WorkspaceEffectDisclosure {
+  Future<Exception> workspaceConflict(
+    String workspace,
+    String session,
+    String call,
+  );
 }
 
 /// Opt in on session leases that protect concurrent workspace writers.
@@ -33,14 +59,15 @@ abstract interface class WorkspaceEffectLease implements JournalLease {
 }
 
 class _WorkspaceLease implements JournalLease {
-  _WorkspaceLease(this.delegate, this.snapshot, this.workspace);
+  _WorkspaceLease(this.delegate, this.snapshot, this.workspace, this.conflict);
+  final Future<Exception> Function(String, String, String) conflict;
   final JournalLease delegate;
   @override
   final JournalData snapshot;
   String? workspace;
 
   @override
-  Future<void> append(int expectedLength, JournalData batch) {
+  Future<void> append(int expectedLength, JournalData batch) async {
     final scope = workspace ??= batch.rows
         .map(Transcript.binding)
         .nonNulls
@@ -48,13 +75,18 @@ class _WorkspaceLease implements JournalLease {
     if (scope != null &&
         batch.rows.any((e) => e['type'] == 'toolStarted' && isEffect(e))) {
       if (delegate case final WorkspaceEffectLease claims) {
-        return claims.appendClaimed(scope, expectedLength, batch);
+        try {
+          await claims.appendClaimed(scope, expectedLength, batch);
+        } on UnknownEffect catch (error) {
+          throw await conflict(scope, error.session, error.call);
+        }
+        return;
       }
       throw StateError(
         'Workspace index requires atomic effect claims for writes',
       );
     }
-    return delegate.append(expectedLength, batch);
+    await delegate.append(expectedLength, batch);
   }
 
   @override
@@ -72,6 +104,122 @@ class FileSessionRepository implements SessionRepository {
       SessionWriter.open(directory, redact: redact);
 }
 
+/// Trusted host recovery for a manually verified external capability effect.
+///
+/// Give this operation only to a workspace operator. Authorization must come
+/// from the host's identity system, never from the member or model. The
+/// callback authorizes the exact verified receipt and must not open the same
+/// journal while its writer lease is held. The operation returns no transcript.
+typedef AuthorizeEffectReceipt =
+    bool Function(
+      String workspace,
+      String session,
+      String call,
+      String receipt,
+      ExternalEffect effect,
+    );
+
+typedef ExternalEffect = ({String id, String revision, SideEffect sideEffect});
+
+final class SessionEffectRecovery {
+  SessionEffectRecovery.file(Directory directory, this._authorize)
+    : _repository = FileSessionRepository(directory);
+
+  SessionEffectRecovery.stored(
+    JournalStore store,
+    String session,
+    this._authorize,
+  ) : _repository = _Repository(store, session);
+
+  final SessionRepository _repository;
+  final AuthorizeEffectReceipt _authorize;
+
+  /// Records the operator's receipt without resuming the session or tool.
+  /// Repeating the same receipt is idempotent, including concurrent retries.
+  Future<void> acknowledge({
+    required String workspace,
+    required String session,
+    required String call,
+    required String receipt,
+    required ExternalEffect effect,
+  }) async {
+    if (receipt.isEmpty || receipt.length > 128) {
+      throw ArgumentError('Supply an opaque operator receipt ID.');
+    }
+    if (!_authorize(workspace, session, call, receipt, effect)) {
+      throw StateError('Effect receipt is not authorized.');
+    }
+    SessionJournal? acquired;
+    for (var retry = 0; acquired == null; retry++) {
+      try {
+        acquired = await _repository.open();
+      } on SessionBusy {
+        if (retry == 20) rethrow;
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+    }
+    final writer = acquired;
+    try {
+      final header = writer.rows.first;
+      if (writer.sessionId != session ||
+          header['workspace'] != workspace ||
+          header['agent'] is! Json ||
+          !_authorize(workspace, session, call, receipt, effect)) {
+        throw StateError('Effect receipt is not authorized.');
+      }
+      final state = Transcript.fold(writer.rows);
+      final entry = state.calls[call];
+      if (entry == null) {
+        throw StateError('No matching external effect for this receipt.');
+      }
+      final duplicate =
+          entry['type'] == 'toolReconciled' &&
+          entry['operatorReceipt'] == receipt;
+      // Earlier operator receipts lacked the capability kind. Accept only
+      // an identical receipt for those already reconciled journal rows.
+      final capability = duplicate
+          ? entry['capability']
+          : externalEffectCapability(entry);
+      final matches =
+          capability is Json &&
+          capability['id'] == effect.id &&
+          capability['revision'] == effect.revision &&
+          entry['sideEffect'] == effect.sideEffect.name;
+      final spawn = state.spawnFor(call);
+      if (!matches ||
+          !duplicate &&
+              (!state.unresolved.contains(entry) ||
+                  entry['result']?['status'] == 'running' ||
+                  spawn != null &&
+                      state.jobs[spawn['jobId']]?['type'] == 'jobSpawned')) {
+        throw StateError('No matching external effect for this receipt.');
+      }
+      if (duplicate) return;
+      writer.record({
+        'type': 'toolReconciled',
+        'runId': entry['runId'],
+        'toolCallId': call,
+        'name': entry['name'],
+        'operatorReceipt': receipt,
+        'capability': {
+          'kind': 'capability',
+          'id': effect.id,
+          'revision': effect.revision,
+        },
+        'sideEffect': effect.sideEffect.name,
+        'result': {'status': 'unknown', 'reconciliation': 'operatorVerified'},
+      });
+      if (state.unresolved.length == 1) {
+        for (final row in Transcript.fold(writer.rows).recoveryRecords()) {
+          writer.record(row);
+        }
+      }
+    } finally {
+      await writer.close();
+    }
+  }
+}
+
 JournalKey _key(String id) => (collection: 'sessions', id: id);
 
 /// Portable session lifecycle. A branch is published in one atomic append.
@@ -82,17 +230,28 @@ class Sessions {
   Future<String> create({
     String? workspace,
     ({String id, int occurrence})? schedule,
-  }) => _publish([
-    {
-      'type': 'sessionCreated',
-      if (workspace != null) 'workspace': workspace,
-      if (schedule != null)
-        'schedule': {'id': schedule.id, 'occurrence': schedule.occurrence},
-    },
-  ], const {});
+    AgentBinding? agent,
+  }) {
+    if (agent != null && agent.identity['workspace'] != workspace) {
+      throw ArgumentError('Agent workspace differs from session.');
+    }
+    agent?.checkAuthority();
+    return _publish([
+      {
+        'type': 'sessionCreated',
+        if (workspace != null) 'workspace': workspace,
+        if (agent != null) 'agent': agent.identity,
+        if (schedule != null)
+          'schedule': {'id': schedule.id, 'occurrence': schedule.occurrence},
+      },
+    ], const {});
+  }
 
   Future<String> branch(String id, int sequence) async {
     final source = await store.read(_key(id));
+    if (source.rows.firstOrNull?['agent'] != null) {
+      throw StateError('Named agent sessions cannot be branched.');
+    }
     final rows = branchPrefix(
       source.rows,
       id,
@@ -136,7 +295,31 @@ class Sessions {
   SessionRepository session(String id) => _Repository(store, id);
 }
 
-class _Repository implements SessionRepository, WorkspaceEffectIndex {
+class _Repository
+    implements
+        SessionRepository,
+        WorkspaceEffectIndex,
+        WorkspaceEffectDisclosure {
+  @override
+  Future<Exception> workspaceConflict(
+    String workspace,
+    String session,
+    String call,
+  ) async {
+    final own = (await store.read(_key(id))).rows.firstOrNull;
+    if (own == null || own['agent'] != null)
+      return const WorkspaceEffectConflict();
+    final sibling = (await store.read(_key(session))).rows;
+    if (sibling.firstOrNull case final header?
+        when header['sessionId'] == session && header['agent'] == null) {
+      final scope =
+          header['workspace'] ??
+          sibling.map(Transcript.binding).nonNulls.firstOrNull;
+      if (scope == workspace) return UnknownEffect(session, call);
+    }
+    return const WorkspaceEffectConflict();
+  }
+
   @override
   Future<({String sessionId, String toolCallId})?> unresolvedInWorkspace(
     String workspace, {
@@ -175,11 +358,15 @@ class _Repository implements SessionRepository, WorkspaceEffectIndex {
           rows.first['workspace'] as String? ??
           rows.map(Transcript.binding).nonNulls.firstOrNull;
       final guarded =
-          store is WorkspaceEffectIndex || lease is WorkspaceEffectLease;
+          rows.first['agent'] != null ||
+          store is WorkspaceEffectIndex ||
+          lease is WorkspaceEffectLease;
       return StoredJournal(
         id,
         JournalBuffer(
-          guarded ? _WorkspaceLease(lease, snapshot, workspace) : lease,
+          guarded
+              ? _WorkspaceLease(lease, snapshot, workspace, workspaceConflict)
+              : lease,
         ),
         redact,
       );

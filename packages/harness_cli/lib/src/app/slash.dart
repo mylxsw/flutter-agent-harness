@@ -1,6 +1,9 @@
 import 'l10n.dart';
 
 const slashUsage = {
+  '/agents': '/agents [NAME]',
+  '/agent': '/agent',
+  '/archive': '/archive',
   '/model': '/model [MODEL|ALIAS]',
   '/connect': '/connect [NAME]',
   '/permissions': '/permissions [MODE]',
@@ -27,6 +30,9 @@ const slashUsage = {
 
 /// One-line descriptions for the command palette.
 String slashHelp(String command, Lang l) => switch (command) {
+  '/agents' => 'Choose a named agent',
+  '/agent' => 'Show the active member and capabilities',
+  '/archive' => 'Archive the active agent session',
   '/model' => l('Switch model', '切换模型'),
   '/connect' => l('Add a connection or replace its API key', '添加连接或更换 API 密钥'),
   '/permissions' => l('Choose a permission mode', '选择权限模式'),
@@ -77,6 +83,7 @@ List<String> parseSlash(String input) {
     );
   }
   final valid = switch (cmd) {
+    '/agents' ||
     '/model' ||
     '/provider' ||
     '/connect' ||

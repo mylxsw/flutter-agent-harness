@@ -223,6 +223,10 @@ void main() {
         'match': 'exact',
       },
     }, newId());
+    expect(
+      gate.mayAdvertise('skill_activate', gate.tools['skill_activate']!),
+      isTrue,
+    );
     final metadata = await call(
       'capability_discover',
       {},

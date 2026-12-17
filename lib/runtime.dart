@@ -213,6 +213,12 @@ class HostFailure implements Exception {
   String toString() => 'Host unavailable ($source)';
 }
 
+abstract interface class ModelToolPolicy {
+  bool get filterModelTools;
+  Future<void> refreshModelToolRules();
+  bool mayAdvertise(String name, Tool tool);
+}
+
 abstract interface class WorkspaceGrantPolicy {
   Future<Json> grantBinding(String name, Json decision, Json call);
   Future<void> refreshRules();
@@ -415,6 +421,7 @@ class Run {
   final int? stallRepeat;
   final ContextPlanner? planner;
   final Future<void> Function()? commitDependencies;
+  final void Function()? checkAuthority;
   final BudgetLedger? ledger;
   final int outputReserve;
 
@@ -425,8 +432,20 @@ class Run {
   final Map<String, Tool> _tools;
   final String? parentRunId;
   final Json approvalContext;
-  late Map<String, Json> _schemas = _snapshotSchemas();
-  Map<String, Json> _snapshotSchemas() => modelSchemas(_tools, policy?.role);
+  late Map<String, Json> _schemas = modelSchemas(_tools, policy?.role);
+  Map<String, Json> _snapshotSchemas() {
+    final gate = policy;
+    if (gate is ModelToolPolicy && (gate as ModelToolPolicy).filterModelTools) {
+      final visibility = gate as ModelToolPolicy;
+      return modelSchemas({
+        for (final entry in _tools.entries)
+          if (visibility.mayAdvertise(entry.key, entry.value))
+            entry.key: entry.value,
+      }, gate?.role);
+    }
+    return modelSchemas(_tools, gate?.role);
+  }
+
   List<Json> get _inventory => List.unmodifiable([
     for (final entry in _schemas.entries)
       Map<String, dynamic>.unmodifiable({
@@ -486,6 +505,7 @@ class Run {
     this.stallRepeat,
     this.planner,
     this.commitDependencies,
+    this.checkAuthority,
     this.ledger,
     this.outputReserve = 8192,
     this.instructionTokenEstimate = 0,
@@ -774,27 +794,41 @@ class Run {
       }
     }
 
+    bool authorityCurrent() {
+      try {
+        checkAuthority?.call();
+        return true;
+      } catch (_) {
+        cancellation.cancel();
+        return false;
+      }
+    }
+
     Future<String> finish(String status, [Json details = const {}]) async {
       await shutdown?.call();
       // A file log writes immediately, and closing a buffered log drains it.
       // Settle the separate tree ledger before even staging a terminal row.
       if (commitDependencies != null) await commit();
-      if (cancellation.cancelled) {
+      if (!authorityCurrent() || cancellation.cancelled) {
         status = 'cancelled';
         details = const {};
       }
       // Once terminal observers see an outcome, every consumer must see the
       // same status even if a signal interrupts observer cleanup.
+      if (finalizeInputs != null) await finalizeInputs!(status);
+      if (!authorityCurrent()) {
+        status = 'cancelled';
+        details = const {};
+      }
       final outcome = {'status': status, ...details};
       if (outcome['answer'] case final String answer
           when evidenceSecrets.isNotEmpty) {
         outcome['answer'] = maskKnownCredentials(answer, displaySecrets());
       }
-      if (finalizeInputs != null) await finalizeInputs!(status);
       emit('runFinished', outcome);
       if (hooks != null) {
         if (pending != null || commitDependencies != null) await commit();
-        await endHooks(outcome);
+        if (authorityCurrent()) await endHooks(outcome);
       }
       return status;
     }
@@ -1504,6 +1538,7 @@ class Run {
                 }
 
                 void verifyAuthority() {
+                  checkAuthority?.call();
                   final latest = decidePhase('dispatch')!;
                   final stale = _stale(proposal!, latest, saved, human: ask);
                   if (stale != null)
@@ -1546,6 +1581,7 @@ class Run {
                   }
                   if (cancellation.cancelled) throw ToolFailure('cancelled');
                   if (expired()) return await pauseCalls('deadline');
+                  checkAuthority?.call();
                   final preparing = prepare(arguments, context());
                   if (preparing is Future<void>) await preparing;
                 }
@@ -1579,6 +1615,7 @@ class Run {
                   emit('toolAttemptAborted', {...call, 'reason': 'deadline'});
                   return await pauseCalls('deadline');
                 }
+                checkAuthority?.call();
                 result =
                     answer ??
                     (tool.start == null
@@ -1672,24 +1709,37 @@ class Run {
     }
 
     Future<void> refreshInventory() async {
-      if (policy case final ConnectedToolRegistry registry
-          when mcp != null || _tools.containsKey('capability_discover')) {
-        final connected = await registry.connectedTools();
-        if (connected.isNotEmpty ||
-            _tools.values.any((tool) => tool is ConnectedTool)) {
-          _tools.removeWhere((_, tool) => tool is ConnectedTool);
-          for (final entry in connected.entries) {
-            _tools.putIfAbsent(entry.key, () => entry.value);
+      if (cancellation.cancelled || expired()) return;
+      try {
+        checkAuthority?.call();
+        if (policy case final ConnectedToolRegistry registry
+            when mcp != null || _tools.containsKey('capability_discover')) {
+          final connected = await registry.connectedTools();
+          if (connected.isNotEmpty ||
+              _tools.values.any((tool) => tool is ConnectedTool)) {
+            _tools.removeWhere((_, tool) => tool is ConnectedTool);
+            for (final entry in connected.entries) {
+              _tools.putIfAbsent(entry.key, () => entry.value);
+            }
+            mcp = _tools['mcp_invoke'];
+            evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
+            _schemas = _snapshotSchemas();
           }
-          mcp = _tools['mcp_invoke'];
-          evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
+        }
+        if (policy case final ModelToolPolicy gate when gate.filterModelTools) {
+          await gate.refreshModelToolRules();
+          checkAuthority?.call();
           _schemas = _snapshotSchemas();
         }
+      } catch (_) {
+        if (!cancellation.cancelled && !expired()) rethrow;
       }
     }
 
     if (checkpointCalls.isNotEmpty) {
       await refreshInventory();
+      if (cancellation.cancelled) return finish('cancelled');
+      if (expired()) return pause('deadline');
       // Durable replay already restored the entire assistant message. A
       // standalone Run can instead be given only the checkpoint.
       final assistant = history.where((m) => m['role'] != 'tool').lastOrNull;
@@ -1708,6 +1758,8 @@ class Run {
     for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
       if (cancellation.cancelled) return finish('cancelled');
       await refreshInventory();
+      if (cancellation.cancelled) return finish('cancelled');
+      if (expired()) return pause('deadline');
       if (pendingInputs != null) {
         final inputs = pendingInputs!();
         for (final input in inputs) {
@@ -1800,6 +1852,7 @@ class Run {
           continue;
         }
         try {
+          checkAuthority?.call();
           counted = await (native as TokenCounter).countInput(
             view,
             _schemas,
@@ -1898,7 +1951,10 @@ class Run {
       late Reply reply;
       final thinkingDisplay = StreamRedactor(displaySecrets());
       void showThinking(String text) {
-        if (text.isEmpty || onThinkingDelta == null || cancellation.cancelled)
+        if (text.isEmpty ||
+            onThinkingDelta == null ||
+            cancellation.cancelled ||
+            !authorityCurrent())
           return;
         onThinkingDelta!({
           'type': 'thinkingDelta',
@@ -1957,6 +2013,11 @@ class Run {
         flushTimer?.cancel();
         flushTimer = null;
         if (buffered.isEmpty && progress.isEmpty) return;
+        if (!authorityCurrent()) {
+          buffered.clear();
+          progress.clear();
+          return;
+        }
         emit('modelOutputDelta', {
           'attemptId': attemptId,
           'index': deltaIndex++,
@@ -1969,7 +2030,8 @@ class Run {
 
       final display = StreamRedactor(displaySecrets());
       void showDelta(String text) {
-        if (text.isEmpty) return;
+        if (text.isEmpty || cancellation.cancelled || !authorityCurrent())
+          return;
         onDelta?.call({
           'type': 'textDelta',
           'ephemeral': true,
@@ -1978,14 +2040,16 @@ class Run {
         });
       }
 
-      Future<Reply> request() async {
+      Future<Reply?> request() async {
+        if (!authorityCurrent()) throw StateError('Agent authority changed');
         if (native == null) return model!(List.unmodifiable(history), _schemas);
         await for (final event in native.stream(
           List.unmodifiable(view),
           _schemas,
           attemptCancel,
         )) {
-          if (attemptCancel.cancelled) break;
+          if (!authorityCurrent() || attemptCancel.cancelled || expired())
+            break;
           assembler.add(event);
           if (streaming && onDelta != null && event is TextDelta) {
             showDelta(display.add(event.text));
@@ -2011,6 +2075,8 @@ class Run {
           }
         }
         flush();
+        if (cancellation.cancelled || attemptCancel.cancelled || expired())
+          return null;
         return assembler.finish();
       }
 
@@ -2020,7 +2086,10 @@ class Run {
           attemptCancel.signal.then((_) => null),
           cancellation.signal.then((_) => null),
         ]);
-        if (response == null || cancellation.cancelled) {
+        if (!authorityCurrent() ||
+            response == null ||
+            cancellation.cancelled ||
+            expired()) {
           flush();
           if (native != null)
             emit('modelAttemptAborted', {
@@ -2055,6 +2124,15 @@ class Run {
         ledger?.settleAttempt(attemptId, assembler, inputEstimate);
         if (ledger != null && (pending != null || commitDependencies != null))
           await commit();
+        if (cancellation.cancelled) {
+          if (native != null)
+            emit('modelAttemptAborted', {
+              'attemptId': attemptId,
+              'reason': 'cancelled',
+              ...interruptedEvidence(),
+            });
+          return finish('cancelled');
+        }
         if (native == null) return finish('failed', {'reason': e.toString()});
         final error = e is ModelError ? e : const ModelError('protocol');
         if (error is ContinuationRecovery && recovery == null) {
@@ -2162,6 +2240,8 @@ class Run {
         for (final c in reply.calls) {'name': c.name, 'arguments': c.arguments},
       ];
       final checkedCalls = evidence({'calls': responseCalls})['calls'] as List;
+      if (!authorityCurrent() || cancellation.cancelled)
+        return finish('cancelled');
       emit('modelResponded', {
         ...metadata,
         if (planner != null) 'nextCalibration': planner!.calibration,

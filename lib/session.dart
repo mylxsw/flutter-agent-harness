@@ -1,3 +1,4 @@
+import 'agent.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'storage.dart';
@@ -44,6 +45,26 @@ class Session implements EventLog {
       _ => null,
     };
     return text is String && text.trim().isNotEmpty ? text : null;
+  }
+
+  /// Reads only the first committed record without decoding the transcript.
+  static Json? header(Directory directory) {
+    final reader = File('${directory.path}/events.jsonl').openSync();
+    try {
+      final bytes = <int>[];
+      while (true) {
+        final chunk = reader.readSync(4096);
+        final newline = chunk.indexOf(10);
+        if (newline >= 0) {
+          bytes.addAll(chunk.take(newline));
+          return jsonDecode(utf8.decode(bytes)) as Json;
+        }
+        if (chunk.isEmpty) return null;
+        bytes.addAll(chunk);
+      }
+    } finally {
+      reader.closeSync();
+    }
   }
 
   static Iterable<Json> history(
@@ -312,13 +333,13 @@ class SessionWriter extends SessionJournal {
             rows[i]['sessionId'] != rows.first['sessionId'])
           throw FormatException('Corrupt journal at sequence ${i + 1}');
       }
+      onVerifiedHistory?.call(rows);
       journal = file.openSync(mode: FileMode.append);
       if (end < bytes.length) {
         journal.truncateSync(end);
         journal.setPositionSync(end);
         journal.flushSync();
       }
-      onVerifiedHistory?.call(rows);
       return SessionWriter._(
         key,
         rows,
@@ -440,10 +461,15 @@ class SessionStore {
   Directory create(
     Directory workspace, {
     ({String id, int occurrence})? schedule,
+    AgentBinding? agent,
   }) {
     final path = workspace.resolveSymbolicLinksSync();
     if (!Directory(path).existsSync())
       throw FormatException('Workspace must be a directory');
+    if (agent != null && agent.identity['workspace'] != path) {
+      throw ArgumentError('Agent workspace differs from session.');
+    }
+    agent?.checkAuthority();
     final root = _root();
     final id = newId();
     final dir = Directory(p.join(root, id))..createSync();
@@ -452,6 +478,7 @@ class SessionStore {
         'schemaVersion': 1,
         'type': 'sessionCreated',
         'workspace': path,
+        if (agent != null) 'agent': agent.identity,
         if (schedule != null)
           'schedule': {'id': schedule.id, 'occurrence': schedule.occurrence},
       },
@@ -481,6 +508,9 @@ class SessionStore {
   Directory branch(Directory workspace, String sourceId, int sequence) {
     final path = workspace.resolveSymbolicLinksSync();
     final source = resolveId(sourceId);
+    if (Session.history(source).first['agent'] != null) {
+      throw const FormatException('Named agent sessions cannot be branched.');
+    }
     final prefix = branchPrefix(
       Session.history(source),
       sourceId,

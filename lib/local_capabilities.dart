@@ -270,8 +270,13 @@ final class LocalCapabilities {
 
   Map<String, Tool> tools(HarnessPolicy gate) {
     if (!_roles.contains(gate.role)) return {};
-    final catalogs = _workspaceCatalogs.putIfAbsent(gate.workspaceId, () => {});
-    String poolKey(String source) => '${gate.workspaceId}\x00$source';
+    final scope = digest({
+      'workspace': gate.workspaceId,
+      'agent': gate.options.agent?.identity,
+      if (gate.options.agent != null) 'session': gate.sessionScope,
+    });
+    final catalogs = _workspaceCatalogs.putIfAbsent(scope, () => {});
+    String poolKey(String source) => '$scope\x00$source';
     final skills = skillSource;
     // A provider and its transport pool may be shared. The selected content
     // and configuration snapshot belong to this gate, never to another turn.
@@ -339,7 +344,17 @@ final class LocalCapabilities {
         }
       });
     }
-    Json servers() => _sources('mcp', settings());
+    Json scopedServers(Json snapshot) {
+      final sources = _sources('mcp', snapshot);
+      if (gate.options.agent case final agent?) {
+        sources.removeWhere(
+          (id, _) => !agent.allowsCapability(CapabilityResource(id, '1')),
+        );
+      }
+      return sources;
+    }
+
+    Json servers() => scopedServers(settings());
     bool configuredSkills() =>
         skillSource != null ||
         _sources('skills', settings()).isNotEmpty ||
@@ -486,7 +501,7 @@ final class LocalCapabilities {
       }
       final secrets = launch.secrets;
       Future<void> recheck() async {
-        final latest = _sources('mcp', await authority());
+        final latest = scopedServers(await authority());
         if (permissionModeRevision != gate.tighteningRevision ||
             context.cancellation.cancelled ||
             _launch(gate, latest[source]).revision != launch.revision ||
@@ -685,7 +700,7 @@ final class LocalCapabilities {
     };
 
     gate.refreshConnectedTools = () async {
-      final sources = _sources('mcp', await authority());
+      final sources = scopedServers(await authority());
       catalogs.removeWhere((key, entry) {
         if (!sources.containsKey(key)) return true;
         try {
@@ -815,11 +830,13 @@ final class LocalCapabilities {
     Future<Json> Function() reload,
     Json Function() settings,
   ) async {
+    gate.options.agent?.checkAuthority();
     final before = _reload == null ? settings() : await reload();
     if (gate.options.storedRules == null) return before;
     final version = digest(before);
     await gate.refreshRules();
     final after = _reload == null ? settings() : await reload();
+    gate.options.agent?.checkAuthority();
     if (digest(after) != version) throw ToolFailure('capabilityChanged');
     return after;
   }
@@ -959,6 +976,12 @@ final class LocalCapabilities {
 
   Json _skills(HarnessPolicy gate, Json snapshot, {String? only}) {
     final sources = _sources('skills', snapshot);
+    final agent = gate.options.agent;
+    if (agent != null) {
+      bool admitted(String id) =>
+          agent.allowsCapability(CapabilityResource(id, '1'));
+      sources.removeWhere((id, _) => !admitted(id));
+    }
     for (final location in skillDirectories) {
       try {
         final dir = _skillDirectory(location);
@@ -969,7 +992,9 @@ final class LocalCapabilities {
         for (final entry in entries) {
           final name = p.basename(entry.path);
           final id = 'skills:$name';
-          if (only != null && only != id) continue;
+          if (only != null && only != id ||
+              agent?.allowsCapability(CapabilityResource(id, '1')) == false)
+            continue;
           if (name.length > 64 ||
               !_standardSkillName.hasMatch(name) ||
               sources.containsKey(id))

@@ -4,6 +4,14 @@ extension _Keyboard on _HarnessState {
   bool key(KeyboardEvent e) {
     final k = e.logicalKey, picker = ui.picker;
     if (e.matches(LogicalKey.keyC, ctrl: true)) {
+      if (ui.agent.memberRevoked &&
+          picker == null &&
+          composer.text.isNotEmpty) {
+        composer.clear();
+        hint = '';
+        refresh();
+        return true;
+      }
       final active = ui.agent.interruptibleTurn;
       if (active != null && active.cancelled) {
         component.exitApp(130);
@@ -82,7 +90,7 @@ extension _Keyboard on _HarnessState {
       return true;
     }
     if (e.matches(LogicalKey.keyR, ctrl: true)) {
-      unawaited(searchHistory());
+      if (ui.agent.memberAuthorized) unawaited(searchHistory());
       return true;
     }
     if (e.matches(LogicalKey.keyP, ctrl: true)) {
@@ -154,7 +162,8 @@ extension _Keyboard on _HarnessState {
     }
     if ((k == LogicalKey.arrowUp || k == LogicalKey.arrowDown) &&
         !composer.text.contains('\n') &&
-        history.isNotEmpty) {
+        history.isNotEmpty &&
+        ui.agent.memberAuthorized) {
       if (historyIndex == history.length) historyDraft = composer.text;
       historyIndex = (historyIndex + (k == LogicalKey.arrowUp ? -1 : 1)).clamp(
         0,
@@ -177,7 +186,32 @@ extension _Keyboard on _HarnessState {
     return false;
   }
 
+  bool inlinePickerKey(KeyboardEvent event, Picker rendered) {
+    if (!identical(rendered, ui.picker) && ui.picker != null) return true;
+    if (!rendered.releaseInputOnAnswer ||
+        !rendered.answer.isCompleted ||
+        ui.picker != null) {
+      return key(event);
+    }
+
+    // The old panel can keep focus until the next frame. Treat keys in
+    // that frame as draft input and require a fresh Enter to submit it.
+    // Nocterm also represents an input burst as an internal paste event.
+    final text = event.matches(LogicalKey.keyV, ctrl: true)
+        ? ClipboardManager.paste()
+        : !event.isControlPressed && !event.isAltPressed && !event.isMetaPressed
+        ? event.character
+        : null;
+    if (text != null &&
+        text.runes.every((rune) => rune >= 0x20 && rune != 0x7f)) {
+      composer.text = ui.clean(composer.text + text);
+      refresh();
+    }
+    return true;
+  }
+
   bool pickerKey(KeyboardEvent e, Picker picker) {
+    if (picker.answer.isCompleted) return true;
     final k = e.logicalKey;
     if (k == LogicalKey.escape) {
       if (picker.kind == PickerKind.approval && picker.showDetail) {
@@ -360,8 +394,11 @@ extension _Keyboard on _HarnessState {
   void cyclePermissionMode() {
     final agent = ui.agent;
     final index = permissionModes.indexOf(agent.permissionMode);
-    agent.permissionMode =
-        permissionModes[(index + 1) % permissionModes.length];
+    for (var offset = 1; offset <= permissionModes.length; offset++) {
+      final next = permissionModes[(index + offset) % permissionModes.length];
+      agent.permissionMode = next;
+      if (agent.permissionMode == next) break;
+    }
     refresh();
   }
 

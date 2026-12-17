@@ -181,6 +181,7 @@ class ContextPlanner {
   final Emit emit;
   final Future<void> Function()? commit;
   final DateTime? deadline;
+  final void Function()? checkAuthority;
   final ModelClient? client;
   final Json modelIdentity;
   final BudgetLedger? ledger;
@@ -193,6 +194,7 @@ class ContextPlanner {
     this.ledger,
     this.commit,
     this.deadline,
+    this.checkAuthority,
     this.modelIdentity = const {},
     this.compactionRatio = 0.8,
   });
@@ -589,14 +591,17 @@ class ContextPlanner {
             }),
           );
           try {
+            checkAuthority?.call();
             await for (final delta in summarizer.stream(
               summaryRequest,
               {},
               cancel,
             )) {
+              checkAuthority?.call();
               if (cancel.cancelled) break;
               assembler.add(delta);
             }
+            checkAuthority?.call();
             if (cancel.cancelled) throw StateError('cancelled');
             final reply = assembler.finish();
             if (reply.kind != 'answer' ||
@@ -620,6 +625,11 @@ class ContextPlanner {
                   assembler.accounting()),
             });
           } catch (e) {
+            try {
+              checkAuthority?.call();
+            } catch (_) {
+              cancel.cancel();
+            }
             emit(
               cancel.cancelled ? 'modelAttemptAborted' : 'modelAttemptFailed',
               {
@@ -644,6 +654,7 @@ class ContextPlanner {
             if (ledger != null && this.commit != null) await this.commit!();
           }
         }
+        checkAuthority?.call();
         final documents = {'summary': summary, 'taskState': taskState};
         final safeDocuments = protectEvidence?.call(documents) ?? documents;
         final previousCommit = commit;

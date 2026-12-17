@@ -1,9 +1,15 @@
 /// Embedded host API. File-based CLI adapters are optional.
 library;
 
+export 'agent.dart';
 export 'engine.dart';
 export 'durable.dart'
-    show DurableSession, TurnOutcome, UnknownEffect, GrantRecoveryRequired;
+    show
+        DurableSession,
+        TurnOutcome,
+        UnknownEffect,
+        WorkspaceEffectConflict,
+        GrantRecoveryRequired;
 export 'runtime.dart'
     show
         BufferedEventLog,
@@ -20,6 +26,9 @@ export 'session_repository.dart'
         Sessions,
         FileSessionRepository,
         SessionRepository,
+        SessionEffectRecovery,
+        AuthorizeEffectReceipt,
+        ExternalEffect,
         WorkspaceEffectIndex,
         WorkspaceEffectLease;
 export 'continuations.dart' show Continuations;

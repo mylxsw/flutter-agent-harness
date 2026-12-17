@@ -3,11 +3,74 @@ import 'dart:io';
 import 'package:flutter_agent_harness/harness.dart';
 import 'package:harness_cli/harness_cli.dart' show HarnessHost;
 import 'package:harness_cli/src/app/config.dart' show Settings;
+import 'package:harness_cli/src/app/agent_settings.dart';
 import 'package:harness_cli/src/app/workspace_capabilities.dart';
 import 'package:test/test.dart';
 import 'support/cli_terminal.dart';
 
 void main() {
+  for (final delete in [false, true]) {
+    test(
+      'only effective project MCP changes revoke a cached agent (delete: $delete)',
+      () {
+        final root = Directory.systemTemp.createTempSync();
+        addTearDown(() => root.deleteSync(recursive: true));
+        final work = Directory('${root.path}/work')..createSync();
+        final scope = work.resolveSymbolicLinksSync();
+        final project = File('$scope/.mcp.json');
+        const server = {'url': 'http://127.0.0.1:1/fixture-a'};
+        void write(Object allowed, String unrelated) =>
+            project.writeAsStringSync(
+              jsonEncode({
+                'mcpServers': {'allowed': allowed, 'unrelated': unrelated},
+              }),
+            );
+        write(server, 'fixture-a');
+        final config = File('${root.path}/settings.json')
+          ..writeAsStringSync(
+            jsonEncode({
+              'schemaVersion': 2,
+              'agents': {
+                'proofreader': {
+                  'model': 'scripted',
+                  'instructions': 'Review.',
+                  'mcp': ['allowed'],
+                },
+              },
+              'capabilities': {
+                scope: {
+                  'mcpTrust': {'allowed': mcpFingerprint('allowed', server)},
+                },
+              },
+            }),
+          );
+        final settings = Settings(
+          HarnessHost(TestTerminal([]), Platform.operatingSystem, {
+            'HARNESS_STORE': root.path,
+            'HARNESS_CONFIG': config.path,
+          }, work),
+          {},
+        );
+        final binding = configuredAgent(
+          settings,
+          scope,
+          selection: 'proofreader',
+        )!;
+        binding.checkAuthority();
+        write(server, 'fixture-b');
+        binding.checkAuthority();
+        final length = project.lengthSync();
+        if (delete) {
+          project.deleteSync();
+        } else {
+          write({'url': 'http://127.0.0.1:1/fixture-b'}, 'fixture-b');
+          expect(project.lengthSync(), length);
+        }
+        expect(binding.checkAuthority, throwsFormatException);
+      },
+    );
+  }
+
   test(
     'same CLI turn sees workspace overrides, additions and removals',
     () async {

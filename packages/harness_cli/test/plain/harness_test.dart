@@ -53,6 +53,52 @@ void main() {
     return terminal;
   }
 
+  test(
+    'selects configured members and preserves selection after invalid commands',
+    () async {
+      config.writeAsStringSync(
+        jsonEncode({
+          'schemaVersion': 2,
+          'agents': {
+            for (final name in ['proofreader', 'copywriter'])
+              name: {
+                'model': 'scripted:test',
+                'instructions': 'Use the requested tone.',
+              },
+          },
+        }),
+      );
+      final terminal = await drive(
+        ['--agent', 'proofreader'],
+        [
+          ('you> ', '/agents'),
+          ('you> ', '/agents copywriter'),
+          ('you> ', '/agents copywriter extra'),
+          ('you> ', '/agents missing'),
+          ('you> ', '/agent'),
+          ('you> ', 'test selection'),
+          ('you> ', '/exit'),
+        ],
+      );
+      expect(
+        terminal.writes.join(),
+        matches(
+          RegExp(
+            r'proofreader  scripted:test[\s\S]*copywriter  scripted:test[\s\S]*'
+            r'Agent: copywriter[\s\S]*Usage: /agents \[NAME\][\s\S]*'
+            r'Unknown agent[\s\S]*Agent: copywriter',
+          ),
+        ),
+      );
+      final journals = Directory('${store.directory.path}/agent-sessions')
+          .listSync(recursive: true)
+          .whereType<File>()
+          .where((file) => file.path.endsWith('events.jsonl'));
+      final created = Session.history(journals.single.parent).first;
+      expect(created['agent']['name'], 'copywriter');
+    },
+  );
+
   test('assistant chunks precede usage in separate terminal writes', () async {
     final t = await drive(
       ['--model', 'scripted:test'],
