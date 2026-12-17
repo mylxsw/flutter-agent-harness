@@ -7,6 +7,7 @@ export 'durable.dart'
     show
         DurableSession,
         ExpertHandoff,
+        ExpertOwnership,
         ExpertEffectPending,
         PendingExpertEffect,
         ExpertRoutes,

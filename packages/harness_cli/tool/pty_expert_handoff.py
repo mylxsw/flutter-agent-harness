@@ -67,18 +67,63 @@ def finish_with_summary(terminal, summary):
     assert terminal.process.wait(timeout=15) == 0
 
 
+def verify_welcome(terminal, expected, forbidden, output):
+    terminal.see("Describe a task or ask a question…")
+    for marker in expected:
+        terminal.see(marker)
+    settle(terminal, 0.2)
+    screen = terminal.screen.text()
+    for marker in expected:
+        assert marker in screen, (marker, screen)
+    for marker in forbidden:
+        assert marker not in screen, (marker, screen)
+    output.write_text(screen, encoding="utf-8")
+
+
+def auth_checks(args, config, env, root, out, requests):
+    count = len(requests)
+    for case in ("scripted", "missing", "configured"):
+        settings = json.loads(config.read_text(encoding="utf-8"))
+        settings["defaultModel"] = "scripted:test" if case == "scripted" else "fixture/primary"
+        conn = settings["connections"]["fixture"]
+        conn.pop("noAuth", None)
+        conn["apiKeyEnv"] = "HANDOFF_FIXTURE_API_KEY"
+        saved = root / f"auth-{case}.json"
+        saved.write_text(json.dumps(settings), encoding="utf-8")
+        saved.chmod(0o600)
+        command = [str(saved) if arg == str(config) else arg for arg in args]
+        command += ["--store", str(root / f"auth-store-{case}")]
+        isolated = dict(env)
+        if case == "configured":
+            isolated["HANDOFF_FIXTURE_API_KEY"] = "fixture-auth-value"
+        plain = subprocess.run([*command, "--plain"], input="/exit\n",
+                               capture_output=True, text=True, env=isolated, timeout=20)
+        assert plain.returncode == 0, plain.stderr
+        assert ("API key required" in plain.stdout + plain.stderr) == (case == "missing")
+        assert "fixture-auth-value" not in plain.stdout + plain.stderr
+        (out / f"auth-plain-{case}.txt").write_text(plain.stdout + plain.stderr, encoding="utf-8")
+        terminal = Recorder(command, isolated, 46, [], time.monotonic())
+        try:
+            model = "scripted/test" if case == "scripted" else "fixture/primary"
+            expected = [model, "/connect"] if case == "missing" else [model]
+            forbidden = ["fixture-auth-value"]
+            if case != "missing":
+                forbidden.extend(["/connect", "API key required"])
+            verify_welcome(terminal, expected, forbidden, out / f"auth-tui-{case}.txt")
+            finish(terminal)
+        finally:
+            terminal.close()
+    assert len(requests) == count
+
+
 def terminal_flow(args, env, store, columns, out, requests):
     frames = []
     origin = time.monotonic()
     args = [*args, "--store", str(store)]
     first = Recorder(args, env, columns, frames, origin)
     try:
-        try:
-            first.see("Describe a task or ask a question…")
-        except AssertionError as error:
-            raise AssertionError(
-                f"Initial {columns}-column frame: {first.output[-2048:]!r}"
-            ) from error
+        verify_welcome(first, ["fixture/primary"], ["API key required", "/connect"],
+                       out / f"initial-{columns}.txt")
         submit(first, "edit: sentence")
         first.see("Reply from editor")
         first.see("Owner: editor")
@@ -91,10 +136,16 @@ def terminal_flow(args, env, store, columns, out, requests):
         first.close()
     second = Recorder([*args, "--session", session], env, columns, frames, origin)
     try:
-        second.see("editor")
-        wait_for(second, lambda: any(
-            "editor" in line and "plan" in line for line in second.screen.text().splitlines()
-        ))
+        verify_welcome(second, ["editor", "fixture/editor", "plan"],
+                       ["fixture/primary", "API key required", "/connect", "default"],
+                       out / f"resumed-{columns}.txt")
+        plain = subprocess.run([*args, "--session", session, "--plain"], input="/exit\n",
+                               capture_output=True, text=True, env=env, timeout=20)
+        assert plain.returncode == 0, plain.stderr
+        banner = plain.stdout + plain.stderr
+        assert "owner      editor" in banner and "model      fixture/editor" in banner, banner
+        assert "permissions plan" in banner and "API key required" not in banner, banner
+        (out / f"resumed-plain-{columns}.txt").write_text(banner, encoding="utf-8")
         for prompt, key in [("hold escape", b"\x1b"), ("hold interrupt", b"\x03")]:
             submit(second, prompt)
             wait_for(second, lambda: requests[-1]["message"] == prompt)
@@ -241,13 +292,16 @@ def recovery(candidate, fixture, out):
             plain.close()
         calls = (workspace / "unknown.log").read_text(encoding="utf-8").splitlines()
         assert calls == ["launch", "call"], calls
-        del settings["agents"]
+        settings["agents"]["editor"]["permissionMode"] = "plan"
+        settings["policy"] = {"block": [fixture.name]}
         config.write_text(json.dumps(settings), encoding="utf-8")
         session, = [row["sessionId"] for row in rows(store) if row["type"] == "expertHandoff"]
         frames = []
         terminal = Recorder([*args, "--session", session], env, 100, frames, time.monotonic())
         try:
-            terminal.see("revoked")
+            verify_welcome(terminal, ["editor", "revoked", "Unavailable", "/resolve-expert", "/return"],
+                           ["model      scripted/test", "API key required", "/connect", "mode       default"],
+                           out / "recovery-welcome.txt")
             submit(terminal, "/resolve-expert")
             found = wait_for(terminal, lambda: re.search(
                 r"([a-zA-Z0-9_-]+) +mcp:unknown:echo +", terminal.screen.text()
@@ -368,7 +422,7 @@ def main(candidate, baseline, out, mode=None):
                         ]
                     results = []
                     sample = resident if mode == "--resident-only" else benchmark
-                    rounds = 1 if mode == "--resident-only" else len(variants)
+                    rounds = len(variants)
                     for index in range(rounds):
                         for label, args, recipients in variants[index:] + variants[:index]:
                             results.append({
@@ -413,6 +467,7 @@ def main(candidate, baseline, out, mode=None):
                     terminal_flow([*candidate_args, "--profile", "primary-profile"],
                                   env, root / f"pty-{columns}", columns, out, requests)
                     results[f"pty_{columns}"] = {"requests": len(requests) - begin}
+                auth_checks(candidate_args, config, env, root, out, requests)
                 (out / "metrics.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
         finally:
             server.shutdown()

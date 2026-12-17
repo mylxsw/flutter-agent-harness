@@ -2,10 +2,13 @@ import 'scripted_client.dart';
 import 'interactions.dart';
 import 'slash.dart';
 import 'redaction.dart';
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'host.dart' show IoTerminal;
+
 import 'package:path/path.dart' as p;
 import 'package:flutter_agent_harness/credential_redaction.dart';
 import 'package:flutter_agent_harness/durable.dart';
@@ -21,13 +24,16 @@ import 'package:flutter_agent_harness/sandbox.dart';
 import 'package:flutter_agent_harness/transcript.dart';
 import 'package:flutter_agent_harness/workspace.dart';
 import 'package:flutter_agent_harness/http_transport.dart';
+
 import 'catalog.dart';
 import 'config.dart';
 import 'init.dart';
 import 'l10n.dart';
 import 'providers.dart';
 import 'project_memory.dart';
+
 import 'package:flutter_agent_harness/configuration.dart';
+
 import 'usage.dart';
 import 'workspace_info.dart';
 import 'workspace_capabilities.dart';
@@ -642,7 +648,7 @@ class AgentController {
       redactJournal: journalRedactor ?? config.redact,
       offlineInputPolicy: readOfflineInputPolicy ?? offlineInputPolicy,
     );
-    _setExpertOwner(_handoff(bound).fileOwnership);
+    _setExpertOwner(_handoff(bound).fileOwnershipDetails);
     _attachRemote(bound);
     return bound;
   }
@@ -873,13 +879,13 @@ class AgentController {
       if (_sandboxTransitionNotice() case final warning?) line(warning);
     }
     if (execution != null) return;
-    if (banner)
+    if (banner) {
+      final owner = ownerStatus;
       line(
-        'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${logicalTurns} turns)'}\n  model      $modelName\n  permissions $permissionMode\n  store      ${store.directory.path}\n  note       ${_sandboxTransitionNotice() ?? sandboxStatus}\nType a message, or /help.',
+        'harness $harnessVersion\n  workspace  ${workspace.path}\n  session    ${session == null ? 'new session' : 'resumed session ${p.basename(session!.directory.path)} (${logicalTurns} turns)'}\n  owner      ${owner.member ?? 'primary'}\n  model      ${owner.model}\n  permissions ${owner.mode}\n  store      ${store.directory.path}\n  note       ${_sandboxTransitionNotice() ?? sandboxStatus}\nType a message, or /help.',
       );
-    if (banner && member != null) line(memberStatus);
-    if (client == null && banner && catalog.keyFor(profile) == null) {
-      line(catalog.keyRequired(using));
+      if (owner.expert || member != null) line(memberStatus);
+      if (owner.missingKey) line(catalog.keyRequired(owner.connection));
     }
     if (!sessionNotices) return;
     for (final d in sessions) {
@@ -895,24 +901,26 @@ class AgentController {
     }
   }
 
-  Json get description => {
-    'mode': profile['provider'] == 'scripted' ? 'scripted' : 'live',
-    'provider': profile['provider'],
-    'model': profile['model'],
-    'profile': profile['profile'],
-    if (profile['connection'] != null) 'connection': profile['connection'],
-    'adapter': client?.adapter,
-    'apiKeyVariable': profile['apiKeyEnv'],
-    'stream': profile['stream'],
-    'contextWindow': profile['contextWindow'] ?? 128000,
-    'contextCompactionRatio': profile['contextCompactionRatio'] ?? 0.8,
-    'maxOutputTokens': profile['maxOutputTokens'] ?? 8192,
-    if (profile['baseUrl'] != null) ...{
-      'endpointOrigin': Uri.parse(profile['baseUrl']).origin,
+  Json get description => _describeModel(profile, client);
+
+  Json _describeModel(Json settings, ModelClient? selected) => {
+    'mode': settings['provider'] == 'scripted' ? 'scripted' : 'live',
+    'provider': settings['provider'],
+    'model': settings['model'],
+    'profile': settings['profile'],
+    if (settings['connection'] != null) 'connection': settings['connection'],
+    'adapter': selected?.adapter,
+    'apiKeyVariable': settings['apiKeyEnv'],
+    'stream': settings['stream'],
+    'contextWindow': settings['contextWindow'] ?? 128000,
+    'contextCompactionRatio': settings['contextCompactionRatio'] ?? 0.8,
+    'maxOutputTokens': settings['maxOutputTokens'] ?? 8192,
+    if (settings['baseUrl'] != null) ...{
+      'endpointOrigin': Uri.parse(settings['baseUrl']).origin,
       'endpointKind': Connection(
         name: '',
-        protocol: profile['provider'],
-        baseUrl: profile['baseUrl'],
+        protocol: settings['provider'],
+        baseUrl: settings['baseUrl'],
         apiKeyEnv: null,
         stream: false,
       ).kind,
@@ -1018,25 +1026,94 @@ class AgentController {
     )!,
   );
 
-  ({String name, String? permissionMode})? _expertOwnership;
-  void _setExpertOwner(({String name, String? permissionMode})? ownership) {
+  ExpertOwnership? _expertOwnership;
+  Json? _expertDisplayProfile;
+  bool _expertAuthorizationChanged = false;
+
+  void _setExpertOwner(
+    ExpertOwnership? ownership, {
+    AgentBinding? prepared,
+    Json? settings,
+  }) {
+    if (_expertOwnership == ownership && prepared == null) return;
+    final sameAuthority =
+        _expertOwnership?.name == ownership?.name &&
+        _expertOwnership?.revision == ownership?.revision;
     _expertOwnership = ownership;
+    if (sameAuthority && prepared == null && ownership != null) return;
+    _expertDisplayProfile = null;
+    _expertAuthorizationChanged = false;
+    if (ownership == null) return;
+    try {
+      final binding =
+          prepared ??
+          _bindMember(
+            name: ownership.name,
+            expert: true,
+            sources: capabilities,
+          )!;
+      if (binding.identity['revision'] != ownership.revision) {
+        throw const AgentAuthorityChanged();
+      }
+      binding.checkAuthority();
+      _expertDisplayProfile =
+          settings ?? _memberProfile(binding.definition, expert: true);
+      _retainExpertAuthority(binding);
+    } on FormatException {
+      _expertAuthorizationChanged = true;
+    }
   }
 
   String? get expertOwner => session == null ? null : _expertOwnership?.name;
+
   String get effectivePermissionMode {
+    if (expertOwner != null && _expertAuthorizationChanged) return 'revoked';
     final live = _executingExpert?.agent;
     if (live != null) return live.capMode(permissionMode);
     if (expertOwner case final name?) {
-      final definition = config.agents[name];
-      if (definition == null) return 'revoked';
       final recorded =
-          _expertOwnership?.permissionMode ?? definition.permissionMode;
+          _expertOwnership?.permissionMode ??
+          config.agents[name]?.permissionMode ??
+          'plan';
       return permissionModeRank(recorded) < permissionModeRank(permissionMode)
           ? recorded
           : permissionMode;
     }
     return permissionMode;
+  }
+
+  ({
+    String? member,
+    String model,
+    Json? settings,
+    String mode,
+    bool missingKey,
+    String? connection,
+    bool expert,
+    bool authorizationChanged,
+  })
+  get ownerStatus {
+    final expert = expertOwner;
+    final changed = expert != null
+        ? _expertAuthorizationChanged
+        : memberRevoked;
+    final settings = changed
+        ? null
+        : (expert == null ? profile : _expertDisplayProfile);
+    final connection = settings?['connection'] as String?;
+    final model = settings == null
+        ? 'Unavailable'
+        : "${connection ?? settings['provider']}/${settings['model']}";
+    return (
+      member: expert ?? member?.definition.name,
+      model: model,
+      settings: settings,
+      mode: changed ? 'revoked' : effectivePermissionMode,
+      missingKey: settings != null && catalog.keyFor(settings) == null,
+      connection: connection,
+      expert: expert != null,
+      authorizationChanged: changed,
+    );
   }
 
   Iterable<Json> get logicalUsageRows sync* {
@@ -1088,7 +1165,11 @@ class AgentController {
       try {
         _expertAuthority?.checkAuthority();
       } on AgentAuthorityChanged {
+        final changed = _expertAuthorizationChanged;
+        _expertAuthorizationChanged = true;
         active?.cancel();
+        if (!changed)
+          line('Expert authorization changed. Use /resolve-expert or /return.');
         // Effects still in flight must finish their normal cancellation audit.
         if (_executingExpert == null) {
           unawaited(
@@ -1129,7 +1210,9 @@ class AgentController {
 
   String get memberStatus {
     if (expertOwner case final name?) {
-      return 'Owner: $name · $effectivePermissionMode · /return · /resume-expert · /resolve-expert';
+      final status = ownerStatus;
+      return 'Owner: $name · ${status.mode} · /return · '
+          '${status.authorizationChanged ? '' : '/resume-expert · '}/resolve-expert';
     }
     final agent = member?.definition;
     if (agent == null) return 'Owner: primary';
@@ -1144,20 +1227,27 @@ class AgentController {
     ].join('\n');
   }
 
-  PolicyOptions get policy => PolicyOptions(
-    agent: member,
+  PolicyOptions get policy =>
+      _policyFor(scope: member, sources: capabilities, model: description);
+
+  PolicyOptions _policyFor({
+    required AgentBinding? scope,
+    required LocalCapabilities sources,
+    required Json model,
+  }) => PolicyOptions(
+    agent: scope,
     permissionMode: permissionMode,
     sandbox: sandbox,
-    policyHome: member == null
+    policyHome: scope == null
         ? null
         : Directory(p.join(config.store.path, 'policy')),
-    privatePaths: [config.file.path, if (member != null) config.store.path],
-    capabilities: capabilities.tools,
+    privatePaths: [config.file.path, if (scope != null) config.store.path],
+    capabilities: sources.tools,
     decideWithReason: execution == null ? view.approve : null,
     filterOutput: config.secrets.isEmpty
         ? null
         : (stream) => redactCommandOutput(stream, config.secrets),
-    model: description,
+    model: model,
     passEnv: Set<String>.from(config.data['policy']?['passEnv'] ?? []),
     block: Set<String>.from(config.data['policy']?['block'] ?? []),
   );
@@ -1326,6 +1416,7 @@ class AgentController {
 
       final primary = s;
       Json? chosen;
+      AgentBinding? preparedScope;
       Json? expertPrices;
       ModelClient? expertClient;
       TurnOutcome? routed;
@@ -1344,7 +1435,8 @@ class AgentController {
           images: images,
           cancel: token,
           knownExpert: expertOwner != null,
-          onOwnership: _setExpertOwner,
+          onOwnershipDetails: (owner) =>
+              _setExpertOwner(owner, prepared: preparedScope, settings: chosen),
           prepare: (scope, limits, currency) {
             if (addTokens != null || addCost != null) {
               throw const FormatException(
@@ -1363,6 +1455,7 @@ class AgentController {
                 expertPrices,
               );
             expertClient = scope.buildClient();
+            preparedScope = scope;
           },
           run: (expert, limits) async {
             s = _executingExpert = expert;
@@ -1386,15 +1479,10 @@ class AgentController {
                       knownScalar: isApprovalCredentialScalar,
                     )
                   : null,
-              policy: PolicyOptions(
-                agent: scope,
-                permissionMode: permissionMode,
-                sandbox: sandbox,
-                policyHome: Directory(p.join(config.store.path, 'policy')),
-                capabilities: _openExpertSources().tools,
-                privatePaths: [config.file.path, config.store.path],
-                decideWithReason: execution == null ? view.approve : null,
-                model: settings,
+              policy: _policyFor(
+                scope: scope,
+                sources: _openExpertSources(),
+                model: _describeModel(settings, expertClient),
               ),
               images: images,
               resume: resume,
@@ -1422,10 +1510,18 @@ class AgentController {
           },
         );
       } on AgentAuthorityChanged {
+        if (expertOwner != null) _expertAuthorizationChanged = true;
         await _releaseExpertSources();
         rethrow;
       } finally {
         _executingExpert = null;
+        if (routed?.status == 'cancelled') {
+          try {
+            _expertAuthority?.checkAuthority();
+          } on AgentAuthorityChanged {
+            _expertAuthorizationChanged = true;
+          }
+        }
         if (expertOwner == null || routed?.status == 'cancelled') {
           await _releaseExpertSources();
         }

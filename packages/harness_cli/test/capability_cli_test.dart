@@ -1346,6 +1346,72 @@ void main() {
     },
   );
 
+  test('the host block list applies before and after expert handoff', () async {
+    final settings = jsonDecode(config.readAsStringSync()) as Json;
+    settings['agents'] = {
+      'editor': {
+        'model': 'scripted:test',
+        'instructions': 'Inspect the supplied source.',
+        'tools': ['capability_discover', 'mcp_discover', 'mcp_invoke'],
+        'mcp': ['echo'],
+      },
+    };
+    settings['expertRoutes'] = {
+      'editor': ['mcp list echo'],
+    };
+    settings['policy'] = {
+      'block': [p.basenameWithoutExtension(fixture)],
+    };
+    config.writeAsStringSync(jsonEncode(settings));
+    await drive([
+      send('you> ', 'mcp list unknown'),
+      send('"code":"blocklisted"', 'mcp list echo'),
+      send('Owner: editor', ''),
+      send('"code":"blocklisted"', '/exit'),
+    ]);
+    await drive(
+      [
+        send('owner      editor', ''),
+        send('you> ', 'mcp list echo'),
+        send('"code":"blocklisted"', '/exit'),
+      ],
+      extra: ['--resume'],
+    );
+    expect(log('unknown'), isEmpty);
+    expect(log('echo'), isEmpty);
+
+    // Explicitly remove the block in a new conversation as a positive control.
+    settings.remove('policy');
+    config.writeAsStringSync(jsonEncode(settings));
+    await drive([
+      send('you> ', 'mcp list echo'),
+      send('approve> ', 'y'),
+      send('"id":"mcp:echo:echo"', 'mcp call echo echo {"text":"fixture"}'),
+      send('approve> ', 'y'),
+      send('"content":["fixture","[redacted]"]', '/exit'),
+    ]);
+    expect(log('echo'), ['launch', 'call']);
+    settings['policy'] = {
+      'block': [p.basenameWithoutExtension(fixture)],
+    };
+    (settings['agents']['editor'] as Json)['permissionMode'] = 'plan';
+    config.writeAsStringSync(jsonEncode(settings));
+    await drive(
+      [
+        send('permissions revoked', ''),
+        send('you> ', 'mcp list echo'),
+        send('authority has changed.', '/return'),
+        send('Owner: primary', 'mcp list unknown'),
+        send('"code":"blocklisted"', 'mcp list echo'),
+        send('Owner: editor', ''),
+        send('"code":"blocklisted"', '/exit'),
+      ],
+      extra: ['--resume'],
+    );
+    expect(log('echo'), ['launch', 'call']);
+    expect(log('unknown'), isEmpty);
+  });
+
   test(
     'revoked expert reconciliation is discoverable from the primary CLI',
     () async {

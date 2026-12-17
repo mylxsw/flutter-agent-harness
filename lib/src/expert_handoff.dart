@@ -84,6 +84,13 @@ final class ExpertEffectPending implements Exception {
       'Expert effect $call requires verification. Use /resolve-expert $call RECEIPT after checking the external outcome.';
 }
 
+/// Persisted presentation fields used to verify the current expert scope.
+typedef ExpertOwnership = ({
+  String name,
+  String revision,
+  String? permissionMode,
+});
+
 /// A local or portable logical conversation. Only the user's routed request
 /// crosses the ownership boundary. Each activation gets a private transcript.
 final class ExpertHandoff {
@@ -109,13 +116,22 @@ final class ExpertHandoff {
       _activeExpert(await primary._authorizedHistory())?['expert']?['name']
           as String?;
 
-  ({String name, String? permissionMode})? get fileOwnership {
+  ExpertOwnership? get fileOwnershipDetails {
     final rows = Session.history(primary.directory).toList();
     primary._verifyScope(rows);
     return _ownership(rows);
   }
 
-  static ({String name, String? permissionMode})? _ownership(List<Json> rows) {
+  ({String name, String? permissionMode})? get fileOwnership =>
+      _displayOwnership(fileOwnershipDetails);
+
+  static ({String name, String? permissionMode})? _displayOwnership(
+    ExpertOwnership? owner,
+  ) => owner == null
+      ? null
+      : (name: owner.name, permissionMode: owner.permissionMode);
+
+  static ExpertOwnership? _ownership(List<Json> rows) {
     final active = _activeExpert(rows);
     if (active == null) return null;
     final mode = rows.reversed
@@ -127,6 +143,7 @@ final class ExpertHandoff {
         .firstOrNull;
     return (
       name: active['expert']['name'] as String,
+      revision: active['expert']['revision'] as String,
       permissionMode: mode?['effectivePermissionMode'] as String?,
     );
   }
@@ -443,7 +460,13 @@ final class ExpertHandoff {
     bool knownExpert = false,
     void Function(AgentBinding, ExpertLimits, String? budgetCurrency)? prepare,
     void Function(({String name, String? permissionMode})?)? onOwnership,
+    void Function(ExpertOwnership?)? onOwnershipDetails,
   }) async {
+    void notifyOwnership(ExpertOwnership? owner) {
+      onOwnership?.call(_displayOwnership(owner));
+      onOwnershipDetails?.call(owner);
+    }
+
     // File owners can go directly to the lease when a route is possible.
     // A negative check must still inspect persisted ownership and replay.
     String? matched;
@@ -459,7 +482,7 @@ final class ExpertHandoff {
       final snapshot = await primary._authorizedHistory();
       if (_activeExpert(snapshot) == null &&
           _expertRequest(snapshot, request) == null) {
-        onOwnership?.call(null);
+        notifyOwnership(null);
         return null;
       }
     }
@@ -488,7 +511,7 @@ final class ExpertHandoff {
         return null;
       }
       final active = _activeExpert(writer.rows);
-      onOwnership?.call(_ownership(writer.rows));
+      notifyOwnership(_ownership(writer.rows));
       final previous = _expertRequest(writer.rows, request);
       if (writer.rows.any(
         (row) =>
@@ -644,7 +667,7 @@ final class ExpertHandoff {
           });
           await _commit(writer);
         }
-        onOwnership?.call(_ownership(writer.rows));
+        notifyOwnership(_ownership(writer.rows));
         session._expertAdmission = (
           request: request,
           input: input,
