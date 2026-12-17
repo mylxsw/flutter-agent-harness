@@ -53,7 +53,8 @@ class HarnessPolicy
         PolicyGate,
         ConnectedToolRegistry,
         RefreshablePolicy,
-        WorkspaceGrantPolicy {
+        WorkspaceGrantPolicy,
+        ModelToolPolicy {
   Future<Map<String, Tool>> Function()? refreshConnectedTools;
   @override
   Future<Map<String, Tool>> connectedTools() async {
@@ -367,6 +368,24 @@ class HarnessPolicy
     final target = {'kind': 'path', 'path': path, 'match': 'exact'};
     return matches(rule, target, role, 'read_file', fold) ||
         matches(rule, target, role, name, fold);
+  }
+
+  @override
+  bool get filterModelTools => options.agent != null;
+
+  @override
+  Future<void> refreshModelToolRules() => refreshRules();
+
+  @override
+  bool mayAdvertise(String name, Tool tool) {
+    if (options.agent?.parentAuthority?.mayAdvertise(name, tool) == false)
+      return false;
+    return ![...RuleStore.fold(_history), ...grants].any(
+      (rule) =>
+          rule['effect'] == 'deny' &&
+          rule['scope']['kind'] == 'any' &&
+          matches(rule, const {}, role, name, fold, tool.metaFor(name).major),
+    );
   }
 
   /// Metadata visibility respects the same role and explicit deny rules.

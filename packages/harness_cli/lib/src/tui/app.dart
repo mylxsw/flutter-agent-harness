@@ -84,6 +84,7 @@ class _HarnessState extends State<HarnessApp> {
   int historyIndex = 0, paletteIndex = 0;
   bool busy = false, expanded = false;
   bool selectingMember = false;
+  bool keepRejectedDraft = false;
   DateTime? idleInterrupt;
   String hint = '';
   final pending = ComposerContext();
@@ -101,7 +102,8 @@ class _HarnessState extends State<HarnessApp> {
       history.clear();
       historyDraft = '';
       historyIndex = 0;
-      composer.clear();
+      if (!keepRejectedDraft) composer.clear();
+      keepRejectedDraft = false;
       answer.clear();
       for (final picker in ui.overlays.toList()) {
         if (!picker.answer.isCompleted) picker.answer.complete(null);
@@ -201,9 +203,11 @@ class _HarnessState extends State<HarnessApp> {
     final isCommand =
         message.startsWith('/') && !message.startsWith('//') || message == '?';
     final isShell = message.startsWith('!') && message.length > 1;
+    final wasRevoked = ui.agent.memberRevoked;
     if (!isCommand && message.isNotEmpty && !ui.agent.memberAuthorized) {
-      await run(ui.agent.requireMemberAuthority);
-      if (mounted) composer.text = raw;
+      // Keep the text already in the editor. Never restore a captured value
+      // after cleanup, which could overwrite subsequent input or Ctrl+C.
+      if (!wasRevoked && composer.text == raw) keepRejectedDraft = true;
       refresh();
       return;
     }
@@ -259,6 +263,7 @@ class _HarnessState extends State<HarnessApp> {
       historyIndex = history.length;
       historyDraft = '';
     }
+    final owner = ui.agent.member;
     await run(() async {
       if (isCommand) {
         await command(message);
@@ -280,6 +285,7 @@ class _HarnessState extends State<HarnessApp> {
     });
     final drafts = [...ui.steeringDrafts];
     ui.steeringDrafts.clear();
+    if (ui.agent.memberRevoked || !identical(owner, ui.agent.member)) return;
     if (queued.isNotEmpty) {
       final next = queued;
       queued = '';
@@ -300,6 +306,7 @@ class _HarnessState extends State<HarnessApp> {
   }
 
   void restoreSteering(List<String> drafts) {
+    if (ui.agent.memberRevoked) return;
     composer.text = [
       ...drafts,
       if (composer.text.isNotEmpty) composer.text,

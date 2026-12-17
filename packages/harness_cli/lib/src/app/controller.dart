@@ -495,6 +495,7 @@ class AgentController {
   }
 
   bool get memberAuthorized => _memberAuthorized();
+  bool get memberRevoked => _authorityRevoked;
 
   Future<void> requireMemberAuthority() async {
     if (_memberAuthorized()) return;
@@ -597,7 +598,13 @@ class AgentController {
   }) {
     if (!_memberAuthorized())
       throw const FormatException('Agent authority changed.');
-    AgentBinding.verify(Session.history(d).toList(), member);
+    final header = Session.header(d);
+    AgentBinding.verify(
+      member == null
+          ? [if (header != null) header]
+          : Session.history(d).toList(),
+      member,
+    );
     deferredPause = false;
     final bound = session = DurableSession(
       d,

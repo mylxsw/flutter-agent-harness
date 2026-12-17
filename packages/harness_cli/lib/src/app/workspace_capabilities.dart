@@ -58,7 +58,11 @@ LocalCapabilities workspaceLocalCapabilities(
   );
 }
 
-Json workspaceCapabilities(Object? settings, String workspace) {
+Json workspaceCapabilities(
+  Object? settings,
+  String workspace, {
+  Json Function()? readProject,
+}) {
   if (settings is! Json) throw const FormatException();
   final workspaces = settings['capabilities'];
   if (workspaces != null &&
@@ -73,7 +77,7 @@ Json workspaceCapabilities(Object? settings, String workspace) {
     throw const FormatException();
   final trust = source['mcpTrust'];
   final project = trust is Json && trust.isNotEmpty
-      ? projectMcpServers(workspace)
+      ? (readProject ?? () => projectMcpServers(workspace))()
       : const <String, dynamic>{};
   return {
     ...source,
@@ -92,14 +96,23 @@ String mcpFingerprint(String name, Object? config) =>
     digest({'name': name, 'config': config});
 
 Json projectMcpServers(String workspace) {
+  return decodeProjectMcp(readProjectMcp(workspace).text);
+}
+
+({String path, String? text}) readProjectMcp(String workspace) {
   final root = projectRoot(Directory(workspace));
   final file = File(p.join(root.path, '.mcp.json'));
   if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
       FileSystemEntityType.file)
-    return {};
+    return (path: file.path, text: null);
   if (file.lengthSync() > 128 * 1024)
     throw const FormatException('MCP configuration exceeds 128 KiB.');
-  final document = jsonDecode(file.readAsStringSync());
+  return (path: file.path, text: file.readAsStringSync());
+}
+
+Json decodeProjectMcp(String? text) {
+  if (text == null) return {};
+  final document = jsonDecode(text);
   if (document is! Json ||
       document['mcpServers'] is! Json ||
       (document['mcpServers'] as Json).length > 32)

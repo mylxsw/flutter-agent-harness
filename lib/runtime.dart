@@ -213,6 +213,12 @@ class HostFailure implements Exception {
   String toString() => 'Host unavailable ($source)';
 }
 
+abstract interface class ModelToolPolicy {
+  bool get filterModelTools;
+  Future<void> refreshModelToolRules();
+  bool mayAdvertise(String name, Tool tool);
+}
+
 abstract interface class WorkspaceGrantPolicy {
   Future<Json> grantBinding(String name, Json decision, Json call);
   Future<void> refreshRules();
@@ -426,8 +432,20 @@ class Run {
   final Map<String, Tool> _tools;
   final String? parentRunId;
   final Json approvalContext;
-  late Map<String, Json> _schemas = _snapshotSchemas();
-  Map<String, Json> _snapshotSchemas() => modelSchemas(_tools, policy?.role);
+  late Map<String, Json> _schemas = modelSchemas(_tools, policy?.role);
+  Map<String, Json> _snapshotSchemas() {
+    final gate = policy;
+    if (gate is ModelToolPolicy && (gate as ModelToolPolicy).filterModelTools) {
+      final visibility = gate as ModelToolPolicy;
+      return modelSchemas({
+        for (final entry in _tools.entries)
+          if (visibility.mayAdvertise(entry.key, entry.value))
+            entry.key: entry.value,
+      }, gate?.role);
+    }
+    return modelSchemas(_tools, gate?.role);
+  }
+
   List<Json> get _inventory => List.unmodifiable([
     for (final entry in _schemas.entries)
       Map<String, dynamic>.unmodifiable({
@@ -1691,25 +1709,37 @@ class Run {
     }
 
     Future<void> refreshInventory() async {
-      checkAuthority?.call();
-      if (policy case final ConnectedToolRegistry registry
-          when mcp != null || _tools.containsKey('capability_discover')) {
-        final connected = await registry.connectedTools();
-        if (connected.isNotEmpty ||
-            _tools.values.any((tool) => tool is ConnectedTool)) {
-          _tools.removeWhere((_, tool) => tool is ConnectedTool);
-          for (final entry in connected.entries) {
-            _tools.putIfAbsent(entry.key, () => entry.value);
+      if (cancellation.cancelled || expired()) return;
+      try {
+        checkAuthority?.call();
+        if (policy case final ConnectedToolRegistry registry
+            when mcp != null || _tools.containsKey('capability_discover')) {
+          final connected = await registry.connectedTools();
+          if (connected.isNotEmpty ||
+              _tools.values.any((tool) => tool is ConnectedTool)) {
+            _tools.removeWhere((_, tool) => tool is ConnectedTool);
+            for (final entry in connected.entries) {
+              _tools.putIfAbsent(entry.key, () => entry.value);
+            }
+            mcp = _tools['mcp_invoke'];
+            evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
+            _schemas = _snapshotSchemas();
           }
-          mcp = _tools['mcp_invoke'];
-          evidenceSecrets.addAll(mcp?.credentialValues?.call() ?? const []);
+        }
+        if (policy case final ModelToolPolicy gate when gate.filterModelTools) {
+          await gate.refreshModelToolRules();
+          checkAuthority?.call();
           _schemas = _snapshotSchemas();
         }
+      } catch (_) {
+        if (!cancellation.cancelled && !expired()) rethrow;
       }
     }
 
     if (checkpointCalls.isNotEmpty) {
       await refreshInventory();
+      if (cancellation.cancelled) return finish('cancelled');
+      if (expired()) return pause('deadline');
       // Durable replay already restored the entire assistant message. A
       // standalone Run can instead be given only the checkpoint.
       final assistant = history.where((m) => m['role'] != 'tool').lastOrNull;
@@ -1728,6 +1758,8 @@ class Run {
     for (var turn = 0; maxTurns == null || turn < maxTurns!; turn++) {
       if (cancellation.cancelled) return finish('cancelled');
       await refreshInventory();
+      if (cancellation.cancelled) return finish('cancelled');
+      if (expired()) return pause('deadline');
       if (pendingInputs != null) {
         final inputs = pendingInputs!();
         for (final input in inputs) {

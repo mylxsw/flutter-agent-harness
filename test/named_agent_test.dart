@@ -297,6 +297,7 @@ void main() {
         var now = DateTime.utc(2030);
         final deadline = now.add(const Duration(minutes: 1));
         final completed = <Future<TurnOutcome>>[];
+        final requests = <Set<String>>[];
         Future<(DurableSession, AgentParentAuthority)> start(
           String name,
           AgentParentAuthority? parent,
@@ -305,7 +306,8 @@ void main() {
             name: name,
             model: 'local/fixture',
             instructions: 'Wait for owner.',
-            createClient: (_, _, _) => _RecordingClient(wait: unblock.future),
+            createClient: (_, _, _) =>
+                _RecordingClient(wait: unblock.future, output: requests),
           ).bind(workspace: workspace, parentAuthority: parent);
           final id = await sessions.create(
             workspace: workspace,
@@ -346,6 +348,7 @@ void main() {
         final (owner, root) = await start('coordinator', null);
         final (_, child) = await start('planner', root);
         final (_, grandchild) = await start('proofreader', child);
+        final sentBeforeStop = requests.length;
         if (expire) {
           now = deadline.add(const Duration(seconds: 1));
           unblock.complete();
@@ -359,144 +362,203 @@ void main() {
           everyElement('cancelled'),
         );
         expect(grandchild.check, throwsStateError);
+        expect(requests, hasLength(sentBeforeStop));
       },
     );
   }
 
   for (final portable in [true, false]) {
-    test(
-      'operator acknowledges a permanently revoked effect (portable: $portable)',
-      () async {
-        final directory = Directory.systemTemp.createTempSync();
-        addTearDown(() => directory.deleteSync(recursive: true));
-        final workspace = directory.resolveSymbolicLinksSync();
-        final storage = ExampleStore(), sessions = Sessions(storage);
-        final native = SessionStore(Directory('${directory.path}/sessions'));
-        var allowed = true;
-        final member =
-            AgentDefinition(
-              name: 'proofreader',
-              model: 'local/fixture',
-              instructions: 'Publish once.',
-              permissionMode: 'bypassPermissions',
-              tools: ['publish'],
-              mcp: ['fixture'],
-              createClient: (_, _, _) => _RecordingClient(callTool: true),
-            ).bindDirectory(
-              directory,
-              checkAuthority: () {
-                if (!allowed) throw StateError('Revoked');
-              },
-            );
-        final file = portable ? null : native.create(directory, agent: member);
-        final id = portable
-            ? await sessions.create(workspace: workspace, agent: member)
-            : await FileSessionRepository(
-                file!,
-              ).history().then((rows) => rows.first['sessionId'] as String);
-        final repository = portable
-            ? sessions.session(id)
-            : FileSessionRepository(file!);
-        final session = portable
-            ? DurableSession.stored(repository, agent: member)
-            : DurableSession(file!, store: native, agent: member);
-        var writes = 0;
-        final uncertain = await session.submit(
-          newId(),
-          'Publish once',
-          null,
-          (_) async => true,
-          policy: PolicyOptions(
-            agent: member,
-            permissionMode: 'bypassPermissions',
-          ),
-          tools: {
-            'publish': Tool(
-              (_) {
-                writes++;
-                throw const EffectOutcomeUnknown('fixtureLostResponse');
-              },
-              meta: ToolMeta(
-                'publish',
-                '1',
-                SideEffect.exec,
-                resourceKind: 'capability',
-              ),
-              resolveCapability: (_) => CapabilityResource('mcp:fixture', '1'),
-            ),
-          },
-        );
-        expect(uncertain.status, 'failed');
-        expect(writes, 1);
-        final call =
-            (await session.read()).unresolved.single['toolCallId'] as String;
-        await session.close();
-        allowed = false;
-        final next = AgentDefinition(
-          name: 'editor',
-          model: 'local/fixture',
-          instructions: 'Continue.',
-          createClient: (_, _, _) => _RecordingClient(),
-        ).bindDirectory(directory);
-        final sibling = portable
-            ? DurableSession.stored(
-                sessions.session(
-                  await sessions.create(workspace: workspace, agent: next),
-                ),
-                agent: next,
-              )
-            : DurableSession(
-                native.create(directory, agent: next),
-                store: native,
-                agent: next,
+    for (final mcp in [false, true]) {
+      test(
+        'operator acknowledges a permanently revoked effect (portable: $portable, mcp: $mcp)',
+        () async {
+          final directory = Directory.systemTemp.createTempSync();
+          addTearDown(() => directory.deleteSync(recursive: true));
+          final workspace = directory.resolveSymbolicLinksSync();
+          final storage = ExampleStore(), sessions = Sessions(storage);
+          final native = SessionStore(Directory('${directory.path}/sessions'));
+          var allowed = true;
+          final effect = (
+            id: mcp ? 'mcp:fixture' : 'publish',
+            revision: '1',
+            sideEffect: mcp ? SideEffect.exec : SideEffect.write,
+          );
+          final output = File('${directory.path}/external-output');
+          final member =
+              AgentDefinition(
+                name: 'proofreader',
+                model: 'local/fixture',
+                instructions: 'Publish once.',
+                permissionMode: 'bypassPermissions',
+                tools: ['publish'],
+                mcp: ['fixture'],
+                createClient: (_, _, _) => _RecordingClient(callTool: true),
+              ).bindDirectory(
+                directory,
+                checkAuthority: () {
+                  if (!allowed) throw StateError('Revoked');
+                },
               );
-        addTearDown(sibling.close);
-        Future<TurnOutcome> continueTurn() =>
-            sibling.submit(newId(), 'Continue', null, (_) async => false);
-        await expectLater(
-          continueTurn(),
-          throwsA(
-            isA<WorkspaceEffectConflict>().having(
-              (error) => error.toString(),
-              'message',
-              allOf(isNot(contains(id)), isNot(contains(call))),
+          final file = portable
+              ? null
+              : native.create(directory, agent: member);
+          final id = portable
+              ? await sessions.create(workspace: workspace, agent: member)
+              : await FileSessionRepository(
+                  file!,
+                ).history().then((rows) => rows.first['sessionId'] as String);
+          final repository = portable
+              ? sessions.session(id)
+              : FileSessionRepository(file!);
+          final session = portable
+              ? DurableSession.stored(repository, agent: member)
+              : DurableSession(file!, store: native, agent: member);
+          var writes = 0;
+          final uncertain = await session.submit(
+            newId(),
+            'Publish once',
+            null,
+            (_) async => true,
+            policy: PolicyOptions(
+              agent: member,
+              permissionMode: 'bypassPermissions',
             ),
-          ),
-        );
-        SessionEffectRecovery host(bool operator) {
-          bool authorize(String w, String s, String c, String receipt) =>
-              operator &&
-              w == workspace &&
-              s == id &&
-              c == call &&
-              receipt == 'verified-1';
-          return portable
-              ? SessionEffectRecovery.stored(storage, id, authorize)
-              : SessionEffectRecovery.file(file!, authorize);
-        }
+            tools: {
+              'publish': Tool(
+                (_) {
+                  writes++;
+                  output.writeAsStringSync(
+                    'one\n',
+                    mode: FileMode.append,
+                    flush: true,
+                  );
+                  throw const EffectOutcomeUnknown('fixtureLostResponse');
+                },
+                meta: ToolMeta(
+                  'publish',
+                  '1',
+                  effect.sideEffect,
+                  resourceKind: 'capability',
+                ),
+                resolveCapability: (_) =>
+                    CapabilityResource(effect.id, effect.revision),
+              ),
+            },
+          );
+          expect(uncertain.status, 'failed');
+          expect(writes, 1);
+          final call =
+              (await session.read()).unresolved.single['toolCallId'] as String;
+          await session.close();
+          allowed = false;
+          final next = AgentDefinition(
+            name: 'editor',
+            model: 'local/fixture',
+            instructions: 'Continue.',
+            createClient: (_, _, _) => _RecordingClient(),
+          ).bindDirectory(directory);
+          final sibling = portable
+              ? DurableSession.stored(
+                  sessions.session(
+                    await sessions.create(workspace: workspace, agent: next),
+                  ),
+                  agent: next,
+                )
+              : DurableSession(
+                  native.create(directory, agent: next),
+                  store: native,
+                  agent: next,
+                );
+          addTearDown(sibling.close);
+          Future<TurnOutcome> continueTurn() =>
+              sibling.submit(newId(), 'Continue', null, (_) async => false);
+          await expectLater(
+            continueTurn(),
+            throwsA(
+              isA<WorkspaceEffectConflict>().having(
+                (error) => error.toString(),
+                'message',
+                allOf(isNot(contains(id)), isNot(contains(call))),
+              ),
+            ),
+          );
+          SessionEffectRecovery host(bool operator) {
+            bool authorize(
+              String w,
+              String s,
+              String c,
+              String receipt,
+              ExternalEffect target,
+            ) =>
+                operator &&
+                w == workspace &&
+                s == id &&
+                c == call &&
+                receipt == 'verified-1';
+            return portable
+                ? SessionEffectRecovery.stored(storage, id, authorize)
+                : SessionEffectRecovery.file(file!, authorize);
+          }
 
-        Future<void> acknowledge(bool operator) => host(operator).acknowledge(
-          workspace: workspace,
-          session: id,
-          call: call,
-          receipt: 'verified-1',
-        );
-        await expectLater(acknowledge(false), throwsStateError);
-        await Future.wait([acknowledge(true), acknowledge(true)]);
-        expect(
-          (await repository.history()).where(
-            (row) => row['type'] == 'toolReconciled',
-          ),
-          hasLength(1),
-        );
-        await expectLater(
-          DurableSession.stored(repository, agent: member).read(),
-          throwsStateError,
-        );
-        expect((await continueTurn()).answer, 'Reviewed.');
-        expect(writes, 1);
-      },
-    );
+          Future<void> acknowledge(bool operator, {ExternalEffect? target}) =>
+              host(operator).acknowledge(
+                workspace: workspace,
+                session: id,
+                call: call,
+                receipt: 'verified-1',
+                effect: target ?? effect,
+              );
+          await expectLater(acknowledge(false), throwsStateError);
+          await expectLater(
+            acknowledge(
+              true,
+              target: (
+                id: 'wrong',
+                revision: effect.revision,
+                sideEffect: effect.sideEffect,
+              ),
+            ),
+            throwsStateError,
+          );
+          await expectLater(
+            acknowledge(
+              true,
+              target: (
+                id: effect.id,
+                revision: 'wrong',
+                sideEffect: effect.sideEffect,
+              ),
+            ),
+            throwsStateError,
+          );
+          await expectLater(
+            acknowledge(
+              true,
+              target: (
+                id: effect.id,
+                revision: effect.revision,
+                sideEffect: SideEffect.read,
+              ),
+            ),
+            throwsStateError,
+          );
+          await Future.wait([acknowledge(true), acknowledge(true)]);
+          expect(output.readAsLinesSync(), ['one']);
+          expect(
+            (await repository.history()).where(
+              (row) => row['type'] == 'toolReconciled',
+            ),
+            hasLength(1),
+          );
+          await expectLater(
+            DurableSession.stored(repository, agent: member).read(),
+            throwsStateError,
+          );
+          expect((await continueTurn()).answer, 'Reviewed.');
+          expect(writes, 1);
+        },
+      );
+    }
   }
 
   test(
@@ -923,7 +985,7 @@ void main() {
         },
       );
       expect(result.answer, 'Reviewed.');
-      expect(inventories.single, {'history_search'});
+      expect(inventories.single, isEmpty);
       expect(writes, 0);
       await child.close();
 

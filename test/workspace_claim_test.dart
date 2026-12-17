@@ -276,9 +276,7 @@ void main() {
       expect((await a.read()).unresolved, hasLength(1));
       db.beforeCommit = null;
       go.complete();
-      final conflict = stored
-          ? isA<WorkspaceEffectConflict>()
-          : isA<UnknownEffect>();
+      final conflict = isA<UnknownEffect>();
       await expectLater(late, throwsA(conflict));
       expect(count, 1);
       expect((await b.read()).unresolved, isEmpty);

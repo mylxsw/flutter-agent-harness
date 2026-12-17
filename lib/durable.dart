@@ -241,8 +241,6 @@ class DurableSession {
       Transcript.fold(await _authorizedHistory());
 
   Future<SessionWriter> _openFile(FileSessionRepository file) async {
-    final header = Session.header(file.directory);
-    AgentBinding.verify([if (header != null) header], agent);
     return SessionWriter.open(
       file.directory,
       redact: redactJournal,
@@ -2755,7 +2753,16 @@ class DurableSession {
           effectScope,
           excluding: writer.sessionId,
         );
-        if (conflict != null) throw const WorkspaceEffectConflict();
+        if (conflict != null) {
+          if (agent == null && index is WorkspaceEffectDisclosure) {
+            throw await (index as WorkspaceEffectDisclosure).workspaceConflict(
+              effectScope,
+              conflict.sessionId,
+              conflict.toolCallId,
+            );
+          }
+          throw const WorkspaceEffectConflict();
+        }
       }
       // Close what a crash left open first: a turn stuck at an approval
       // becomes a pause, which a new message must not run past.
@@ -3351,6 +3358,7 @@ class DurableSession {
           binding: bound,
           policy: parentGate,
           turnTools: Set.unmodifiable(baseTools.keys),
+          turnCancellation: token,
           permissionMode: () => parentGate.permissionMode,
           ledger: ledger,
           deadline: deadline,

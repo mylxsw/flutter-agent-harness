@@ -91,9 +91,13 @@ AgentBinding? configuredAgent(
     Directory(p.join(config.store.path, 'policy')),
     workspace,
   );
-  String revision(Json data, List<Json> rules) {
+  String revision(Json data, List<Json> rules, String? projectText) {
     if (data['schemaVersion'] != 2) throw const FormatException();
-    final capabilities = workspaceCapabilities(data, workspace);
+    final capabilities = workspaceCapabilities(
+      data,
+      workspace,
+      readProject: () => decodeProjectMcp(projectText),
+    );
     return digest({
       'definition': data['agents']?[name],
       'connections': data['connections'] ?? const {},
@@ -118,7 +122,18 @@ AgentBinding? configuredAgent(
   }
 
   final path = privateMcpFile(config, workspace);
-  final initial = revision(config.data, ruleStore.revisionSnapshot());
+  ({String path, String? text})? project(Json data) {
+    final trust = data['capabilities']?[workspace]?['mcpTrust'];
+    return trust is Json && trust.isNotEmpty ? readProjectMcp(workspace) : null;
+  }
+
+  final initial = revision(
+    config.data,
+    ruleStore.revisionSnapshot(),
+    project(config.data)?.text,
+  );
+  Json? verifiedData;
+  ({String path, String? text})? verifiedProject;
   String? verifiedConfig;
   List<Json>? verifiedRules;
   void check() {
@@ -127,10 +142,17 @@ AgentBinding? configuredAgent(
       if (current.path == path.path) {
         final text = current.readAsStringSync();
         final rules = ruleStore.revisionSnapshot();
-        if (text == verifiedConfig && identical(rules, verifiedRules)) return;
-        final data = jsonDecode(text);
-        if (data is Json && revision(data, rules) == initial) {
+        final data = text == verifiedConfig ? verifiedData : jsonDecode(text);
+        if (data is! Json) throw const FormatException();
+        final currentProject = project(data);
+        if (text == verifiedConfig &&
+            identical(rules, verifiedRules) &&
+            currentProject == verifiedProject)
+          return;
+        if (revision(data, rules, currentProject?.text) == initial) {
           verifiedConfig = text;
+          verifiedData = data;
+          verifiedProject = currentProject;
           verifiedRules = rules;
           return;
         }

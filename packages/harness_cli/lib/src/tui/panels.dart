@@ -276,33 +276,42 @@ extension _Panels on _HarnessState {
   Component statusBar(int width) {
     final l = ui.l;
     final agent = ui.agent;
+    Component footer(List<TextSpan> spans) => Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 1),
+      child: RichText(maxLines: 1, text: TextSpan(children: spans)),
+    );
+    if (agent.memberRevoked) {
+      return footer([
+        span('Agent revoked · /agents to reselect', color: palette.amber),
+      ]);
+    }
     final permissionMode = agent.permissionMode;
-    final picker = ui.picker;
     final member = agent.member?.definition.name;
     final compact = width < _compactTerminalWidth;
-    final approving = picker?.kind == PickerKind.approval;
-    final decision = l('waiting for your decision', '等待你的决定');
+    final approving = ui.picker?.kind == PickerKind.approval;
+    final fullDecision = l('waiting for your decision', '等待你的决定');
+    final decision = compact && fullDecision == 'waiting for your decision'
+        ? (cells(permissionMode) > 12 ? 'Approval' : 'Approval pending')
+        : fullDecision;
+    final mode = span(
+      permissionMode,
+      color: palette.permissionMode(permissionMode),
+      bold: permissionMode == 'bypassPermissions',
+    );
+    final memberWidth =
+        (width -
+                cells(permissionMode) -
+                8 -
+                (approving ? cells(decision) + 2 : 0))
+            .clamp(0, compact ? 16 : width);
     final left = <TextSpan>[
-      if (member != null)
-        span(
-          '${fitCells(member, compact && approving
-              ? width - cells(decision) - 6
-              : compact
-              ? 16
-              : width)}  ',
-          color: palette.dim,
-        ),
-      if (!compact || !approving || member == null) ...[
-        span('● ', color: palette.permissionMode(permissionMode)),
-        span(
-          permissionMode,
-          color: palette.permissionMode(permissionMode),
-          bold: permissionMode == 'bypassPermissions',
-        ),
-        if (!agent.sandboxAvailable && !compact)
-          span(l('  no sandbox', '  无沙箱'), color: palette.dim),
-        span(' ⇧Tab', color: palette.faint),
-      ],
+      if (member != null && memberWidth > 1)
+        span('${fitCells(member, memberWidth)}  ', color: palette.dim),
+      span('● ', color: palette.permissionMode(permissionMode)),
+      mode,
+      if (!compact && !approving && !agent.sandboxAvailable)
+        span(l('  no sandbox', '  无沙箱'), color: palette.dim),
+      if (!approving) span(' ⇧Tab', color: palette.faint),
     ];
     final lastContext = contextAttempt?.context;
     final window = (agent.profile['contextWindow'] as int?) ?? 128000;
@@ -318,7 +327,7 @@ extension _Panels on _HarnessState {
     final tokens = totals.tokens;
     final cost = totals.estimatedCost(agent.usageRate, symbol: true);
     final right = <TextSpan>[];
-    if (picker?.kind == PickerKind.approval) {
+    if (approving) {
       right.add(span(decision, color: palette.amber));
     } else if (ui.flash != null) {
       right.add(span(ui.flash!, color: palette.amber));
@@ -357,21 +366,27 @@ extension _Panels on _HarnessState {
             if (tokens case final int count)
               '${totals.complete ? '' : '≥'}${compactCount(count)} tok',
             if (cost != null) l('$cost est.', '$cost 估算'),
-            tokens == null
-                ? l('? for keys', '? 快捷键')
-                : '${agent.profile['model']}',
+            if (tokens == null) l('? for keys', '? 快捷键'),
+            if (tokens != null && agent.profile['model'] != member)
+              '${agent.profile['model']}',
           ].join(' · '),
           color: palette.dim,
         ),
       );
     }
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 1),
-      child: RichText(
-        maxLines: 1,
-        text: TextSpan(children: spread(left, right, width - 2)),
-      ),
-    );
+    final used = left.fold(0, (sum, item) => sum + cells(item.text ?? ''));
+    final available = width - 4 - used;
+    final trailing = <TextSpan>[];
+    var remaining = available;
+    for (final item in right) {
+      final value = item.text ?? '';
+      if (remaining <= 1) break;
+      trailing.add(
+        TextSpan(text: fitCells(value, remaining), style: item.style),
+      );
+      remaining -= cells(value);
+    }
+    return footer(trailing.isEmpty ? left : spread(left, trailing, width - 2));
   }
 
   List<Component> completions(int width) {

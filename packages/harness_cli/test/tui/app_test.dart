@@ -239,7 +239,7 @@ void main() {
             .lastWhere((line) => line.contains('proofreader'));
         expect(
           footer,
-          contains(language == 'en' ? 'waiting for your decision' : '等待你的决定'),
+          contains(language == 'en' ? 'Approval pending' : '等待你的决定'),
         );
         screen.resolve(null);
         await approval;
@@ -281,8 +281,22 @@ void main() {
           () => t.terminalState.getText().contains('unsubmitted draft'),
         );
         expect(history.file.readAsBytesSync(), original);
+        final footer = t.terminalState.getText().split('\n').last.trim();
+        expect(footer, 'Agent revoked · /agents to reselect');
         await t.sendKey(LogicalKey.arrowUp);
         expect(t.terminalState.getText(), isNot(contains('old prompt')));
+        await t.sendKeyEvent(
+          KeyboardEvent(
+            logicalKey: LogicalKey.keyC,
+            modifiers: ModifierKeys(ctrl: true),
+          ),
+        );
+        await t.pump();
+        expect(t.terminalState.getText(), isNot(contains('unsubmitted draft')));
+        await t.enterText('later draft');
+        await t.pump();
+        expect(t.terminalState.getText(), contains('later draft'));
+        expect(t.terminalState.getText(), isNot(contains('unsubmitted draft')));
         await t.sendKeyEvent(
           KeyboardEvent(
             logicalKey: LogicalKey.keyC,

@@ -28,6 +28,7 @@ export 'session_repository.dart'
         SessionRepository,
         SessionEffectRecovery,
         AuthorizeEffectReceipt,
+        ExternalEffect,
         WorkspaceEffectIndex,
         WorkspaceEffectLease;
 export 'continuations.dart' show Continuations;

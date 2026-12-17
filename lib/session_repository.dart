@@ -25,7 +25,7 @@ final class WorkspaceEffectConflict implements Exception {
   const WorkspaceEffectConflict();
   @override
   String toString() =>
-      'An unresolved agent effect blocks this workspace. Contact the workspace operator.';
+      'An unresolved external effect blocks this workspace. Contact the workspace operator.';
 }
 
 /// Optional bulk lookup across sibling sessions, scoped by a logical workspace.
@@ -35,6 +35,15 @@ abstract interface class WorkspaceEffectIndex {
     String workspace, {
     required String excluding,
   });
+}
+
+/// Adapters can preserve legacy conflict details when both sessions are ordinary.
+abstract interface class WorkspaceEffectDisclosure {
+  Future<Exception> workspaceConflict(
+    String workspace,
+    String session,
+    String call,
+  );
 }
 
 /// Opt in on session leases that protect concurrent workspace writers.
@@ -50,7 +59,8 @@ abstract interface class WorkspaceEffectLease implements JournalLease {
 }
 
 class _WorkspaceLease implements JournalLease {
-  _WorkspaceLease(this.delegate, this.snapshot, this.workspace);
+  _WorkspaceLease(this.delegate, this.snapshot, this.workspace, this.conflict);
+  final Future<Exception> Function(String, String, String) conflict;
   final JournalLease delegate;
   @override
   final JournalData snapshot;
@@ -67,8 +77,8 @@ class _WorkspaceLease implements JournalLease {
       if (delegate case final WorkspaceEffectLease claims) {
         try {
           await claims.appendClaimed(scope, expectedLength, batch);
-        } on UnknownEffect {
-          throw const WorkspaceEffectConflict();
+        } on UnknownEffect catch (error) {
+          throw await conflict(scope, error.session, error.call);
         }
         return;
       }
@@ -94,7 +104,7 @@ class FileSessionRepository implements SessionRepository {
       SessionWriter.open(directory, redact: redact);
 }
 
-/// Trusted host recovery for a manually verified, unresolved MCP effect.
+/// Trusted host recovery for a manually verified external capability effect.
 ///
 /// Give this operation only to a workspace operator. Authorization must come
 /// from the host's identity system, never from the member or model. The
@@ -106,7 +116,10 @@ typedef AuthorizeEffectReceipt =
       String session,
       String call,
       String receipt,
+      ExternalEffect effect,
     );
+
+typedef ExternalEffect = ({String id, String revision, SideEffect sideEffect});
 
 final class SessionEffectRecovery {
   SessionEffectRecovery.file(Directory directory, this._authorize)
@@ -128,11 +141,12 @@ final class SessionEffectRecovery {
     required String session,
     required String call,
     required String receipt,
+    required ExternalEffect effect,
   }) async {
     if (receipt.isEmpty || receipt.length > 128) {
       throw ArgumentError('Supply an opaque operator receipt ID.');
     }
-    if (!_authorize(workspace, session, call, receipt)) {
+    if (!_authorize(workspace, session, call, receipt, effect)) {
       throw StateError('Effect receipt is not authorized.');
     }
     SessionJournal? acquired;
@@ -150,21 +164,30 @@ final class SessionEffectRecovery {
       if (writer.sessionId != session ||
           header['workspace'] != workspace ||
           header['agent'] is! Json ||
-          !_authorize(workspace, session, call, receipt)) {
+          !_authorize(workspace, session, call, receipt, effect)) {
         throw StateError('Effect receipt is not authorized.');
       }
       final state = Transcript.fold(writer.rows);
       final entry = state.calls[call];
-      if (entry?['type'] == 'toolReconciled' &&
-          entry?['operatorReceipt'] == receipt) {
+      final capability = entry?['capability'];
+      final sameEffect =
+          capability is Json &&
+          capability['id'] == effect.id &&
+          capability['revision'] == effect.revision &&
+          entry?['sideEffect'] == effect.sideEffect.name;
+      if (entry == null ||
+          !sameEffect ||
+          !(effect.sideEffect == SideEffect.write ||
+              effect.sideEffect == SideEffect.exec &&
+                  effect.id.startsWith('mcp:'))) {
+        throw StateError('No matching external effect for this receipt.');
+      }
+      if (entry['type'] == 'toolReconciled' &&
+          entry['operatorReceipt'] == receipt) {
         return;
       }
-      final source = (entry?['capability'] as Json?)?['id'];
-      if (entry == null ||
-          source is! String ||
-          !source.startsWith('mcp:') ||
-          !state.unresolved.contains(entry)) {
-        throw StateError('No unresolved MCP effect for this receipt.');
+      if (!state.unresolved.contains(entry)) {
+        throw StateError('No matching external effect for this receipt.');
       }
       writer.record({
         'type': 'toolReconciled',
@@ -172,6 +195,8 @@ final class SessionEffectRecovery {
         'toolCallId': call,
         'name': entry['name'],
         'operatorReceipt': receipt,
+        'capability': {'id': effect.id, 'revision': effect.revision},
+        'sideEffect': effect.sideEffect.name,
         'result': {'status': 'unknown', 'reconciliation': 'operatorVerified'},
       });
       if (state.unresolved.length == 1) {
@@ -260,7 +285,31 @@ class Sessions {
   SessionRepository session(String id) => _Repository(store, id);
 }
 
-class _Repository implements SessionRepository, WorkspaceEffectIndex {
+class _Repository
+    implements
+        SessionRepository,
+        WorkspaceEffectIndex,
+        WorkspaceEffectDisclosure {
+  @override
+  Future<Exception> workspaceConflict(
+    String workspace,
+    String session,
+    String call,
+  ) async {
+    final own = (await store.read(_key(id))).rows.firstOrNull;
+    if (own == null || own['agent'] != null)
+      return const WorkspaceEffectConflict();
+    final sibling = (await store.read(_key(session))).rows;
+    if (sibling.firstOrNull case final header?
+        when header['sessionId'] == session && header['agent'] == null) {
+      final scope =
+          header['workspace'] ??
+          sibling.map(Transcript.binding).nonNulls.firstOrNull;
+      if (scope == workspace) return UnknownEffect(session, call);
+    }
+    return const WorkspaceEffectConflict();
+  }
+
   @override
   Future<({String sessionId, String toolCallId})?> unresolvedInWorkspace(
     String workspace, {
@@ -305,7 +354,9 @@ class _Repository implements SessionRepository, WorkspaceEffectIndex {
       return StoredJournal(
         id,
         JournalBuffer(
-          guarded ? _WorkspaceLease(lease, snapshot, workspace) : lease,
+          guarded
+              ? _WorkspaceLease(lease, snapshot, workspace, workspaceConflict)
+              : lease,
         ),
         redact,
       );

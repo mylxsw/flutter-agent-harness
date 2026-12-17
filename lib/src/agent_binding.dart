@@ -144,6 +144,7 @@ final class AgentParentAuthority {
     required AgentBinding binding,
     required PolicyGate policy,
     required Set<String> turnTools,
+    required Cancellation turnCancellation,
     required String Function() permissionMode,
     required BudgetLedger ledger,
     required Future<void> Function() flush,
@@ -152,6 +153,7 @@ final class AgentParentAuthority {
   }) : _binding = binding,
        _policy = policy,
        _turnTools = turnTools,
+       _turnCancellation = turnCancellation,
        _permissionMode = permissionMode,
        _ledger = ledger,
        _flush = flush,
@@ -162,6 +164,7 @@ final class AgentParentAuthority {
   final AgentBinding _binding;
   final PolicyGate _policy;
   final Set<String> _turnTools;
+  final Cancellation _turnCancellation;
   final String Function() _permissionMode;
   final BudgetLedger _ledger;
   final DateTime? _deadline;
@@ -197,6 +200,13 @@ final class AgentParentAuthority {
     };
   }
 
+  bool mayAdvertise(String name, Tool tool) {
+    check();
+    final policy = _policy;
+    return admits(name) &&
+        (policy is! HarnessPolicy || policy.mayAdvertise(name, tool));
+  }
+
   bool canDiscover(String name, CapabilityResource resource) {
     check();
     if (!admits(name)) return false;
@@ -208,7 +218,9 @@ final class AgentParentAuthority {
     check();
     final lease = Completer<void>();
     _children.add((token, lease));
+    final stop = _turnCancellation.onCancel(token.cancel);
     return () {
+      stop();
       _children.remove((token, lease));
       lease.complete();
     };
