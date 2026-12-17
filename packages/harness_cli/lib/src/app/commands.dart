@@ -172,7 +172,7 @@ extension AgentCommands on AgentController {
     await checkCommand(cmd);
     switch (cmd) {
       case '/agent':
-        line(memberStatus);
+        line(memberDetails);
       case '/return':
         await returnFromExpert();
       case '/resume-expert':
@@ -201,6 +201,13 @@ extension AgentCommands on AgentController {
         line(
           member == null
               ? commands
+                    .split('\n')
+                    .where(
+                      (line) =>
+                          !line.startsWith('/resume-expert ') ||
+                          commandAvailable('/resume-expert'),
+                    )
+                    .join('\n')
               : slashUsage.entries
                     .where((entry) => commandAvailable(entry.key))
                     .map(

@@ -503,6 +503,9 @@ class AgentController {
       final bound = session;
       session = null;
       final sources = capabilities;
+      _stopExpertWatch();
+      final expertSources = _expertSources;
+      _expertSources = null;
       scheduleMicrotask(() {
         if (_authorityRevoked) onMemberRevoked?.call();
       });
@@ -510,7 +513,11 @@ class AgentController {
         try {
           await bound?.close();
         } finally {
-          await sources.close();
+          try {
+            await sources.close();
+          } finally {
+            await expertSources?.close();
+          }
         }
       });
       // A synchronous paint cannot await cleanup. Command and turn entry
@@ -659,13 +666,14 @@ class AgentController {
 
   Future<void> closeSession() async {
     _detachRemote();
+    _stopExpertWatch();
     try {
       await session?.close();
     } finally {
-      await _releaseExpertSources();
+      session = null;
+      _setExpertOwner(null);
+      await _closeExpertConnections();
     }
-    session = null;
-    _setExpertOwner(null);
     if (member != null && !_authorityRevoked) {
       await capabilities.close();
       _loadCapabilities();
@@ -1003,15 +1011,20 @@ class AgentController {
     await closeSession();
   }
 
-  bool commandAvailable(String name) =>
-      member == null ||
-      !const {
-        '/model',
-        '/connect',
-        '/provider',
-        '/sandbox',
-        '/branch',
-      }.contains(name);
+  bool commandAvailable(String name) {
+    if (name == '/resume-expert' &&
+        (expertOwner == null || _expertAuthorizationChanged)) {
+      return false;
+    }
+    return member == null ||
+        !const {
+          '/model',
+          '/connect',
+          '/provider',
+          '/sandbox',
+          '/branch',
+        }.contains(name);
+  }
 
   ExpertHandoff _handoff(
     DurableSession primary, [
@@ -1041,6 +1054,7 @@ class AgentController {
         _expertOwnership?.revision == ownership?.revision;
     _expertOwnership = ownership;
     if (sameAuthority && prepared == null && ownership != null) return;
+    _stopExpertWatch();
     _expertDisplayProfile = null;
     _expertAuthorizationChanged = false;
     if (ownership == null) return;
@@ -1153,6 +1167,7 @@ class AgentController {
   }
 
   LocalCapabilities? _expertSources;
+  Future<void>? _expertConnectionsClosing;
   AgentBinding? _expertAuthority;
   Timer? _expertWatch;
 
@@ -1165,15 +1180,11 @@ class AgentController {
       try {
         _expertAuthority?.checkAuthority();
       } on AgentAuthorityChanged {
-        final changed = _expertAuthorizationChanged;
-        _expertAuthorizationChanged = true;
-        active?.cancel();
-        if (!changed)
-          line('Expert authorization changed. Use /resolve-expert or /return.');
+        _markExpertRevoked();
         // Effects still in flight must finish their normal cancellation audit.
         if (_executingExpert == null) {
           unawaited(
-            _releaseExpertSources().catchError((Object error) {
+            _closeExpertConnections().catchError((Object error) {
               line('Could not close expert connections: $error');
             }),
           );
@@ -1182,13 +1193,49 @@ class AgentController {
     });
   }
 
-  Future<void> _releaseExpertSources() async {
+  void _markExpertRevoked() {
+    _stopExpertWatch();
+    final changed = _expertAuthorizationChanged;
+    _expertAuthorizationChanged = true;
+    active?.cancel();
+    if (!changed) {
+      line('Expert authorization changed. Use /resolve-expert or /return.');
+    }
+  }
+
+  void _stopExpertWatch() {
     _expertWatch?.cancel();
     _expertWatch = null;
     _expertAuthority = null;
+  }
+
+  Future<void> _closeExpertConnections() {
     final sources = _expertSources;
+    final previous = _expertConnectionsClosing;
+    if (sources == null) return previous ?? Future<void>.value();
     _expertSources = null;
-    await sources?.close();
+
+    // Return and shutdown also join cleanup already started by the timer.
+    Future<void> close() async {
+      try {
+        await sources.close();
+      } finally {
+        await previous;
+      }
+    }
+
+    late final Future<void> closing;
+    closing = close().whenComplete(() {
+      if (identical(_expertConnectionsClosing, closing)) {
+        _expertConnectionsClosing = null;
+      }
+    });
+    return _expertConnectionsClosing = closing;
+  }
+
+  Future<void> _releaseExpertSources() {
+    _stopExpertWatch();
+    return _closeExpertConnections();
   }
 
   DurableSession? _executingExpert;
@@ -1203,8 +1250,8 @@ class AgentController {
       throw const FormatException('Stop the active turn before returning.');
     }
     await _handoff(primary).returnToPrimary();
-    await _releaseExpertSources();
     _setExpertOwner(null);
+    await _closeExpertConnections();
     line('Owner: ${member?.definition.name ?? 'primary'}');
   }
 
@@ -1226,6 +1273,10 @@ class AgentController {
       'Session: ${session == null ? 'new' : p.basename(session!.directory.path)}',
     ].join('\n');
   }
+
+  String get memberDetails => expertOwner == null
+      ? memberStatus
+      : '$memberStatus\nModel: ${ownerStatus.model}';
 
   PolicyOptions get policy =>
       _policyFor(scope: member, sources: capabilities, model: description);
@@ -1510,7 +1561,7 @@ class AgentController {
           },
         );
       } on AgentAuthorityChanged {
-        if (expertOwner != null) _expertAuthorizationChanged = true;
+        if (expertOwner != null) _markExpertRevoked();
         await _releaseExpertSources();
         rethrow;
       } finally {
@@ -1519,11 +1570,14 @@ class AgentController {
           try {
             _expertAuthority?.checkAuthority();
           } on AgentAuthorityChanged {
-            _expertAuthorizationChanged = true;
+            _markExpertRevoked();
           }
         }
-        if (expertOwner == null || routed?.status == 'cancelled') {
+        if (expertOwner == null) {
           await _releaseExpertSources();
+        } else if (_expertAuthorizationChanged ||
+            routed?.status == 'cancelled') {
+          await _closeExpertConnections();
         }
       }
 
@@ -1645,7 +1699,7 @@ class AgentController {
       }
       lastTurnStatus = outcome.status;
       view.finishStream();
-      if (routed?.status == 'paused') {
+      if (routed?.status == 'paused' && !_expertAuthorizationChanged) {
         line('Expert turn paused. Use /resume-expert or /return.');
       }
       final transcript = identical(s, primary) || outcome.status != 'cancelled'

@@ -59,6 +59,48 @@ def wait_for(terminal, predicate):
         terminal.drain(0.1)
 
 
+def journal_evidence(store, path):
+    fields = ("type", "at", "sequence", "sessionId", "runId", "requestId",
+              "message", "toolCallId", "name", "status", "reason")
+    path.write_text("".join(json.dumps({
+        field: row[field] for field in fields if field in row
+    }) + "\n" for row in rows(store)), encoding="utf-8")
+
+
+def cancel_held_turn(terminal, store, requests, holds, fixture_origin, prompt, key, phases):
+    before = len(requests)
+    phase = {"message": prompt, "key": "Esc" if key == b"\x1b" else "Ctrl+C"}
+    phases.append(phase)
+    submit(terminal, prompt)
+    phase["submitted_tui_ms"] = next(
+        round(t * 1000, 2) for t, kind, data in reversed(terminal.frames)
+        if kind == "i" and data == "\r"
+    )
+    wait_for(terminal, lambda: len(requests) > before and requests[before]["message"] == prompt)
+    assert len(requests) == before + 1
+    phase["provider_received_tui_ms"] = round(
+        requests[before]["time_ms"] + (fixture_origin - terminal.origin) * 1000, 2
+    )
+    matches = [row for row in rows(store)
+               if row["type"] == "runStarted" and row.get("message") == prompt]
+    assert len(matches) == 1, matches
+    phase["run_id"] = started = matches[0]["runId"]
+    terminal.send(key)
+    phase["cancel_key_tui_ms"] = round(terminal.frames[-1][0] * 1000, 2)
+    try:
+        cancelled = wait_for(terminal, lambda: next((
+            row for row in rows(store) if row.get("runId") == started
+            and row["type"] == "runFinished" and row.get("status") == "cancelled"
+        ), None))
+        phase["cancellation_sequence"] = cancelled["sequence"]
+        phase["cancellation_observed_tui_ms"] = round(
+            (time.monotonic() - terminal.origin) * 1000, 2
+        )
+        assert len(requests) == before + 1
+    finally:
+        holds[before].set()
+
+
 def finish_with_summary(terminal, summary):
     terminal.send(b"/exit\r")
     terminal.expect(summary)
@@ -116,7 +158,7 @@ def auth_checks(args, config, env, root, out, requests):
     assert len(requests) == count
 
 
-def terminal_flow(args, env, store, columns, out, requests):
+def terminal_flow(args, env, store, columns, out, requests, holds, fixture_origin):
     frames = []
     origin = time.monotonic()
     args = [*args, "--store", str(store)]
@@ -135,6 +177,7 @@ def terminal_flow(args, env, store, columns, out, requests):
     finally:
         first.close()
     second = Recorder([*args, "--session", session], env, columns, frames, origin)
+    phases = []
     try:
         verify_welcome(second, ["editor", "fixture/editor", "plan"],
                        ["fixture/primary", "API key required", "/connect", "default"],
@@ -147,17 +190,8 @@ def terminal_flow(args, env, store, columns, out, requests):
         assert "permissions plan" in banner and "API key required" not in banner, banner
         (out / f"resumed-plain-{columns}.txt").write_text(banner, encoding="utf-8")
         for prompt, key in [("hold escape", b"\x1b"), ("hold interrupt", b"\x03")]:
-            submit(second, prompt)
-            wait_for(second, lambda: requests[-1]["message"] == prompt)
-            second.send(key)
-            started = next(
-                r["runId"] for r in rows(store)
-                if r["type"] == "runStarted" and r["message"] == prompt
-            )
-            wait_for(second, lambda: any(
-                r.get("runId") == started and r.get("status") == "cancelled"
-                for r in rows(store)
-            ))
+            cancel_held_turn(second, store, requests, holds, fixture_origin,
+                             prompt, key, phases)
             second.see("Describe a task")
         submit(second, "after reopen")
         second.see("Reply from editor")
@@ -179,9 +213,94 @@ def terminal_flow(args, env, store, columns, out, requests):
         (out / f"screen-{columns}.txt").write_text(second.screen.text(), encoding="utf-8")
         finish_with_summary(second, b"(6 turns,")
     finally:
+        journal_evidence(store, out / f"handoff-{columns}-events.jsonl")
+        (out / f"handoff-{columns}-cancel.json").write_text(
+            json.dumps(phases, indent=2) + "\n", encoding="utf-8"
+        )
         second.close()
         header = {"version": 2, "width": columns, "height": 24, "title": "Expert handoff"}
         (out / f"handoff-{columns}.cast").write_text(
+            "\n".join(json.dumps(row, ensure_ascii=False) for row in [header, *frames]) + "\n",
+            encoding="utf-8",
+        )
+
+
+def idle_revocation(args, env, config, store, columns, out, requests, holds, fixture_origin):
+    """Cancel an expert turn, then revoke while the same terminal is idle."""
+    frames = []
+    original = config.read_text(encoding="utf-8")
+    start_requests = len(requests)
+    terminal = Recorder([*args, "--store", str(store)], env, columns, frames, time.monotonic())
+    key = b"\x1b" if columns == 46 else b"\x03"
+    phases = []
+    try:
+        terminal.see("Describe a task")
+        submit(terminal, "edit: idle revocation")
+        terminal.see("Reply from editor")
+        cancel_held_turn(terminal, store, requests, holds, fixture_origin,
+                         "hold before revocation", key, phases)
+        wait_for(terminal, lambda: any(
+            "Describe a task" in line and "│ ›" in line
+            for line in terminal.screen.text().splitlines()
+        ))
+        terminal.see("editor")
+        assert any("editor" in line and "plan" in line
+                   for line in terminal.screen.text().splitlines())
+        before = len(requests)
+        actions = sum(row["type"] == "toolStarted" for row in rows(store))
+        settings = json.loads(original)
+        if columns == 46:
+            del settings["agents"]["editor"]
+        else:
+            # Keep the name and plan mode, while withdrawing a capability.
+            # The previous definition temporarily admits history_search.
+            settings["agents"]["editor"]["tools"] = []
+        replacement = config.with_suffix(".next")
+        replacement.write_text(json.dumps(settings), encoding="utf-8")
+        replacement.chmod(0o600)
+        replacement.replace(config)
+        wait_for(terminal, lambda: any(
+            "editor revoked" in line and "/return" in line and "/resolve-expert" in line
+            for line in terminal.screen.text().splitlines()
+        ))
+        (out / f"idle-revoked-{columns}.txt").write_text(terminal.screen.text(), encoding="utf-8")
+        submit(terminal, "/agent")
+        terminal.see("Model: Unavailable")
+        assert "/resume-expert" not in terminal.screen.text()
+        (out / f"idle-agent-{columns}.txt").write_text(terminal.screen.text(), encoding="utf-8")
+        terminal.send(b"\x1b")
+        wait_for(terminal, lambda: "Active agent" not in terminal.screen.text())
+        submit(terminal, "/status")
+        terminal.see("permission mode: revoked")
+        assert "model: Unavailable" in terminal.screen.text()
+        assert "/resume-expert" not in terminal.screen.text()
+        (out / f"idle-status-{columns}.txt").write_text(terminal.screen.text(), encoding="utf-8")
+        submit(terminal, "/resume-expert")
+        terminal.see("unavailable in an agent session.")
+        submit(terminal, "/resolve-expert")
+        terminal.see("No unresolved expert effects.")
+        submit(terminal, "/return")
+        terminal.see("Owner: primary")
+        assert before - start_requests == 2
+        assert len(requests) == before
+        assert sum(row["type"] == "toolStarted" for row in rows(store)) == actions == 0
+        (out / f"revoked-{columns}.json").write_text(json.dumps({
+            "change": "remove expert" if columns == 46 else "withdraw tool",
+            "cancel_key": "Esc" if columns == 46 else "Ctrl+C",
+            "requests_at_cancel": before - start_requests,
+            "additional_requests": len(requests) - before,
+            "additional_tool_calls": 0,
+        }) + "\n", encoding="utf-8")
+        finish(terminal)
+    finally:
+        journal_evidence(store, out / f"idle-revoked-{columns}-events.jsonl")
+        (out / f"idle-revoked-{columns}-cancel.json").write_text(
+            json.dumps(phases, indent=2) + "\n", encoding="utf-8"
+        )
+        terminal.close()
+        config.write_text(original, encoding="utf-8")
+        header = {"version": 2, "width": columns, "height": 24, "title": "Cancel and revoke an idle expert"}
+        (out / f"idle-revoked-{columns}.cast").write_text(
             "\n".join(json.dumps(row, ensure_ascii=False) for row in [header, *frames]) + "\n",
             encoding="utf-8",
         )
@@ -298,29 +417,52 @@ def recovery(candidate, fixture, out):
         session, = [row["sessionId"] for row in rows(store) if row["type"] == "expertHandoff"]
         frames = []
         terminal = Recorder([*args, "--session", session], env, 100, frames, time.monotonic())
+        phases = {}
+        phase = "startup"
+
+        def observe(command, marker, name):
+            nonlocal phase
+            phase = name
+            submit(terminal, command)
+            sent = next(t for t, kind, data in reversed(frames) if kind == "i" and data == "\r")
+            terminal.see(marker)
+            phases[name] = round((time.monotonic() - terminal.origin - sent) * 1000, 2)
+
         try:
             verify_welcome(terminal, ["editor", "revoked", "Unavailable", "/resolve-expert", "/return"],
                            ["model      scripted/test", "API key required", "/connect", "mode       default"],
                            out / "recovery-welcome.txt")
+            phase = "discover"
             submit(terminal, "/resolve-expert")
             found = wait_for(terminal, lambda: re.search(
                 r"([a-zA-Z0-9_-]+) +mcp:unknown:echo +", terminal.screen.text()
             ))
             call = found[1]
-            submit(terminal, f"/resolve-expert {call} verified-fixture")
-            terminal.see("Verified outcome recorded.")
-            submit(terminal, "/return")
-            terminal.see("Owner: primary")
-            submit(terminal, "read note.txt")
-            terminal.see("original")
+            ready = next(t for t, kind, data in reversed(frames) if kind == "i" and data == "\r")
+            phases["discover"] = round((time.monotonic() - terminal.origin - ready) * 1000, 2)
+            observe(f"/resolve-expert {call} verified-fixture", "Verified outcome recorded.", "reconcile")
+            observe("/return", "Owner: primary", "return")
+            observe("read note.txt", "original", "read_after_return")
             audit = [row for row in rows(store) if row["type"] == "toolReconciled"]
             assert len(audit) == 1 and audit[0]["toolCallId"] == call
             assert (workspace / "unknown.log").read_text().splitlines() == calls
             (out / "recovery.json").write_text(json.dumps(
                 {"call": call, "reconciliations": len(audit), "fixture_actions": calls},
             ) + "\n", encoding="utf-8")
+            phase = "exit"
             finish(terminal)
+            phase = "completed"
         finally:
+            (out / "recovery-timing.json").write_text(
+                json.dumps({"phase": phase, "observed_ms": phases}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            (out / "recovery-last-frame.txt").write_text(terminal.screen.text(), encoding="utf-8")
+            (out / "recovery-events.jsonl").write_text("".join(
+                json.dumps({field: row[field] for field in (
+                    "type", "at", "sequence", "sessionId", "runId", "toolCallId", "name", "status"
+                ) if field in row}) + "\n" for row in rows(store)
+            ), encoding="utf-8")
             terminal.close()
             header = {"version": 2, "width": 100, "height": 24, "title": "Revoked expert recovery"}
             (out / "recovery.cast").write_text(
@@ -333,6 +475,7 @@ def main(candidate, baseline, out, mode=None):
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     requests = []
+    holds = {}
     started = time.monotonic()
 
     class Model(BaseHTTPRequestHandler):
@@ -353,10 +496,17 @@ def main(candidate, baseline, out, mode=None):
             assert self.path == "/v1/chat/completions"
             body = json.loads(self.body())
             message = [row["content"] for row in body["messages"] if row["role"] == "user"][-1]
+            hold = None
+            if message.startswith("hold "):
+                hold = threading.Event()
+                holds[len(requests)] = hold
             requests.append({"time_ms": round((time.monotonic() - started) * 1000, 2),
                              "model": body["model"], "message": message})
-            if message.startswith("hold "):
-                time.sleep(2.5)
+            # Only release the deliberately slow response after the driver
+            # observes cancellation. Slow scheduling cannot make the normal
+            # response win before the test gets a chance to send the key.
+            if hold is not None:
+                hold.wait()
             data = json.dumps({
                 "choices": [{"message": {"role": "assistant", "content": f"Reply from {body['model']}"},
                              "finish_reason": "stop"}],
@@ -392,7 +542,8 @@ def main(candidate, baseline, out, mode=None):
                         "noAuth": True, "discovery": "off", "stream": False,
                     }},
                     "agents": {
-                        "editor": {"model": "fixture/editor", "instructions": "Edit text.", "permissionMode": "plan"},
+                        "editor": {"model": "fixture/editor", "instructions": "Edit text.",
+                                   "permissionMode": "plan", "tools": ["history_search"]},
                         "auditor": {"model": "fixture/auditor", "instructions": "Check text."},
                     },
                     "expertRoutes": {"editor": ["edit", "either"], "auditor": ["either"]},
@@ -465,11 +616,15 @@ def main(candidate, baseline, out, mode=None):
                 for columns in (100, 46):
                     begin = len(requests)
                     terminal_flow([*candidate_args, "--profile", "primary-profile"],
-                                  env, root / f"pty-{columns}", columns, out, requests)
+                                  env, root / f"pty-{columns}", columns, out, requests, holds, started)
                     results[f"pty_{columns}"] = {"requests": len(requests) - begin}
+                    idle_revocation(candidate_args, env, config, root / f"revocation-{columns}",
+                                    columns, out, requests, holds, started)
                 auth_checks(candidate_args, config, env, root, out, requests)
                 (out / "metrics.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
         finally:
+            for hold in holds.values():
+                hold.set()
             server.shutdown()
             thread.join()
             (out / "received.jsonl").write_text(
