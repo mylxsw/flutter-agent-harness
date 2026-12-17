@@ -66,6 +66,17 @@ and task delegation are outside the named tool surface. Definitions and
 admitted source configuration are bound to the journal. After revocation or
 an incompatible edit, start a new session with the revised authority.
 
+## Recovering an effect after revocation
+
+A trusted host can acknowledge a manually verified MCP receipt with
+`SessionEffectRecovery.file` or `SessionEffectRecovery.stored`. This operation
+needs the original workspace, session, tool-call ID, and an opaque operator
+receipt ID. Supply a host authorization callback for that exact receipt.
+Keep the recovery operation outside member and model entry points. It records
+an acknowledgment without restoring the member, returning its transcript,
+or reissuing the tool call. Repeated acknowledgments with the same receipt
+leave one audit record.
+
 ## Dart host
 
 `AgentDefinition.fromRole` can reuse an existing role's client factory. A host

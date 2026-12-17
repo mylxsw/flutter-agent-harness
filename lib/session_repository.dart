@@ -12,6 +12,22 @@ abstract interface class SessionRepository {
   Future<SessionJournal> open({String Function(String)? redact});
 }
 
+class UnknownEffect implements Exception {
+  final String session, call;
+  UnknownEffect(this.session, this.call);
+  @override
+  String toString() =>
+      'Unresolved effect $call blocks session $session; run resolve';
+}
+
+/// A sibling holds the workspace claim. No sibling identity is disclosed.
+final class WorkspaceEffectConflict implements Exception {
+  const WorkspaceEffectConflict();
+  @override
+  String toString() =>
+      'An unresolved agent effect blocks this workspace. Contact the workspace operator.';
+}
+
 /// Optional bulk lookup across sibling sessions, scoped by a logical workspace.
 /// Update this index in the same commit as each session append.
 abstract interface class WorkspaceEffectIndex {
@@ -41,7 +57,7 @@ class _WorkspaceLease implements JournalLease {
   String? workspace;
 
   @override
-  Future<void> append(int expectedLength, JournalData batch) {
+  Future<void> append(int expectedLength, JournalData batch) async {
     final scope = workspace ??= batch.rows
         .map(Transcript.binding)
         .nonNulls
@@ -49,13 +65,18 @@ class _WorkspaceLease implements JournalLease {
     if (scope != null &&
         batch.rows.any((e) => e['type'] == 'toolStarted' && isEffect(e))) {
       if (delegate case final WorkspaceEffectLease claims) {
-        return claims.appendClaimed(scope, expectedLength, batch);
+        try {
+          await claims.appendClaimed(scope, expectedLength, batch);
+        } on UnknownEffect {
+          throw const WorkspaceEffectConflict();
+        }
+        return;
       }
       throw StateError(
         'Workspace index requires atomic effect claims for writes',
       );
     }
-    return delegate.append(expectedLength, batch);
+    await delegate.append(expectedLength, batch);
   }
 
   @override
@@ -71,6 +92,97 @@ class FileSessionRepository implements SessionRepository {
   @override
   Future<SessionWriter> open({String Function(String)? redact}) =>
       SessionWriter.open(directory, redact: redact);
+}
+
+/// Trusted host recovery for a manually verified, unresolved MCP effect.
+///
+/// Give this operation only to a workspace operator. Authorization must come
+/// from the host's identity system, never from the member or model. The
+/// callback authorizes the exact verified receipt and must not open the same
+/// journal while its writer lease is held. The operation returns no transcript.
+typedef AuthorizeEffectReceipt =
+    bool Function(
+      String workspace,
+      String session,
+      String call,
+      String receipt,
+    );
+
+final class SessionEffectRecovery {
+  SessionEffectRecovery.file(Directory directory, this._authorize)
+    : _repository = FileSessionRepository(directory);
+
+  SessionEffectRecovery.stored(
+    JournalStore store,
+    String session,
+    this._authorize,
+  ) : _repository = _Repository(store, session);
+
+  final SessionRepository _repository;
+  final AuthorizeEffectReceipt _authorize;
+
+  /// Records the operator's receipt without resuming the session or tool.
+  /// Repeating the same receipt is idempotent, including concurrent retries.
+  Future<void> acknowledge({
+    required String workspace,
+    required String session,
+    required String call,
+    required String receipt,
+  }) async {
+    if (receipt.isEmpty || receipt.length > 128) {
+      throw ArgumentError('Supply an opaque operator receipt ID.');
+    }
+    if (!_authorize(workspace, session, call, receipt)) {
+      throw StateError('Effect receipt is not authorized.');
+    }
+    SessionJournal? acquired;
+    for (var retry = 0; acquired == null; retry++) {
+      try {
+        acquired = await _repository.open();
+      } on SessionBusy {
+        if (retry == 20) rethrow;
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+    }
+    final writer = acquired;
+    try {
+      final header = writer.rows.first;
+      if (writer.sessionId != session ||
+          header['workspace'] != workspace ||
+          header['agent'] is! Json ||
+          !_authorize(workspace, session, call, receipt)) {
+        throw StateError('Effect receipt is not authorized.');
+      }
+      final state = Transcript.fold(writer.rows);
+      final entry = state.calls[call];
+      if (entry?['type'] == 'toolReconciled' &&
+          entry?['operatorReceipt'] == receipt) {
+        return;
+      }
+      final source = (entry?['capability'] as Json?)?['id'];
+      if (entry == null ||
+          source is! String ||
+          !source.startsWith('mcp:') ||
+          !state.unresolved.contains(entry)) {
+        throw StateError('No unresolved MCP effect for this receipt.');
+      }
+      writer.record({
+        'type': 'toolReconciled',
+        'runId': entry['runId'],
+        'toolCallId': call,
+        'name': entry['name'],
+        'operatorReceipt': receipt,
+        'result': {'status': 'unknown', 'reconciliation': 'operatorVerified'},
+      });
+      if (state.unresolved.length == 1) {
+        for (final row in Transcript.fold(writer.rows).recoveryRecords()) {
+          writer.record(row);
+        }
+      }
+    } finally {
+      await writer.close();
+    }
+  }
 }
 
 JournalKey _key(String id) => (collection: 'sessions', id: id);

@@ -776,27 +776,41 @@ class Run {
       }
     }
 
+    bool authorityCurrent() {
+      try {
+        checkAuthority?.call();
+        return true;
+      } catch (_) {
+        cancellation.cancel();
+        return false;
+      }
+    }
+
     Future<String> finish(String status, [Json details = const {}]) async {
       await shutdown?.call();
       // A file log writes immediately, and closing a buffered log drains it.
       // Settle the separate tree ledger before even staging a terminal row.
       if (commitDependencies != null) await commit();
-      if (cancellation.cancelled) {
+      if (!authorityCurrent() || cancellation.cancelled) {
         status = 'cancelled';
         details = const {};
       }
       // Once terminal observers see an outcome, every consumer must see the
       // same status even if a signal interrupts observer cleanup.
+      if (finalizeInputs != null) await finalizeInputs!(status);
+      if (!authorityCurrent()) {
+        status = 'cancelled';
+        details = const {};
+      }
       final outcome = {'status': status, ...details};
       if (outcome['answer'] case final String answer
           when evidenceSecrets.isNotEmpty) {
         outcome['answer'] = maskKnownCredentials(answer, displaySecrets());
       }
-      if (finalizeInputs != null) await finalizeInputs!(status);
       emit('runFinished', outcome);
       if (hooks != null) {
         if (pending != null || commitDependencies != null) await commit();
-        await endHooks(outcome);
+        if (authorityCurrent()) await endHooks(outcome);
       }
       return status;
     }
@@ -1905,7 +1919,10 @@ class Run {
       late Reply reply;
       final thinkingDisplay = StreamRedactor(displaySecrets());
       void showThinking(String text) {
-        if (text.isEmpty || onThinkingDelta == null || cancellation.cancelled)
+        if (text.isEmpty ||
+            onThinkingDelta == null ||
+            cancellation.cancelled ||
+            !authorityCurrent())
           return;
         onThinkingDelta!({
           'type': 'thinkingDelta',
@@ -1964,6 +1981,11 @@ class Run {
         flushTimer?.cancel();
         flushTimer = null;
         if (buffered.isEmpty && progress.isEmpty) return;
+        if (!authorityCurrent()) {
+          buffered.clear();
+          progress.clear();
+          return;
+        }
         emit('modelOutputDelta', {
           'attemptId': attemptId,
           'index': deltaIndex++,
@@ -1976,7 +1998,8 @@ class Run {
 
       final display = StreamRedactor(displaySecrets());
       void showDelta(String text) {
-        if (text.isEmpty) return;
+        if (text.isEmpty || cancellation.cancelled || !authorityCurrent())
+          return;
         onDelta?.call({
           'type': 'textDelta',
           'ephemeral': true,
@@ -1985,15 +2008,16 @@ class Run {
         });
       }
 
-      Future<Reply> request() async {
-        checkAuthority?.call();
+      Future<Reply?> request() async {
+        if (!authorityCurrent()) throw StateError('Agent authority changed');
         if (native == null) return model!(List.unmodifiable(history), _schemas);
         await for (final event in native.stream(
           List.unmodifiable(view),
           _schemas,
           attemptCancel,
         )) {
-          if (attemptCancel.cancelled) break;
+          if (!authorityCurrent() || attemptCancel.cancelled || expired())
+            break;
           assembler.add(event);
           if (streaming && onDelta != null && event is TextDelta) {
             showDelta(display.add(event.text));
@@ -2019,6 +2043,8 @@ class Run {
           }
         }
         flush();
+        if (cancellation.cancelled || attemptCancel.cancelled || expired())
+          return null;
         return assembler.finish();
       }
 
@@ -2028,7 +2054,10 @@ class Run {
           attemptCancel.signal.then((_) => null),
           cancellation.signal.then((_) => null),
         ]);
-        if (response == null || cancellation.cancelled) {
+        if (!authorityCurrent() ||
+            response == null ||
+            cancellation.cancelled ||
+            expired()) {
           flush();
           if (native != null)
             emit('modelAttemptAborted', {
@@ -2063,6 +2092,15 @@ class Run {
         ledger?.settleAttempt(attemptId, assembler, inputEstimate);
         if (ledger != null && (pending != null || commitDependencies != null))
           await commit();
+        if (cancellation.cancelled) {
+          if (native != null)
+            emit('modelAttemptAborted', {
+              'attemptId': attemptId,
+              'reason': 'cancelled',
+              ...interruptedEvidence(),
+            });
+          return finish('cancelled');
+        }
         if (native == null) return finish('failed', {'reason': e.toString()});
         final error = e is ModelError ? e : const ModelError('protocol');
         if (error is ContinuationRecovery && recovery == null) {
@@ -2170,6 +2208,8 @@ class Run {
         for (final c in reply.calls) {'name': c.name, 'arguments': c.arguments},
       ];
       final checkedCalls = evidence({'calls': responseCalls})['calls'] as List;
+      if (!authorityCurrent() || cancellation.cancelled)
+        return finish('cancelled');
       emit('modelResponded', {
         ...metadata,
         if (planner != null) 'nextCalibration': planner!.calibration,

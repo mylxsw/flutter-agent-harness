@@ -47,6 +47,26 @@ class Session implements EventLog {
     return text is String && text.trim().isNotEmpty ? text : null;
   }
 
+  /// Reads only the first committed record without decoding the transcript.
+  static Json? header(Directory directory) {
+    final reader = File('${directory.path}/events.jsonl').openSync();
+    try {
+      final bytes = <int>[];
+      while (true) {
+        final chunk = reader.readSync(4096);
+        final newline = chunk.indexOf(10);
+        if (newline >= 0) {
+          bytes.addAll(chunk.take(newline));
+          return jsonDecode(utf8.decode(bytes)) as Json;
+        }
+        if (chunk.isEmpty) return null;
+        bytes.addAll(chunk);
+      }
+    } finally {
+      reader.closeSync();
+    }
+  }
+
   static Iterable<Json> history(
     Directory dir, {
     void Function(int)? onCommittedLength,
@@ -313,13 +333,13 @@ class SessionWriter extends SessionJournal {
             rows[i]['sessionId'] != rows.first['sessionId'])
           throw FormatException('Corrupt journal at sequence ${i + 1}');
       }
+      onVerifiedHistory?.call(rows);
       journal = file.openSync(mode: FileMode.append);
       if (end < bytes.length) {
         journal.truncateSync(end);
         journal.setPositionSync(end);
         journal.flushSync();
       }
-      onVerifiedHistory?.call(rows);
       return SessionWriter._(
         key,
         rows,

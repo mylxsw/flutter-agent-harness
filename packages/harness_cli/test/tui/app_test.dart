@@ -18,6 +18,7 @@ import 'package:harness_cli/src/app/text_width.dart';
 import 'package:harness_cli/src/app/welcome.dart';
 import 'package:harness_cli/src/app/sessions.dart';
 import 'package:harness_cli/src/app/l10n.dart';
+import 'package:harness_cli/src/app/history.dart';
 import 'package:nocterm/nocterm_test.dart';
 import 'package:nocterm/nocterm.dart' show Color, FontWeight, Size, TextStyle;
 import 'package:test/test.dart';
@@ -245,6 +246,55 @@ void main() {
       }, size: const Size(46, 28));
     });
   }
+
+  test(
+    'revoked member input remains a draft and stays out of history',
+    () async {
+      var allowed = true;
+      agent.member =
+          AgentDefinition(
+            name: 'proofreader',
+            model: 'scripted:test',
+            instructions: 'Proofread.',
+          ).bindDirectory(
+            project,
+            checkAuthority: () {
+              if (!allowed) throw const FormatException('Revoked');
+            },
+          );
+      final history = PromptHistory(agent.store.directory, project);
+      history.add('old prompt');
+      final original = history.file.readAsBytesSync();
+      await testNocterm('revoked history', (t) async {
+        var exited = false;
+        await t.pumpComponent(HarnessApp(screen, (_) => exited = true));
+        allowed = false;
+        await t.enterText('unsubmitted draft');
+        await t.sendEnter();
+        await waitFor(
+          t,
+          () =>
+              t.terminalState.getText().contains('Select an authorized agent'),
+        );
+        await waitFor(
+          t,
+          () => t.terminalState.getText().contains('unsubmitted draft'),
+        );
+        expect(history.file.readAsBytesSync(), original);
+        await t.sendKey(LogicalKey.arrowUp);
+        expect(t.terminalState.getText(), isNot(contains('old prompt')));
+        await t.sendKeyEvent(
+          KeyboardEvent(
+            logicalKey: LogicalKey.keyC,
+            modifiers: ModifierKeys(ctrl: true),
+          ),
+        );
+        await t.enterText('/exit');
+        await t.sendEnter();
+        await waitFor(t, () => exited);
+      }, size: const Size(100, 28));
+    },
+  );
 
   test('answered picker releases input synchronously', () async {
     final completed = screen.choose(

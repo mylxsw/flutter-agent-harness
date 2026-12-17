@@ -597,9 +597,11 @@ class ContextPlanner {
               {},
               cancel,
             )) {
+              checkAuthority?.call();
               if (cancel.cancelled) break;
               assembler.add(delta);
             }
+            checkAuthority?.call();
             if (cancel.cancelled) throw StateError('cancelled');
             final reply = assembler.finish();
             if (reply.kind != 'answer' ||
@@ -623,6 +625,11 @@ class ContextPlanner {
                   assembler.accounting()),
             });
           } catch (e) {
+            try {
+              checkAuthority?.call();
+            } catch (_) {
+              cancel.cancel();
+            }
             emit(
               cancel.cancelled ? 'modelAttemptAborted' : 'modelAttemptFailed',
               {
@@ -647,6 +654,7 @@ class ContextPlanner {
             if (ledger != null && this.commit != null) await this.commit!();
           }
         }
+        checkAuthority?.call();
         final documents = {'summary': summary, 'taskState': taskState};
         final safeDocuments = protectEvidence?.call(documents) ?? documents;
         final previousCommit = commit;

@@ -82,7 +82,7 @@ extension _Keyboard on _HarnessState {
       return true;
     }
     if (e.matches(LogicalKey.keyR, ctrl: true)) {
-      unawaited(searchHistory());
+      if (ui.agent.memberAuthorized) unawaited(searchHistory());
       return true;
     }
     if (e.matches(LogicalKey.keyP, ctrl: true)) {
@@ -154,7 +154,8 @@ extension _Keyboard on _HarnessState {
     }
     if ((k == LogicalKey.arrowUp || k == LogicalKey.arrowDown) &&
         !composer.text.contains('\n') &&
-        history.isNotEmpty) {
+        history.isNotEmpty &&
+        ui.agent.memberAuthorized) {
       if (historyIndex == history.length) historyDraft = composer.text;
       historyIndex = (historyIndex + (k == LogicalKey.arrowUp ? -1 : 1)).clamp(
         0,

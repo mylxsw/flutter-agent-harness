@@ -143,6 +143,7 @@ final class AgentParentAuthority {
     required this.sessionId,
     required AgentBinding binding,
     required PolicyGate policy,
+    required Set<String> turnTools,
     required String Function() permissionMode,
     required BudgetLedger ledger,
     required Future<void> Function() flush,
@@ -150,6 +151,7 @@ final class AgentParentAuthority {
     DateTime? deadline,
   }) : _binding = binding,
        _policy = policy,
+       _turnTools = turnTools,
        _permissionMode = permissionMode,
        _ledger = ledger,
        _flush = flush,
@@ -159,6 +161,7 @@ final class AgentParentAuthority {
   final String sessionId;
   final AgentBinding _binding;
   final PolicyGate _policy;
+  final Set<String> _turnTools;
   final String Function() _permissionMode;
   final BudgetLedger _ledger;
   final DateTime? _deadline;
@@ -173,6 +176,18 @@ final class AgentParentAuthority {
     _binding.checkAuthority();
   }
 
+  bool admits(String name) =>
+      _turnTools.contains(name) ||
+      name.startsWith('mcp__') && _turnTools.contains('mcp_invoke');
+
+  Future<void> refreshRules() async {
+    check();
+    if (_policy case final WorkspaceGrantPolicy policy) {
+      await policy.refreshRules();
+    }
+    check();
+  }
+
   Json decision(String name, Tool tool, Json arguments) {
     check();
     final decision = _policy.decision(name, tool, arguments);
@@ -184,6 +199,7 @@ final class AgentParentAuthority {
 
   bool canDiscover(String name, CapabilityResource resource) {
     check();
+    if (!admits(name)) return false;
     final policy = _policy;
     return policy is! HarnessPolicy || policy.canDiscover(name, resource);
   }
@@ -279,7 +295,8 @@ final class AgentBinding {
 
   bool allowsTool(String name, Tool tool) {
     if (parentAuthority case final parent?) {
-      if (!parent._binding.allowsTool(name, tool)) return false;
+      if (!parent.admits(name) || !parent._binding.allowsTool(name, tool))
+        return false;
       if (capMode('bypassPermissions') == 'plan' &&
           tool.metaFor(name).sideEffect != SideEffect.read)
         return false;

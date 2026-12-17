@@ -54,19 +54,44 @@ class RuleStore {
 
   List<Json> history({bool receipts = false}) {
     if (_rows != null) return List.unmodifiable(_rows);
-    final identity = File(p.join(file.parent.path, 'workspace.json'));
-    if (identity.existsSync() &&
-        jsonDecode(identity.readAsStringSync())['workspace'] != root)
-      throw FormatException('Corrupt rule store workspace');
+    _verifyWorkspace();
     return [..._read(file), if (receipts) ..._read(_receipts)];
   }
 
-  List<Json> _read(File source) {
-    if (!source.existsSync()) return [];
+  void _verifyWorkspace() {
+    final identity = File(p.join(file.parent.path, 'workspace.json'));
+    if (identity.existsSync() &&
+        jsonDecode(identity.readAsStringSync())['workspace'] != root) {
+      throw FormatException('Corrupt rule store workspace');
+    }
+  }
+
+  String? _revisionText;
+  List<Json>? _revisionRows;
+
+  /// Reuse rule parsing only when the committed bytes are unchanged.
+  List<Json> revisionSnapshot() {
+    _verifyWorkspace();
+    final text = _committedText(file);
+    if (text != _revisionText) {
+      _revisionRows = List<Json>.unmodifiable(
+        _decode(text).map((row) => Map<String, dynamic>.unmodifiable(row)),
+      );
+      _revisionText = text;
+    }
+    return _revisionRows!;
+  }
+
+  String _committedText(File source) {
+    if (!source.existsSync()) return '';
     final bytes = source.readAsBytesSync();
-    final lines =
-        utf8.decode(bytes.sublist(0, bytes.lastIndexOf(10) + 1)).split('\n')
-          ..removeLast();
+    return utf8.decode(bytes.sublist(0, bytes.lastIndexOf(10) + 1));
+  }
+
+  List<Json> _read(File source) => _decode(_committedText(source));
+
+  List<Json> _decode(String committed) {
+    final lines = committed.split('\n')..removeLast();
     return [
       for (var i = 0; i < lines.length; i++)
         _record(jsonDecode(lines[i]), i + 1),

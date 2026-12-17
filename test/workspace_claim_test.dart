@@ -276,10 +276,13 @@ void main() {
       expect((await a.read()).unresolved, hasLength(1));
       db.beforeCommit = null;
       go.complete();
-      await expectLater(late, throwsA(isA<UnknownEffect>()));
+      final conflict = stored
+          ? isA<WorkspaceEffectConflict>()
+          : isA<UnknownEffect>();
+      await expectLater(late, throwsA(conflict));
       expect(count, 1);
       expect((await b.read()).unresolved, isEmpty);
-      await expectLater(send(b, false), throwsA(isA<UnknownEffect>()));
+      await expectLater(send(b, false), throwsA(conflict));
       expect(count, 1);
     });
   }
@@ -393,6 +396,9 @@ class _FailWrite implements RandomAccessFile {
   void flushSync() => file.flushSync();
   @override
   void closeSync() => file.closeSync();
+  @override
+  Uint8List readSync(int count) => file.readSync(count);
+
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

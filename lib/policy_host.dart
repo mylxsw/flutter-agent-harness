@@ -57,6 +57,7 @@ class HarnessPolicy
   Future<Map<String, Tool>> Function()? refreshConnectedTools;
   @override
   Future<Map<String, Tool>> connectedTools() async {
+    if (options.agent?.parentAuthority != null) await refreshRules();
     final connected = await refreshConnectedTools?.call() ?? {};
     tools.removeWhere((_, tool) => tool is ConnectedTool);
     connected.removeWhere((name, _) => tools.containsKey(name));
@@ -79,6 +80,7 @@ class HarnessPolicy
   CommandTools get commands =>
       _commands ?? (throw ToolFailure('commandsUnavailable'));
   List<Json>? _loaded;
+  Future<void> _rulesRefresh = Future.value();
   List<Json> get _storedRows =>
       _loaded ??
       (options.storedRules == null
@@ -99,10 +101,20 @@ class HarnessPolicy
 
   @override
   Future<void> refreshRules() async {
+    await options.agent?.parentAuthority?.refreshRules();
     if (options.storedRules case final stored?) {
       if (stored.workspaceId != workspaceId || rules != null)
         throw StateError('Conflicting rule scope');
-      _loaded = await stored.history();
+      Future<void> readLatest() async {
+        _loaded = await stored.history();
+      }
+
+      final next = _rulesRefresh.then(
+        (_) => readLatest(),
+        onError: (Object _, StackTrace _) => readLatest(),
+      );
+      _rulesRefresh = next;
+      await next;
     }
   }
 

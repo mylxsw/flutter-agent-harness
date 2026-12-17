@@ -33,6 +33,7 @@ import 'src/graph_files.dart' show lockGraphDirectory, closeGraphLock;
 import 'workspace.dart';
 import 'src/workspace/search.dart' show verifyWorkspaceRoot;
 export 'transcript.dart' show GrantRecoveryRequired;
+export 'session_repository.dart' show UnknownEffect, WorkspaceEffectConflict;
 
 part 'src/agent_binding.dart';
 
@@ -40,14 +41,6 @@ Json _attemptModel(PolicyOptions? options) => {
   for (final field in ['connection', 'provider', 'model'])
     if (options?.model[field] case final String value) field: value,
 };
-
-class UnknownEffect implements Exception {
-  final String session, call;
-  UnknownEffect(this.session, this.call);
-  @override
-  String toString() =>
-      'Unresolved effect $call blocks session $session; run resolve';
-}
 
 class TurnOutcome {
   final String status, turnId;
@@ -247,9 +240,28 @@ class DurableSession {
   Future<Transcript> read() async =>
       Transcript.fold(await _authorizedHistory());
 
+  Future<SessionWriter> _openFile(FileSessionRepository file) async {
+    final header = Session.header(file.directory);
+    AgentBinding.verify([if (header != null) header], agent);
+    return SessionWriter.open(
+      file.directory,
+      redact: redactJournal,
+      onVerifiedHistory: (rows) => AgentBinding.verify(rows, agent),
+    );
+  }
+
   Future<SessionJournal> _open() async {
-    await _authorizedHistory();
-    final writer = await repository.open(redact: redactJournal);
+    agent?.checkAuthority();
+    final SessionJournal writer;
+    try {
+      writer = switch (repository) {
+        FileSessionRepository file => await _openFile(file),
+        _ => await repository.open(redact: redactJournal),
+      };
+    } on SessionBusy {
+      await _authorizedHistory();
+      rethrow;
+    }
     try {
       AgentBinding.verify(writer.rows, agent);
       return writer;
@@ -701,6 +713,7 @@ class DurableSession {
   }) {
     final run = state.requests[request];
     if (run == null) return null;
+    agent?.checkAuthority();
     final identity = run['requestInputSha256'];
     if (identity is String
         ? identity != requestInputDigest(task, images) ||
@@ -763,16 +776,17 @@ class DurableSession {
       // Committed prefixes are append-only. Recheck the length under the
       // root lock, and never cache an unfinished last line as committed.
       if (checked[dir.path] == journal.lengthSync()) continue;
+      final header = Session.header(dir);
+      if (header?['workspace'] case final String root when root != scope) {
+        continue;
+      }
       final sibling = Transcript.fold(
         Session.history(dir, onCommittedLength: (n) => checked[dir.path] = n),
       );
       if (sibling.effectWorkspace != scope) continue;
-      if (sibling.events.firstOrNull?['agent'] is Json &&
+      if ((agent != null || sibling.events.firstOrNull?['agent'] is Json) &&
           sibling.unresolved.isNotEmpty) {
-        throw StateError(
-          'An unresolved agent effect blocks this workspace. '
-          'Reopen its original session to reconcile it.',
-        );
+        throw const WorkspaceEffectConflict();
       }
       check(sibling.unresolved);
     }
@@ -1339,6 +1353,15 @@ class DurableSession {
       final schemas = modelSchemas(registry, policy?.role);
       Json? latest;
       Json? latestOutcome;
+      final caps = agent == null
+          ? null
+          : state.events.lastWhere(
+              (row) =>
+                  row['type'] == 'constraintsDeclared' &&
+                  row['scope'] == 'session',
+              orElse: () => const {},
+            );
+      final limits = caps?.isEmpty == true ? null : caps;
       final planner = ContextPlanner(
         window,
         reserve,
@@ -1360,16 +1383,32 @@ class DurableSession {
         dryRun ? null : summarizer,
         checkAuthority: agent?.checkAuthority,
         deadline: parent?._deadline,
-        ledger: releaseParent == null
+        ledger:
+            writer == null ||
+                summarizer == null ||
+                limits == null && releaseParent == null
             ? null
             : BudgetLedger(
-                'inspect:${writer!.sessionId}',
+                'inspect:${writer.sessionId}',
                 null,
                 (type, data) => writer.record({'type': type, ...data}),
                 const [],
-                prices: options?.model['prices'] as Json?,
-                independentPrices: true,
-                shared: parent!._ledger,
+                prices:
+                    options?.model['prices'] as Json? ??
+                    limits?['prices'] as Json?,
+                independentPrices: parent != null,
+                shared: parent?._ledger,
+                parentScope: limits == null
+                    ? null
+                    : 'session:${writer.sessionId}',
+                sessionRemaining: limits == null
+                    ? null
+                    : () => _remaining(
+                        _taskBudgetDirectory(engine?.orchestrator),
+                        engine?.orchestrator,
+                        writer.rows,
+                        limits,
+                      ),
               ),
         commit: parent == null && writer is! BufferedEventLog
             ? null
@@ -2479,6 +2518,7 @@ class DurableSession {
           .where((e) => e['type'] == 'runResumed' && e['requestId'] == request)
           .lastOrNull;
       if (row == null) return null;
+      agent?.checkAuthority();
       final id = row['runId'] as String;
       final status =
           state.finishes[id]?['status'] ??
@@ -2715,8 +2755,7 @@ class DurableSession {
           effectScope,
           excluding: writer.sessionId,
         );
-        if (conflict != null)
-          throw UnknownEffect(conflict.sessionId, conflict.toolCallId);
+        if (conflict != null) throw const WorkspaceEffectConflict();
       }
       // Close what a crash left open first: a turn stuck at an approval
       // becomes a pause, which a new message must not run past.
@@ -3311,6 +3350,7 @@ class DurableSession {
           sessionId: writer.sessionId,
           binding: bound,
           policy: parentGate,
+          turnTools: Set.unmodifiable(baseTools.keys),
           permissionMode: () => parentGate.permissionMode,
           ledger: ledger,
           deadline: deadline,
@@ -3511,6 +3551,20 @@ class DurableSession {
           if (event['type'] == 'runStarted' && inputReceipt != null) {
             inbox.consume(inputReceipt);
           }
+          if (agent != null &&
+              const {
+                'modelResponded',
+                'modelOutputDelta',
+                'runFinished',
+              }.contains(event['type']) &&
+              (event['type'] != 'runFinished' || event['answer'] != null)) {
+            try {
+              agent!.checkAuthority();
+            } catch (_) {
+              token.cancel();
+              return;
+            }
+          }
           onEvent?.call(event);
         },
         beforeEffect: (_) => poll(),
@@ -3519,6 +3573,11 @@ class DurableSession {
       final status =
           await (engine?.execute(run, task, runId: turn, images: images) ??
               run.execute(task, runId: turn, images: images));
+      try {
+        agent?.checkAuthority();
+      } catch (_) {
+        return TurnOutcome(turn, 'cancelled', 3);
+      }
       final end = Transcript.fold(writer.rows);
       return TurnOutcome(
         turn,

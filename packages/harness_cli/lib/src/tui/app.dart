@@ -112,7 +112,7 @@ class _HarnessState extends State<HarnessApp> {
       ui.notice('Agent authority changed. Select an authorized agent.');
     };
     scroll.addListener(trackScroll);
-    history.addAll(archive.read().map(ui.clean));
+    if (ui.agent.memberAuthorized) history.addAll(archive.read().map(ui.clean));
     historyIndex = history.length;
     readStatus();
     // A session that crashed mid-turn is recovered now, so an approval
@@ -201,6 +201,12 @@ class _HarnessState extends State<HarnessApp> {
     final isCommand =
         message.startsWith('/') && !message.startsWith('//') || message == '?';
     final isShell = message.startsWith('!') && message.length > 1;
+    if (!isCommand && message.isNotEmpty && !ui.agent.memberAuthorized) {
+      await run(ui.agent.requireMemberAuthority);
+      if (mounted) composer.text = raw;
+      refresh();
+      return;
+    }
     if (busy && isCommand) {
       composer.clear();
       try {
@@ -245,6 +251,7 @@ class _HarnessState extends State<HarnessApp> {
     ui.agent.deferredPause = false;
     hint = '';
     if (message.isNotEmpty &&
+        ui.agent.memberAuthorized &&
         !raw.startsWith(' ') &&
         ui.agent.canRecallPrompt(message)) {
       archive.add(message);

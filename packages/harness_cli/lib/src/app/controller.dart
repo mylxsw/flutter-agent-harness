@@ -494,6 +494,8 @@ class AgentController {
     }
   }
 
+  bool get memberAuthorized => _memberAuthorized();
+
   Future<void> requireMemberAuthority() async {
     if (_memberAuthorized()) return;
     await _revokedRelease;
@@ -578,12 +580,15 @@ class AgentController {
   List<Directory> get sessions => !_memberAuthorized()
       ? []
       : store.list().where((dir) {
-          final rows = Session.history(dir).toList();
-          if (rows.firstOrNull?['workspace'] != workspace.path) return false;
-          if (digest({'agent': rows.first['agent']}) !=
-              digest({'agent': member?.identity}))
-            return false;
-          return !rows.any((row) => row['type'] == 'agentArchived');
+          final header = Session.header(dir);
+          if (header?['workspace'] != workspace.path) return false;
+          final saved = header?['agent'];
+          final selected = member?.identity;
+          if (saved == null || selected == null) return saved == selected;
+          if (digest(saved) != digest(selected)) return false;
+          return !Session.history(
+            dir,
+          ).any((row) => row['type'] == 'agentArchived');
         }).toList();
   DurableSession bind(
     Directory d, {
@@ -1210,12 +1215,11 @@ class AgentController {
           addCost: request == id ? addCost : null,
           promptQuestion: execution == null ? view.ask : null,
           onDelta: (e) {
-            if (!_memberAuthorized()) return;
             view.delta(e['text']);
             streamed = true;
           },
           onEvent: (e) {
-            if (!_memberAuthorized()) return;
+            if (_authorityRevoked) return;
             if (e['type'] == 'runStarted' && images.isNotEmpty) {
               pendingImagePaths = const [];
             }

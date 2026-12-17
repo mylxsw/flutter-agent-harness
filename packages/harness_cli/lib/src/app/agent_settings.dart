@@ -1,10 +1,10 @@
 import 'dart:io';
+import 'dart:convert';
 
 import 'package:path/path.dart' as p;
 import 'package:flutter_agent_harness/rules.dart';
 
 import 'package:flutter_agent_harness/agent.dart';
-import 'package:flutter_agent_harness/configuration.dart';
 import 'package:flutter_agent_harness/model.dart';
 import 'package:flutter_agent_harness/policy_host.dart';
 import 'package:flutter_agent_harness/runtime.dart';
@@ -87,7 +87,11 @@ AgentBinding? configuredAgent(
     throw const FormatException('The selected agent supplies the model.');
   }
 
-  String revision(Json data) {
+  final ruleStore = RuleStore(
+    Directory(p.join(config.store.path, 'policy')),
+    workspace,
+  );
+  String revision(Json data, List<Json> rules) {
     if (data['schemaVersion'] != 2) throw const FormatException();
     final capabilities = workspaceCapabilities(data, workspace);
     return digest({
@@ -97,10 +101,9 @@ AgentBinding? configuredAgent(
       'aliases': data['aliases'] ?? const {},
       'models': data['models'] ?? const {},
       'policy': data['policy'],
-      'denyRules': RuleStore(
-        Directory(p.join(config.store.path, 'policy')),
-        workspace,
-      ).list().where((rule) => rule['effect'] == 'deny').toList(),
+      'denyRules': RuleStore.fold(
+        rules,
+      ).where((rule) => rule['effect'] == 'deny').toList(),
       'sandbox': data['sandbox'],
       for (final (key, allowed) in [
         ('skills', definition.skills),
@@ -115,13 +118,23 @@ AgentBinding? configuredAgent(
   }
 
   final path = privateMcpFile(config, workspace);
-  final initial = revision(config.data);
+  final initial = revision(config.data, ruleStore.revisionSnapshot());
+  String? verifiedConfig;
+  List<Json>? verifiedRules;
   void check() {
     try {
       final current = privateMcpFile(config, workspace);
-      if (current.path == path.path &&
-          revision(JsonFileSource(current).read()) == initial)
-        return;
+      if (current.path == path.path) {
+        final text = current.readAsStringSync();
+        final rules = ruleStore.revisionSnapshot();
+        if (text == verifiedConfig && identical(rules, verifiedRules)) return;
+        final data = jsonDecode(text);
+        if (data is Json && revision(data, rules) == initial) {
+          verifiedConfig = text;
+          verifiedRules = rules;
+          return;
+        }
+      }
     } on FormatException {
       // The operator can inspect or correct the configuration between runs.
     } on FileSystemException {
