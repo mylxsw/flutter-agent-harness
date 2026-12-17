@@ -3,6 +3,9 @@ import 'l10n.dart';
 const slashUsage = {
   '/agents': '/agents [NAME]',
   '/agent': '/agent',
+  '/return': '/return',
+  '/resume-expert': '/resume-expert',
+  '/resolve-expert': '/resolve-expert CALL RECEIPT',
   '/archive': '/archive',
   '/model': '/model [MODEL|ALIAS]',
   '/connect': '/connect [NAME]',
@@ -32,6 +35,9 @@ const slashUsage = {
 String slashHelp(String command, Lang l) => switch (command) {
   '/agents' => 'Choose a named agent',
   '/agent' => 'Show the active member and capabilities',
+  '/return' => 'Return the conversation to its primary owner',
+  '/resume-expert' => 'Resume a paused expert turn',
+  '/resolve-expert' => 'Record an independently verified expert outcome',
   '/archive' => 'Archive the active agent session',
   '/model' => l('Switch model', '切换模型'),
   '/connect' => l('Add a connection or replace its API key', '添加连接或更换 API 密钥'),
@@ -97,6 +103,7 @@ List<String> parseSlash(String input) {
       words.length == 1 ||
           words.length == 2 && const {'inspect', 'now'}.contains(words[1]),
     '/resume' => words.length <= 2,
+    '/resolve-expert' => words.length == 3,
     '/resolve' =>
       words.length == 2 || words.length == 3 && words[2] == '--terminate',
     '/rules' =>

@@ -6,6 +6,9 @@ export 'engine.dart';
 export 'durable.dart'
     show
         DurableSession,
+        ExpertHandoff,
+        ExpertRoutes,
+        ExpertLimits,
         TurnOutcome,
         UnknownEffect,
         WorkspaceEffectConflict,

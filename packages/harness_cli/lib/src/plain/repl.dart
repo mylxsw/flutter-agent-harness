@@ -243,6 +243,7 @@ class Repl extends AgentController implements AgentView, RemotePromptView {
         }
         final current = session;
         if (current != null &&
+            expertOwner == null &&
             (current != recovered ||
                 current.transcript.interrupted.isNotEmpty)) {
           try {

@@ -1244,9 +1244,48 @@ void main() {
         send('mcpOutcomeUnknown', '/exit'),
       ]);
       expect(log('unknown'), ['launch', 'call']);
+      final started = events().singleWhere(
+        (row) => row['type'] == 'toolStarted' && row['name'] == 'mcp_invoke',
+      );
+      final call = started['toolCallId'] as String;
       await drive(
-        [send('> ', 'read note.txt'), send('original', '/exit')],
+        [
+          send('> ', 'read note.txt'),
+          (
+            'resolve the interrupted effect with /resolve $call.',
+            () {
+              expect(
+                events().where(
+                  (row) =>
+                      row['type'] == 'runStarted' &&
+                      row['message'] == 'read note.txt',
+                ),
+                isEmpty,
+              );
+              expect(
+                events().where((row) => row['type'] == 'toolReconciled'),
+                isEmpty,
+              );
+              expect(log('unknown'), ['launch', 'call']);
+              return '/resolve $call';
+            },
+          ),
+          send('"reconciliation":"unknown"', 'read note.txt'),
+          send('original', '/exit'),
+        ],
         extra: ['--resume'],
+      );
+      final reconciled = events()
+          .where((row) => row['type'] == 'toolReconciled')
+          .single;
+      expect(reconciled['toolCallId'], call);
+      expect(reconciled['result']['status'], 'unknown');
+      expect(
+        events().where(
+          (row) =>
+              row['type'] == 'runStarted' && row['message'] == 'read note.txt',
+        ),
+        hasLength(1),
       );
       expect(log('unknown'), ['launch', 'call']);
     },

@@ -173,6 +173,15 @@ extension AgentCommands on AgentController {
     switch (cmd) {
       case '/agent':
         line(memberStatus);
+      case '/return':
+        await returnFromExpert();
+      case '/resume-expert':
+        if (expertOwner == null || interruptibleTurn != null) {
+          throw const FormatException(
+            'Open an idle conversation owned by an expert.',
+          );
+        }
+        await turn('', resume: true);
       case '/agents':
         if (arg == null) {
           if (config.agents.isEmpty) line('No named agents configured.');
@@ -403,6 +412,19 @@ extension AgentCommands on AgentController {
             );
           }
         }
+      case '/resolve-expert':
+        final primary = session;
+        if (primary == null || interruptibleTurn != null) {
+          throw const FormatException(
+            'Open an idle conversation owned by an expert.',
+          );
+        }
+        await _handoff(primary).acknowledgeEffect(
+          words[1],
+          words[2],
+          (workspace, _, _, _, _) => workspace == this.workspace.path,
+        );
+        line('Verified outcome recorded.');
       case '/resolve':
         if (arg == null)
           throw const FormatException('Use /resolve CALL [--terminate].');

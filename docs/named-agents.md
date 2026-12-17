@@ -114,3 +114,93 @@ immutable binding identity. Use `binding.buildClient()` when passing an explicit
 model client for a turn or compaction. For Skills or MCP, pass `PolicyOptions(agent: binding,
 capabilities: sources.tools)` to the turn and close the host-owned
 `LocalCapabilities` when releasing its session.
+
+## Persistent expert handoff
+
+Add optional request prefixes to the same private configuration. Prefixes are
+case-insensitive. A separator such as a space or colon ends the prefix.
+
+```json
+{
+  "schemaVersion": 2,
+  "defaultModel": "scripted:test",
+  "agents": {
+    "proofreader": {
+      "model": "scripted:test",
+      "instructions": "Proofread the sentence the user supplied."
+    }
+  },
+  "expertRoutes": {
+    "proofreader": ["proofread"]
+  }
+}
+```
+
+Open `harness --standalone --config /path/to/config.json` and send
+`proofread: This are ready.` Send another message, quit, and reopen with
+`--continue`. The proofreader receives follow-ups through the same logical
+session. Use `/agent` to see the owner, Esc or Ctrl+C to stop a running turn,
+`/resume-expert` to resume a paused expert turn, and `/return` to cancel a
+paused turn and return to the primary. Check a lost external outcome with
+the external system before entering `/resolve-expert CALL RECEIPT`. The receipt
+is an operator reference to that check. For an expert removed from the
+configuration, the primary can still cancel and return after reconciliation.
+
+A request with no matching prefix stays with the primary. If more than one
+expert matches, specify a unique prefix. While the expert owns the session,
+all follow-ups stay with that expert, including messages that start with a
+different route prefix. Named member switching with `/agents` opens another
+session. A delegated task has its own result and leaves the caller in control.
+
+The expert receives the routed user message and its own subsequent history.
+Each activation has a scoped transcript, model, memory, and capability
+policy. The primary retains the logical session ID and handoff receipts.
+The same session token or cost cap covers both owners. A cost-metered
+session requires prices for the expert model. Paused turns retain their
+original turn limits and deadline.
+
+### Dart SDK
+
+The portable constructor uses the same journal store for the primary and
+expert. Use `ExpertHandoff.file` with a file-backed primary session. Set
+`DurableSession.effectDirectory` to the shared root if the primary journal
+lives in a named member directory.
+
+```dart
+final conversation = ExpertHandoff.stored(
+  primary,
+  ExpertRoutes({'proofreader': ['proofread']}),
+  (name) => bindings[name]!,
+  sessions,
+);
+
+final request = newId();
+const text = 'proofread: This are ready.';
+final result = await conversation.dispatch(
+  request,
+  text,
+  limits: (
+    maxTurns: null,
+    tokenBudget: 1000,
+    costLimit: null,
+    deadline: DateTime.now().add(const Duration(minutes: 1)),
+  ),
+  run: (expert, limits) => expert.submit(
+    request,
+    text,
+    null,
+    (_) async => false,
+    outputReserve: 64,
+  ),
+) ?? await primary.submit(request, text, null, (_) async => false);
+
+print(result.answer);
+await conversation.returnToPrimary();
+```
+
+Supply the original request ID and input when retrying. Bind the primary
+and expert to live host authorization checks so revocation fences model
+output and tool execution. Use a trusted host callback for
+`acknowledgeEffect` to authorize the exact external receipt. The handoff
+callback runs under the primary journal lease. Await its turn and keep the
+expert session within the callback.

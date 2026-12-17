@@ -79,6 +79,7 @@ AgentBinding? configuredAgent(
   Settings config,
   String workspace, {
   String? selection,
+  bool expert = false,
   ModelClient Function(AgentDefinition, String?)? modelFactory,
   String? Function(Json)? memorySource,
 }) {
@@ -89,8 +90,9 @@ AgentBinding? configuredAgent(
     throw const FormatException(
       'Unknown agent. Use harness agents to list names.',
     );
-  if (config.flags.containsKey('--model') ||
-      config.flags.containsKey('--profile')) {
+  if (!expert &&
+      (config.flags.containsKey('--model') ||
+          config.flags.containsKey('--profile'))) {
     throw const FormatException('The selected agent supplies the model.');
   }
 

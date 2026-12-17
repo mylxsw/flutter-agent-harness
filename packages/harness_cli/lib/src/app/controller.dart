@@ -57,6 +57,10 @@ const commands = '''/help                         Show commands.
 /rules [list|revoke ID]       Inspect or revoke permissions.
 /sessions                     List workspace sessions.
 /tasks                        Show current and completed tasks.
+/agent                        Show the conversation owner.
+/return                       Cancel any paused expert turn and return.
+/resume-expert                Resume a paused expert turn.
+/resolve-expert CALL RECEIPT  Record an independently verified outcome.
 /new                          Start a fresh conversation.
 /resume [ID]                  Open a workspace session.
 /branch                       Branch from a message in the full-screen UI.
@@ -328,7 +332,12 @@ class AgentController {
             permissionModeRank(value)) {
       value = config.defaultPermissionMode;
     }
-    _permissionMode = agent?.capMode(value) ?? value;
+    final next = agent?.capMode(value) ?? value;
+    if (_executingExpert != null &&
+        permissionModeRank(next) < permissionModeRank(_permissionMode)) {
+      active?.cancel();
+    }
+    _permissionMode = next;
   }
 
   ModelClient? client;
@@ -407,12 +416,14 @@ class AgentController {
 
   AgentBinding? _bindMember({
     String? name,
+    bool expert = false,
     required LocalCapabilities sources,
   }) {
     return configuredAgent(
       config,
       workspace.path,
       selection: name,
+      expert: expert,
       memorySource: (scope) {
         final memory = ProjectMemory(
           scopedAgentDirectory('agent-memory', scope),
@@ -629,6 +640,7 @@ class AgentController {
       redactJournal: journalRedactor ?? config.redact,
       offlineInputPolicy: readOfflineInputPolicy ?? offlineInputPolicy,
     );
+    _expertOwner = _handoff(bound).fileOwner;
     _attachRemote(bound);
     return bound;
   }
@@ -641,6 +653,7 @@ class AgentController {
     _detachRemote();
     await session?.close();
     session = null;
+    _expertOwner = null;
     if (member != null && !_authorityRevoked) {
       await capabilities.close();
       _loadCapabilities();
@@ -944,6 +957,7 @@ class AgentController {
     _memberRevocation = null;
     _revokedRelease = null;
     session = null;
+    _expertOwner = null;
     deferredPause = false;
     profile = chosen;
     client = model;
@@ -979,9 +993,46 @@ class AgentController {
         '/branch',
       }.contains(name);
 
+  ExpertHandoff _handoff(
+    DurableSession primary, [
+    LocalCapabilities Function()? isolatedSources,
+  ]) => ExpertHandoff.file(
+    primary,
+    config.expertRoutes,
+    (name) => _bindMember(
+      name: name,
+      expert: true,
+      sources: isolatedSources?.call() ?? capabilities,
+    )!,
+  );
+
+  String? _expertOwner;
+  String? get expertOwner => session == null ? null : _expertOwner;
+  String get effectivePermissionMode =>
+      _executingExpert?.agent?.capMode(permissionMode) ?? permissionMode;
+
+  DurableSession? _executingExpert;
+  Transcript? lastTurnTranscript;
+
+  Future<void> returnFromExpert() async {
+    final primary = session;
+    if (primary == null || expertOwner == null) {
+      throw const FormatException('No expert owns this conversation.');
+    }
+    if (interruptibleTurn != null) {
+      throw const FormatException('Stop the active turn before returning.');
+    }
+    await _handoff(primary).returnToPrimary();
+    _expertOwner = null;
+    line('Owner: ${member?.definition.name ?? 'primary'}');
+  }
+
   String get memberStatus {
+    if (expertOwner case final name?) {
+      return 'Owner: $name · /return · /resume-expert';
+    }
     final agent = member?.definition;
-    if (agent == null) return 'Default session';
+    if (agent == null) return 'Owner: primary';
     String names(Set<String> values) =>
         values.isEmpty ? 'none' : (values.toList()..sort()).join(', ');
     return [
@@ -1081,7 +1132,7 @@ class AgentController {
   }
 
   Future<void> steer(String message) async {
-    final s = session;
+    final s = _executingExpert ?? session;
     if (s == null || active == null || active!.cancelled) {
       throw StateError('No active turn to steer');
     }
@@ -1110,6 +1161,7 @@ class AgentController {
   }) async {
     await requireMemberAuthority();
     lastTurnStatus = null;
+    lastTurnTranscript = null;
     final id = requestId ?? newId();
     if (connectSession != null) {
       final bound = ensure();
@@ -1137,9 +1189,9 @@ class AgentController {
     final roles = member == null
         ? catalog.resolveSubagentRoles()
         : const <Never>[];
-    final s = ensure();
-    final rate = usageRate;
-    final turnConnection = using;
+    var s = ensure();
+    var rate = usageRate;
+    var turnConnection = using;
     final token = active = cancellation ?? Cancellation();
     var streamed = false, detachedExternal = false;
     late TurnOutcome outcome;
@@ -1167,11 +1219,121 @@ class AgentController {
           }
         }
       }
-      final orchestrator = taskRuntime;
+      void showDelta(Json event) {
+        view.delta(event['text']);
+        streamed = true;
+      }
+
+      void showEvent(Json event) {
+        if (_authorityRevoked) return;
+        if (event['type'] == 'runStarted' && images.isNotEmpty) {
+          pendingImagePaths = const [];
+        }
+        if (event['type'] == 'modelAttemptFailed' ||
+            event['type'] == 'modelAttemptAborted') {
+          streamed = false;
+        }
+        view.event(event);
+      }
+
+      final primary = s;
+      LocalCapabilities? expertSources;
+      LocalCapabilities openExpertSources() =>
+          expertSources ??= workspaceLocalCapabilities(
+            config,
+            workspace.path,
+            discoverSkills: true,
+          );
+      TurnOutcome? routed;
+      try {
+        routed = await _handoff(primary, openExpertSources).dispatch(
+          id,
+          message,
+          limits: (
+            maxTurns: execution?.maxTurns,
+            tokenBudget: profile['limits']?['turnTokens'] as int?,
+            costLimit: cliBudget ?? micros(profile['limits']?['turnCost']),
+            deadline: null,
+          ),
+          resume: resume,
+          permissionMode: policy.permissionMode,
+          images: images,
+          cancel: token,
+          run: (expert, limits) async {
+            if (addTokens != null || addCost != null) {
+              throw const FormatException(
+                'Expert turns retain their original limits.',
+              );
+            }
+            s = _executingExpert = expert;
+            final scope = expert.agent!;
+            _expertOwner = scope.definition.name;
+            final chosen = _memberProfile(scope.definition);
+            final expertClient = scope.buildClient();
+            rate = (model: usageModel(chosen), prices: chosen['prices']);
+            turnConnection = chosen['connection'] ?? chosen['provider'];
+            final expertPrices = executionPrices(chosen, limits.costLimit);
+            line('Owner: ${scope.definition.name} · /return');
+            return expert.submit(
+              id,
+              message,
+              null,
+              (_) async => false,
+              client: expertClient,
+              redactInputEvidence: expertClient is ScriptedClient
+                  ? (text, found) => redactScriptedMcpInput(
+                      text,
+                      found,
+                      (value) => redactApprovalValue(value) != value,
+                      knownScalar: isApprovalCredentialScalar,
+                    )
+                  : null,
+              policy: PolicyOptions(
+                agent: scope,
+                permissionMode: policy.permissionMode,
+                policyHome: Directory(p.join(config.store.path, 'policy')),
+                capabilities: openExpertSources().tools,
+                privatePaths: [config.file.path, config.store.path],
+                decideWithReason: execution == null ? view.approve : null,
+                model: chosen,
+              ),
+              images: images,
+              resume: resume,
+              expectedPauseSequence: expectedPauseSequence,
+              cancel: token,
+              maxTurns: limits.maxTurns,
+              tokenBudget: limits.tokenBudget,
+              costLimit: limits.costLimit,
+              deadline: limits.deadline,
+              prices: expertPrices == null
+                  ? null
+                  : {...expertPrices, 'key': modelLabel(rate.model, l)},
+              outputReserve: chosen['maxOutputTokens'],
+              contextWindow: chosen['contextWindow'],
+              compactionRatio: chosen['contextCompactionRatio'] as num?,
+              strictLimits: strictLimits || execution != null,
+              nonInteractive: execution != null,
+              pauseOnUnansweredQuestion: pauseOnUnansweredQuestion,
+              promptQuestion: execution == null ? view.ask : null,
+              validateAnswer: validateAnswer,
+              logDeltas: config.secrets.isEmpty && validateAnswer == null,
+              onDelta: showDelta,
+              onEvent: showEvent,
+            );
+          },
+        );
+      } finally {
+        _executingExpert = null;
+        await expertSources?.close();
+        if (_memberAuthorized()) _expertOwner = _handoff(primary).fileOwner;
+      }
+
+      if (routed != null) outcome = routed;
+      final orchestrator = routed == null ? taskRuntime : null;
       final taskProfile = Map<String, dynamic>.of(profile);
       var request = id;
       var resuming = resume;
-      while (true) {
+      while (routed == null) {
         outcome = await s.submit(
           request,
           message,
@@ -1235,20 +1397,8 @@ class AgentController {
           addTokens: request == id ? addTokens : null,
           addCost: request == id ? addCost : null,
           promptQuestion: execution == null ? view.ask : null,
-          onDelta: (e) {
-            view.delta(e['text']);
-            streamed = true;
-          },
-          onEvent: (e) {
-            if (_authorityRevoked) return;
-            if (e['type'] == 'runStarted' && images.isNotEmpty) {
-              pendingImagePaths = const [];
-            }
-            if (e['type'] == 'modelAttemptFailed' ||
-                e['type'] == 'modelAttemptAborted')
-              streamed = false;
-            view.event(e);
-          },
+          onDelta: showDelta,
+          onEvent: showEvent,
         );
         await requireMemberAuthority();
         final pause = s.transcript.pause;
@@ -1281,21 +1431,30 @@ class AgentController {
       }
       lastTurnStatus = outcome.status;
       view.finishStream();
+      if (routed?.status == 'paused') {
+        line('Expert turn paused. Use /resume-expert or /return.');
+      }
+      final transcript = identical(s, primary) || outcome.status != 'cancelled'
+          ? s.transcript
+          : null;
+      lastTurnTranscript = transcript;
       if (execution != null ||
           outcome.duplicate ||
           outcome.status == 'paused') {
         return outcome;
       }
       if (outcome.status == 'cancelled') {
-        view.cancelled(completedSteps(s.transcript.events, outcome.turnId));
+        view.cancelled(
+          completedSteps(transcript?.events ?? const [], outcome.turnId),
+        );
       } else if (outcome.status != 'completed') {
         final reason =
-            s.transcript.finishes[outcome.turnId]?['reason'] ??
+            transcript?.finishes[outcome.turnId]?['reason'] ??
             outcome.answer ??
             'unknown reason';
         line('error: turn ${outcome.status}: $reason');
         if (turnConnection != null &&
-            s.transcript.events.any(
+            (transcript?.events ?? const []).any(
               (e) =>
                   e['runId'] == outcome.turnId &&
                   e['type'] == 'modelAttemptFailed' &&
@@ -1312,8 +1471,13 @@ class AgentController {
       } else if (!streamed && outcome.answer != null) {
         view.nonStreamedAnswer(outcome.answer!);
       }
-      if (outcome.code == 0) queued = s.queuedInput;
-      showTurnUsageFooter(outcome.turnId, rate: rate);
+      if (outcome.code == 0 && identical(s, primary)) queued = s.queuedInput;
+      showUsageFooter(
+        (transcript?.events ?? const []).where(
+          (row) => row['runId'] == outcome.turnId,
+        ),
+        rate: rate,
+      );
     } finally {
       active = null;
       try {

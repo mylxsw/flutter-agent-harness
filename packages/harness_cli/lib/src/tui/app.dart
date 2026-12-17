@@ -368,7 +368,10 @@ class _HarnessState extends State<HarnessApp> {
   /// it. Returns whether anything was recovered.
   Future<bool> recoverSession() async {
     final session = ui.agent.session;
-    if (session == null || ui.agent.active != null) return false;
+    if (session == null ||
+        ui.agent.active != null ||
+        ui.agent.expertOwner != null)
+      return false;
     try {
       if (!await session.recover(onInputStatus: ui.event)) return false;
     } on Object catch (e) {

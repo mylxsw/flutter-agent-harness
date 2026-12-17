@@ -285,8 +285,8 @@ extension _Panels on _HarnessState {
         span('Agent revoked · /agents to reselect', color: palette.amber),
       ]);
     }
-    final permissionMode = agent.permissionMode;
-    final member = agent.member?.definition.name;
+    final permissionMode = agent.effectivePermissionMode;
+    final member = agent.expertOwner ?? agent.member?.definition.name;
     final compact = width < _compactTerminalWidth;
     final approving = ui.picker?.kind == PickerKind.approval;
     final fullDecision = l('waiting for your decision', '等待你的决定');
@@ -311,7 +311,11 @@ extension _Panels on _HarnessState {
       mode,
       if (!compact && !approving && !agent.sandboxAvailable)
         span(l('  no sandbox', '  无沙箱'), color: palette.dim),
-      if (!approving) span(' ⇧Tab', color: palette.faint),
+      if (!approving)
+        span(
+          agent.expertOwner == null ? ' ⇧Tab' : ' /return',
+          color: palette.faint,
+        ),
     ];
     final lastContext = contextAttempt?.context;
     final window = (agent.profile['contextWindow'] as int?) ?? 128000;

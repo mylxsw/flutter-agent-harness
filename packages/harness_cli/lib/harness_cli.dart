@@ -85,7 +85,10 @@ class Harness {
             positional.firstOrNull == 'exec' && !flags.containsKey('-p')
             ? positional.skip(1).toList()
             : positional;
-        return await (daemon && !standalone && !flags.containsKey('--local')
+        return await (daemon &&
+                !standalone &&
+                !flags.containsKey('--local') &&
+                Settings(host, flags).expertRoutes.isEmpty
             ? runDaemonExec(host, flags, words, images)
             : runExec(host, flags, words, images));
       }
@@ -200,7 +203,9 @@ class Harness {
           return setup.terminated ? 143 : 0;
         case '':
           final workspace = commandWorkspace(config);
-          final remote = daemon && !standalone ? daemonSessions(config) : null;
+          final remote = daemon && !standalone && config.expertRoutes.isEmpty
+              ? daemonSessions(config)
+              : null;
           final tui = useTui(
             host.terminal.inputIsTerminal,
             host.terminal.outputIsTerminal,
