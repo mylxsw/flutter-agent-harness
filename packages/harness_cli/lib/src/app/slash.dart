@@ -5,7 +5,7 @@ const slashUsage = {
   '/agent': '/agent',
   '/return': '/return',
   '/resume-expert': '/resume-expert',
-  '/resolve-expert': '/resolve-expert CALL RECEIPT',
+  '/resolve-expert': '/resolve-expert [CALL RECEIPT]',
   '/archive': '/archive',
   '/model': '/model [MODEL|ALIAS]',
   '/connect': '/connect [NAME]',
@@ -103,7 +103,7 @@ List<String> parseSlash(String input) {
       words.length == 1 ||
           words.length == 2 && const {'inspect', 'now'}.contains(words[1]),
     '/resume' => words.length <= 2,
-    '/resolve-expert' => words.length == 3,
+    '/resolve-expert' => words.length == 1 || words.length == 3,
     '/resolve' =>
       words.length == 2 || words.length == 3 && words[2] == '--terminate',
     '/rules' =>

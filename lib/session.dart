@@ -592,7 +592,7 @@ class SessionStore {
             FileSystemEntityType.directory &&
         FileSystemEntity.typeSync(journal, followLinks: false) ==
             FileSystemEntityType.file) {
-      final first = Session.history(direct).firstOrNull;
+      final first = Session.header(direct);
       if (first?['type'] == 'sessionCreated' && first?['sessionId'] == id) {
         return direct;
       }

@@ -6,6 +6,7 @@
 import codecs
 import json
 import os
+import re
 import select
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from pty_models import ScreenTerminal, finish, settle, submit
+from pty_models import LineTerminal, ScreenTerminal, finish, settle, submit
 
 
 class Recorder(ScreenTerminal):
@@ -25,6 +26,10 @@ class Recorder(ScreenTerminal):
         self.frames = frames
         self.origin = origin
         self.decoder = codecs.getincrementaldecoder("utf-8")()
+
+    def send(self, data):
+        self.frames.append([round(time.monotonic() - self.origin, 5), "i", data.decode("utf-8")])
+        super().send(data)
 
     def drain(self, timeout):
         if select.select([self.master], [], [], timeout)[0]:
@@ -54,6 +59,14 @@ def wait_for(terminal, predicate):
         terminal.drain(0.1)
 
 
+def finish_with_summary(terminal, summary):
+    terminal.send(b"/exit\r")
+    terminal.expect(summary)
+    terminal.expect(b"HARNESS_SMOKE_EXIT_0")
+    os.write(terminal.release_fd, b"verified\n")
+    assert terminal.process.wait(timeout=15) == 0
+
+
 def terminal_flow(args, env, store, columns, out, requests):
     frames = []
     origin = time.monotonic()
@@ -73,12 +86,15 @@ def terminal_flow(args, env, store, columns, out, requests):
         submit(first, "first followup")
         wait_for(first, lambda: sum(r.get("status") == "completed" for r in rows(store)) == 2)
         assert [r["model"] for r in requests[-2:]] == ["editor", "editor"]
-        finish(first)
+        finish_with_summary(first, b"(2 turns, 310 tokens)")
     finally:
         first.close()
     second = Recorder([*args, "--session", session], env, columns, frames, origin)
     try:
         second.see("editor")
+        wait_for(second, lambda: any(
+            "editor" in line and "plan" in line for line in second.screen.text().splitlines()
+        ))
         for prompt, key in [("hold escape", b"\x1b"), ("hold interrupt", b"\x03")]:
             submit(second, prompt)
             wait_for(second, lambda: requests[-1]["message"] == prompt)
@@ -100,12 +116,17 @@ def terminal_flow(args, env, store, columns, out, requests):
         second.see("Reply from primary")
         second.see("Describe a task or ask a question…")
         settle(second, 0.2)
-        assert "Describe a task or ask a question…" in second.screen.text()
+        expected = "│ ›  Describe a task or ask a question"
+        line, = [line.strip() for line in second.screen.text().splitlines() if expected in line]
+        if columns == 46:
+            assert line == "│ ›  Describe a task or ask a question…    │", line
+        else:
+            assert line == "│ ›  Describe a task or ask a question…   @ file · / commands · ! shell                          │", line
         assert [r["model"] for r in requests[-4:]] == ["editor", "editor", "editor", "primary"]
         assert sum(r["type"] == "expertReturned" for r in rows(store)) == 1
         assert sum(r.get("message") == "primary followup" for r in rows(store)) == 1
         (out / f"screen-{columns}.txt").write_text(second.screen.text(), encoding="utf-8")
-        finish(second)
+        finish_with_summary(second, b"(6 turns,")
     finally:
         second.close()
         header = {"version": 2, "width": columns, "height": 24, "title": "Expert handoff"}
@@ -142,6 +163,116 @@ def benchmark(args, env, store, expected, requests, origin):
     return {"completed": len(samples), "requests": len(observed), "elapsed_ms": samples,
             "request_received_ms": receive_samples,
             "duplicate_requests": len(observed) - len(samples)}
+
+
+def resident(args, env, store, expected, requests, origin):
+    terminal = LineTerminal([*args, "--store", str(store), "--plain"], env)
+    start = len(requests)
+    samples, receive_samples = [], []
+    try:
+        terminal.expect(b"you> ")
+        for text, model in zip(["edit: benchmark", "followup one", "followup two"], expected):
+            before = len(requests)
+            begin = time.monotonic()
+            terminal.send(text.encode() + b"\r")
+            terminal.expect(f"Reply from {model}".encode())
+            terminal.expect(b"you> ")
+            samples.append(round((time.monotonic() - begin) * 1000, 2))
+            assert len(requests) == before + 1
+            receive_samples.append(round(requests[before]["time_ms"] - (begin - origin) * 1000, 2))
+        finish(terminal)
+    finally:
+        terminal.close()
+    observed = requests[start:]
+    assert [item["model"] for item in observed] == expected
+    return {"completed": len(samples), "requests": len(observed), "elapsed_ms": samples,
+            "request_received_ms": receive_samples,
+            "duplicate_requests": len(observed) - len(samples)}
+
+
+def recovery(candidate, fixture, out):
+    """Discover and reconcile a revoked expert through the compiled TUI."""
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    fixture = Path(fixture).resolve()
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("HARNESS_") and not key.endswith("_API_KEY")}
+    env["HARNESS_LANG"] = "en"
+    env["PATH"] = str(fixture.parent) + os.pathsep + env["PATH"]
+    with tempfile.TemporaryDirectory(prefix="handoff-recovery-", dir="/tmp") as temporary:
+        root = Path(temporary)
+        workspace = root / "work"
+        workspace.mkdir()
+        (workspace / "note.txt").write_text("original", encoding="utf-8")
+        store = root / "store"
+        config = root / "config.json"
+        settings = {
+            "schemaVersion": 2,
+            "defaultModel": "scripted:test",
+            "agents": {"editor": {
+                "model": "scripted:test", "instructions": "Inspect the request.",
+                "tools": ["capability_discover", "mcp_discover", "mcp_invoke"],
+                "mcp": ["unknown"],
+            }},
+            "expertRoutes": {"editor": ["mcp list unknown"]},
+            "capabilities": {str(workspace.resolve()): {"mcp": {
+                "unknown": {"executable": fixture.name, "args": ["unknown"]},
+            }}},
+        }
+        config.write_text(json.dumps(settings), encoding="utf-8")
+        config.chmod(0o600)
+        args = [str(Path(candidate).resolve()), "--standalone", "--workspace", str(workspace),
+                "--config", str(config), "--store", str(store)]
+        plain = LineTerminal([*args, "--plain"], env)
+        try:
+            plain.expect(b"you> ")
+            plain.send(b"mcp list unknown\r")
+            plain.expect(b"approve> ")
+            plain.send(b"y\r")
+            plain.expect(b'"id":"mcp:unknown:echo"')
+            plain.expect(b"you> ")
+            plain.send(b'mcp call unknown echo {"text":"once"}\r')
+            plain.expect(b"approve> ")
+            plain.send(b"y\r")
+            plain.expect(b"mcpOutcomeUnknown")
+            plain.expect(b"you> ")
+            finish(plain)
+        finally:
+            plain.close()
+        calls = (workspace / "unknown.log").read_text(encoding="utf-8").splitlines()
+        assert calls == ["launch", "call"], calls
+        del settings["agents"]
+        config.write_text(json.dumps(settings), encoding="utf-8")
+        session, = [row["sessionId"] for row in rows(store) if row["type"] == "expertHandoff"]
+        frames = []
+        terminal = Recorder([*args, "--session", session], env, 100, frames, time.monotonic())
+        try:
+            terminal.see("revoked")
+            submit(terminal, "/resolve-expert")
+            found = wait_for(terminal, lambda: re.search(
+                r"([a-zA-Z0-9_-]+) +mcp:unknown:echo +", terminal.screen.text()
+            ))
+            call = found[1]
+            submit(terminal, f"/resolve-expert {call} verified-fixture")
+            terminal.see("Verified outcome recorded.")
+            submit(terminal, "/return")
+            terminal.see("Owner: primary")
+            submit(terminal, "read note.txt")
+            terminal.see("original")
+            audit = [row for row in rows(store) if row["type"] == "toolReconciled"]
+            assert len(audit) == 1 and audit[0]["toolCallId"] == call
+            assert (workspace / "unknown.log").read_text().splitlines() == calls
+            (out / "recovery.json").write_text(json.dumps(
+                {"call": call, "reconciliations": len(audit), "fixture_actions": calls},
+            ) + "\n", encoding="utf-8")
+            finish(terminal)
+        finally:
+            terminal.close()
+            header = {"version": 2, "width": 100, "height": 24, "title": "Revoked expert recovery"}
+            (out / "recovery.cast").write_text(
+                "\n".join(json.dumps(row, ensure_ascii=False) for row in [header, *frames]) + "\n",
+                encoding="utf-8",
+            )
 
 
 def main(candidate, baseline, out, mode=None):
@@ -201,12 +332,13 @@ def main(candidate, baseline, out, mode=None):
                 config.write_text(json.dumps({
                     "schemaVersion": 2,
                     "defaultModel": "fixture/primary",
+                    "aliases": {"primary-profile": {"model": "fixture/primary"}},
                     "connections": {"fixture": {
                         "protocol": "openai", "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
                         "noAuth": True, "discovery": "off", "stream": False,
                     }},
                     "agents": {
-                        "editor": {"model": "fixture/editor", "instructions": "Edit text."},
+                        "editor": {"model": "fixture/editor", "instructions": "Edit text.", "permissionMode": "plan"},
                         "auditor": {"model": "fixture/auditor", "instructions": "Check text."},
                     },
                     "expertRoutes": {"editor": ["edit", "either"], "auditor": ["either"]},
@@ -215,7 +347,7 @@ def main(candidate, baseline, out, mode=None):
                 common = ["--standalone", "--config", str(config), "--workspace", str(workspace)]
                 baseline_args = [str(Path(baseline).resolve()), *common]
                 candidate_args = [str(Path(candidate).resolve()), *common]
-                if mode in ("--matrix-only", "--diagnose-named"):
+                if mode in ("--matrix-only", "--diagnose-named", "--resident-only"):
                     default_config = root / "default.json"
                     settings = json.loads(config.read_text(encoding="utf-8"))
                     del settings["expertRoutes"]
@@ -227,18 +359,21 @@ def main(candidate, baseline, out, mode=None):
                         ("baseline", baseline_args, ["primary"] * 3),
                         ("candidate_default", default_args, ["primary"] * 3),
                         ("candidate_handoff", candidate_args, ["editor"] * 3),
+                        ("candidate_named", [*default_args, "--agent", "editor"], ["editor"] * 3),
                     ]
                     if mode == "--diagnose-named":
                         variants = [
                             ("candidate_named", [*default_args, "--agent", "editor"], ["editor"] * 3),
-                            variants[-1],
+                            variants[2],
                         ]
                     results = []
-                    for index in range(len(variants)):
+                    sample = resident if mode == "--resident-only" else benchmark
+                    rounds = 1 if mode == "--resident-only" else len(variants)
+                    for index in range(rounds):
                         for label, args, recipients in variants[index:] + variants[:index]:
                             results.append({
                                 "round": index + 1, "variant": label,
-                                **benchmark(args, env, root / f"{label}-{index}",
+                                **sample(args, env, root / f"{label}-{index}",
                                             recipients, requests, started),
                             })
                     (out / "matrix.json").write_text(
@@ -252,15 +387,31 @@ def main(candidate, baseline, out, mode=None):
                     "candidate": benchmark(candidate_args, env, root / "candidate",
                                            ["editor", "editor", "editor"], requests, started),
                 }
+                bad = json.loads(config.read_text(encoding="utf-8"))
+                bad["agents"]["editor"]["model"] = "missing/editor"
+                bad_config = root / "bad.json"
+                bad_config.write_text(json.dumps(bad), encoding="utf-8")
+                bad_config.chmod(0o600)
+                bad_args = [str(bad_config) if arg == str(config) else arg for arg in candidate_args]
+                before = len(requests)
+                rejected = subprocess.run([*bad_args, "--store", str(root / "bad"), "exec",
+                                           "edit: invalid model"],
+                                          capture_output=True, text=True, env=env, timeout=20)
+                assert rejected.returncode == 1, rejected
+                assert not any(row["type"] == "expertHandoff" for row in rows(root / "bad"))
+                assert len(requests) == before
+                (out / "configuration-error.txt").write_text(rejected.stderr, encoding="utf-8")
                 before = len(requests)
                 error = subprocess.run([*candidate_args, "--store", str(root / "ambiguity"),
                                         "exec", "either: match"],
                                        capture_output=True, text=True, env=env, timeout=20)
                 assert error.returncode == 1 and "Ambiguous expert request" in error.stderr, error
                 assert len(requests) == before
+                (out / "ambiguity.txt").write_text(error.stderr, encoding="utf-8")
                 for columns in (100, 46):
                     begin = len(requests)
-                    terminal_flow(candidate_args, env, root / f"pty-{columns}", columns, out, requests)
+                    terminal_flow([*candidate_args, "--profile", "primary-profile"],
+                                  env, root / f"pty-{columns}", columns, out, requests)
                     results[f"pty_{columns}"] = {"requests": len(requests) - begin}
                 (out / "metrics.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
         finally:
@@ -272,4 +423,7 @@ def main(candidate, baseline, out, mode=None):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    if len(sys.argv) == 5 and sys.argv[4] == "--recovery-only":
+        recovery(*sys.argv[1:4])
+    else:
+        main(*sys.argv[1:])

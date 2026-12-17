@@ -65,6 +65,7 @@ ExpertHandoff router(
   ExpertRoutes({
     'editor': ['edit'],
     'other': ['other', 'either'],
+    'primary': ['back'],
     'editor2': ['either'],
   }),
   (name) => name == 'editor' ? expert : throw StateError('Unconfigured expert'),
@@ -417,18 +418,281 @@ void main() {
     },
   );
 
+  for (final capped in [false, true]) {
+    test(
+      'cost admission rejects missing and incompatible rates (session cap: $capped)',
+      () async {
+        final sessions = Sessions(ExampleStore());
+        final received = <(String, List<Json>)>[];
+        final primary = DurableSession.stored(
+          sessions.session(await sessions.create(workspace: workspace)),
+        );
+        addTearDown(primary.close);
+        if (capped) {
+          await primary.setBudget('cap', null, 1000, {'currency': 'USD'});
+        }
+        final route = router(
+          primary,
+          sessions,
+          member(RecordingModel('editor', received)),
+        );
+        for (final quote in <Json?>[
+          null,
+          {'currency': 'EUR', 'inputPerMillion': 1, 'outputPerMillion': 1},
+        ]) {
+          final request = newId();
+          await expectLater(
+            route.dispatch(
+              request,
+              'edit: fixture',
+              limits: (
+                maxTurns: null,
+                tokenBudget: null,
+                costLimit: capped ? null : 1000,
+                deadline: null,
+              ),
+              run: (session, _) => session.submit(
+                request,
+                'edit: fixture',
+                null,
+                (_) async => false,
+                prices: quote,
+                outputReserve: 8,
+              ),
+            ),
+            throwsFormatException,
+          );
+        }
+        expect(received, isEmpty);
+      },
+    );
+  }
+
+  test(
+    'resume keeps the earliest deadline across legacy extensions and reopen',
+    () async {
+      final sessions = Sessions(ExampleStore());
+      final received = <(String, List<Json>)>[];
+      final expert = member(RecordingModel('editor', received));
+      final id = await sessions.create(workspace: workspace);
+      var primary = DurableSession.stored(sessions.session(id));
+      var handoff = router(primary, sessions, expert);
+      final d1 = DateTime.utc(2050);
+      final d2 = d1.add(const Duration(hours: 1));
+      final request = newId();
+      final initial = await handoff.dispatch(
+        request,
+        'edit: deadline',
+        limits: (maxTurns: null, tokenBudget: 0, costLimit: null, deadline: d1),
+        run: (session, _) => session.submit(
+          request,
+          'edit: deadline',
+          null,
+          (_) async => false,
+          clock: () => d1.subtract(const Duration(minutes: 1)),
+          outputReserve: 8,
+        ),
+      );
+      expect(initial?.status, 'paused');
+      final activation = (await primary.read()).events.singleWhere(
+        (row) => row['type'] == 'expertHandoff',
+      );
+      final repository = sessions.session(activation['expertSession']);
+      final journal = await repository.open();
+      journal.record({
+        'type': 'budgetExtended',
+        'runId': initial!.turnId,
+        'deadline': d2.toIso8601String(),
+        'requestId': 'old-resume',
+      });
+      await journal.close();
+      await primary.close();
+      primary = DurableSession.stored(sessions.session(id));
+      handoff = router(primary, sessions, expert);
+      for (var i = 0; i < 2; i++) {
+        final retry = newId();
+        final outcome = await handoff.dispatch(
+          retry,
+          '',
+          resume: true,
+          limits: (
+            maxTurns: null,
+            tokenBudget: null,
+            costLimit: null,
+            deadline: d2,
+          ),
+          run: (session, _) => session.submit(
+            retry,
+            '',
+            null,
+            (_) async => false,
+            resume: true,
+            clock: () => d1.add(const Duration(minutes: 1)),
+          ),
+        );
+        expect(outcome?.answer, 'Deadline reached.');
+      }
+      expect(received, isEmpty);
+      expect(
+        (await repository.history()).where(
+          (row) => row['type'] == 'budgetExtended',
+        ),
+        hasLength(1),
+      );
+      await primary.close();
+    },
+  );
+
+  test(
+    'resume rejects a legacy cost-bound checkpoint without prices',
+    () async {
+      final sessions = Sessions(ExampleStore());
+      final received = <(String, List<Json>)>[];
+      final expert = member(RecordingModel('editor', received));
+      final id = await sessions.create(workspace: workspace);
+      var primary = DurableSession.stored(sessions.session(id));
+      var handoff = router(primary, sessions, expert);
+      final admitted = await handoff.dispatch(
+        'start',
+        'edit: cost',
+        limits: (
+          maxTurns: null,
+          tokenBudget: 0,
+          costLimit: 1000,
+          deadline: null,
+        ),
+        run: (session, _) => session.submit(
+          'start',
+          'edit: cost',
+          null,
+          (_) async => false,
+          outputReserve: 8,
+          prices: {
+            'currency': 'USD',
+            'inputPerMillion': 1,
+            'outputPerMillion': 1,
+          },
+        ),
+      );
+      expect(admitted?.status, 'paused');
+      final activation = (await primary.read()).events.singleWhere(
+        (row) => row['type'] == 'expertHandoff',
+      );
+      final repository = sessions.session(activation['expertSession']);
+      final journal = await repository.open();
+      journal.record({
+        'type': 'constraintsDeclared',
+        'runId': admitted!.turnId,
+        'costMicros': 1000,
+      });
+      await journal.close();
+      await primary.close();
+      primary = DurableSession.stored(sessions.session(id));
+      handoff = router(primary, sessions, expert);
+      for (final id in ['resume-one', 'resume-two']) {
+        await expectLater(
+          handoff.dispatch(
+            id,
+            '',
+            resume: true,
+            limits: limits,
+            run: (session, _) => session.submit(
+              id,
+              '',
+              null,
+              (_) async => false,
+              resume: true,
+              prices: {
+                'currency': 'USD',
+                'inputPerMillion': 1,
+                'outputPerMillion': 1,
+              },
+            ),
+          ),
+          throwsFormatException,
+        );
+      }
+      expect(received, isEmpty);
+      expect(
+        (await repository.history()).where(
+          (row) => row['type'] == 'runResumed',
+        ),
+        isEmpty,
+      );
+      await primary.close();
+    },
+  );
+
+  test(
+    'return retries after a failed root commit and fences the old session',
+    () async {
+      final storage = ExampleStore();
+      final sessions = Sessions(storage);
+      final received = <(String, List<Json>)>[];
+      final expert = member(RecordingModel('editor', received));
+      final id = await sessions.create(workspace: workspace);
+      var primary = DurableSession.stored(sessions.session(id));
+      var handoff = router(primary, sessions, expert);
+      await primary.setBudget('meter', 1000, null, null);
+      late DurableSession former;
+      final result = await handoff.dispatch(
+        'turn',
+        'edit: once',
+        limits: limits,
+        run: (session, _) {
+          former = session;
+          return submit(session, 'turn', 'edit: once');
+        },
+      );
+      expect(result?.status, 'completed');
+      storage.beforeCommit = (batch) async {
+        if (batch.rows.any((row) => row['type'] == 'expertReturned')) {
+          throw StateError('fixture lost root commit');
+        }
+      };
+      await expectLater(handoff.returnToPrimary(), throwsStateError);
+      storage.beforeCommit = null;
+      await primary.close();
+      primary = DurableSession.stored(sessions.session(id));
+      handoff = router(primary, sessions, expert);
+      expect(await handoff.owner(), 'editor');
+      await handoff.returnToPrimary();
+      await handoff.returnToPrimary();
+      expect(await handoff.owner(), isNull);
+      final evidence = await sessions.session(id).history();
+      expect(
+        evidence.where((row) => row['type'] == 'expertReturned'),
+        hasLength(1),
+      );
+      expect(
+        evidence.where((row) => row['type'] == 'budgetSettled'),
+        hasLength(1),
+      );
+      await expectLater(
+        submit(former, 'late', 'cannot write'),
+        throwsStateError,
+      );
+      expect(received, hasLength(1));
+      await primary.close();
+    },
+  );
+
   test(
     'uncertain writes block return pending a verified operator receipt',
     () async {
       final sessions = Sessions(ExampleStore());
       final received = <(String, List<Json>)>[];
       final root = member(RecordingModel('primary', received, tool: 'publish'));
+      var revoked = false;
       final expert = member(
         RecordingModel('editor', received, tool: 'publish'),
+        check: () {
+          if (revoked) throw StateError('revoked');
+        },
       );
       final id = await sessions.create(workspace: workspace, agent: root);
-      final primary = DurableSession.stored(sessions.session(id), agent: root);
-      final handoff = router(primary, sessions, expert);
+      var primary = DurableSession.stored(sessions.session(id), agent: root);
+      var handoff = router(primary, sessions, expert);
       var actions = 0;
       final result = await handoff.dispatch(
         'unknown',
@@ -452,21 +716,42 @@ void main() {
         ),
       );
       expect(result?.status, 'failed');
-      await expectLater(handoff.returnToPrimary(), throwsStateError);
-      expect(await handoff.owner(), 'editor');
+      await primary.close();
+      revoked = true;
+      primary = DurableSession.stored(sessions.session(id), agent: root);
+      handoff = router(primary, sessions, expert);
+      final pending = (await handoff.pendingEffects()).single;
+      expect(pending.capability, 'publish');
+      await expectLater(
+        handoff.returnToPrimary(),
+        throwsA(
+          isA<ExpertEffectPending>().having(
+            (e) => e.call,
+            'call',
+            pending.call,
+          ),
+        ),
+      );
+      for (var retry = 0; retry < 2; retry++) {
+        await handoff.acknowledgeEffect(
+          pending.call,
+          'operator-fixture',
+          (scope, _, requested, _, effect) =>
+              scope == workspace &&
+              requested == pending.call &&
+              effect.id == 'publish',
+        );
+      }
+      expect(await handoff.pendingEffects(), isEmpty);
       final receipt = (await primary.read()).events.singleWhere(
         (row) => row['type'] == 'expertHandoff',
       );
-      final child = Transcript.fold(
-        await sessions.session(receipt['expertSession']).history(),
+      final child = await sessions.session(receipt['expertSession']).history();
+      expect(
+        child.where((row) => row['type'] == 'toolReconciled'),
+        hasLength(1),
       );
-      final call = child.unresolved.single['toolCallId'] as String;
-      await handoff.acknowledgeEffect(
-        call,
-        'operator-fixture',
-        (scope, _, requested, _, effect) =>
-            scope == workspace && requested == call && effect.id == 'publish',
-      );
+      expect(received, hasLength(1));
       await handoff.returnToPrimary();
       expect(await handoff.owner(), isNull);
       expect(actions, 1);

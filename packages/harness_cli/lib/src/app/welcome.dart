@@ -55,7 +55,7 @@ class WelcomeBlock extends Block {
       notes: agent.member == null ? agent.notes : null,
       missingKey: agent.client == null,
       resumed: session != null,
-      resumedTurns: session?.transcript.starts.length ?? 0,
+      resumedTurns: agent.logicalTurns,
       demo: agent.demo,
       recent: recent,
     );

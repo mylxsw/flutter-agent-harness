@@ -1346,6 +1346,71 @@ void main() {
     },
   );
 
+  test(
+    'revoked expert reconciliation is discoverable from the primary CLI',
+    () async {
+      final settings = jsonDecode(config.readAsStringSync()) as Json;
+      settings['agents'] = {
+        'editor': {
+          'model': 'scripted:test',
+          'instructions': 'Handle the inspection.',
+          'tools': ['capability_discover', 'mcp_discover', 'mcp_invoke'],
+          'mcp': ['unknown'],
+        },
+      };
+      settings['expertRoutes'] = {
+        'editor': ['mcp list unknown'],
+      };
+      config.writeAsStringSync(jsonEncode(settings));
+      await drive([
+        send('you> ', 'mcp list unknown'),
+        send('approve> ', 'y'),
+        send(
+          '"id":"mcp:unknown:echo"',
+          'mcp call unknown echo {"text":"once"}',
+        ),
+        send('approve> ', 'y'),
+        send('mcpOutcomeUnknown', '/exit'),
+      ]);
+      expect(log('unknown'), ['launch', 'call']);
+      settings.remove('agents');
+      config.writeAsStringSync(jsonEncode(settings));
+      final listing = await drive(
+        [send('you> ', '/resolve-expert'), send('RECEIPT.', '/exit')],
+        extra: ['--resume'],
+      );
+      final call = RegExp(
+        r'/resolve-expert ([a-zA-Z0-9_-]+) RECEIPT',
+      ).firstMatch(listing)!.group(1)!;
+      expect(listing, isNot(contains('{"text":"once"}')));
+      await drive(
+        [
+          send('you> ', '/return'),
+          send(
+            'RECEIPT after checking',
+            '/resolve-expert $call verified-fixture',
+          ),
+          send(
+            'Verified outcome recorded.',
+            '/resolve-expert $call verified-fixture',
+          ),
+          send('Verified outcome recorded.', '/return'),
+          send('Owner: primary', 'read note.txt'),
+          send('original', '/exit'),
+        ],
+        extra: ['--resume'],
+      );
+      final journal = Directory(
+        p.join(store.path, 'agent-sessions', 'handoffs'),
+      ).listSync().whereType<Directory>().single;
+      final reconciled = Session.history(
+        journal,
+      ).where((row) => row['type'] == 'toolReconciled').single;
+      expect(reconciled['toolCallId'], call);
+      expect(log('unknown'), ['launch', 'call']);
+    },
+  );
+
   test('model-writable configuration cannot register launchers', () async {
     final inside = config.copySync(p.join(work.path, 'config.json'));
     final process = await start([], inside);

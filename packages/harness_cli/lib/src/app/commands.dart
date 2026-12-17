@@ -413,6 +413,10 @@ extension AgentCommands on AgentController {
           }
         }
       case '/resolve-expert':
+        if (arg == null) {
+          await showExpertEffects();
+          return;
+        }
         final primary = session;
         if (primary == null || interruptibleTurn != null) {
           throw const FormatException(

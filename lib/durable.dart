@@ -233,7 +233,8 @@ class DurableSession {
   final AgentBinding? agent;
   String? _handoffParent;
   BudgetCeiling Function(List<Json>)? _handoffBudget;
-  bool _handoffCostMetered = false;
+  String? _handoffCurrency;
+
   ({
     String request,
     String input,
@@ -2543,11 +2544,8 @@ class DurableSession {
       deadline = limits.deadline;
       maxTurns = limits.maxTurns;
       cancel = admission.cancel ?? cancel;
-      if (_handoffCostMetered && prices == null && !resume) {
-        throw StateError(
-          'Expert model pricing is required by the session budget.',
-        );
-      }
+      if (!resume)
+        ExpertHandoff.validatePricing(costLimit, _handoffCurrency, prices);
     }
     if (resume && images.isNotEmpty) {
       throw const FormatException('Attach images to a new turn');
@@ -2844,8 +2842,48 @@ class DurableSession {
           pause['reason'] == 'awaitingAnswer' ? 8 : 7,
           answer: 'Resume or cancel the paused turn',
         );
+      DateTime? expertDeadlineUpdate;
       if (resume) {
         turn = pause!['runId'];
+        if (_expertAdmission != null) {
+          final history = state.events.where((e) => e['runId'] == turn);
+          final original = history
+              .where((e) => e['type'] == 'constraintsDeclared')
+              .lastOrNull;
+          ExpertHandoff.validatePricing(
+            original?['costMicros'],
+            _handoffCurrency,
+            original?['prices'],
+          );
+          final requested = deadline;
+          DateTime? savedDeadline;
+          for (final row in history) {
+            if (row['deadline'] case final String saved) {
+              final bound = DateTime.parse(saved);
+              if (savedDeadline == null || bound.isBefore(savedDeadline)) {
+                savedDeadline = bound;
+              }
+            }
+          }
+          if (savedDeadline != null &&
+              (requested == null || !requested.isBefore(savedDeadline))) {
+            deadline = savedDeadline;
+          } else {
+            expertDeadlineUpdate = requested;
+          }
+          if (deadline case final bound?
+              when !(clock ?? wallClock)().isBefore(bound)) {
+            if (expertDeadlineUpdate != null) {
+              writer.record({
+                'type': 'budgetExtended',
+                'runId': turn,
+                'deadline': bound.toIso8601String(),
+                'requestId': request,
+              });
+            }
+            return TurnOutcome(turn, 'paused', 7, answer: 'Deadline reached.');
+          }
+        }
         // Check before consuming the checkpoint or extending any limits,
         // even when this turn does not expose task tools.
         if (client != null) {
@@ -2937,7 +2975,9 @@ class DurableSession {
       final limits = previousRows
           .where((e) => e['type'] == 'constraintsDeclared')
           .lastOrNull;
-      final requestedDeadline = resume ? deadline : null;
+      final requestedDeadline = _expertAdmission == null
+          ? (resume ? deadline : null)
+          : expertDeadlineUpdate;
       if (resume) {
         tokenBudget = limits?['tokenBudget'];
         costLimit = limits?['costMicros'];
@@ -2945,23 +2985,15 @@ class DurableSession {
         stallRepeat = limits?['stallRepeat'];
         if (_expertAdmission != null) {
           maxTurns = limits?['maxTurns'];
-          if (_handoffCostMetered && prices == null) {
-            throw StateError(
-              'The paused expert turn is missing its model pricing.',
-            );
-          }
-        }
-        final previousDeadline = previousRows
-            .where((e) => e['deadline'] != null)
-            .lastOrNull?['deadline'];
-        final savedDeadline = previousDeadline == null
-            ? null
-            : DateTime.parse(previousDeadline);
-        if (deadline == null ||
-            _expertAdmission != null &&
-                savedDeadline != null &&
-                savedDeadline.isBefore(deadline)) {
-          deadline = savedDeadline;
+        } else {
+          final previousDeadline =
+              previousRows
+                      .where((e) => e['deadline'] != null)
+                      .lastOrNull?['deadline']
+                  as String?;
+          deadline ??= previousDeadline == null
+              ? null
+              : DateTime.parse(previousDeadline);
         }
         outputReserve ??= limits?['outputReserve'];
       }
@@ -2976,7 +3008,7 @@ class DurableSession {
           'runId': turn,
           if (tokenBudget != null) 'tokenBudget': tokenBudget,
           if (costLimit != null) 'costMicros': costLimit,
-          if (costLimit != null || _handoffCostMetered) 'prices': prices,
+          if (costLimit != null || _handoffCurrency != null) 'prices': prices,
           if (_expertAdmission != null && maxTurns != null)
             'maxTurns': maxTurns,
           if (deadline != null) 'deadline': deadline.toIso8601String(),

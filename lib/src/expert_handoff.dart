@@ -68,6 +68,22 @@ typedef ExpertLimits = ({
   DateTime? deadline,
 });
 
+/// Safe operator identifier for an unresolved expert effect.
+typedef PendingExpertEffect = ({
+  String call,
+  String capability,
+  String revision,
+  SideEffect sideEffect,
+});
+
+final class ExpertEffectPending implements Exception {
+  const ExpertEffectPending(this.call);
+  final String call;
+  @override
+  String toString() =>
+      'Expert effect $call requires verification. Use /resolve-expert $call RECEIPT after checking the external outcome.';
+}
+
 /// A local or portable logical conversation. Only the user's routed request
 /// crosses the ownership boundary. Each activation gets a private transcript.
 final class ExpertHandoff {
@@ -93,10 +109,116 @@ final class ExpertHandoff {
       _activeExpert(await primary._authorizedHistory())?['expert']?['name']
           as String?;
 
-  String? get fileOwner {
+  ({String name, String? permissionMode})? get fileOwnership {
     final rows = Session.history(primary.directory).toList();
     primary._verifyScope(rows);
-    return _activeExpert(rows)?['expert']?['name'] as String?;
+    return _ownership(rows);
+  }
+
+  static ({String name, String? permissionMode})? _ownership(List<Json> rows) {
+    final active = _activeExpert(rows);
+    if (active == null) return null;
+    final mode = rows.reversed
+        .where(
+          (row) =>
+              row['expertSession'] == active['expertSession'] &&
+              row['effectivePermissionMode'] is String,
+        )
+        .firstOrNull;
+    return (
+      name: active['expert']['name'] as String,
+      permissionMode: mode?['effectivePermissionMode'] as String?,
+    );
+  }
+
+  String? get fileOwner => fileOwnership?.name;
+
+  void _verifyChild(List<Json> rows, String parent, Json activation) {
+    final header = rows.first;
+    if (header['handoffParent'] != parent ||
+        digest(header['agent']) != digest(activation['expert'])) {
+      throw StateError('Invalid expert journal binding.');
+    }
+  }
+
+  /// Read only reconciliation identifiers using primary authorization.
+  Future<List<PendingExpertEffect>> pendingEffects() async {
+    final rows = await primary._authorizedHistory();
+    final active = _activeExpert(rows);
+    if (active == null) return const [];
+    final child = await _repository(active['expertSession']).history();
+    _verifyChild(child, rows.first['sessionId'], active);
+    primary.agent?.checkAuthority();
+    return [
+      for (final row in Transcript.fold(child).unresolved)
+        if (externalEffectCapability(row) case final capability?)
+          (
+            call: row['toolCallId'] as String,
+            capability: capability['id'] as String,
+            revision: capability['revision'] as String,
+            sideEffect: SideEffect.values.byName(row['sideEffect']),
+          ),
+    ];
+  }
+
+  /// Logical usage evidence with no expert message, tool, or model contents.
+  Iterable<Json> fileUsageRows() sync* {
+    final rows = Session.history(primary.directory).toList();
+    primary._verifyScope(rows);
+    for (final activation in rows.where((r) => r['type'] == 'expertHandoff')) {
+      final child = Session.history(
+        _fileStore.resolveId(activation['expertSession']),
+      ).toList();
+      _verifyChild(child, rows.first['sessionId'], activation);
+      for (final row in child) {
+        if (const {
+          'runStarted',
+          'modelRequested',
+          'modelResponded',
+          'modelUsageReported',
+          'modelAttemptFailed',
+          'modelAttemptAborted',
+        }.contains(row['type'])) {
+          yield {
+            'type': row['type'],
+            'runId': row['runId'],
+            if (row['attemptId'] is String) 'attemptId': row['attemptId'],
+            if (row['usage'] case final Json usage)
+              'usage': {
+                for (final field in [
+                  'inputTokens',
+                  'outputTokens',
+                  'cachedInputTokens',
+                  'cacheWriteTokens',
+                  'reasoningTokens',
+                ])
+                  if (usage[field] is int) field: usage[field],
+                if (usage['source'] == 'estimated') 'source': 'estimated',
+              },
+          };
+        }
+      }
+    }
+  }
+
+  /// Ensure a bounded turn can be charged in its original currency.
+  static void validatePricing(
+    int? costLimit,
+    String? sessionCurrency,
+    Json? prices,
+  ) {
+    if (costLimit == null && sessionCurrency == null) return;
+    final currency = prices?['currency'] ?? 'USD';
+    if ((costLimit != null && currency != 'USD') ||
+        (sessionCurrency != null && currency != sessionCurrency) ||
+        ['inputPerMillion', 'outputPerMillion'].any((field) {
+          final rate = prices?[field];
+          return rate is! num || !rate.isFinite || rate < 0;
+        })) {
+      throw const FormatException(
+        'Expert cost limits require valid rates in the budget currency.',
+      );
+    }
   }
 
   Future<void> _commit(SessionJournal writer) async {
@@ -185,14 +307,10 @@ final class ExpertHandoff {
       final repository = _repository(id);
       final expert = await repository.open(redact: primary.redactJournal);
       try {
-        final header = expert.rows.first;
-        if (header['handoffParent'] != writer.sessionId ||
-            digest(header['agent']) != digest(active['expert'])) {
-          throw StateError('Invalid expert journal binding.');
-        }
+        _verifyChild(expert.rows, writer.sessionId, active);
         var transcript = Transcript.fold(expert.rows);
-        if (transcript.unresolved.isNotEmpty) {
-          throw StateError('Reconcile the outstanding effect before return.');
+        if (transcript.unresolved.firstOrNull case final pending?) {
+          throw ExpertEffectPending(pending['toolCallId']);
         }
         if (Transcript.pendingGrants(expert.rows).isNotEmpty) {
           throw const GrantRecoveryRequired();
@@ -266,18 +384,26 @@ final class ExpertHandoff {
       final repository = _repository(id);
       final rows = await repository.history();
       final header = rows.first;
-      if (header['handoffParent'] != writer.sessionId ||
-          digest(header['agent']) != digest(active['expert'])) {
-        throw StateError('Invalid expert journal binding.');
-      }
+      _verifyChild(rows, writer.sessionId, active);
       final row = Transcript.fold(rows).calls[call];
       final capability = row == null ? null : externalEffectCapability(row);
       if (capability == null) {
         throw StateError('No matching external effect for this receipt.');
       }
+      bool authorizePrimary(
+        String workspace,
+        String session,
+        String call,
+        String receipt,
+        ExternalEffect effect,
+      ) {
+        primary.agent?.checkAuthority();
+        return authorize(workspace, session, call, receipt, effect);
+      }
+
       final recovery = repository is FileSessionRepository
-          ? SessionEffectRecovery.file(repository.directory, authorize)
-          : SessionEffectRecovery.stored(_stored!.store, id, authorize);
+          ? SessionEffectRecovery.file(repository.directory, authorizePrimary)
+          : SessionEffectRecovery.stored(_stored!.store, id, authorizePrimary);
       await recovery.acknowledge(
         workspace: header['workspace'],
         session: id,
@@ -314,12 +440,28 @@ final class ExpertHandoff {
     bool resume = false,
     String permissionMode = 'default',
     Cancellation? cancel,
+    bool knownExpert = false,
+    void Function(AgentBinding, ExpertLimits, String? budgetCurrency)? prepare,
+    void Function(({String name, String? permissionMode})?)? onOwnership,
   }) async {
-    final snapshot = await primary._authorizedHistory();
-    if (_activeExpert(snapshot) == null &&
-        _expertRequest(snapshot, request) == null &&
-        (resume || routes.match(task) == null)) {
-      return null;
+    // File owners can go directly to the lease when a route is possible.
+    // A negative check must still inspect persisted ownership and replay.
+    String? matched;
+    FormatException? ambiguous;
+    if (!resume) {
+      try {
+        matched = routes.match(task);
+      } on FormatException catch (error) {
+        ambiguous = error;
+      }
+    }
+    if (!knownExpert && matched == null && ambiguous == null) {
+      final snapshot = await primary._authorizedHistory();
+      if (_activeExpert(snapshot) == null &&
+          _expertRequest(snapshot, request) == null) {
+        onOwnership?.call(null);
+        return null;
+      }
     }
     final writer = await primary._open(controlHandoff: true);
     final token = cancel ?? Cancellation();
@@ -346,6 +488,7 @@ final class ExpertHandoff {
         return null;
       }
       final active = _activeExpert(writer.rows);
+      onOwnership?.call(_ownership(writer.rows));
       final previous = _expertRequest(writer.rows, request);
       if (writer.rows.any(
         (row) =>
@@ -355,9 +498,8 @@ final class ExpertHandoff {
         throw StateError('This expert request was abandoned.');
       }
       final target = previous ?? active;
-      final name =
-          target?['expert']?['name'] as String? ??
-          (resume ? null : routes.match(task));
+      if (target == null && ambiguous != null) throw ambiguous;
+      final name = target?['expert']?['name'] as String? ?? matched;
       if (name == null) return null;
       final workspace = writer.rows.first['workspace'] as String?;
       if (workspace == null) {
@@ -387,6 +529,29 @@ final class ExpertHandoff {
           (previous['input'] != input || previous['resume'] != resume)) {
         throw const FormatException('Request id was used for different input.');
       }
+      final caps = writer.rows
+          .where(
+            (row) =>
+                row['type'] == 'constraintsDeclared' &&
+                row['scope'] == 'session',
+          )
+          .lastOrNull;
+      if (previous != null) {
+        limits = (
+          maxTurns: previous['maxTurns'],
+          tokenBudget: previous['tokenBudget'],
+          costLimit: previous['costLimit'],
+          deadline: DateTime.tryParse(previous['deadline'] ?? ''),
+        );
+      }
+      final currency = caps?['costMicros'] == null
+          ? null
+          : (caps?['prices']?['currency'] as String? ?? 'USD');
+      if (previous == null ||
+          active?['expertSession'] == target?['expertSession']) {
+        prepare?.call(binding, limits, currency);
+        binding.checkAuthority();
+      }
       var id = target?['expertSession'] as String?;
       if (id == null) {
         _idle(state);
@@ -413,16 +578,9 @@ final class ExpertHandoff {
         if (token.cancelled) return TurnOutcome(request, 'cancelled', 3);
       }
       final session = _session(id, writer.sessionId, binding);
-      final caps = writer.rows
-          .where(
-            (row) =>
-                row['type'] == 'constraintsDeclared' &&
-                row['scope'] == 'session',
-          )
-          .lastOrNull;
       if (caps != null) {
         final accounting = primary.engine?.orchestrator;
-        session._handoffCostMetered = caps['costMicros'] != null;
+        session._handoffCurrency = currency;
         session._handoffBudget = (history) => DurableSession._remaining(
           primary._taskBudgetDirectory(accounting),
           accounting,
@@ -457,8 +615,8 @@ final class ExpertHandoff {
                     'expertRequest',
                   }.contains(row['type']),
             );
-            final transcript = await session.read();
-            if (!transcript.events.any(
+            final history = await session._authorizedHistory();
+            if (!history.any(
               (row) =>
                   row['requestId'] == last['requestId'] &&
                   const {'runStarted', 'runResumed'}.contains(row['type']),
@@ -475,6 +633,7 @@ final class ExpertHandoff {
             'expert': binding.identity,
             'expertSession': id,
             'permissionMode': mode,
+            'effectivePermissionMode': binding.capMode(mode),
             'requestId': request,
             'input': input,
             'resume': resume,
@@ -484,14 +643,8 @@ final class ExpertHandoff {
             'deadline': limits.deadline?.toUtc().toIso8601String(),
           });
           await _commit(writer);
-        } else {
-          limits = (
-            maxTurns: previous['maxTurns'],
-            tokenBudget: previous['tokenBudget'],
-            costLimit: previous['costLimit'],
-            deadline: DateTime.tryParse(previous['deadline'] ?? ''),
-          );
         }
+        onOwnership?.call(_ownership(writer.rows));
         session._expertAdmission = (
           request: request,
           input: input,
@@ -499,7 +652,13 @@ final class ExpertHandoff {
           limits: limits,
           cancel: token,
         );
-        final result = await run(session, limits);
+        final TurnOutcome result;
+        try {
+          result = await run(session, limits);
+        } on UnknownEffect catch (error) {
+          if (error.session == id) throw ExpertEffectPending(error.call);
+          rethrow;
+        }
         try {
           binding.checkAuthority();
         } catch (_) {

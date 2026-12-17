@@ -141,8 +141,8 @@ Open `harness --standalone --config /path/to/config.json` and send
 `--continue`. The proofreader receives follow-ups through the same logical
 session. Use `/agent` to see the owner, Esc or Ctrl+C to stop a running turn,
 `/resume-expert` to resume a paused expert turn, and `/return` to cancel a
-paused turn and return to the primary. Check a lost external outcome with
-the external system before entering `/resolve-expert CALL RECEIPT`. The receipt
+paused turn and return to the primary. Use `/resolve-expert` to list outstanding expert call IDs. Check a lost
+outcome with the external system before entering `/resolve-expert CALL RECEIPT`. The receipt
 is an operator reference to that check. For an expert removed from the
 configuration, the primary can still cancel and return after reconciliation.
 
