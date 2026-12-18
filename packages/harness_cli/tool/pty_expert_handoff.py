@@ -11,13 +11,14 @@ import select
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from pty_models import LineTerminal, ScreenTerminal, finish, settle, submit
+from pty_models import LineTerminal, ScreenTerminal, settle, submit
 
 
 class Recorder(ScreenTerminal):
@@ -59,6 +60,37 @@ def wait_for(terminal, predicate):
         terminal.drain(0.1)
 
 
+def stable_idle_frame(terminal, footer):
+    def complete(screen):
+        top, editor, bottom, status = screen.splitlines()[-4:]
+        return (
+            re.fullmatch(r" ╭─+╮", top)
+            and re.fullmatch(
+                r" │ ›  Describe a task or ask a question…"
+                r"(?: +@ file · / commands · ! shell)? +│", editor
+            )
+            and re.fullmatch(r" ╰─+╯", bottom)
+            and len(top) == len(editor) == len(bottom) == terminal.screen.cols - 1
+            and re.fullmatch(footer, status)
+            and not any(marker in screen for marker in (
+                "Thinking ·", "Enter to steer", "interrupting…"
+            ))
+        )
+
+    wait_for(terminal, lambda: complete(terminal.screen.text()))
+    # Keep reading after the first complete match so a later differential
+    # write cannot leave a stale permission label or corrupt the input box.
+    settle(terminal, 0.35)
+    screen = terminal.screen.text()
+    assert complete(screen), screen
+    return screen
+
+
+def finish(terminal):
+    finish_with_summary(terminal, b"HARNESS_SMOKE_EXIT_0")
+
+
+
 def journal_evidence(store, path):
     fields = ("type", "at", "sequence", "sessionId", "runId", "requestId",
               "message", "toolCallId", "name", "status", "reason")
@@ -85,6 +117,10 @@ def cancel_held_turn(terminal, store, requests, holds, fixture_origin, prompt, k
                if row["type"] == "runStarted" and row.get("message") == prompt]
     assert len(matches) == 1, matches
     phase["run_id"] = started = matches[0]["runId"]
+    attrs = termios.tcgetattr(terminal.slave)
+    phase["isig"] = bool(attrs[3] & termios.ISIG)
+    phase["noflsh"] = bool(attrs[3] & termios.NOFLSH)
+    phase["vintr_hex"] = attrs[6][termios.VINTR].hex()
     terminal.send(key)
     phase["cancel_key_tui_ms"] = round(terminal.frames[-1][0] * 1000, 2)
     try:
@@ -97,6 +133,8 @@ def cancel_held_turn(terminal, store, requests, holds, fixture_origin, prompt, k
             (time.monotonic() - terminal.origin) * 1000, 2
         )
         assert len(requests) == before + 1
+        assert sum(row["type"] == "runFinished" and row.get("runId") == started
+                   for row in rows(store)) == 1
     finally:
         holds[before].set()
 
@@ -104,7 +142,9 @@ def cancel_held_turn(terminal, store, requests, holds, fixture_origin, prompt, k
 def finish_with_summary(terminal, summary):
     terminal.send(b"/exit\r")
     terminal.expect(summary)
-    terminal.expect(b"HARNESS_SMOKE_EXIT_0")
+    if summary != b"HARNESS_SMOKE_EXIT_0":
+        terminal.expect(b"HARNESS_SMOKE_EXIT_0")
+    assert termios.tcgetattr(terminal.slave) == terminal.before
     os.write(terminal.release_fd, b"verified\n")
     assert terminal.process.wait(timeout=15) == 0
 
@@ -192,7 +232,8 @@ def terminal_flow(args, env, store, columns, out, requests, holds, fixture_origi
         for prompt, key in [("hold escape", b"\x1b"), ("hold interrupt", b"\x03")]:
             cancel_held_turn(second, store, requests, holds, fixture_origin,
                              prompt, key, phases)
-            second.see("Describe a task")
+            stable_idle_frame(second, r" editor  ● plan /return(?: +.*)?")
+            phases[-1]["idle_frame_tui_ms"] = round((time.monotonic() - origin) * 1000, 2)
         submit(second, "after reopen")
         second.see("Reply from editor")
         submit(second, "/return")
@@ -225,13 +266,14 @@ def terminal_flow(args, env, store, columns, out, requests, holds, fixture_origi
         )
 
 
-def idle_revocation(args, env, config, store, columns, out, requests, holds, fixture_origin):
+def idle_revocation(args, env, config, store, columns, out, requests, holds, fixture_origin,
+                    *, cancel_key=None):
     """Cancel an expert turn, then revoke while the same terminal is idle."""
     frames = []
     original = config.read_text(encoding="utf-8")
     start_requests = len(requests)
     terminal = Recorder([*args, "--store", str(store)], env, columns, frames, time.monotonic())
-    key = b"\x1b" if columns == 46 else b"\x03"
+    key = cancel_key or (b"\x1b" if columns == 46 else b"\x03")
     phases = []
     try:
         terminal.see("Describe a task")
@@ -239,13 +281,11 @@ def idle_revocation(args, env, config, store, columns, out, requests, holds, fix
         terminal.see("Reply from editor")
         cancel_held_turn(terminal, store, requests, holds, fixture_origin,
                          "hold before revocation", key, phases)
-        wait_for(terminal, lambda: any(
-            "Describe a task" in line and "│ ›" in line
-            for line in terminal.screen.text().splitlines()
-        ))
-        terminal.see("editor")
-        assert any("editor" in line and "plan" in line
-                   for line in terminal.screen.text().splitlines())
+        screen = stable_idle_frame(terminal, r" editor  ● plan /return(?: +.*)?")
+        (out / f"idle-cancelled-{columns}.txt").write_text(screen, encoding="utf-8")
+        phases[-1]["idle_frame_tui_ms"] = round(
+            (time.monotonic() - terminal.origin) * 1000, 2
+        )
         before = len(requests)
         actions = sum(row["type"] == "toolStarted" for row in rows(store))
         settings = json.loads(original)
@@ -259,11 +299,9 @@ def idle_revocation(args, env, config, store, columns, out, requests, holds, fix
         replacement.write_text(json.dumps(settings), encoding="utf-8")
         replacement.chmod(0o600)
         replacement.replace(config)
-        wait_for(terminal, lambda: any(
-            "editor revoked" in line and "/return" in line and "/resolve-expert" in line
-            for line in terminal.screen.text().splitlines()
-        ))
-        (out / f"idle-revoked-{columns}.txt").write_text(terminal.screen.text(), encoding="utf-8")
+        screen = stable_idle_frame(terminal, r" editor revoked /return /resolve-expert")
+        assert screen.count("Expert authorization changed.") == 1, screen
+        (out / f"idle-revoked-{columns}.txt").write_text(screen, encoding="utf-8")
         submit(terminal, "/agent")
         terminal.see("Model: Unavailable")
         assert "/resume-expert" not in terminal.screen.text()
@@ -286,7 +324,7 @@ def idle_revocation(args, env, config, store, columns, out, requests, holds, fix
         assert sum(row["type"] == "toolStarted" for row in rows(store)) == actions == 0
         (out / f"revoked-{columns}.json").write_text(json.dumps({
             "change": "remove expert" if columns == 46 else "withdraw tool",
-            "cancel_key": "Esc" if columns == 46 else "Ctrl+C",
+            "cancel_key": phases[-1]["key"],
             "requests_at_cancel": before - start_requests,
             "additional_requests": len(requests) - before,
             "additional_tool_calls": 0,

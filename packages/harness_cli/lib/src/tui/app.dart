@@ -9,7 +9,8 @@ import 'package:nocterm/nocterm.dart';
 import 'package:flutter_agent_harness/policy.dart' show permissionModes;
 import '../app/approval_preview.dart';
 import '../app/agent_settings.dart' show AgentAuthorityChanged;
-import '../app/controller.dart' show harnessVersion, permissionModeSummary;
+import '../app/controller.dart'
+    show expertAuthorizationNotice, harnessVersion, permissionModeSummary;
 import '../app/conversation.dart';
 import '../app/pickers.dart';
 import '../app/history.dart';

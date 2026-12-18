@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 import 'package:flutter_agent_harness/runtime.dart' show Cancellation, Json;
 import 'strategy_screen.dart';
@@ -56,9 +58,12 @@ class _Backend extends StdioBackend {
       } else {
         _markerIndex = byte == 27 ? 1 : 0;
       }
-      if (_pasting || (byte != 9 && byte != 10 && byte != 13)) continue;
-      // Preserve the escape prefix for an Alt-modified key.
-      final keyStart = i > start && bytes[i - 1] == 27 ? i - 1 : i;
+      if (_pasting || (byte != 3 && byte != 9 && byte != 10 && byte != 13)) {
+        continue;
+      }
+      // Preserve the escape prefix for an Alt-modified key. Ctrl+C must
+      // remain its own key so adjacent input cannot turn it into a paste.
+      final keyStart = byte != 3 && i > start && bytes[i - 1] == 27 ? i - 1 : i;
       if (start < keyStart) yield bytes.sublist(start, keyStart);
       yield bytes.sublist(keyStart, i + 1);
       start = i + 1;
@@ -88,8 +93,77 @@ class _Backend extends StdioBackend {
 
   @override
   void dispose() {
+    restored = true;
+    if (_terminalSettings != null) disableRawMode();
     unawaited(_redraw.close());
     super.dispose();
+  }
+
+  ({String device, String settings})? _terminalSettings;
+
+  // The POSIX line discipline can discard queued output on VINTR, leaving
+  // the renderer's differential buffer ahead of the actual screen. Read
+  // Ctrl+C as a key instead, in order with adjacent input. Other signal
+  // characters keep their existing settings.
+  @override
+  void enableRawMode() {
+    if ((Platform.isMacOS || Platform.isLinux) &&
+        stdin.hasTerminal &&
+        _terminalSettings == null) {
+      final device = _stdinDevice();
+      if (device != null) {
+        final settings = _stty(device, ['-g']);
+        if (settings != null &&
+            settings.isNotEmpty &&
+            _stty(device, ['intr', 'undef']) != null) {
+          _terminalSettings = (device: device, settings: settings);
+        }
+      }
+    }
+    super.enableRawMode();
+  }
+
+  @override
+  void disableRawMode() {
+    final saved = _terminalSettings;
+    if (saved == null || _stty(saved.device, [saved.settings]) == null) {
+      super.disableRawMode();
+    } else {
+      _terminalSettings = null;
+    }
+  }
+
+  // The controlling terminal may differ from stdin. Resolve fd 0 itself,
+  // since Process.runSync cannot inherit it.
+  String? _stdinDevice() {
+    final ttyname = DynamicLibrary.process()
+        .lookupFunction<
+          Pointer<Uint8> Function(Int32),
+          Pointer<Uint8> Function(int)
+        >('ttyname');
+    final name = ttyname(0);
+    if (name == nullptr) return null;
+    var length = 0;
+    while (name[length] != 0) {
+      length++;
+    }
+    return utf8.decode(name.asTypedList(length), allowMalformed: true);
+  }
+
+  String? _stty(String device, List<String> options) {
+    try {
+      final executable = File('/bin/stty').existsSync()
+          ? '/bin/stty'
+          : '/usr/bin/stty';
+      final result = Process.runSync(executable, [
+        Platform.isMacOS ? '-f' : '-F',
+        device,
+        ...options,
+      ]);
+      return result.exitCode == 0 ? (result.stdout as String).trim() : null;
+    } on ProcessException {
+      return null;
+    }
   }
 
   // The framework maps its shutdown stream to Ctrl+C. Handle SIGTERM
@@ -172,14 +246,20 @@ Future<int> runTui(AgentController agent) async {
         try {
           return await body();
         } finally {
+          final closed = backend.restored;
           backend.editorOpen = false;
-          backend.enableRawMode();
-          screen.enterAlternateScreen();
-          screen.hideCursor();
-          backend.writeRaw(EscapeCodes.enable.values.join());
-          screen.flush();
-          backend.redraw(screen.size);
-          backend.host?.resumeInput();
+          try {
+            if (!closed) {
+              backend.enableRawMode();
+              screen.enterAlternateScreen();
+              screen.hideCursor();
+              backend.writeRaw(EscapeCodes.enable.values.join());
+              screen.flush();
+              backend.redraw(screen.size);
+            }
+          } finally {
+            backend.host?.resumeInput();
+          }
         }
       };
       // Save the window title, then name it after the workspace.
@@ -191,6 +271,7 @@ Future<int> runTui(AgentController agent) async {
         termination = ProcessSignal.sigterm.watch().listen((_) {
           code = 143;
           terminal.shutdown();
+          backend.restored = true;
         });
       }
       terminal.attachRootComponent(
@@ -213,11 +294,12 @@ Future<int> runTui(AgentController agent) async {
   } finally {
     if (binding != null) {
       backend.restored = false;
+      backend.editorOpen = false;
       backend.writeRaw('\x1b[23;0t');
     }
     binding?.shutdown();
-    await termination?.cancel();
     backend.dispose();
+    await termination?.cancel();
     if (lines != null) stdin.lineMode = lines;
     if (echo != null) stdin.echoMode = echo;
   }

@@ -413,13 +413,15 @@ extension _Blocks on _HarnessState {
         ),
       ),
     ];
+    // The live revocation already adds a transcript notice. Keep the
+    // welcome advice for a session that opened with revoked authority.
     if (expert && authorizationChanged) {
-      children.add(
-        Text(
-          'Expert authorization changed. Use /resolve-expert or /return.',
-          style: TextStyle(color: palette.amber),
-        ),
-      );
+      final notice = ui.clean(expertAuthorizationNotice);
+      if (!ui.blocks.any(
+        (block) => block.kind == BlockKind.notice && block.text == notice,
+      )) {
+        children.add(Text(notice, style: TextStyle(color: palette.amber)));
+      }
     }
     if (missingKey) {
       children.add(
