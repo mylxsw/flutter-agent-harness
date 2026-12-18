@@ -173,6 +173,14 @@ class _Backend extends StdioBackend {
       ? super.shutdownStream
       : ProcessSignal.sigint.watch().map((_) {});
 
+  void stop(TerminalBinding? binding) {
+    if (restored) return;
+    binding?.shutdown();
+    restored = true;
+  }
+
+  void restoreTitle() => super.writeRaw('\x1b[23;0t');
+
   // TerminalBinding already ends the event loop before requesting exit.
   // Let Harness finish session cleanup before its executable exits.
   @override
@@ -209,6 +217,24 @@ class _HarnessTerminal extends Terminal {
   }
 }
 
+// Subscribe before terminal initialization, and keep listening until the
+// caller has restored the TTY and joined any in-flight work.
+class _TerminalTermination {
+  _TerminalTermination(IoTerminal? host, void Function() stop) {
+    if (host == null || Platform.isWindows) return;
+    _subscription = ProcessSignal.sigterm.watch().listen((_) {
+      if (requested) return;
+      requested = true;
+      stop();
+    });
+  }
+
+  StreamSubscription<ProcessSignal>? _subscription;
+  bool requested = false;
+
+  Future<void> close() async => await _subscription?.cancel();
+}
+
 class TuiUnavailable implements Exception {}
 
 Future<int> runTui(AgentController agent) async {
@@ -224,9 +250,12 @@ Future<int> runTui(AgentController agent) async {
   final host = agent.config.host.terminal;
   final backend = _Backend(host is IoTerminal ? host : null);
   TerminalBinding? binding;
-  StreamSubscription<ProcessSignal>? termination;
+  final termination = _TerminalTermination(
+    backend.host,
+    () => backend.stop(binding),
+  );
   bool? echo, lines;
-  bool firstFrame = false;
+  bool firstFrame = false, titleSaved = false;
   var code = 0;
   try {
     echo = stdin.echoMode;
@@ -264,23 +293,16 @@ Future<int> runTui(AgentController agent) async {
       };
       // Save the window title, then name it after the workspace.
       backend.writeRaw('\x1b[22;0t\x1b]0;${ui.clean(title)} — harness\x07');
+      titleSaved = true;
       terminal.addPostFrameCallback((_) {
         firstFrame = true;
       });
-      if (host is IoTerminal && !Platform.isWindows) {
-        termination = ProcessSignal.sigterm.watch().listen((_) {
-          code = 143;
-          terminal.shutdown();
-          backend.restored = true;
-        });
-      }
       terminal.attachRootComponent(
         HarnessApp(
           ui,
           (result) {
-            if (code != 143) code = result;
-            terminal.shutdown();
-            backend.restored = true;
+            code = result;
+            backend.stop(terminal);
           },
           animate: true,
           redrawTerminal: () => backend.redraw(screen.size),
@@ -292,16 +314,15 @@ Future<int> runTui(AgentController agent) async {
     if (!firstFrame) throw TuiUnavailable();
     rethrow;
   } finally {
-    if (binding != null) {
-      backend.restored = false;
-      backend.editorOpen = false;
-      backend.writeRaw('\x1b[23;0t');
+    try {
+      if (titleSaved) backend.restoreTitle();
+      backend.stop(binding);
+      backend.dispose();
+      if (lines != null) stdin.lineMode = lines;
+      if (echo != null) stdin.echoMode = echo;
+    } finally {
+      await termination.close();
     }
-    binding?.shutdown();
-    backend.dispose();
-    await termination?.cancel();
-    if (lines != null) stdin.lineMode = lines;
-    if (echo != null) stdin.echoMode = echo;
   }
   final session = agent.session;
   final l = agent.l;
@@ -321,7 +342,7 @@ Future<int> runTui(AgentController agent) async {
           '会话 ${path.basename(session.directory.path).substring(0, 8)} 已保存（$turns 轮，$tokens）。接着干：harness -c；选择会话：harness --resume',
         );
   agent.config.host.terminal.write('${ui.clean(summary)}\n');
-  return code;
+  return termination.requested ? 143 : code;
 }
 
 /// Runs [body] with `print` discarded. Nocterm's input parser prints
@@ -333,7 +354,7 @@ Future<T> quietly<T>(Future<T> Function() body) => runZoned(
 );
 
 /// Use the same terminal backend and restore modes before printing a result.
-Future<Json?> runStrategyTui(
+Future<({Json? result, bool terminated})> runStrategyTui(
   IoTerminal host, {
   required String heading,
   required String action,
@@ -348,6 +369,21 @@ Future<Json?> runStrategyTui(
   bool closed = false;
   Future<Json>? active;
   Cancellation? cancellation;
+
+  void cancelActive() {
+    final signal = cancellation;
+    cancellation = null;
+    if (signal != null && !signal.cancelled) signal.cancel();
+  }
+
+  final termination = _TerminalTermination(host, () {
+    try {
+      cancelActive();
+    } finally {
+      backend.stop(binding);
+    }
+  });
+
   try {
     await quietly(() async {
       final terminal = TerminalBinding(_HarnessTerminal(backend));
@@ -365,7 +401,7 @@ Future<Json?> runStrategyTui(
           exitApp: (value) {
             closed = true;
             result = value;
-            terminal.shutdown();
+            backend.stop(terminal);
           },
           palette: Palette(!color),
         ),
@@ -373,17 +409,26 @@ Future<Json?> runStrategyTui(
       await terminal.runEventLoop();
     });
   } finally {
-    binding?.shutdown();
-    backend.dispose();
-    stdin.lineMode = lines;
-    stdin.echoMode = echo;
-    cancellation?.cancel();
-    // External terminal shutdown must also join the in-flight graph writer.
     try {
-      if (!closed) result ??= await active;
-    } on Exception {
-      if (result == null) rethrow;
+      try {
+        backend.stop(binding);
+        backend.dispose();
+        stdin.lineMode = lines;
+        stdin.echoMode = echo;
+      } finally {
+        cancelActive();
+        // The graph still owns its writer after the screen closes.
+        if (!closed) {
+          try {
+            result ??= await active;
+          } on Exception {
+            if (!termination.requested && result == null) rethrow;
+          }
+        }
+      }
+    } finally {
+      await termination.close();
     }
   }
-  return result;
+  return (result: result, terminated: termination.requested);
 }
