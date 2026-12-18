@@ -59,6 +59,12 @@ Future<void> main(List<String> args) async {
     positional,
     effects: effects,
     checkpoint: (point, task) async {
+      if (pointToStop == 'afterStandaloneEffect' &&
+          point == 'afterEffect' &&
+          task == 'publish') {
+        Process.killPid(pid, ProcessSignal.sigkill);
+        await Completer<void>().future;
+      }
       if (task == 'publish-b') {
         if (point == 'afterCommit') siblingCommitted.complete();
         if (point == 'beforeWorker' && pointToStop == 'whileSiblingRuns') {

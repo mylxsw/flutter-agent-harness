@@ -114,18 +114,79 @@ void main() {
           'work' => _answer('submit', {
             'outputs': {'result': 'report'},
           }),
-          'review' => _answer('approve'),
+          'review' => _answer('finalize', {
+            'version': request.data['version'],
+            'outputs': {'result': 'supervisor final'},
+          }),
           _ => throw StateError('Unexpected phase'),
         };
       });
       final result = await graph.runPlan(
         'run',
-        _manifest('supervisor', _supervisor),
+        _manifest('supervisor', _supervisor, true)
+          ..['tasks'][1]['strategy'] = {'mode': 'workflow'},
       );
-      expect(value(result), 'report');
+      expect(value(result), 'supervisor final');
       expect(calls, ['assign:lead', 'work:b', 'review:lead']);
-      expect(value(await graph.resume('run')), 'report');
+      expect(value(await graph.resume('run')), 'supervisor final');
       expect(calls.length, 3);
+    },
+  );
+
+  test(
+    'finalization requires supervisor authority, current version, and declared ports',
+    () async {
+      for (final (id, mode, version, port) in [
+        ('team', 'team', 1, 'result'),
+        ('old', 'supervisor', 0, 'result'),
+        ('port', 'supervisor', 1, 'extra'),
+      ]) {
+        final graph = store(
+          (request) async => switch (request.phase) {
+            'assign' => _answer('assign', {
+              'member': 'b',
+              'instructions': 'Draft',
+            }),
+            'discover' => _answer('claim'),
+            'work' => _answer('submit', {
+              'outputs': {'result': 'draft'},
+            }),
+            _ => _answer('finalize', {
+              'version': version,
+              'outputs': {port: 'final'},
+            }),
+          },
+        );
+        final result = await graph.runPlan(
+          id,
+          _manifest(mode, mode == 'team' ? _team : _supervisor),
+        );
+        expect(task(result)['status'], 'invalidDecision');
+        expect(result['aggregate'], isNull);
+      }
+    },
+  );
+
+  test(
+    'rejects an all-workflow supervisor and a member beyond the swarm limit',
+    () async {
+      final graph = store();
+      await expectLater(
+        graph.runPlan('labels', _manifest('supervisor', {'mode': 'workflow'})),
+        throwsFormatException,
+      );
+      final far = {
+        ..._swarm,
+        'members': ['a', 'b', 'c'],
+        'handoffs': {
+          'a': ['b'],
+          'b': ['c'],
+        },
+      };
+      await expectLater(
+        graph.runPlan('too-far', _manifest('swarm', far)),
+        throwsFormatException,
+      );
     },
   );
 

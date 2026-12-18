@@ -52,6 +52,11 @@ Future<Json> _offlineDecision(StrategyRequest request) async {
       'instructions': 'Produce the requested outputs.',
     },
     'discover' => {'action': 'claim'},
+    'review' when request.mode == AgentStrategy.supervisor => {
+      'action': 'finalize',
+      'version': data['version'],
+      'outputs': data['proposal'],
+    },
     'review' => {'action': 'approve'},
     'coordinate' when (data['eligiblePeers'] as List).isNotEmpty => {
       'action': 'handoff',
@@ -83,6 +88,10 @@ Future<Json> _modelDecision(
       '{"action":"assign","member":"one of eligibleMembers","instructions":"..."}',
     'discover' => '{"action":"claim"} or {"action":"pass"}',
     'work' => '{"action":"submit","outputs":{"output port":"string value"}}',
+    'review' when request.mode == AgentStrategy.supervisor =>
+      '{"action":"finalize","version": CURRENT_VERSION,"outputs":{"output port":"final text"}} '
+          'using the proposal ports, or {"action":"approve"} to accept unchanged, '
+          'or {"action":"return","feedback":"..."}',
     'review' => '{"action":"approve"} or {"action":"return","feedback":"..."}',
     'coordinate' =>
       '{"action":"finish","outputs":{"output port":"string value"}} '

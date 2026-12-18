@@ -277,6 +277,13 @@ class GraphPlan {
       }
       tasks[id] = task;
     }
+    if (strategy != null &&
+        strategy != AgentStrategy.workflow &&
+        !tasks.values.any((task) => task.strategy?.mode == strategy)) {
+      throw const FormatException(
+        'The selected strategy must execute at least one task',
+      );
+    }
     GraphPort port(GraphRef ref, String reader) {
       final port = tasks[ref.task]?.role.outputs[ref.port];
       if (port == null || !port.readers.contains(reader)) {

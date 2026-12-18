@@ -19,7 +19,7 @@
           "alpha",
           "beta"
         ],
-        "brief": "Assign the proposal review and check the result."
+        "brief": "Assign the proposal review and finalize the review text for synthesis."
       }
     },
     {

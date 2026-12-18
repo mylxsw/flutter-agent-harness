@@ -87,6 +87,21 @@ final class _Coordination {
       return value;
     }
 
+    Map<String, String> readOutputs() {
+      final values = response['outputs'];
+      if (values is! Json ||
+          values.length != task.role.outputs.length ||
+          values.entries.any(
+            (entry) =>
+                !task.role.outputs.containsKey(entry.key) ||
+                entry.value is! String ||
+                utf8.encode(entry.value as String).length > graphOutputLimit,
+          )) {
+        throw const FormatException('Invalid coordination output');
+      }
+      return values.cast<String, String>();
+    }
+
     final action = response['action'];
     final prior = phase;
     switch ((prior, action)) {
@@ -114,18 +129,7 @@ final class _Coordination {
       case ('work', 'submit'):
       case ('coordinate', 'finish'):
         graphFields(response, {'action', 'outputs'});
-        final values = response['outputs'];
-        if (values is! Json ||
-            values.length != task.role.outputs.length ||
-            values.entries.any(
-              (entry) =>
-                  !task.role.outputs.containsKey(entry.key) ||
-                  entry.value is! String ||
-                  utf8.encode(entry.value as String).length > graphOutputLimit,
-            )) {
-          throw const FormatException('Invalid coordination output');
-        }
-        _proposal = values.cast<String, String>();
+        _proposal = readOutputs();
         if (prior == 'coordinate') {
           outputs = _proposal;
         } else {
@@ -135,6 +139,14 @@ final class _Coordination {
       case ('review', 'approve'):
         graphFields(response, {'action'});
         outputs = _proposal;
+      case ('review', 'finalize') when step.mode == AgentStrategy.supervisor:
+        graphFields(response, {'action', 'version', 'outputs'});
+        if (response['version'] is! int || response['version'] != _version) {
+          throw const FormatException(
+            'Final outputs must match the reviewed version',
+          );
+        }
+        outputs = readOutputs();
       case ('review', 'return'):
         graphFields(response, {'action', 'feedback'});
         _feedback = text('feedback');

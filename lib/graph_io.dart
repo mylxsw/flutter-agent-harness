@@ -278,6 +278,7 @@ class GraphStore {
     final deadline = plan.timeLimit == null
         ? null
         : DateTime.now().toUtc().add(plan.timeLimit!);
+    final registrations = _strategyBinding(plan);
     Json header(_Blobs blobs) {
       return {
         'type': 'graphCreated',
@@ -286,7 +287,10 @@ class GraphStore {
         'planDigest': plan.digest,
         'authority': plan.authority,
         if (deadline != null) 'deadline': deadline.toIso8601String(),
-        if (plan.strategy != null) 'strategyAuthority': _strategyBinding(plan),
+        if (plan.strategy != null) ...{
+          'strategyAuthority': registrations,
+          'strategyAuthorityDigest': _registrationDigest(plan, registrations),
+        },
         if (workerBinding != null) 'workerBinding': workerBinding,
         if (memory case final config?) 'memory': config._binding,
         'snapshot': {
@@ -317,13 +321,14 @@ class GraphStore {
     );
   }
 
-  GraphPlan _plan(Json json) {
+  GraphPlan _plan(Json json, {bool opening = false}) {
     final plan = GraphPlan.validate(json, policy);
     if (expectedStrategy != null && expectedStrategy != plan.strategy) {
       throw const FormatException(
         'Selected strategy differs from the graph plan',
       );
     }
+    if (opening) return plan;
     for (final task in plan.tasks.values) {
       if ((task.strategy?.mode ?? AgentStrategy.workflow) ==
                   AgentStrategy.workflow &&
@@ -334,7 +339,6 @@ class GraphStore {
         );
       }
     }
-    _strategyBinding(plan);
     return plan;
   }
 
@@ -345,6 +349,29 @@ class GraphStore {
             strategyAuthority?.revisions[actor] ??
             (throw FormatException('Unregistered strategy member: $actor')),
   };
+
+  static String _registrationDigest(GraphPlan plan, Json registrations) =>
+      graphDigest(utf8.encode(graphJson([plan.digest, registrations])));
+
+  Map<String, String> _recordedRegistrations(GraphPlan plan, Json start) {
+    if (plan.strategy == null) return const {};
+    final registrations = start['strategyAuthority'];
+    final actors = {
+      for (final task in plan.tasks.values) ...?task.strategy?.actors,
+    };
+    if (registrations is! Json ||
+        registrations.length != actors.length ||
+        !registrations.keys.every(actors.contains) ||
+        registrations.values.any(
+          (revision) => revision is! String || revision.isEmpty,
+        ) ||
+        start.containsKey('strategyAuthorityDigest') &&
+            start['strategyAuthorityDigest'] !=
+                _registrationDigest(plan, registrations)) {
+      throw const FormatException('Invalid recorded strategy registrations');
+    }
+    return Map.unmodifiable(registrations.cast<String, String>());
+  }
 
   Future<Json> status(String id) =>
       _locked(id, (execution) async => execution.status());
@@ -403,7 +430,10 @@ class GraphStore {
       if (start['type'] != 'graphCreated' || start['run'] != id) {
         throw const FormatException('Invalid graph header');
       }
-      final plan = _plan(jsonDecode(start['manifest'] as String) as Json);
+      final plan = _plan(
+        jsonDecode(start['manifest'] as String) as Json,
+        opening: true,
+      );
       if (plan.digest != start['planDigest']) {
         throw const FormatException('Graph plan differs from recorded digest');
       }
@@ -425,13 +455,6 @@ class GraphStore {
       final deadline = plan.strategy == null
           ? null
           : DateTime.parse(start['deadline'] as String).toUtc();
-      if (plan.strategy != null &&
-          graphJson(start['strategyAuthority']) !=
-              graphJson(_strategyBinding(plan))) {
-        throw const FormatException(
-          'Strategy registrations differ from admission',
-        );
-      }
       final execution = _Execution(
         this,
         id,
@@ -442,6 +465,7 @@ class GraphStore {
         (start['snapshot'] as Json).cast<String, String>(),
         pauseAfterReceipt,
         deadline,
+        _recordedRegistrations(plan, start),
       );
       if (execution.snapshot.keys
               .toSet()
@@ -640,6 +664,7 @@ class _Execution {
   final Map<String, String> snapshot;
   final String? pauseAfterReceipt;
   final DateTime? deadline;
+  final Map<String, String> registrations;
   final cancellation = Cancellation();
   final issues = <String, Json>{};
   final _runningTasks = <String>{};
@@ -664,6 +689,7 @@ class _Execution {
     this.snapshot,
     this.pauseAfterReceipt,
     this.deadline,
+    this.registrations,
   );
 
   GraphPlan get plan => state.plan;
@@ -1137,11 +1163,15 @@ class _Execution {
           ).whenComplete(() => _runningTasks.remove(task.id)),
       ]);
     }
-    if (state.aggregate == null && state.commits.length == plan.tasks.length) {
+    if (_stopReason == null &&
+        state.aggregate == null &&
+        state.commits.length == plan.tasks.length) {
       final digest = blobs.stage(_aggregate(), limit: _aggregateLimit);
       await point('beforePublication');
-      record({'type': 'publish', 'digest': digest});
-      await point('afterPublication');
+      if (_stopReason == null) {
+        record({'type': 'publish', 'digest': digest});
+        await point('afterPublication');
+      }
     }
     final stop = _stopReason;
     if (plan.strategy != null &&
@@ -1183,6 +1213,15 @@ class _Execution {
       String? answer = _answer(task, admission, rows);
       final runId = 'attempt-${admission.attempt}';
       if (answer == null) {
+        if ((task.strategy?.mode ?? AgentStrategy.workflow) ==
+                AgentStrategy.workflow &&
+            !host._workers.containsKey(task.roleName)) {
+          issues[task.id] = {
+            'status': 'failed',
+            'reason': 'Workflow worker is unavailable',
+          };
+          return;
+        }
         if (_stopReason case final reason?) {
           issues[task.id] = {'status': reason};
           return;
@@ -1329,6 +1368,10 @@ class _Execution {
           ),
       };
       await point('afterBlob', task.id);
+      if (_stopReason case final reason?) {
+        issues[task.id] = {'status': reason};
+        return;
+      }
       final stale = {
         for (final entry in task.writes.entries)
           if (state.versions[entry.key] != admission.bases[entry.key])
@@ -1364,12 +1407,16 @@ class _Execution {
     for (final row in child.rows) {
       if (row['type'] == 'strategyReceipt') coordination.replay(row);
     }
-    final authority = host.strategyAuthority!;
+    final authority = host.strategyAuthority;
     final attempt = state.admissions[task.id]!.attempt;
     while (coordination.outputs == null) {
       if (_stopReason case final reason?) throw ToolFailure(reason);
       if (coordination.failure case final failure?) throw ToolFailure(failure);
       final actor = coordination.actor;
+      if (authority == null ||
+          authority.revisions[actor] != registrations[actor]) {
+        throw ToolFailure('revoked');
+      }
       final scope = Cancellation();
       final release = cancellation.onCancel(scope.cancel);
       void check() {
@@ -1484,6 +1531,13 @@ class _Execution {
     final digest = graphDigest(utf8.encode(payload));
     final intent = effect.intent;
     if (effect.receipt case final receipt?) return receipt['outcome'] as String;
+    final adapter = host.effects;
+    if (adapter == null) {
+      issues[task.id] = effect.pending
+          ? {'status': 'effectUnresolved', 'key': key}
+          : {'status': 'failed', 'reason': 'Effect adapter is unavailable'};
+      return null;
+    }
     final request = GraphEffectRequest(key, payload, kind);
     if (intent == null) {
       child.record({
@@ -1494,11 +1548,11 @@ class _Execution {
       });
       await point('beforeDispatch', task.id);
     }
-    var dispatch = effect.dispatches;
+    var dispatch = effect.pendingDispatch ?? effect.dispatches;
     String? receipt;
     if (effect.pending) {
       try {
-        receipt = await host.effects!.recover(request);
+        receipt = await adapter.recover(request);
       } on IOException {
         issues[task.id] = {'status': 'effectUnresolved', 'key': key};
         return null;
@@ -1515,11 +1569,23 @@ class _Execution {
         'type': 'graphEffectDispatch',
         'effectKind': kind.name,
         'key': key,
-        'dispatch': ++dispatch,
+        'dispatch': dispatch = effect.dispatches + 1,
       });
       await point('afterDispatchIntent', task.id);
+      if (_stopReason case final reason?) {
+        child.record({
+          'type': 'graphEffectSkipped',
+          'effectKind': kind.name,
+          'key': key,
+          'dispatch': dispatch,
+        });
+        issues[task.id] = effect.pending
+            ? {'status': 'effectUnresolved', 'key': key}
+            : {'status': reason};
+        return null;
+      }
       try {
-        receipt = await host.effects!.dispatch(request);
+        receipt = await adapter.dispatch(request);
       } on IOException {
         // The adapter may have performed the effect before losing its reply.
       }
@@ -1583,7 +1649,7 @@ class _Execution {
         throw const FormatException('Effect dispatch already resolved');
       }
     } else {
-      if (!effect.pending || dispatch != effect.dispatches) {
+      if (!effect.pending || dispatch != effect.pendingDispatch) {
         throw const FormatException(
           'Effect dispatch does not match pending intent',
         );
@@ -1692,6 +1758,10 @@ class _Execution {
           'snapshotDigest': start['snapshotDigest'],
       },
       'dispatches': effect?.dispatches ?? 0,
+      if (effect != null && effect.skipped != 0)
+        'skippedDispatches': effect.skipped,
+      if (effect?.pendingDispatch case final dispatch?)
+        'pendingDispatch': dispatch,
       if (receipt != null) 'receiptSource': receipt['source'],
       if (committed != null) ...{
         'status': 'committed',
@@ -1733,20 +1803,25 @@ bool _isEffect(Object? type) =>
 
 class _EffectProgress {
   Json? intent, receipt;
-  int dispatches = 0;
-  bool pending = false;
+  int dispatches = 0, skipped = 0;
+  int? pendingDispatch;
+  bool get pending => pendingDispatch != null;
   final resolutions = <int, Json>{};
 
   _EffectProgress(List<Json> rows, String key, GraphEffectKind kind) {
     const types = {
       'graphEffectIntent',
       'graphEffectDispatch',
+      'graphEffectSkipped',
       'graphEffectReceipt',
       'graphEffectCleared',
     };
+    int? previousPending;
+    Object? previousType;
     for (final row in rows) {
       final type = row['type'];
       if (!_isEffect(type)) {
+        previousType = type;
         if (row['type'] == 'runStarted' && receipt == null)
           throw const FormatException(
             'Worker started before its effect receipt',
@@ -1771,12 +1846,19 @@ class _EffectProgress {
               pending && kind != GraphEffectKind.keyed) {
             throw const FormatException('Invalid effect dispatch');
           }
-          dispatches++;
-          pending = true;
+          previousPending = pendingDispatch;
+          pendingDispatch = ++dispatches;
+        case 'graphEffectSkipped':
+          if (previousType != 'graphEffectDispatch' ||
+              row['dispatch'] != pendingDispatch) {
+            throw const FormatException('Invalid skipped dispatch');
+          }
+          pendingDispatch = previousPending;
+          skipped++;
         case 'graphEffectCleared':
         case 'graphEffectReceipt':
           if (!pending ||
-              row['dispatch'] != dispatches ||
+              row['dispatch'] != pendingDispatch ||
               row['outcome'] is! String ||
               (row['outcome'] as String).trim().isEmpty ||
               utf8.encode(row['outcome']).length > graphArtifactLimit ||
@@ -1786,10 +1868,11 @@ class _EffectProgress {
               type == 'graphEffectCleared' && row['source'] != 'operator') {
             throw const FormatException('Invalid effect resolution');
           }
-          pending = false;
-          resolutions[dispatches] = row;
+          resolutions[pendingDispatch!] = row;
+          pendingDispatch = null;
           if (type == 'graphEffectReceipt') receipt = row;
       }
+      previousType = type;
     }
   }
 }

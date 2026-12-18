@@ -118,8 +118,19 @@ final class StrategyStep {
       }
 
       visit(entry);
-      if (seen.length != members.length) {
-        throw const FormatException('Every swarm member must be reachable');
+      final reachable = <String>{entry};
+      var frontier = <String>{entry};
+      for (var hop = 0; hop < maxHandoffs && frontier.isNotEmpty; hop++) {
+        frontier = {
+          for (final actor in frontier)
+            for (final peer in handoffs[actor] ?? const <String>[])
+              if (reachable.add(peer)) peer,
+        };
+      }
+      if (reachable.length != members.length) {
+        throw const FormatException(
+          'Every swarm member must be reachable within the handoff limit',
+        );
       }
     }
     return StrategyStep._(

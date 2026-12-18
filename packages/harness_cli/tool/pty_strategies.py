@@ -1,6 +1,6 @@
 """Exercise compiled graph strategies on a real PTY and a loopback provider.
 
-python3 packages/harness_cli/tool/pty_strategies.py CANDIDATE BASELINE OUTPUT
+python3 packages/harness_cli/tool/pty_strategies.py CANDIDATE BASELINE OUTPUT [CRASH_LAUNCHER]
 """
 import json
 import os
@@ -92,7 +92,9 @@ class Fixture(BaseHTTPRequestHandler):
             "work": lambda: {"action": "submit", "outputs": outputs},
             "review": lambda: {"action": "return", "feedback": "Please revise."}
             if data["version"] == 1 and data["strategy"] == "team"
-            else {"action": "approve"},
+            else {"action": "finalize", "version": data["version"],
+                  "outputs": {port: "supervisor final" for port in data["proposal"]}}
+            if data["strategy"] == "supervisor" else {"action": "approve"},
             "coordinate": lambda: {"action": "handoff", "peer": data["eligiblePeers"][0],
                                    "message": "Continue the proposal review."}
             if data["eligiblePeers"] else {"action": "finish", "outputs": outputs},
@@ -130,10 +132,17 @@ def measure(args, env, store, fixture, expected=0):
     first_request = hits[0]["time_ms"] if hits else None
     last_reply = max((hit["time_ms"] + hit.get("reply_ms", 0) for hit in hits),
                      default=None)
-    actions = [row for row in rows(store) if row["type"].startswith("graphEffect")]
+    journal = list(rows(store))
+    header = next(row for row in journal if row["type"] == "graphCreated")
+    actions = [row for row in journal if row["type"].startswith("graphEffect")]
     dispatched = [row["key"] for row in actions if row["type"] == "graphEffectDispatch"]
     records = list((store / "graph-effects").glob("*.json"))
     return result, {
+        "run": result["run"],
+        "plan_digest": result["planDigest"],
+        "executable": Path(args[0]).name,
+        "worker_binding": header.get("workerBinding"),
+        "strategy_authority_digest": header.get("strategyAuthorityDigest"),
         "elapsed_ms": round(elapsed, 2),
         "startup_to_provider_ms": None if first_request is None else round(first_request - process_start, 2),
         "provider_span_ms": None if first_request is None else round(last_reply - first_request, 2),
@@ -200,7 +209,7 @@ def terminal_run(command, store, fixture, env, width, out, key):
         save_json(out / f"frames-{width}.json", frames)
 
 
-def main(candidate, baseline, output):
+def main(candidate, baseline, output, crash_launcher=None):
     candidate, baseline, output = [Path(arg).resolve() for arg in (candidate, baseline, output)]
     output.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if
@@ -255,6 +264,9 @@ def main(candidate, baseline, output):
                         if mode in ("team", "combined"):
                             assert [row["approved_first_revision"]
                                     for row in fixture.requests[start:] if row["task"] == "join"] == ["first v2"]
+                        if mode == "supervisor":
+                            assert [row["approved_first_revision"]
+                                    for row in fixture.requests[start:] if row["task"] == "join"] == ["supervisor final"]
                         assert result["state"] == "completed", result
                         assert sample["actual_effects"] == 1 and sample["duplicate_effects"] == 0
                         assert sample["duplicate_dispatches"] == 0
@@ -360,6 +372,44 @@ def main(candidate, baseline, output):
                         assert all(row["phase"] != "discover" for row in fixture.requests[before:])
                         assert recovery["actual_effects"] == 1 and recovery["duplicate_effects"] == 0
                         save_json(output / "restart.json", {"result": result, "metrics": recovery})
+
+                if crash_launcher:
+                    case = "removed-reviewer-effect"
+                    plan = manifest("combined", case)
+                    data = json.loads(plan.read_text())
+                    next(task for task in data["tasks"] if task["id"] == "publish")["role"] = "external-consumer"
+                    save_json(plan, data)
+                    command = cmd(case, plan)
+                    stopped = subprocess.run(
+                        [str(Path(crash_launcher).resolve()), "afterStandaloneEffect", *command[1:]],
+                        env=env, capture_output=True, timeout=30)
+                    assert stopped.returncode == -signal.SIGKILL, stopped.stderr.decode()
+                    effects = store(case) / "graph-effects"
+                    records = list(effects.glob("*.json"))
+                    assert len(records) == 1
+                    receipt = json.loads(records[0].read_text())["receipt"]
+
+                    config_file(config, fixture.server_port, ("lead", "alpha", "beta"))
+                    recover = resume(command)
+                    inspect = [*recover[:2], "status", *recover[3:]]
+                    pending, status_sample = measure(inspect, env, store(case), fixture)
+                    task = pending["tasks"]["publish"]
+                    assert task["status"] == "effectUnresolved" and task["pendingDispatch"] == 1
+                    assert status_sample["provider_requests"] == 0
+                    resolve = [*recover[:2], "resolve", *recover[3:], "--task", "publish",
+                               "--key", task["key"], "--dispatch", "1", "--receipt", receipt]
+                    cleared, resolve_sample = measure(resolve, env, store(case), fixture)
+                    assert cleared["tasks"]["publish"]["receiptSource"] == "operator"
+                    assert resolve_sample["provider_requests"] == 0
+                    done, recovery = measure(recover, env, store(case), fixture)
+                    assert done["state"] == "completed" and recovery["provider_requests"] == 1
+                    assert recovery["actual_effects"] == 1 and recovery["duplicate_dispatches"] == 0
+                    assert len((effects / "invocations").read_text().splitlines()) == 1
+                    save_json(output / "removed-reviewer-effect.json", {
+                        "status": pending, "resolution": cleared, "resumed": done,
+                        "status_metrics": status_sample, "resolve_metrics": resolve_sample,
+                        "resume_metrics": recovery, "adapter_invocations": 1,
+                    })
 
                 for case in ("terminal-100", "terminal-46", "restart", "revoked", "budget"):
                     save_json(output / f"journal-{case}.json", [
