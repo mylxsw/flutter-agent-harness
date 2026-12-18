@@ -448,6 +448,7 @@ class DurableSession {
   }
 
   Json Function(Json)? _liveInput;
+  String? _startingInputRequest;
   String? Function(String)? _liveCancel;
 
   /// Cancel the active turn on this instance. File sessions also support
@@ -514,6 +515,13 @@ class DurableSession {
       final receipt = receive(input);
       if (writer case final BufferedEventLog journal) await journal.flush();
       return receipt;
+    }
+    if (input['requestId'] == _startingInputRequest) {
+      final writer = _jobWriter!;
+      _verifyScope(writer.rows);
+      final prior = InputInbox(null).received(writer.rows, input);
+      if (prior != null) return prior;
+      throw const FormatException('Request id belongs to the starting turn');
     }
     bool protected(String value) =>
         hasInputCredential(value) ||
@@ -3112,6 +3120,8 @@ class DurableSession {
               await parent._flush();
               if (taskDependencies != null) await taskDependencies();
             };
+      // Reserve the id while dependencies flush without opening input delivery.
+      if (client != null) _startingInputRequest = request;
       if (dependencies != null) await dependencies();
       final baseTools = _sessionTools(
         gate,
@@ -3197,6 +3207,7 @@ class DurableSession {
           }
           return inbox.record(writer, input, turn);
         };
+        _startingInputRequest = null;
         if (_directory != null)
           inputChannel = await inbox.listen((input) {
             if (_liveInput == null ||
@@ -3712,6 +3723,7 @@ class DurableSession {
     } finally {
       _liveCancel = null;
       _liveInput = null;
+      _startingInputRequest = null;
       active = false;
       timer?.cancel();
       try {
