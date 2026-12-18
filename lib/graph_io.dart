@@ -288,6 +288,7 @@ class GraphStore {
         'authority': plan.authority,
         if (deadline != null) 'deadline': deadline.toIso8601String(),
         if (plan.strategy != null) ...{
+          'strategyReceiptVersion': 1,
           'strategyAuthority': registrations,
           'strategyAuthorityDigest': _registrationDigest(plan, registrations),
         },
@@ -455,6 +456,13 @@ class GraphStore {
       final deadline = plan.strategy == null
           ? null
           : DateTime.parse(start['deadline'] as String).toUtc();
+      final receiptVersion = start['strategyReceiptVersion'];
+      if (start.containsKey('strategyReceiptVersion') &&
+          (plan.strategy == null ||
+              receiptVersion is! int ||
+              receiptVersion != 1)) {
+        throw const FormatException('Unsupported strategy receipt version');
+      }
       final execution = _Execution(
         this,
         id,
@@ -466,6 +474,7 @@ class GraphStore {
         pauseAfterReceipt,
         deadline,
         _recordedRegistrations(plan, start),
+        receiptVersion == 1,
       );
       if (execution.snapshot.keys
               .toSet()
@@ -669,6 +678,7 @@ class _Execution {
   final issues = <String, Json>{};
   final _runningTasks = <String>{};
   final _interruptedAnswers = <String, String>{};
+  final bool requireReceiptDigest;
   String? get _stopReason {
     if (deadline?.isAfter(DateTime.now()) == false) return 'deadline';
     if (cancellation.cancelled) return 'cancelled';
@@ -691,6 +701,7 @@ class _Execution {
     this.pauseAfterReceipt,
     this.deadline,
     this.registrations,
+    this.requireReceiptDigest,
   );
 
   GraphPlan get plan => state.plan;
@@ -833,6 +844,7 @@ class _Execution {
         ? null
         : _Coordination(task, context);
     var stopped = false;
+    var finalReceiptVerified = false;
     var attempt = 0;
     String? previous;
     bool answered = false;
@@ -861,7 +873,10 @@ class _Execution {
           invalid();
         if (type == 'strategyReceipt') {
           if (coordination == null) invalid();
-          coordination.replay(row);
+          finalReceiptVerified = coordination.replay(
+            row,
+            requireDigest: requireReceiptDigest,
+          );
         } else {
           stopped = true;
           if (!const {
@@ -913,16 +928,29 @@ class _Execution {
     if (attempt < admission.attempt - 1 ||
         answered && attempt != admission.attempt)
       invalid();
-    // Only the currently admitted request can be completed from its
-    // receipts. Older attempts may supply context but cannot be reopened.
-    return (
-      input,
-      attempt == admission.attempt &&
-              (previous == 'modelRequested' && !stopped ||
-                  previous == 'runFinished' && !answered)
-          ? coordination?.outputs
-          : null,
-    );
+    // A stop or incomplete outer response does not undo a final decision
+    // that was already accepted and recorded in the current attempt.
+    final recoverable =
+        attempt == admission.attempt &&
+            !answered &&
+            const {
+              'modelRequested',
+              'modelResponded',
+              'runFinished',
+            }.contains(previous)
+        ? coordination?.outputs
+        : null;
+    if (recoverable != null &&
+        !finalReceiptVerified &&
+        !state.commits.containsKey(task.id) &&
+        !state.conflicts.containsKey(task.id)) {
+      // Older completed journals are verified against the answer or artifacts.
+      // An unsealed decision alone cannot supply a missing outer answer.
+      throw const FormatException(
+        'Interrupted final decision has no receipt digest',
+      );
+    }
+    return (input, recoverable);
   }
 
   void verifyPublished() {
@@ -1243,17 +1271,28 @@ class _Execution {
           return;
         }
         if (_turn(rows, 'runFinished', admission.attempt) == null) {
+          final incomplete =
+              _turn(rows, 'strategyStopped', admission.attempt) != null ||
+              _turn(rows, 'modelResponded', admission.attempt) != null;
+          if (!incomplete) {
+            child.record({
+              'type': 'modelResponded',
+              'runId': runId,
+              'kind': 'answer',
+              'text': interruptedAnswer,
+              'recovered': true,
+            });
+          }
           child.record({
-            'type': 'modelResponded',
+            'type': 'runFinished',
             'runId': runId,
-            'kind': 'answer',
-            'text': interruptedAnswer,
+            'status': incomplete ? 'incomplete' : 'completed',
+            if (!incomplete) 'answer': interruptedAnswer,
             'recovered': true,
           });
         }
         answer = interruptedAnswer;
-      }
-      if (answer == null) {
+      } else if (answer == null) {
         if ((task.strategy?.mode ?? AgentStrategy.workflow) ==
                 AgentStrategy.workflow &&
             !host._workers.containsKey(task.roleName)) {
@@ -1447,7 +1486,9 @@ class _Execution {
   ) async {
     final coordination = _Coordination(task, context);
     for (final row in child.rows) {
-      if (row['type'] == 'strategyReceipt') coordination.replay(row);
+      if (row['type'] == 'strategyReceipt') {
+        coordination.replay(row, requireDigest: requireReceiptDigest);
+      }
     }
     final authority = host.strategyAuthority;
     final attempt = state.admissions[task.id]!.attempt;
@@ -1500,6 +1541,11 @@ class _Execution {
             'runId': 'attempt-$attempt',
             ...binding,
             'response': response,
+            'receiptDigest': coordination.receiptDigest(
+              binding,
+              'attempt-$attempt',
+              response,
+            ),
           });
           await point('afterStrategyReceipt', task.id);
         } catch (error, stack) {

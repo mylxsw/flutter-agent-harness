@@ -26,8 +26,14 @@ All coordination calls handle text with no tools. Place external effects in
 separate workflow steps and use the existing effect receipt protocol. A receipt
 binds each committed coordination decision to its actor, phase and input.
 Resuming replays those decisions, including claims, review and handoffs.
-A final decision already recorded in the journal can finish its original
-attempt without another model request or budget reservation.
+A receipt digest binds the canonical request and full response. Replay verifies
+the digest before applying the decision. Previously completed journals can also
+be verified against their recorded answers or artifacts.
+
+A verified final decision can finish its original attempt without another model
+request or budget reservation. Explicit resume preserves cancellation records
+already written for the outer worker and fills in any missing termination event.
+The deadline still applies to commits and publication.
 A model request interrupted before its decision commits can run again within
 the shared budget. Workflow effects use their recorded dispatch key and
 require reconciliation when the outcome remains unknown. A stop after intent

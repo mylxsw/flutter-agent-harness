@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:convert';
 
 import 'package:flutter_agent_harness/harness.dart';
 import 'package:test/test.dart';
@@ -11,7 +12,7 @@ final _policy = GraphPolicy(
         revision: '1',
         inputs: {},
         outputs: {
-          'out': GraphPort('text', {'aggregate'}),
+          'out': GraphPort('text', {'aggregate', 'sink'}),
         },
         units: 1,
         effect: switch (role) {
@@ -20,6 +21,15 @@ final _policy = GraphPolicy(
           _ => null,
         },
       ),
+    'sink': GraphRole(
+      revision: '1',
+      inputs: {'draft': 'text'},
+      outputs: {
+        'out': GraphPort('text', {'aggregate'}),
+      },
+      units: 1,
+      effect: GraphEffectKind.unqueryable,
+    ),
   },
   maxBudget: 30,
   maxParallel: 2,
@@ -253,6 +263,67 @@ void main() {
       },
     );
   }
+
+  test(
+    'a one-character final output change blocks the downstream effect',
+    () async {
+      final signal = Cancellation();
+      var calls = 0;
+      final authority = StrategyAuthority({'lead': '1', 'member': '1'}, (
+        request,
+      ) async {
+        calls++;
+        return switch (request.phase) {
+          'assign' => {
+            'action': 'assign',
+            'member': 'member',
+            'instructions': 'Draft',
+          },
+          'work' => {
+            'action': 'submit',
+            'outputs': {'out': 'draft'},
+          },
+          _ => {
+            'action': 'finalize',
+            'version': 1,
+            'outputs': {'out': 'valid'},
+          },
+        };
+      });
+      final plan = _plan([
+        _step('work', 'plain', {
+          'mode': 'supervisor',
+          'controller': 'lead',
+          'members': ['member'],
+        }),
+        _step('downstream', 'sink')..['inputs'] = {'draft': 'work.out'},
+      ]);
+      final result = await graph(
+        authority: authority,
+        point: (point, _) async {
+          if (point == 'afterStrategyReceipt' && calls == 3) signal.cancel();
+        },
+      ).runPlan('run', plan, cancellation: signal);
+      final session = result['tasks']['work']['session'];
+      final journal = File('${store.path}/run/workers/$session/events.jsonl');
+      final lines = journal.readAsLinesSync();
+      final last = lines.lastIndexWhere(
+        (line) => (jsonDecode(line) as Json)['type'] == 'strategyReceipt',
+      );
+      final receipt = jsonDecode(lines[last]) as Json;
+      receipt['response']['outputs']['out'] = 'valix';
+      lines[last] = jsonEncode(receipt);
+      journal.writeAsStringSync('${lines.take(last + 1).join('\n')}\n');
+
+      await expectLater(
+        graph(authority: authority).resume('run'),
+        throwsFormatException,
+      );
+      expect(calls, 3);
+      expect(workers, 0);
+      expect(effect.calls, 0);
+    },
+  );
 
   test('reopen after last commit and deadline cannot publish', () async {
     await expectLater(

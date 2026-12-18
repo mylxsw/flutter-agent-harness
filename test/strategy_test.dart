@@ -197,6 +197,98 @@ void main() {
     );
   }
 
+  for (final (prefix, expire) in [
+    ('strategyReceipt', false),
+    ('strategyStopped', false),
+    ('modelResponded', false),
+    ('runFinished', false),
+    ('modelResponded', true),
+  ]) {
+    test('cancelled final decision from $prefix (expired=$expire)', () async {
+      final signal = Cancellation();
+      var calls = 0;
+      final runner = store(
+        (request) async {
+          calls++;
+          return switch (request.phase) {
+            'assign' => _answer('assign', {
+              'member': 'a',
+              'instructions': 'Draft',
+            }),
+            'work' => _answer('submit', {
+              'outputs': {'result': 'draft'},
+            }),
+            _ => _answer('finalize', {
+              'version': 1,
+              'outputs': {'result': 'final'},
+            }),
+          };
+        },
+        null,
+        (point, _) async {
+          if (point == 'afterStrategyReceipt' && calls == 3) signal.cancel();
+        },
+      );
+      final cancelled = await runner.runPlan(
+        'run',
+        _manifest('supervisor', _supervisor)
+          ..['budget'] = 5
+          ..['deadlineMs'] = expire ? 1500 : 10000,
+        cancellation: signal,
+      );
+      expect(cancelled['stopReason'], 'cancelled');
+      expect(cancelled['aggregate'], isNull);
+      final session = task(cancelled)['session'];
+      final journal = File(
+        '${directory.path}/run/workers/$session/events.jsonl',
+      );
+      final lines = journal.readAsLinesSync();
+      final last = lines.lastIndexWhere(
+        (line) => (jsonDecode(line) as Json)['type'] == prefix,
+      );
+      expect(last, greaterThanOrEqualTo(0));
+      journal.writeAsStringSync('${lines.take(last + 1).join('\n')}\n');
+
+      if (expire) {
+        final deadline = DateTime.parse(cancelled['deadline'] as String);
+        await Future<void>.delayed(
+          deadline.difference(DateTime.now()) +
+              const Duration(milliseconds: 30),
+        );
+        final before = journal.readAsStringSync();
+        final expired = await store().resume('run');
+        expect(expired['stopReason'], 'deadline');
+        expect(expired['aggregate'], isNull);
+        expect(task(expired)['outputs'], isNull);
+        expect(journal.readAsStringSync(), before);
+        expect(calls, 3);
+        return;
+      }
+      final result = await store().resume('run');
+      expect(value(result), 'final');
+      expect(task(result)['attempt'], 1);
+      expect(result['budget'], {'limit': 5, 'charged': 5, 'reserved': 0});
+      final after = journal.readAsStringSync();
+      final events = journal.readAsLinesSync().map(
+        (line) => jsonDecode(line) as Json,
+      );
+      expect(events.where((row) => row['type'] == 'runStarted'), hasLength(1));
+      expect(
+        events.where((row) => row['type'] == 'strategyReceipt'),
+        hasLength(3),
+      );
+      expect(
+        events.where((row) => row['type'] == 'modelResponded'),
+        hasLength(prefix == 'strategyStopped' ? 0 : 1),
+      );
+      expect(events.where((row) => row['type'] == 'runFinished'), hasLength(1));
+      expect(value(await store().status('run')), 'final');
+      expect(value(await store().resume('run')), 'final');
+      expect(journal.readAsStringSync(), after);
+      expect(calls, 3);
+    });
+  }
+
   test(
     'supervisor assigns a named member and approves the current delivery',
     () async {
@@ -226,6 +318,25 @@ void main() {
       expect(value(result), 'supervisor final');
       expect(calls, ['assign:lead', 'work:b', 'review:lead']);
       expect(value(await graph.resume('run')), 'supervisor final');
+      final session = task(result)['session'];
+      for (final (file, field) in [
+        (File('${directory.path}/run/events.jsonl'), 'strategyReceiptVersion'),
+        (
+          File('${directory.path}/run/workers/$session/events.jsonl'),
+          'receiptDigest',
+        ),
+      ]) {
+        final old = file
+            .readAsLinesSync()
+            .map((line) {
+              final row = jsonDecode(line) as Json;
+              row.remove(field);
+              return jsonEncode(row);
+            })
+            .join('\n');
+        file.writeAsStringSync('$old\n');
+      }
+      expect(value(await store().status('run')), 'supervisor final');
       expect(calls.length, 3);
     },
   );

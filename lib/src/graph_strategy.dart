@@ -62,14 +62,36 @@ final class _Coordination {
     'input': graphDigest(utf8.encode(graphJson(data))),
   };
 
-  void replay(Json row) {
-    if (binding.entries.any((entry) => row[entry.key] != entry.value) ||
-        row['response'] is! Json) {
+  String receiptDigest(Json binding, String runId, Json response) =>
+      graphDigest(
+        utf8.encode(
+          graphJson({
+            'task': task.id,
+            'runId': runId,
+            ...binding,
+            'response': response,
+          }),
+        ),
+      );
+
+  bool replay(Json row, {required bool requireDigest}) {
+    final request = binding;
+    final response = row['response'];
+    if (request.entries.any((entry) => row[entry.key] != entry.value) ||
+        response is! Json ||
+        row['runId'] is! String) {
       throw const FormatException(
         'Coordination receipt does not match its request',
       );
     }
-    apply(row['response'] as Json);
+    final hasDigest = row.containsKey('receiptDigest');
+    if ((hasDigest || requireDigest) &&
+        row['receiptDigest'] !=
+            receiptDigest(request, row['runId'] as String, response)) {
+      throw const FormatException('Coordination receipt digest differs');
+    }
+    apply(response);
+    return hasDigest;
   }
 
   void apply(Json response) {

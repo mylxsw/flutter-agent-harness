@@ -414,13 +414,17 @@ def main(candidate, baseline, output, crash_launcher=None):
                     command = cmd(case, plan)
                     count = len(fixture.requests)
                     interrupted = subprocess.run(
-                        [launcher, "afterFinalStrategyReceipt", *command[1:]],
+                        [launcher, "afterCancelledFinalReceipt", *command[1:]],
                         env=env, capture_output=True, timeout=30)
                     assert interrupted.returncode == -signal.SIGKILL, interrupted.stderr.decode()
                     assert len(fixture.requests) - count == 3
                     prefix = list(rows(store(case)))
                     assert sum(row["type"] == "strategyReceipt" for row in prefix) == 3
-                    assert not any(row["type"] == "modelResponded" for row in prefix)
+                    stopped = [row for row in prefix if row["type"] == "strategyStopped"]
+                    assert len(stopped) == 1 and stopped[0]["reason"] == "cancelled"
+                    responses = [row for row in prefix if row["type"] == "modelResponded"]
+                    assert len(responses) == 1 and responses[0]["kind"] == "incomplete"
+                    assert not any(row["type"] == "runFinished" for row in prefix)
                     result, recovery = measure(resume(command), env, store(case), fixture)
                     assert result["state"] == "completed" and result["tasks"]["first"]["attempt"] == 1
                     assert result["budget"] == {"limit": 8, "charged": 8, "reserved": 0}
@@ -428,8 +432,17 @@ def main(candidate, baseline, output, crash_launcher=None):
                     assert recovery["duplicate_dispatches"] == 0
                     assert [row["approved_first_revision"] for row in fixture.requests[count:]
                             if row["task"] == "join"] == ["supervisor final"]
+                    status_command = [*resume(command)[:2], "status", *resume(command)[3:]]
+                    reopened, check = measure(status_command, env, store(case), fixture)
+                    assert reopened == result and check["provider_requests"] == 0
+                    final_rows = list(rows(store(case)))
+                    first_run = [row for row in final_rows
+                                 if row.get("sessionId") == result["tasks"]["first"]["session"]]
+                    assert sum(row["type"] == "modelResponded" for row in first_run) == 1
+                    assert sum(row["type"] == "runFinished" for row in first_run) == 1
                     save_json(output / "final-receipt-restart.json",
-                              {"result": result, "initial_requests": 3, "resume_metrics": recovery})
+                              {"result": result, "initial_requests": 3, "resume_metrics": recovery,
+                               "reopen_metrics": check})
 
                     case = "removed-reviewer-effect"
                     plan = manifest("combined", case)

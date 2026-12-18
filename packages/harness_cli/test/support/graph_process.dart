@@ -60,10 +60,22 @@ Future<void> main(List<String> args) async {
     positional,
     effects: effects,
     checkpoint: (point, task) async {
-      if (pointToStop == 'afterFinalStrategyReceipt' &&
+      if (task == 'first' &&
           point == 'afterStrategyReceipt' &&
-          task == 'first' &&
+          (pointToStop == 'afterFinalStrategyReceipt' ||
+              pointToStop == 'afterCancelledFinalReceipt') &&
           ++firstReceipts == 3) {
+        if (pointToStop == 'afterFinalStrategyReceipt') {
+          Process.killPid(pid, ProcessSignal.sigkill);
+          await Completer<void>().future;
+        }
+        Process.killPid(pid, ProcessSignal.sigint);
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+      if (pointToStop == 'afterCancelledFinalReceipt' &&
+          task == 'first' &&
+          point == 'beforeWorkerFinish' &&
+          firstReceipts == 3) {
         Process.killPid(pid, ProcessSignal.sigkill);
         await Completer<void>().future;
       }
