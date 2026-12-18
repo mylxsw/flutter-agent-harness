@@ -431,7 +431,7 @@ Future<int> runGraphCommand(
   Json? result;
   if (interactive) {
     try {
-      result = await runStrategyTui(
+      final outcome = await runStrategyTui(
         terminal as IoTerminal,
         heading: strategy?.name ?? 'Task graph',
         action: command,
@@ -441,6 +441,8 @@ Future<int> runGraphCommand(
             !flags.containsKey('--no-color') &&
             !host.environment.containsKey('NO_COLOR'),
       );
+      if (outcome.terminated) return 143;
+      result = outcome.result;
     } finally {
       await progress!.close();
     }

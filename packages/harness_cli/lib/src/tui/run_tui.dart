@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 import 'package:flutter_agent_harness/runtime.dart' show Cancellation, Json;
 import 'strategy_screen.dart';
@@ -56,9 +58,12 @@ class _Backend extends StdioBackend {
       } else {
         _markerIndex = byte == 27 ? 1 : 0;
       }
-      if (_pasting || (byte != 9 && byte != 10 && byte != 13)) continue;
-      // Preserve the escape prefix for an Alt-modified key.
-      final keyStart = i > start && bytes[i - 1] == 27 ? i - 1 : i;
+      if (_pasting || (byte != 3 && byte != 9 && byte != 10 && byte != 13)) {
+        continue;
+      }
+      // Preserve the escape prefix for an Alt-modified key. Ctrl+C must
+      // remain its own key so adjacent input cannot turn it into a paste.
+      final keyStart = byte != 3 && i > start && bytes[i - 1] == 27 ? i - 1 : i;
       if (start < keyStart) yield bytes.sublist(start, keyStart);
       yield bytes.sublist(keyStart, i + 1);
       start = i + 1;
@@ -88,8 +93,77 @@ class _Backend extends StdioBackend {
 
   @override
   void dispose() {
+    restored = true;
+    if (_terminalSettings != null) disableRawMode();
     unawaited(_redraw.close());
     super.dispose();
+  }
+
+  ({String device, String settings})? _terminalSettings;
+
+  // The POSIX line discipline can discard queued output on VINTR, leaving
+  // the renderer's differential buffer ahead of the actual screen. Read
+  // Ctrl+C as a key instead, in order with adjacent input. Other signal
+  // characters keep their existing settings.
+  @override
+  void enableRawMode() {
+    if ((Platform.isMacOS || Platform.isLinux) &&
+        stdin.hasTerminal &&
+        _terminalSettings == null) {
+      final device = _stdinDevice();
+      if (device != null) {
+        final settings = _stty(device, ['-g']);
+        if (settings != null &&
+            settings.isNotEmpty &&
+            _stty(device, ['intr', 'undef']) != null) {
+          _terminalSettings = (device: device, settings: settings);
+        }
+      }
+    }
+    super.enableRawMode();
+  }
+
+  @override
+  void disableRawMode() {
+    final saved = _terminalSettings;
+    if (saved == null || _stty(saved.device, [saved.settings]) == null) {
+      super.disableRawMode();
+    } else {
+      _terminalSettings = null;
+    }
+  }
+
+  // The controlling terminal may differ from stdin. Resolve fd 0 itself,
+  // since Process.runSync cannot inherit it.
+  String? _stdinDevice() {
+    final ttyname = DynamicLibrary.process()
+        .lookupFunction<
+          Pointer<Uint8> Function(Int32),
+          Pointer<Uint8> Function(int)
+        >('ttyname');
+    final name = ttyname(0);
+    if (name == nullptr) return null;
+    var length = 0;
+    while (name[length] != 0) {
+      length++;
+    }
+    return utf8.decode(name.asTypedList(length), allowMalformed: true);
+  }
+
+  String? _stty(String device, List<String> options) {
+    try {
+      final executable = File('/bin/stty').existsSync()
+          ? '/bin/stty'
+          : '/usr/bin/stty';
+      final result = Process.runSync(executable, [
+        Platform.isMacOS ? '-f' : '-F',
+        device,
+        ...options,
+      ]);
+      return result.exitCode == 0 ? (result.stdout as String).trim() : null;
+    } on ProcessException {
+      return null;
+    }
   }
 
   // The framework maps its shutdown stream to Ctrl+C. Handle SIGTERM
@@ -98,6 +172,14 @@ class _Backend extends StdioBackend {
   Stream<void>? get shutdownStream => Platform.isWindows
       ? super.shutdownStream
       : ProcessSignal.sigint.watch().map((_) {});
+
+  void stop(TerminalBinding? binding) {
+    if (restored) return;
+    binding?.shutdown();
+    restored = true;
+  }
+
+  void restoreTitle() => super.writeRaw('\x1b[23;0t');
 
   // TerminalBinding already ends the event loop before requesting exit.
   // Let Harness finish session cleanup before its executable exits.
@@ -135,6 +217,24 @@ class _HarnessTerminal extends Terminal {
   }
 }
 
+// Subscribe before terminal initialization, and keep listening until the
+// caller has restored the TTY and joined any in-flight work.
+class _TerminalTermination {
+  _TerminalTermination(IoTerminal? host, void Function() stop) {
+    if (host == null || Platform.isWindows) return;
+    _subscription = ProcessSignal.sigterm.watch().listen((_) {
+      if (requested) return;
+      requested = true;
+      stop();
+    });
+  }
+
+  StreamSubscription<ProcessSignal>? _subscription;
+  bool requested = false;
+
+  Future<void> close() async => await _subscription?.cancel();
+}
+
 class TuiUnavailable implements Exception {}
 
 Future<int> runTui(AgentController agent) async {
@@ -150,9 +250,12 @@ Future<int> runTui(AgentController agent) async {
   final host = agent.config.host.terminal;
   final backend = _Backend(host is IoTerminal ? host : null);
   TerminalBinding? binding;
-  StreamSubscription<ProcessSignal>? termination;
+  final termination = _TerminalTermination(
+    backend.host,
+    () => backend.stop(binding),
+  );
   bool? echo, lines;
-  bool firstFrame = false;
+  bool firstFrame = false, titleSaved = false;
   var code = 0;
   try {
     echo = stdin.echoMode;
@@ -172,34 +275,34 @@ Future<int> runTui(AgentController agent) async {
         try {
           return await body();
         } finally {
+          final closed = backend.restored;
           backend.editorOpen = false;
-          backend.enableRawMode();
-          screen.enterAlternateScreen();
-          screen.hideCursor();
-          backend.writeRaw(EscapeCodes.enable.values.join());
-          screen.flush();
-          backend.redraw(screen.size);
-          backend.host?.resumeInput();
+          try {
+            if (!closed) {
+              backend.enableRawMode();
+              screen.enterAlternateScreen();
+              screen.hideCursor();
+              backend.writeRaw(EscapeCodes.enable.values.join());
+              screen.flush();
+              backend.redraw(screen.size);
+            }
+          } finally {
+            backend.host?.resumeInput();
+          }
         }
       };
       // Save the window title, then name it after the workspace.
       backend.writeRaw('\x1b[22;0t\x1b]0;${ui.clean(title)} — harness\x07');
+      titleSaved = true;
       terminal.addPostFrameCallback((_) {
         firstFrame = true;
       });
-      if (host is IoTerminal && !Platform.isWindows) {
-        termination = ProcessSignal.sigterm.watch().listen((_) {
-          code = 143;
-          terminal.shutdown();
-        });
-      }
       terminal.attachRootComponent(
         HarnessApp(
           ui,
           (result) {
-            if (code != 143) code = result;
-            terminal.shutdown();
-            backend.restored = true;
+            code = result;
+            backend.stop(terminal);
           },
           animate: true,
           redrawTerminal: () => backend.redraw(screen.size),
@@ -211,15 +314,15 @@ Future<int> runTui(AgentController agent) async {
     if (!firstFrame) throw TuiUnavailable();
     rethrow;
   } finally {
-    if (binding != null) {
-      backend.restored = false;
-      backend.writeRaw('\x1b[23;0t');
+    try {
+      if (titleSaved) backend.restoreTitle();
+      backend.stop(binding);
+      backend.dispose();
+      if (lines != null) stdin.lineMode = lines;
+      if (echo != null) stdin.echoMode = echo;
+    } finally {
+      await termination.close();
     }
-    binding?.shutdown();
-    await termination?.cancel();
-    backend.dispose();
-    if (lines != null) stdin.lineMode = lines;
-    if (echo != null) stdin.echoMode = echo;
   }
   final session = agent.session;
   final l = agent.l;
@@ -239,7 +342,7 @@ Future<int> runTui(AgentController agent) async {
           '会话 ${path.basename(session.directory.path).substring(0, 8)} 已保存（$turns 轮，$tokens）。接着干：harness -c；选择会话：harness --resume',
         );
   agent.config.host.terminal.write('${ui.clean(summary)}\n');
-  return code;
+  return termination.requested ? 143 : code;
 }
 
 /// Runs [body] with `print` discarded. Nocterm's input parser prints
@@ -251,7 +354,7 @@ Future<T> quietly<T>(Future<T> Function() body) => runZoned(
 );
 
 /// Use the same terminal backend and restore modes before printing a result.
-Future<Json?> runStrategyTui(
+Future<({Json? result, bool terminated})> runStrategyTui(
   IoTerminal host, {
   required String heading,
   required String action,
@@ -266,6 +369,21 @@ Future<Json?> runStrategyTui(
   bool closed = false;
   Future<Json>? active;
   Cancellation? cancellation;
+
+  void cancelActive() {
+    final signal = cancellation;
+    cancellation = null;
+    if (signal != null && !signal.cancelled) signal.cancel();
+  }
+
+  final termination = _TerminalTermination(host, () {
+    try {
+      cancelActive();
+    } finally {
+      backend.stop(binding);
+    }
+  });
+
   try {
     await quietly(() async {
       final terminal = TerminalBinding(_HarnessTerminal(backend));
@@ -283,7 +401,7 @@ Future<Json?> runStrategyTui(
           exitApp: (value) {
             closed = true;
             result = value;
-            terminal.shutdown();
+            backend.stop(terminal);
           },
           palette: Palette(!color),
         ),
@@ -291,17 +409,26 @@ Future<Json?> runStrategyTui(
       await terminal.runEventLoop();
     });
   } finally {
-    binding?.shutdown();
-    backend.dispose();
-    stdin.lineMode = lines;
-    stdin.echoMode = echo;
-    cancellation?.cancel();
-    // External terminal shutdown must also join the in-flight graph writer.
     try {
-      if (!closed) result ??= await active;
-    } on Exception {
-      if (result == null) rethrow;
+      try {
+        backend.stop(binding);
+        backend.dispose();
+        stdin.lineMode = lines;
+        stdin.echoMode = echo;
+      } finally {
+        cancelActive();
+        // The graph still owns its writer after the screen closes.
+        if (!closed) {
+          try {
+            result ??= await active;
+          } on Exception {
+            if (!termination.requested && result == null) rethrow;
+          }
+        }
+      }
+    } finally {
+      await termination.close();
     }
   }
-  return result;
+  return (result: result, terminated: termination.requested);
 }

@@ -181,6 +181,9 @@ SandboxPolicy controllerSandboxPolicy(
   privatePaths: [configPath, storePath],
 );
 
+const expertAuthorizationNotice =
+    'Expert authorization changed. Use /resolve-expert or /return.';
+
 class AgentController {
   final Settings config;
   final ExecOptions? execution;
@@ -1233,7 +1236,7 @@ class AgentController {
     _expertAuthorizationChanged = true;
     active?.cancel();
     if (!changed) {
-      line('Expert authorization changed. Use /resolve-expert or /return.');
+      line(expertAuthorizationNotice);
     }
   }
 
