@@ -1,6 +1,7 @@
 /// Single-machine storage and execution for static graphs.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -14,7 +15,10 @@ import 'runtime.dart';
 import 'session.dart';
 import 'session_repository.dart';
 import 'storage.dart';
+import 'strategy.dart';
 import 'src/graph_files.dart';
+
+part 'src/graph_strategy.dart';
 
 typedef GraphWorker = Future<Map<String, String>> Function(GraphWork work);
 typedef GraphCheckpoint = Future<void> Function(String point, String? task);
@@ -25,6 +29,8 @@ class GraphWork {
   final Map<String, String> inputs, snapshot;
   final String? snapshotDigest, receipt;
   final WorkerMemory? memory;
+  final Cancellation cancellation;
+  final DateTime? deadline;
 
   GraphWork._(
     this.task,
@@ -36,6 +42,8 @@ class GraphWork {
     this.snapshotDigest,
     this.receipt,
     this.memory,
+    this.cancellation,
+    this.deadline,
   );
 }
 
@@ -144,6 +152,9 @@ class GraphStore {
   final GraphCheckpoint? checkpoint;
   final GraphMemory? memory;
   final String? workerBinding;
+  final StrategyAuthority? strategyAuthority;
+  final AgentStrategy? expectedStrategy;
+  final void Function(Json)? onProgress;
 
   GraphStore(
     Directory directory,
@@ -153,6 +164,9 @@ class GraphStore {
     this.checkpoint,
     this.memory,
     this.workerBinding,
+    this.strategyAuthority,
+    this.expectedStrategy,
+    this.onProgress,
   }) : _directory = directory,
        storage = null,
        _workers = Map.unmodifiable(workers) {
@@ -167,6 +181,9 @@ class GraphStore {
     this.effects,
     this.checkpoint,
     this.workerBinding,
+    this.strategyAuthority,
+    this.expectedStrategy,
+    this.onProgress,
     this.memory,
   }) : storage = store,
        _directory = null,
@@ -180,6 +197,7 @@ class GraphStore {
     Json manifest, {
     Map<String, List<int>> sources = const {},
     String? pauseAfterReceipt,
+    Cancellation? cancellation,
   }) async {
     final plan = _plan(manifest);
     if (sources.length != plan.sources.length ||
@@ -196,7 +214,7 @@ class GraphStore {
       utf8.decode(entry.value);
       captured[entry.key] = Uint8List.fromList(entry.value);
     }
-    return _create(id, plan, captured, pauseAfterReceipt);
+    return _create(id, plan, captured, pauseAfterReceipt, cancellation);
   }
 
   Directory _run(String id) =>
@@ -206,6 +224,7 @@ class GraphStore {
     String id,
     File manifest, {
     String? pauseAfterReceipt,
+    Cancellation? cancellation,
   }) async {
     graphId(id);
     final capture = supportsSnapshotCapture
@@ -238,7 +257,7 @@ class GraphStore {
     } finally {
       capture?.close();
     }
-    return _create(id, plan, captured, pauseAfterReceipt);
+    return _create(id, plan, captured, pauseAfterReceipt, cancellation);
   }
 
   Future<Json> _create(
@@ -246,6 +265,7 @@ class GraphStore {
     GraphPlan plan,
     Map<String, Uint8List> captured,
     String? pauseAfterReceipt,
+    Cancellation? cancellation,
   ) async {
     graphId(id);
     if (pauseAfterReceipt != null &&
@@ -255,6 +275,10 @@ class GraphStore {
       );
     }
     final generation = newId();
+    final deadline = plan.timeLimit == null
+        ? null
+        : DateTime.now().toUtc().add(plan.timeLimit!);
+    final registrations = _strategyBinding(plan);
     Json header(_Blobs blobs) {
       return {
         'type': 'graphCreated',
@@ -262,6 +286,12 @@ class GraphStore {
         'manifest': plan.manifest,
         'planDigest': plan.digest,
         'authority': plan.authority,
+        if (deadline != null) 'deadline': deadline.toIso8601String(),
+        if (plan.strategy != null) ...{
+          'strategyReceiptVersion': 1,
+          'strategyAuthority': registrations,
+          'strategyAuthorityDigest': _registrationDigest(plan, registrations),
+        },
         if (workerBinding != null) 'workerBinding': workerBinding,
         if (memory case final config?) 'memory': config._binding,
         'snapshot': {
@@ -281,7 +311,7 @@ class GraphStore {
 
     return _locked(
       id,
-      (execution) => execution.resume(),
+      (execution) => execution.resume(cancellation),
       pauseAfterReceipt: pauseAfterReceipt,
       initialize: (buffer) {
         if (buffer.rows.isNotEmpty)
@@ -292,10 +322,18 @@ class GraphStore {
     );
   }
 
-  GraphPlan _plan(Json json) {
+  GraphPlan _plan(Json json, {bool opening = false}) {
     final plan = GraphPlan.validate(json, policy);
+    if (expectedStrategy != null && expectedStrategy != plan.strategy) {
+      throw const FormatException(
+        'Selected strategy differs from the graph plan',
+      );
+    }
+    if (opening) return plan;
     for (final task in plan.tasks.values) {
-      if (!_workers.containsKey(task.roleName) ||
+      if ((task.strategy?.mode ?? AgentStrategy.workflow) ==
+                  AgentStrategy.workflow &&
+              !_workers.containsKey(task.roleName) ||
           task.role.effect != null && effects == null) {
         throw FormatException(
           'Role has no configured executor: ${task.roleName}',
@@ -305,11 +343,42 @@ class GraphStore {
     return plan;
   }
 
+  Json _strategyBinding(GraphPlan plan) => {
+    for (final task in plan.tasks.values)
+      for (final actor in task.strategy?.actors ?? const <String>{})
+        actor:
+            strategyAuthority?.revisions[actor] ??
+            (throw FormatException('Unregistered strategy member: $actor')),
+  };
+
+  static String _registrationDigest(GraphPlan plan, Json registrations) =>
+      graphDigest(utf8.encode(graphJson([plan.digest, registrations])));
+
+  Map<String, String> _recordedRegistrations(GraphPlan plan, Json start) {
+    if (plan.strategy == null) return const {};
+    final registrations = start['strategyAuthority'];
+    final actors = {
+      for (final task in plan.tasks.values) ...?task.strategy?.actors,
+    };
+    if (registrations is! Json ||
+        registrations.length != actors.length ||
+        !registrations.keys.every(actors.contains) ||
+        registrations.values.any(
+          (revision) => revision is! String || revision.isEmpty,
+        ) ||
+        start.containsKey('strategyAuthorityDigest') &&
+            start['strategyAuthorityDigest'] !=
+                _registrationDigest(plan, registrations)) {
+      throw const FormatException('Invalid recorded strategy registrations');
+    }
+    return Map.unmodifiable(registrations.cast<String, String>());
+  }
+
   Future<Json> status(String id) =>
       _locked(id, (execution) async => execution.status());
 
-  Future<Json> resume(String id) =>
-      _locked(id, (execution) => execution.resume());
+  Future<Json> resume(String id, {Cancellation? cancellation}) =>
+      _locked(id, (execution) => execution.resume(cancellation));
 
   /// An operator establishes the outcome of a particular external dispatch.
   Future<Json> resolve(
@@ -362,7 +431,10 @@ class GraphStore {
       if (start['type'] != 'graphCreated' || start['run'] != id) {
         throw const FormatException('Invalid graph header');
       }
-      final plan = _plan(jsonDecode(start['manifest'] as String) as Json);
+      final plan = _plan(
+        jsonDecode(start['manifest'] as String) as Json,
+        opening: true,
+      );
       if (plan.digest != start['planDigest']) {
         throw const FormatException('Graph plan differs from recorded digest');
       }
@@ -381,6 +453,16 @@ class GraphStore {
           'Graph memory authority changed since admission',
         );
       }
+      final deadline = plan.strategy == null
+          ? null
+          : DateTime.parse(start['deadline'] as String).toUtc();
+      final receiptVersion = start['strategyReceiptVersion'];
+      if (start.containsKey('strategyReceiptVersion') &&
+          (plan.strategy == null ||
+              receiptVersion is! int ||
+              receiptVersion != 1)) {
+        throw const FormatException('Unsupported strategy receipt version');
+      }
       final execution = _Execution(
         this,
         id,
@@ -390,6 +472,9 @@ class GraphStore {
         GraphState(plan, writer.sessionId),
         (start['snapshot'] as Json).cast<String, String>(),
         pauseAfterReceipt,
+        deadline,
+        _recordedRegistrations(plan, start),
+        receiptVersion == 1,
       );
       if (execution.snapshot.keys
               .toSet()
@@ -587,7 +672,21 @@ class _Execution {
   final GraphState state;
   final Map<String, String> snapshot;
   final String? pauseAfterReceipt;
+  final DateTime? deadline;
+  final Map<String, String> registrations;
+  late final cancellation = Cancellation(
+    expired: () => deadline?.isAfter(DateTime.now()) == false,
+  );
   final issues = <String, Json>{};
+  final _runningTasks = <String>{};
+  final _interruptedAnswers = <String, String>{};
+  final bool requireReceiptDigest;
+  String? get _stopReason {
+    if (deadline?.isAfter(DateTime.now()) == false) return 'deadline';
+    if (cancellation.cancelled) return 'cancelled';
+    return null;
+  }
+
   bool _journalFailed = false;
   late final _Blobs blobs = streams != null
       ? _Blobs.stored(streams!.buffer)
@@ -602,6 +701,9 @@ class _Execution {
     this.state,
     this.snapshot,
     this.pauseAfterReceipt,
+    this.deadline,
+    this.registrations,
+    this.requireReceiptDigest,
   );
 
   GraphPlan get plan => state.plan;
@@ -689,10 +791,21 @@ class _Execution {
         }
         continue;
       }
-      final input = _validateWorkerEvents(task, entry.value, rows);
+      final (input, interruptedOutputs) = _validateWorkerEvents(
+        task,
+        entry.value,
+        rows,
+      );
+      if (interruptedOutputs != null) {
+        _interruptedAnswers[task.id] = graphJson(
+          _validateOutputs(task, interruptedOutputs),
+        );
+      }
       // A durable answer may precede both runFinished and coordinator commit.
       // Verify it now, before an earlier task can dispatch another effect.
-      final answer = _answer(task, entry.value, rows, validatedInput: input);
+      final answer =
+          _answer(task, entry.value, rows, validatedInput: input) ??
+          _interruptedAnswers[task.id];
       final committed = state.commits[task.id];
       final conflict = state.conflicts[task.id];
       if (committed == null && conflict == null) continue;
@@ -716,7 +829,7 @@ class _Execution {
 
   // Graph workers use the tool-free, one-request Run path. Only prefixes
   // of that protocol are recoverable. Each retry owns a fresh attempt.
-  String _validateWorkerEvents(
+  (String, Map<String, String>?) _validateWorkerEvents(
     GraphTask task,
     GraphAdmission admission,
     List<Json> rows,
@@ -727,6 +840,13 @@ class _Execution {
       ...context,
       if (effect?.receipt != null) 'receipt': effect!.receipt!['outcome'],
     });
+    final coordination =
+        (task.strategy?.mode ?? AgentStrategy.workflow) ==
+            AgentStrategy.workflow
+        ? null
+        : _Coordination(task, context);
+    var stopped = false;
+    var finalReceiptVerified = false;
     var attempt = 0;
     String? previous;
     bool answered = false;
@@ -747,8 +867,37 @@ class _Execution {
         'outcome',
       }.any(row.containsKey))
         invalid();
+      if (type == 'strategyReceipt' || type == 'strategyStopped') {
+        if (plan.strategy == null ||
+            stopped ||
+            previous != 'modelRequested' ||
+            row['runId'] != 'attempt-$attempt')
+          invalid();
+        if (type == 'strategyReceipt') {
+          if (coordination == null) invalid();
+          finalReceiptVerified = coordination.replay(
+            row,
+            requireDigest: requireReceiptDigest,
+          );
+        } else {
+          stopped = true;
+          if (!const {
+            'cancelled',
+            'deadline',
+            'revoked',
+            'unclaimed',
+            'reviewExhausted',
+            'invalidDecision',
+            'failed',
+          }.contains(row['reason'])) {
+            invalid();
+          }
+        }
+        continue;
+      }
       switch (type) {
         case 'runStarted':
+          stopped = false;
           if (answered ||
               row['requestId'] != _requestId(task, ++attempt) ||
               row['message'] != input)
@@ -760,6 +909,12 @@ class _Execution {
               !const {'answer', 'incomplete'}.contains(row['kind']))
             invalid();
           answered = row['kind'] == 'answer';
+          if (answered &&
+              (stopped ||
+                  coordination != null &&
+                      (coordination.outputs == null ||
+                          graphJson(coordination.outputs) != row['text'])))
+            invalid();
         case 'runFinished':
           if (previous != 'modelResponded' && previous != 'modelRequested' ||
               (answered
@@ -775,7 +930,29 @@ class _Execution {
     if (attempt < admission.attempt - 1 ||
         answered && attempt != admission.attempt)
       invalid();
-    return input;
+    // A stop or incomplete outer response does not undo a final decision
+    // that was already accepted and recorded in the current attempt.
+    final recoverable =
+        attempt == admission.attempt &&
+            !answered &&
+            const {
+              'modelRequested',
+              'modelResponded',
+              'runFinished',
+            }.contains(previous)
+        ? coordination?.outputs
+        : null;
+    if (recoverable != null &&
+        !finalReceiptVerified &&
+        !state.commits.containsKey(task.id) &&
+        !state.conflicts.containsKey(task.id)) {
+      // Older completed journals are verified against the answer or artifacts.
+      // An unsealed decision alone cannot supply a missing outer answer.
+      throw const FormatException(
+        'Interrupted final decision has no receipt digest',
+      );
+    }
+    return (input, recoverable);
   }
 
   void verifyPublished() {
@@ -909,7 +1086,16 @@ class _Execution {
         text is! String ||
         start['requestId'] != _requestId(task, attempt) ||
         request['sequence'] != (start['sequence'] as int) + 1 ||
-        response['sequence'] != (request['sequence'] as int) + 1 ||
+        response['sequence'] !=
+            (request['sequence'] as int) +
+                1 +
+                history
+                    .where(
+                      (row) =>
+                          row['runId'] == 'attempt-$attempt' &&
+                          row['type'] == 'strategyReceipt',
+                    )
+                    .length ||
         finish != null &&
             (finish['status'] != 'completed' ||
                 finish['answer'] != text ||
@@ -958,10 +1144,17 @@ class _Execution {
     final previous = state.admissions[task.id];
     if (previous != null) {
       final history = _history(task, previous);
+      if (const {'unclaimed', 'reviewExhausted'}.contains(
+        _turn(history, 'strategyStopped', previous.attempt)?['reason'],
+      ))
+        return null;
       final started = _turn(history, 'runStarted', previous.attempt) != null;
-      if (!started || _answer(task, previous, history) != null) return previous;
+      if (!started ||
+          _interruptedAnswers.containsKey(task.id) ||
+          _answer(task, previous, history) != null)
+        return previous;
     }
-    if (task.role.units > plan.budget - state.allocated) {
+    if (task.units > plan.budget - state.allocated) {
       issues[task.id] = {'status': 'budget'};
       return null;
     }
@@ -980,9 +1173,26 @@ class _Execution {
     return state.admissions[task.id]!;
   }
 
-  Future<Json> resume() async {
+  Future<Json> resume(Cancellation? signal) async {
+    final unbind = signal?.onCancel(cancellation.cancel);
+    final stopAt = deadline;
+    final timer = stopAt == null
+        ? null
+        : Timer(stopAt.difference(DateTime.now()), cancellation.cancel);
+    try {
+      return await _resume();
+    } finally {
+      timer?.cancel();
+      unbind?.call();
+    }
+  }
+
+  Future<Json> _resume() async {
+    if (_stopReason == null && state.stopReason == 'cancelled') {
+      record({'type': 'strategyResume'});
+    }
     final attempted = <String>{};
-    while (true) {
+    while (_stopReason == null) {
       final wave = <(GraphTask, GraphAdmission)>[];
       for (final task in plan.tasks.values) {
         if (attempted.contains(task.id) ||
@@ -997,17 +1207,38 @@ class _Execution {
       }
       if (wave.isEmpty) break;
       await streams?.buffer.flush();
+      _runningTasks.addAll(wave.map((item) => item.$1.id));
+      host.onProgress?.call(status());
       await Future.wait([
-        for (final (task, admission) in wave) _execute(task, admission),
+        for (final (task, admission) in wave)
+          _execute(
+            task,
+            admission,
+          ).whenComplete(() => _runningTasks.remove(task.id)),
       ]);
     }
-    if (state.aggregate == null && state.commits.length == plan.tasks.length) {
+    if (_stopReason == null &&
+        state.aggregate == null &&
+        state.commits.length == plan.tasks.length) {
       final digest = blobs.stage(_aggregate(), limit: _aggregateLimit);
       await point('beforePublication');
-      record({'type': 'publish', 'digest': digest});
-      await point('afterPublication');
+      if (_stopReason == null) {
+        record({'type': 'publish', 'digest': digest});
+        await point('afterPublication');
+      }
     }
-    return status();
+    final stop = _stopReason;
+    if (plan.strategy != null &&
+        state.aggregate == null &&
+        stop != null &&
+        state.stopReason != stop &&
+        state.stopReason != 'deadline') {
+      record({'type': 'strategyPause', 'reason': stop});
+      await streams?.buffer.flush();
+    }
+    final result = status();
+    host.onProgress?.call(result);
+    return result;
   }
 
   Future<void> _execute(GraphTask task, GraphAdmission admission) async {
@@ -1035,9 +1266,54 @@ class _Execution {
       final rows = _history(task, admission);
       String? answer = _answer(task, admission, rows);
       final runId = 'attempt-${admission.attempt}';
-      if (answer == null) {
+      final interruptedAnswer = _interruptedAnswers[task.id];
+      if (answer == null && interruptedAnswer != null) {
+        if (_stopReason case final reason?) {
+          issues[task.id] = {'status': reason};
+          return;
+        }
+        if (_turn(rows, 'runFinished', admission.attempt) == null) {
+          final incomplete =
+              _turn(rows, 'strategyStopped', admission.attempt) != null ||
+              _turn(rows, 'modelResponded', admission.attempt) != null;
+          if (!incomplete) {
+            child.record({
+              'type': 'modelResponded',
+              'runId': runId,
+              'kind': 'answer',
+              'text': interruptedAnswer,
+              'recovered': true,
+            });
+          }
+          child.record({
+            'type': 'runFinished',
+            'runId': runId,
+            'status': incomplete ? 'incomplete' : 'completed',
+            if (!incomplete) 'answer': interruptedAnswer,
+            'recovered': true,
+          });
+        }
+        answer = interruptedAnswer;
+      } else if (answer == null) {
+        if ((task.strategy?.mode ?? AgentStrategy.workflow) ==
+                AgentStrategy.workflow &&
+            !host._workers.containsKey(task.roleName)) {
+          issues[task.id] = {
+            'status': 'failed',
+            'reason': 'Workflow worker is unavailable',
+          };
+          return;
+        }
+        if (_stopReason case final reason?) {
+          issues[task.id] = {'status': reason};
+          return;
+        }
         final receipt = await _effect(task, child, rows, graphJson(context));
         if (task.role.effect != null && receipt == null) return;
+        if (_stopReason case final reason?) {
+          issues[task.id] = {'status': reason};
+          return;
+        }
         var active = true;
         final config = host.memory;
         final inputs = Map<String, String>.unmodifiable(
@@ -1082,7 +1358,10 @@ class _Execution {
                       ? null
                       : (approval) => config.approve!(task.id, approval),
                 ),
+          cancellation,
+          deadline,
         );
+        String? stopped;
         final status =
             await Run(
               log: child,
@@ -1092,12 +1371,43 @@ class _Execution {
               model: (_, _) async {
                 await point('beforeWorker', task.id);
                 try {
+                  if (_stopReason case final reason?) throw ToolFailure(reason);
                   final outputs = _validateOutputs(
                     task,
-                    await host._workers[task.roleName]!(work),
+                    (task.strategy?.mode ?? AgentStrategy.workflow) ==
+                            AgentStrategy.workflow
+                        ? await host._workers[task.roleName]!(work)
+                        : await _coordinate(task, child, context),
                   );
+                  if (_stopReason case final reason?) throw ToolFailure(reason);
                   return Reply.answer(graphJson(outputs));
+                } on ToolFailure catch (error) {
+                  stopped =
+                      _stopReason ??
+                      (const {
+                            'cancelled',
+                            'deadline',
+                            'revoked',
+                            'unclaimed',
+                            'reviewExhausted',
+                            'invalidDecision',
+                          }.contains(error.reason)
+                          ? error.reason
+                          : 'failed');
+                  if (plan.strategy != null) {
+                    child.record({
+                      'type': 'strategyStopped',
+                      'runId': runId,
+                      'reason': stopped,
+                    });
+                  }
+                  return Reply.incomplete('Graph worker stopped: $stopped');
+                } on HostFailure {
+                  rethrow;
                 } on Exception {
+                  if (_stopReason case final reason?) {
+                    stopped = reason;
+                  }
                   return Reply.incomplete(
                     'Worker failed or returned invalid outputs',
                   );
@@ -1111,8 +1421,8 @@ class _Execution {
             );
         if (status != 'completed') {
           issues[task.id] = {
-            'status': 'failed',
-            'reason': 'Worker did not complete',
+            'status': stopped ?? 'failed',
+            if (stopped == null) 'reason': 'Worker did not complete',
           };
           return;
         }
@@ -1141,6 +1451,10 @@ class _Execution {
           ),
       };
       await point('afterBlob', task.id);
+      if (_stopReason case final reason?) {
+        issues[task.id] = {'status': reason};
+        return;
+      }
       final stale = {
         for (final entry in task.writes.entries)
           if (state.versions[entry.key] != admission.bases[entry.key])
@@ -1165,6 +1479,100 @@ class _Execution {
     } finally {
       await child.close();
     }
+  }
+
+  Future<Map<String, String>> _coordinate(
+    GraphTask task,
+    SessionJournal child,
+    Json context,
+  ) async {
+    final coordination = _Coordination(task, context);
+    for (final row in child.rows) {
+      if (row['type'] == 'strategyReceipt') {
+        coordination.replay(row, requireDigest: requireReceiptDigest);
+      }
+    }
+    final authority = host.strategyAuthority;
+    final attempt = state.admissions[task.id]!.attempt;
+    while (coordination.outputs == null) {
+      if (_stopReason case final reason?) throw ToolFailure(reason);
+      if (coordination.failure case final failure?) throw ToolFailure(failure);
+      final actor = coordination.actor;
+      if (authority == null ||
+          authority.revisions[actor] != registrations[actor]) {
+        throw ToolFailure('revoked');
+      }
+      final scope = Cancellation(
+        expired: () => !DateTime.now().isBefore(deadline!),
+      );
+      final release = cancellation.onCancel(scope.cancel);
+      void check() {
+        if (!scope.cancelled && !authority.permits(actor)) scope.cancel();
+      }
+
+      final changes = authority.changes?.listen(
+        (_) => check(),
+        onError: (Object error) => scope.cancel(),
+      );
+      try {
+        final request = StrategyRequest(
+          task: task.id,
+          actor: actor,
+          phase: coordination.phase,
+          mode: coordination.step.mode,
+          data: coordination.data,
+          cancellation: scope,
+          deadline: deadline!,
+          refreshAuthority: check,
+        );
+        final binding = coordination.bind(request.data);
+        void ensureActive({bool refresh = true}) {
+          if (refresh) check();
+          if (scope.cancelled || _stopReason != null) {
+            throw ToolFailure(_stopReason ?? 'revoked');
+          }
+        }
+
+        ensureActive();
+        final result = await authority.execute(request);
+        ensureActive();
+        final response = jsonDecode(graphJson(result)) as Json;
+        try {
+          coordination.apply(response);
+        } on FormatException {
+          throw ToolFailure('invalidDecision');
+        }
+        final runId = 'attempt-$attempt';
+        final digest = coordination.receiptDigest(binding, runId, response);
+        ensureActive(refresh: false);
+        try {
+          child.record({
+            'type': 'strategyReceipt',
+            'runId': runId,
+            ...binding,
+            'response': response,
+            'receiptDigest': digest,
+          });
+          await point('afterStrategyReceipt', task.id);
+        } catch (error, stack) {
+          Error.throwWithStackTrace(
+            HostFailure('graphStrategyJournal', error),
+            stack,
+          );
+        }
+        host.onProgress?.call(status());
+      } on HostFailure {
+        rethrow;
+      } on Exception {
+        if (_stopReason case final reason?) throw ToolFailure(reason);
+        if (scope.cancelled) throw ToolFailure('revoked');
+        rethrow;
+      } finally {
+        release();
+        await changes?.cancel();
+      }
+    }
+    return coordination.outputs!;
   }
 
   Map<String, String> _validateOutputs(
@@ -1217,6 +1625,13 @@ class _Execution {
     final digest = graphDigest(utf8.encode(payload));
     final intent = effect.intent;
     if (effect.receipt case final receipt?) return receipt['outcome'] as String;
+    final adapter = host.effects;
+    if (adapter == null) {
+      issues[task.id] = effect.pending
+          ? {'status': 'effectUnresolved', 'key': key}
+          : {'status': 'failed', 'reason': 'Effect adapter is unavailable'};
+      return null;
+    }
     final request = GraphEffectRequest(key, payload, kind);
     if (intent == null) {
       child.record({
@@ -1227,26 +1642,44 @@ class _Execution {
       });
       await point('beforeDispatch', task.id);
     }
-    var dispatch = effect.dispatches;
+    var dispatch = effect.pendingDispatch ?? effect.dispatches;
     String? receipt;
     if (effect.pending) {
       try {
-        receipt = await host.effects!.recover(request);
+        receipt = await adapter.recover(request);
       } on IOException {
         issues[task.id] = {'status': 'effectUnresolved', 'key': key};
         return null;
       }
+    }
+    if (receipt == null && _stopReason != null) {
+      issues[task.id] = effect.pending
+          ? {'status': 'effectUnresolved', 'key': key}
+          : {'status': _stopReason};
+      return null;
     }
     if (receipt == null && (!effect.pending || kind == GraphEffectKind.keyed)) {
       child.record({
         'type': 'graphEffectDispatch',
         'effectKind': kind.name,
         'key': key,
-        'dispatch': ++dispatch,
+        'dispatch': dispatch = effect.dispatches + 1,
       });
       await point('afterDispatchIntent', task.id);
+      if (_stopReason case final reason?) {
+        child.record({
+          'type': 'graphEffectSkipped',
+          'effectKind': kind.name,
+          'key': key,
+          'dispatch': dispatch,
+        });
+        issues[task.id] = effect.pending
+            ? {'status': 'effectUnresolved', 'key': key}
+            : {'status': reason};
+        return null;
+      }
       try {
-        receipt = await host.effects!.dispatch(request);
+        receipt = await adapter.dispatch(request);
       } on IOException {
         // The adapter may have performed the effect before losing its reply.
       }
@@ -1310,7 +1743,7 @@ class _Execution {
         throw const FormatException('Effect dispatch already resolved');
       }
     } else {
-      if (!effect.pending || dispatch != effect.dispatches) {
+      if (!effect.pending || dispatch != effect.pendingDispatch) {
         throw const FormatException(
           'Effect dispatch does not match pending intent',
         );
@@ -1346,9 +1779,11 @@ class _Execution {
         admission != null &&
         _turn(rows, 'runStarted', admission.attempt) != null;
     final finished =
-        admission != null && _answer(task, admission, rows) != null;
+        admission != null &&
+        (_interruptedAnswers.containsKey(task.id) ||
+            _answer(task, admission, rows) != null);
     if ((admission == null || start && !finished) &&
-        task.role.units > plan.budget - state.allocated)
+        task.units > plan.budget - state.allocated)
       return 'budget';
     if (admission == null) return 'pending';
     if (start &&
@@ -1364,6 +1799,11 @@ class _Execution {
     'run': state.run,
     'state': state.aggregate != null ? 'completed' : 'incomplete',
     'authority': plan.authority,
+    if (plan.strategy != null) 'strategy': plan.strategy!.name,
+    if (deadline != null) 'deadline': deadline!.toIso8601String(),
+    if (state.aggregate == null)
+      if ((_stopReason ?? state.stopReason) case final reason?)
+        'stopReason': reason,
     'planDigest': plan.digest,
     'budget': {
       'limit': plan.budget,
@@ -1387,8 +1827,23 @@ class _Execution {
     final kind = task.role.effect;
     final effect = kind == null ? null : _EffectProgress(rows, key, kind);
     final receipt = effect?.receipt;
+    final stop = admission == null
+        ? null
+        : _turn(rows, 'strategyStopped', admission.attempt)?['reason'];
+    final idle = _idleStatus(task, admission, rows);
     return {
       'role': task.roleName,
+      if (task.strategy case final strategy?) 'strategy': strategy.mode.name,
+      if (task.strategy != null)
+        'decisions': [
+          for (final row in rows)
+            if (row['type'] == 'strategyReceipt')
+              {
+                'actor': row['actor'],
+                'phase': row['phase'],
+                'action': (row['response'] as Json)['action'],
+              },
+        ],
       if (admission != null) ...{
         'session': admission.session,
         'attempt': admission.attempt,
@@ -1399,6 +1854,10 @@ class _Execution {
           'snapshotDigest': start['snapshotDigest'],
       },
       'dispatches': effect?.dispatches ?? 0,
+      if (effect != null && effect.skipped != 0)
+        'skippedDispatches': effect.skipped,
+      if (effect?.pendingDispatch case final dispatch?)
+        'pendingDispatch': dispatch,
       if (receipt != null) 'receiptSource': receipt['source'],
       if (committed != null) ...{
         'status': 'committed',
@@ -1411,11 +1870,17 @@ class _Execution {
         'outputs': conflict['outputs'],
       } else if (issues[task.id] case final issue?)
         ...issue
+      else if (_runningTasks.contains(task.id))
+        'status': 'running'
       else if (effect?.pending == true) ...{
         'status': 'effectUnresolved',
         'key': key,
       } else
-        'status': _idleStatus(task, admission, rows),
+        'status':
+            idle == 'budget' &&
+                !const {'unclaimed', 'reviewExhausted'}.contains(stop)
+            ? idle
+            : stop ?? idle,
     };
   }
 }
@@ -1434,20 +1899,25 @@ bool _isEffect(Object? type) =>
 
 class _EffectProgress {
   Json? intent, receipt;
-  int dispatches = 0;
-  bool pending = false;
+  int dispatches = 0, skipped = 0;
+  int? pendingDispatch;
+  bool get pending => pendingDispatch != null;
   final resolutions = <int, Json>{};
 
   _EffectProgress(List<Json> rows, String key, GraphEffectKind kind) {
     const types = {
       'graphEffectIntent',
       'graphEffectDispatch',
+      'graphEffectSkipped',
       'graphEffectReceipt',
       'graphEffectCleared',
     };
+    int? previousPending;
+    Object? previousType;
     for (final row in rows) {
       final type = row['type'];
       if (!_isEffect(type)) {
+        previousType = type;
         if (row['type'] == 'runStarted' && receipt == null)
           throw const FormatException(
             'Worker started before its effect receipt',
@@ -1472,12 +1942,19 @@ class _EffectProgress {
               pending && kind != GraphEffectKind.keyed) {
             throw const FormatException('Invalid effect dispatch');
           }
-          dispatches++;
-          pending = true;
+          previousPending = pendingDispatch;
+          pendingDispatch = ++dispatches;
+        case 'graphEffectSkipped':
+          if (previousType != 'graphEffectDispatch' ||
+              row['dispatch'] != pendingDispatch) {
+            throw const FormatException('Invalid skipped dispatch');
+          }
+          pendingDispatch = previousPending;
+          skipped++;
         case 'graphEffectCleared':
         case 'graphEffectReceipt':
           if (!pending ||
-              row['dispatch'] != dispatches ||
+              row['dispatch'] != pendingDispatch ||
               row['outcome'] is! String ||
               (row['outcome'] as String).trim().isEmpty ||
               utf8.encode(row['outcome']).length > graphArtifactLimit ||
@@ -1487,10 +1964,11 @@ class _EffectProgress {
               type == 'graphEffectCleared' && row['source'] != 'operator') {
             throw const FormatException('Invalid effect resolution');
           }
-          pending = false;
-          resolutions[dispatches] = row;
+          resolutions[pendingDispatch!] = row;
+          pendingDispatch = null;
           if (type == 'graphEffectReceipt') receipt = row;
       }
+      previousType = type;
     }
   }
 }

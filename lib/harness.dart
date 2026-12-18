@@ -25,7 +25,8 @@ export 'runtime.dart'
         PolicyGate,
         ToolSuspension,
         HostFailure,
-        ToolFailure;
+        ToolFailure,
+        Cancellation;
 export 'storage.dart' hide JournalBuffer;
 export 'session_repository.dart'
     show
@@ -75,3 +76,5 @@ export 'hooks.dart';
 export 'watcher.dart';
 export 'external_agent.dart';
 export 'schedule.dart';
+
+export 'strategy.dart';

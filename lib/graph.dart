@@ -7,6 +7,7 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 
 import 'runtime.dart';
+import 'strategy.dart';
 
 typedef GraphRef = ({String task, String port});
 
@@ -121,6 +122,10 @@ class GraphTask {
   final List<String> snapshot;
   final Map<String, String> writes;
 
+  final StrategyStep? strategy;
+
+  int get units => role.units * (strategy?.maxRequests ?? 1);
+
   GraphTask._(
     this.id,
     this.roleName,
@@ -128,6 +133,7 @@ class GraphTask {
     Map<String, GraphRef> bindings,
     List<String> snapshot,
     Map<String, String> writes,
+    this.strategy,
   ) : bindings = Map.unmodifiable(bindings),
       snapshot = List.unmodifiable(snapshot),
       writes = Map.unmodifiable(writes);
@@ -139,6 +145,8 @@ class GraphTask {
 class GraphPlan {
   final String manifest, authority;
   final int budget, parallel;
+  final AgentStrategy? strategy;
+  final Duration? timeLimit;
   final Map<String, String> sources;
   final Map<String, GraphTask> tasks;
   final List<GraphRef> aggregate;
@@ -148,6 +156,8 @@ class GraphPlan {
     this.authority,
     this.budget,
     this.parallel,
+    this.strategy,
+    this.timeLimit,
     Map<String, String> sources,
     Map<String, GraphTask> tasks,
     List<GraphRef> aggregate,
@@ -166,7 +176,9 @@ class GraphPlan {
   }
 
   static GraphPlan _validate(Json json, GraphPolicy policy) {
+    final coordinated = json['version'] == 2;
     graphFields(json, {
+      if (coordinated) ...{'strategy', 'deadlineMs'},
       'version',
       'budget',
       'parallel',
@@ -176,7 +188,7 @@ class GraphPlan {
     });
     final budget = json['budget'], parallel = json['parallel'];
     if (json['version'] is! int ||
-        json['version'] != 1 ||
+        (!coordinated && json['version'] != 1) ||
         budget is! int ||
         budget < 1 ||
         budget > policy.maxBudget ||
@@ -186,6 +198,13 @@ class GraphPlan {
       throw const FormatException(
         'Unsupported graph version, budget or parallelism',
       );
+    }
+    final strategy = coordinated
+        ? StrategyStep.parseMode(json['strategy'])
+        : null;
+    final deadlineMs = coordinated ? json['deadlineMs'] as int : null;
+    if (deadlineMs != null && (deadlineMs < 1 || deadlineMs > 86400000)) {
+      throw const FormatException('Expected a deadline from 1 ms to 24 hours');
     }
     final sources = <String, String>{
       for (final entry in (json['snapshot'] as Json).entries)
@@ -200,7 +219,14 @@ class GraphPlan {
       throw const FormatException('Aggregate is a reserved principal');
     }
     for (final row in rows) {
-      graphFields(row, {'id', 'role', 'inputs', 'snapshot', 'writes'});
+      graphFields(row, {
+        'id',
+        'role',
+        'inputs',
+        'snapshot',
+        'writes',
+        if (coordinated) 'strategy',
+      });
       final id = graphId(row['id']), roleName = graphId(row['role']);
       final role = policy.roles[roleName];
       if (tasks.containsKey(id) ||
@@ -231,7 +257,32 @@ class GraphPlan {
           )) {
         throw FormatException('Unauthorized bindings for task $id');
       }
-      tasks[id] = GraphTask._(id, roleName, role, bindings, snapshot, writes);
+      final step = strategy == null
+          ? null
+          : StrategyStep.parse(row['strategy'] as Json? ?? {}, strategy);
+      final task = GraphTask._(
+        id,
+        roleName,
+        role,
+        bindings,
+        snapshot,
+        writes,
+        step,
+      );
+      if (task.units > budget ||
+          step != null &&
+              step.mode != AgentStrategy.workflow &&
+              (role.effect != null || writes.isNotEmpty)) {
+        throw FormatException('Invalid strategy budget or effect for $id');
+      }
+      tasks[id] = task;
+    }
+    if (strategy != null &&
+        strategy != AgentStrategy.workflow &&
+        !tasks.values.any((task) => task.strategy?.mode == strategy)) {
+      throw const FormatException(
+        'The selected strategy must execute at least one task',
+      );
     }
     GraphPort port(GraphRef ref, String reader) {
       final port = tasks[ref.task]?.role.outputs[ref.port];
@@ -292,6 +343,8 @@ class GraphPlan {
       ),
       budget,
       parallel,
+      strategy,
+      deadlineMs == null ? null : Duration(milliseconds: deadlineMs),
       sources,
       tasks,
       aggregate,
@@ -370,13 +423,13 @@ class GraphState {
   final versions = <String, String>{};
   final _sessionIds = <String>{};
   int allocated = 0;
-  String? aggregate;
+  String? aggregate, stopReason;
 
   int get reserved => admissions.keys
       .where(
         (task) => !commits.containsKey(task) && !conflicts.containsKey(task),
       )
-      .fold(0, (total, task) => total + plan.tasks[task]!.role.units);
+      .fold(0, (total, task) => total + plan.tasks[task]!.units);
 
   GraphState(this.plan, this.run);
 
@@ -399,7 +452,7 @@ class GraphState {
             commits.containsKey(task.id) ||
             conflicts.containsKey(task.id) ||
             !commits.keys.toSet().containsAll(task.dependencies) ||
-            task.role.units > plan.budget - allocated ||
+            task.units > plan.budget - allocated ||
             row['attempt'] != (admissions[task.id]?.attempt ?? 0) + 1 ||
             session == run ||
             !RegExp(r'^[a-f0-9]{32}$').hasMatch(session) ||
@@ -420,7 +473,7 @@ class GraphState {
           row['attempt'] as int,
           bases,
         );
-        allocated += task.role.units;
+        allocated += task.units;
       case 'commit':
       case 'conflict':
         final task = plan.tasks[row['task']];
@@ -482,6 +535,21 @@ class GraphState {
         for (final entry in task.writes.entries) {
           versions[entry.key] = artifacts[entry.value]!.digest;
         }
+      case 'strategyPause':
+        if (plan.strategy == null ||
+            aggregate != null ||
+            !const {'cancelled', 'deadline'}.contains(row['reason']) ||
+            stopReason == 'deadline') {
+          throw const FormatException('Invalid strategy pause');
+        }
+        stopReason = row['reason'] as String;
+      case 'strategyResume':
+        if (plan.strategy == null ||
+            aggregate != null ||
+            stopReason != 'cancelled') {
+          throw const FormatException('Invalid strategy continuation');
+        }
+        stopReason = null;
       case 'publish':
         final digest = row['digest'];
         if (aggregate != null && digest == aggregate) return;

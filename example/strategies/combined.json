@@ -1,0 +1,55 @@
+{
+  "version": 2,
+  "budget": 24,
+  "parallel": 2,
+  "snapshot": {
+    "proposal": "proposal.txt"
+  },
+  "tasks": [
+    {
+      "id": "first",
+      "role": "reviewer",
+      "inputs": {},
+      "snapshot": [
+        "proposal"
+      ],
+      "strategy": {
+        "mode": "team",
+        "members": [
+          "alpha",
+          "beta"
+        ],
+        "reviewer": "review",
+        "brief": "Review the proposal. Cite any findings in the result."
+      }
+    },
+    {
+      "id": "second",
+      "role": "reviewer",
+      "inputs": {},
+      "snapshot": [
+        "proposal"
+      ]
+    },
+    {
+      "id": "join",
+      "role": "synthesizer",
+      "inputs": {
+        "left": "first.review",
+        "right": "second.review"
+      }
+    },
+    {
+      "id": "publish",
+      "role": "keyed-consumer",
+      "inputs": {
+        "summary": "join.summary"
+      }
+    }
+  ],
+  "aggregate": [
+    "publish.result"
+  ],
+  "strategy": "workflow",
+  "deadlineMs": 60000
+}

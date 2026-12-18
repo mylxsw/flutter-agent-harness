@@ -42,7 +42,9 @@ Transport ioTransport(
         'accept',
         streaming ? 'text/event-stream' : 'application/json',
       );
-      req.add(utf8.encode(jsonEncode(body)));
+      final bytes = utf8.encode(jsonEncode(body));
+      if (cancel.cancelled) throw StateError('cancelled');
+      req.add(bytes);
       final res = await req.close().timeout(const Duration(minutes: 2));
       if (res.statusCode != 200) {
         final header = res.headers.value('retry-after');

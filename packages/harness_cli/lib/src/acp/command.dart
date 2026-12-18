@@ -34,7 +34,7 @@ Future<int> runAcp(Settings config) async {
               .transform(const LineSplitter())
               .map(_decodeLine)
         : terminal.lines,
-    terminal.interrupts,
+    terminal.interruptEvents,
   );
   return 0;
 }

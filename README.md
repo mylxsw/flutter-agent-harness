@@ -57,7 +57,7 @@ The [local capability guide](docs/local-capabilities.md) covers Skill activation
 
 The [controlled work item guide](docs/controlled-work-items.md) covers unique claims, independent review, and accepted results.
 
-The [local task graph guide](docs/task-graphs.md) shows how to run a graph, verify its artifact handoffs and recover after interruption.
+The [local task graph guide](docs/task-graphs.md) shows how to run a graph, verify its artifact handoffs and recover after interruption. The [strategy guide](docs/agent-strategies.md) covers supervisor, team, workflow and bounded swarm coordination.
 
 ## Project controls
 

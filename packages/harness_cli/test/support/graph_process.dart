@@ -51,6 +51,7 @@ Future<void> main(List<String> args) async {
   final effects = ChildEffects(
     Directory(p.join(flags['--store']!, 'graph-effects')),
   );
+  var firstReceipts = 0;
   final siblingCommitted = Completer<void>();
   final siblingStarted = Completer<void>();
   exitCode = await runGraphCommand(
@@ -59,6 +60,43 @@ Future<void> main(List<String> args) async {
     positional,
     effects: effects,
     checkpoint: (point, task) async {
+      if (task == 'first' &&
+          point == 'afterStrategyReceipt' &&
+          (pointToStop == 'afterFinalStrategyReceipt' ||
+              pointToStop == 'afterCancelledFinalReceipt') &&
+          ++firstReceipts == 3) {
+        if (pointToStop == 'afterFinalStrategyReceipt') {
+          Process.killPid(pid, ProcessSignal.sigkill);
+          await Completer<void>().future;
+        }
+        Process.killPid(pid, ProcessSignal.sigint);
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+      if (pointToStop == 'afterCancelledFinalReceipt' &&
+          task == 'first' &&
+          point == 'beforeWorkerFinish' &&
+          firstReceipts == 3) {
+        Process.killPid(pid, ProcessSignal.sigkill);
+        await Completer<void>().future;
+      }
+      if (pointToStop == 'holdBeforeWorker' &&
+          point == 'beforeWorker' &&
+          task == 'first') {
+        final store = flags['--store']!;
+        File(p.join(store, 'worker-ready')).createSync();
+        final release = File(p.join(store, 'worker-release'));
+        for (var tries = 0; !release.existsSync() && tries < 500; tries++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        if (!release.existsSync())
+          throw StateError('Worker checkpoint timed out');
+      }
+      if (pointToStop == 'afterStandaloneEffect' &&
+          point == 'afterEffect' &&
+          task == 'publish') {
+        Process.killPid(pid, ProcessSignal.sigkill);
+        await Completer<void>().future;
+      }
       if (task == 'publish-b') {
         if (point == 'afterCommit') siblingCommitted.complete();
         if (point == 'beforeWorker' && pointToStop == 'whileSiblingRuns') {
