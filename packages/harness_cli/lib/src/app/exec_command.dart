@@ -89,7 +89,7 @@ Future<int> runExec(
   final terminal = host.terminal;
   final view = ExecView(terminal, json: flags.containsKey('--json'));
   final cancel = Cancellation();
-  final signals = terminal.interrupts.listen((_) => cancel.cancel());
+  final signals = terminal.interruptEvents.listen((_) => cancel.cancel());
   AgentController? controller;
   var outcomeReceived = false;
   try {

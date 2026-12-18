@@ -14,6 +14,20 @@ abstract interface class Terminal {
   void writeError(String text);
 }
 
+final _interruptStreams = Expando<Stream<void>>();
+
+extension TerminalInterrupts on Terminal {
+  /// Subscribe per command. A host may return the same single-subscription
+  /// source for its entire lifetime. Share that source and drop idle signals.
+  Stream<void> get interruptEvents {
+    if (_interruptStreams[this] case final shared?) return shared;
+    final source = interrupts;
+    return source.isBroadcast
+        ? source
+        : _interruptStreams[this] = source.asBroadcastStream();
+  }
+}
+
 class IoTerminal implements Terminal {
   StreamSubscription<List<int>>? _stdin;
   late final StreamController<List<int>> _bytes =
@@ -51,7 +65,14 @@ class IoTerminal implements Terminal {
       )
       .transform(const LineSplitter());
   @override
-  Stream<void> get interrupts => signals.map((_) {});
+  Stream<void> get interrupts => Stream<void>.multi((listener) {
+    final subscription = signals.listen(
+      (_) => listener.addSync(null),
+      onError: listener.addErrorSync,
+      onDone: listener.closeSync,
+    );
+    listener.onCancel = subscription.cancel;
+  }, isBroadcast: true);
 
   Stream<ProcessSignal> get signals {
     final subscriptions = <StreamSubscription<ProcessSignal>>[];

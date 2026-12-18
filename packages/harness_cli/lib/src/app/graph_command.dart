@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -6,10 +7,14 @@ import 'package:flutter_agent_harness/graph_io.dart';
 import 'package:flutter_agent_harness/orchestrator.dart';
 import 'package:flutter_agent_harness/memory.dart';
 import 'package:flutter_agent_harness/policy_host.dart';
-import 'package:flutter_agent_harness/runtime.dart' show ToolFailure, newId;
+import 'package:flutter_agent_harness/runtime.dart'
+    show Cancellation, Json, ToolFailure, newId;
+import 'package:flutter_agent_harness/strategy.dart';
 import 'package:flutter_agent_harness/workspace.dart';
 import 'package:path/path.dart' as p;
 
+import '../tui/run_tui.dart' show runStrategyTui;
+import 'strategy_model.dart';
 import 'host.dart';
 import 'catalog.dart';
 import 'config.dart';
@@ -259,6 +264,21 @@ Future<int> runGraphCommand(
     ),
   };
   final withMemory = flags.containsKey('--memory');
+  final interactive = flags.containsKey('--interactive');
+  final strategy = flags['--strategy'] == null
+      ? null
+      : StrategyStep.parseMode(flags['--strategy']);
+  final terminal = host.terminal;
+  if (interactive &&
+      (terminal is! IoTerminal ||
+          !terminal.inputIsTerminal ||
+          !terminal.supportsAnsi ||
+          withMemory ||
+          command == 'resolve')) {
+    throw const FormatException(
+      'Interactive graphs need an ANSI terminal and run, status or resume without memory',
+    );
+  }
   if (flags.containsKey('--model') && flags.containsKey('--profile')) {
     throw const FormatException('Choose one graph model or profile');
   }
@@ -274,6 +294,8 @@ Future<int> runGraphCommand(
   graphFields(flags, {
     '--id',
     '--store',
+    '--strategy',
+    '--interactive',
     ...options,
     '--model',
     '--profile',
@@ -311,6 +333,12 @@ Future<int> runGraphCommand(
       ? null
       : Input.of(host.terminal, echoToError: true);
   Future<void> approvalQueue = Future.value();
+  final progress = interactive
+      ? StreamController<Json>.broadcast(sync: true)
+      : null;
+  final strategySettings = flags['--config'] == null
+      ? settings
+      : settings ?? Settings(host, flags);
   final graph = Orchestrator.staticWorkflow(
     Directory(p.join(root.path, 'graphs')),
     _policy,
@@ -324,6 +352,9 @@ Future<int> runGraphCommand(
                 redact: settings!.redact,
               ),
     },
+    strategyAuthority: graphStrategyAuthority(strategySettings),
+    expectedStrategy: strategy,
+    onProgress: progress?.add,
     workerBinding: profile == null
         ? null
         : digest({
@@ -378,31 +409,58 @@ Future<int> runGraphCommand(
       'Graph resolve requires --dispatch N and exactly one of --receipt or --no-effect-evidence',
     );
   }
-  Future<Map<String, dynamic>> execute() async => switch (command) {
-    'run' => await graph.run(
-      id,
-      File(absolute(require('--manifest'))),
-      pauseAfterReceipt: pause,
-    ),
-    'resume' => await graph.resume(id),
-    'resolve' => await graph.resolve(
-      id,
-      require('--task'),
-      require('--key'),
-      dispatch: dispatch!,
-      outcome: (noEffect ?? receipt)!,
-      noEffect: noEffect != null,
-    ),
-    _ => await graph.status(id),
-  };
-  final Map<String, dynamic> result;
-  try {
-    result = input == null ? await execute() : await input.session(execute);
-  } finally {
-    await input?.subscription.cancel();
+  Future<Json> execute(Cancellation signal, [bool resume = false]) async =>
+      switch (resume ? 'resume' : command) {
+        'run' => await graph.run(
+          id,
+          File(absolute(require('--manifest'))),
+          pauseAfterReceipt: pause,
+          cancellation: signal,
+        ),
+        'resume' => await graph.resume(id, cancellation: signal),
+        'resolve' => await graph.resolve(
+          id,
+          require('--task'),
+          require('--key'),
+          dispatch: dispatch!,
+          outcome: (noEffect ?? receipt)!,
+          noEffect: noEffect != null,
+        ),
+        _ => await graph.status(id),
+      };
+  Json? result;
+  if (interactive) {
+    try {
+      result = await runStrategyTui(
+        terminal as IoTerminal,
+        heading: strategy?.name ?? 'Task graph',
+        action: command,
+        progress: progress!.stream,
+        execute: execute,
+        color:
+            !flags.containsKey('--no-color') &&
+            !host.environment.containsKey('NO_COLOR'),
+      );
+    } finally {
+      await progress!.close();
+    }
+    if (result == null) return 0;
+  } else {
+    final signal = Cancellation();
+    final interrupts = terminal.interruptEvents.listen((_) => signal.cancel());
+    try {
+      result = input == null
+          ? await execute(signal)
+          : await input.session(() => execute(signal));
+    } finally {
+      await input?.subscription.cancel();
+      await interrupts.cancel();
+    }
   }
-  host.terminal.write('${graphJson(result)}\n');
-  return command == 'run' || command == 'resume'
-      ? (result['state'] == 'completed' ? 0 : 1)
+  terminal.write('${graphJson(result)}\n');
+  final state = result!['state'];
+  return state == 'error' ||
+          (command == 'run' || command == 'resume') && state != 'completed'
+      ? 1
       : 0;
 }

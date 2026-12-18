@@ -222,7 +222,7 @@ class Repl extends AgentController implements AgentView, RemotePromptView {
               interrupt();
             }
           })
-        : terminal.interrupts.listen((_) => interrupt());
+        : terminal.interruptEvents.listen((_) => interrupt());
     try {
       final code = await Future.any([loop(), forced.future]);
       return terminating ? 143 : code;

@@ -11,6 +11,7 @@ import 'continuations.dart';
 import 'credential_redaction.dart' show redactCredentialText;
 import 'graph.dart';
 import 'graph_io.dart';
+import 'strategy.dart';
 import 'model.dart';
 import 'policy.dart';
 import 'policy_host.dart' show digest;
@@ -127,6 +128,9 @@ final class TaskRole {
   createClient;
 
   String get target => 'subagent:$name';
+
+  /// Identity of the effective role and model configuration.
+  String get registrationDigest => _binding;
 
   late final String _binding = digest({
     'target': target,
@@ -603,6 +607,9 @@ final class Orchestrator {
     GraphCheckpoint? checkpoint,
     GraphMemory? memory,
     String? workerBinding,
+    StrategyAuthority? strategyAuthority,
+    AgentStrategy? expectedStrategy,
+    void Function(Json)? onProgress,
   }) => GraphStore(
     directory,
     policy,
@@ -611,6 +618,9 @@ final class Orchestrator {
     checkpoint: checkpoint,
     memory: memory,
     workerBinding: workerBinding,
+    strategyAuthority: strategyAuthority,
+    expectedStrategy: expectedStrategy,
+    onProgress: onProgress,
   );
 
   /// A static worker provides only the captured graph inputs to its subagent.
@@ -632,6 +642,7 @@ final class Orchestrator {
         await Run(
           log: log,
           client: model(),
+          cancellation: work.cancellation,
           maxTurns: 1,
           nonInteractive: true,
           logDeltas: false,

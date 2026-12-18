@@ -168,7 +168,7 @@ Future<int> runDaemonExec(
 ) async {
   final terminal = host.terminal;
   final cancellation = Cancellation();
-  final signals = terminal.interrupts.listen((_) => cancellation.cancel());
+  final signals = terminal.interruptEvents.listen((_) => cancellation.cancel());
   Settings? config;
   _ConnectedFeed? stream;
   void Function()? removeCancel;

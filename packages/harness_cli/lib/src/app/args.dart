@@ -52,6 +52,7 @@
   const graphValues = {
     '--id',
     '--manifest',
+    '--strategy',
     '--pause-after-receipt',
     '--task',
     '--key',
@@ -85,7 +86,8 @@
       resumeWithId = true;
       flags['--session'] = args[++i];
     } else if (switches.contains(original) ||
-        original == '--memory' && positional.firstOrNull == 'graph') {
+        const {'--memory', '--interactive'}.contains(original) &&
+            positional.firstOrNull == 'graph') {
       flags[original] = 'true';
     } else if (key == '--image' && imagePaths != null) {
       if (original.contains('=')) {

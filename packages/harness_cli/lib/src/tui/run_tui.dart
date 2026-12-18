@@ -1,5 +1,8 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:flutter_agent_harness/runtime.dart' show Cancellation, Json;
+import 'strategy_screen.dart';
+import 'theme.dart';
 import 'package:path/path.dart' as path;
 import 'package:nocterm/nocterm.dart';
 import '../app/controller.dart';
@@ -246,3 +249,59 @@ Future<T> quietly<T>(Future<T> Function() body) => runZoned(
   body,
   zoneSpecification: ZoneSpecification(print: (_, _, _, _) {}),
 );
+
+/// Use the same terminal backend and restore modes before printing a result.
+Future<Json?> runStrategyTui(
+  IoTerminal host, {
+  required String heading,
+  required String action,
+  required Stream<Json> progress,
+  required StrategyAction execute,
+  required bool color,
+}) async {
+  final backend = _Backend(host);
+  final lines = stdin.lineMode, echo = stdin.echoMode;
+  TerminalBinding? binding;
+  Json? result;
+  bool closed = false;
+  Future<Json>? active;
+  Cancellation? cancellation;
+  try {
+    await quietly(() async {
+      final terminal = TerminalBinding(_HarnessTerminal(backend));
+      binding = terminal;
+      terminal.initialize();
+      terminal.attachRootComponent(
+        StrategyScreen(
+          heading: heading,
+          action: action,
+          progress: progress,
+          execute: (signal, resume) {
+            cancellation = signal;
+            return active = execute(signal, resume);
+          },
+          exitApp: (value) {
+            closed = true;
+            result = value;
+            terminal.shutdown();
+          },
+          palette: Palette(!color),
+        ),
+      );
+      await terminal.runEventLoop();
+    });
+  } finally {
+    binding?.shutdown();
+    backend.dispose();
+    stdin.lineMode = lines;
+    stdin.echoMode = echo;
+    cancellation?.cancel();
+    // External terminal shutdown must also join the in-flight graph writer.
+    try {
+      if (!closed) result ??= await active;
+    } on Exception {
+      if (result == null) rethrow;
+    }
+  }
+  return result;
+}

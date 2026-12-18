@@ -329,7 +329,13 @@ void main() {
         1,
       );
 
+      final pausedWrites = terminal.writes.length;
       expect(await harness.run(args('resume')), 1);
+      expect(
+        terminal.writes,
+        hasLength(pausedWrites + 1),
+        reason: terminal.errors.join(),
+      );
       Json snapshot() => jsonDecode(terminal.writes.last) as Json;
       final pending = snapshot()['tasks']['publish-a'];
       expect(pending['status'], 'effectUnresolved');
@@ -358,9 +364,24 @@ void main() {
         ),
         0,
       );
+      final resolvedWrites = terminal.writes.length;
       expect(await harness.run(args('resume')), 0);
-      expect(snapshot()['tasks']['publish-a']['receiptSource'], 'operator');
+      expect(
+        terminal.writes,
+        hasLength(resolvedWrites + 1),
+        reason: terminal.errors.join(),
+      );
+      final published = snapshot()['tasks']['publish-a'];
+      expect(published['receiptSource'], 'operator');
+      expect(published['dispatches'], 1);
       expect(snapshot()['state'], 'completed');
+      expect(
+        Directory(p.join(store.path, 'graph-effects'))
+            .listSync()
+            .whereType<File>()
+            .where((file) => file.path.endsWith('.json')),
+        hasLength(1),
+      );
     },
   );
 

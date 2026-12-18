@@ -1,0 +1,63 @@
+{
+  "version": 2,
+  "budget": 24,
+  "parallel": 2,
+  "snapshot": {
+    "proposal": "proposal.txt"
+  },
+  "tasks": [
+    {
+      "id": "first",
+      "role": "reviewer",
+      "inputs": {},
+      "snapshot": [
+        "proposal"
+      ],
+      "strategy": {
+        "controller": "lead",
+        "members": [
+          "alpha",
+          "beta"
+        ],
+        "brief": "Assign the proposal review and check the result."
+      }
+    },
+    {
+      "id": "second",
+      "role": "reviewer",
+      "inputs": {},
+      "snapshot": [
+        "proposal"
+      ],
+      "strategy": {
+        "mode": "workflow"
+      }
+    },
+    {
+      "id": "join",
+      "role": "synthesizer",
+      "inputs": {
+        "left": "first.review",
+        "right": "second.review"
+      },
+      "strategy": {
+        "mode": "workflow"
+      }
+    },
+    {
+      "id": "publish",
+      "role": "keyed-consumer",
+      "inputs": {
+        "summary": "join.summary"
+      },
+      "strategy": {
+        "mode": "workflow"
+      }
+    }
+  ],
+  "aggregate": [
+    "publish.result"
+  ],
+  "strategy": "supervisor",
+  "deadlineMs": 60000
+}
