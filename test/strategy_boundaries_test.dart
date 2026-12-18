@@ -105,6 +105,80 @@ void main() {
     );
   }
 
+  for (final inFlight in [false, true]) {
+    test(
+      'strategy deadline during ${inFlight ? 'execution' : 'authorization'}',
+      () async {
+        var calls = 0;
+        var reads = 0;
+        const revisions = {'lead': '1', 'member': '1'};
+        final authority = StrategyAuthority(
+          revisions,
+          (_) async {
+            calls++;
+            expect(DateTime.now().isBefore(deadline), isTrue);
+            await expire();
+            return {
+              'action': 'assign',
+              'member': 'member',
+              'instructions': 'Draft',
+            };
+          },
+          currentRevisions: () {
+            reads++;
+            if (!inFlight) {
+              final remaining = deadline.difference(DateTime.now());
+              expect(remaining, greaterThan(Duration.zero));
+              sleep(remaining + const Duration(milliseconds: 20));
+              expect(DateTime.now().isBefore(deadline), isFalse);
+            }
+            return revisions;
+          },
+        );
+        final result = await graph(authority: authority).runPlan(
+          'run',
+          _plan([
+            _step('work', 'plain', {
+              'mode': 'supervisor',
+              'controller': 'lead',
+              'members': ['member'],
+            }),
+          ])..['deadlineMs'] = 1200,
+        );
+        expect(reads, greaterThan(0));
+        expect(calls, inFlight ? 1 : 0);
+        expect(result['tasks']['work']['decisions'], isEmpty);
+        expect(result['tasks']['work']['status'], 'deadline');
+        expect(result['aggregate'], isNull);
+        expect(effect.calls, 0);
+      },
+    );
+  }
+
+  test(
+    'an in-flight effect receipt remains available after the deadline',
+    () async {
+      final result =
+          await graph(
+            point: (point, _) async {
+              if (point == 'afterEffect') await expire();
+            },
+          ).runPlan(
+            'run',
+            _plan([_step('effect', 'external')])..['deadlineMs'] = 1200,
+          );
+      expect(result['stopReason'], 'deadline');
+      expect(result['tasks']['effect']['receiptSource'], 'adapter');
+      expect(result['aggregate'], isNull);
+      expect(
+        (await graph().status('run'))['tasks']['effect']['receiptSource'],
+        'adapter',
+      );
+      expect(effect.calls, 1);
+      expect(workers, 0);
+    },
+  );
+
   for (final expireAtBoundary in [false, true]) {
     test(
       'dispatch intent stops before adapter call (deadline=$expireAtBoundary)',

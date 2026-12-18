@@ -43,7 +43,7 @@ Future<Json> _offlineDecision(StrategyRequest request) async {
     Future<void>.delayed(const Duration(milliseconds: 150)),
     request.cancellation.signal,
   ]);
-  if (request.cancellation.cancelled) throw ToolFailure('cancelled');
+  request.checkActive(refresh: false);
   final data = request.data;
   return switch (request.phase) {
     'assign' => {
@@ -98,6 +98,13 @@ Future<Json> _modelDecision(
           'or {"action":"handoff","peer":"one of eligiblePeers","message":"..."}',
     _ => throw StateError('Unknown coordination phase'),
   };
+  final body = graphJson({
+    'task': request.task,
+    'phase': request.phase,
+    'strategy': request.mode.name,
+    ...request.data,
+  });
+  request.checkActive();
   final log = MemoryLog();
   final client = role.createClient(
     role.model,
@@ -107,26 +114,20 @@ Future<Json> _modelDecision(
     '$format.',
     role.thinkingLevel,
   );
-  final outcome =
-      await Run(
-        log: log,
-        client: client,
-        maxTurns: 1,
-        cancellation: request.cancellation,
-        logDeltas: false,
-        nonInteractive: true,
-        redactCredentialEvidence: settings.redact,
-      ).execute(
-        graphJson({
-          'task': request.task,
-          'phase': request.phase,
-          'strategy': request.mode.name,
-          ...request.data,
-        }),
-      );
-  if (outcome != 'completed') {
-    throw ToolFailure(request.cancellation.cancelled ? 'cancelled' : 'failed');
-  }
+  request.checkActive(refresh: false);
+  final outcome = await Run(
+    log: log,
+    client: client,
+    maxTurns: 1,
+    cancellation: request.cancellation,
+    deadline: request.deadline,
+    beforeModelDispatch: request.refreshAuthority,
+    logDeltas: false,
+    nonInteractive: true,
+    redactCredentialEvidence: settings.redact,
+  ).execute(body);
+  request.checkActive(refresh: false);
+  if (outcome != 'completed') throw ToolFailure('failed');
   final answer = log.events.last['answer'] as String?;
   try {
     final response = jsonDecode(settings.redact(answer ?? ''));

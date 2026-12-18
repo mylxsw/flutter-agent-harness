@@ -637,12 +637,23 @@ final class Orchestrator {
       'snapshot': work.snapshot,
       if (work.receipt != null) 'effectReceipt': work.receipt,
     });
+    void checkActive() {
+      if (work.deadline?.isAfter(DateTime.now()) == false) {
+        throw ToolFailure('deadline');
+      }
+      if (work.cancellation.cancelled) throw ToolFailure('cancelled');
+    }
+
     final log = MemoryLog();
+    checkActive();
+    final client = model();
+    checkActive();
     final status =
         await Run(
           log: log,
-          client: model(),
+          client: client,
           cancellation: work.cancellation,
+          deadline: work.deadline,
           maxTurns: 1,
           nonInteractive: true,
           logDeltas: false,

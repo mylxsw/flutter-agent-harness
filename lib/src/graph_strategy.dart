@@ -55,11 +55,13 @@ final class _Coordination {
           )
           as Json;
 
-  Json get binding => {
+  Json get binding => bind(data);
+
+  Json bind(Json requestData) => {
     'index': index,
     'phase': phase,
     'actor': actor,
-    'input': graphDigest(utf8.encode(graphJson(data))),
+    'input': graphDigest(utf8.encode(graphJson(requestData))),
   };
 
   String receiptDigest(Json binding, String runId, Json response) =>

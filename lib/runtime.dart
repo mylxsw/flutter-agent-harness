@@ -79,6 +79,10 @@ class Reply {
 }
 
 class Cancellation {
+  /// [expired] checks a wall-clock limit before an event-loop timer can run.
+  Cancellation({bool Function()? expired}) : _expired = expired;
+
+  final bool Function()? _expired;
   final _signal = Completer<void>();
   final _listeners = <void Function()>{};
   void cancel() {
@@ -101,7 +105,7 @@ class Cancellation {
     return () => _listeners.remove(listener);
   }
 
-  bool get cancelled => _signal.isCompleted;
+  bool get cancelled => _signal.isCompleted || (_expired?.call() ?? false);
   Future<void> get signal => _signal.future;
 }
 
@@ -422,6 +426,9 @@ class Run {
   final ContextPlanner? planner;
   final Future<void> Function()? commitDependencies;
   final void Function()? checkAuthority;
+
+  /// Refresh host authority immediately before a provider operation.
+  final void Function()? beforeModelDispatch;
   final BudgetLedger? ledger;
   final int outputReserve;
 
@@ -506,6 +513,7 @@ class Run {
     this.planner,
     this.commitDependencies,
     this.checkAuthority,
+    this.beforeModelDispatch,
     this.ledger,
     this.outputReserve = 8192,
     this.instructionTokenEstimate = 0,
@@ -1853,6 +1861,9 @@ class Run {
         }
         try {
           checkAuthority?.call();
+          beforeModelDispatch?.call();
+          if (cancellation.cancelled) return await finish('cancelled');
+          if (expired()) return await pause('deadline');
           counted = await (native as TokenCounter).countInput(
             view,
             _schemas,
@@ -1992,7 +2003,7 @@ class Run {
           },
         'partial': {'textChars': assembler.text.length},
       };
-      final attemptCancel = Cancellation();
+      final attemptCancel = Cancellation(expired: expired);
       steering?.attempt = attemptCancel;
       if (steering?.inputId != null) attemptCancel.cancel();
       final remainingTime = deadline?.difference(now());
@@ -2042,12 +2053,15 @@ class Run {
 
       Future<Reply?> request() async {
         if (!authorityCurrent()) throw StateError('Agent authority changed');
-        if (native == null) return model!(List.unmodifiable(history), _schemas);
-        await for (final event in native.stream(
-          List.unmodifiable(view),
-          _schemas,
-          attemptCancel,
-        )) {
+        final requestView = List<Json>.unmodifiable(
+          native == null ? history : view,
+        );
+        beforeModelDispatch?.call();
+        if (cancellation.cancelled || attemptCancel.cancelled) return null;
+        if (native == null) return model!(requestView, _schemas);
+        final stream = native.stream(requestView, _schemas, attemptCancel);
+        if (cancellation.cancelled || attemptCancel.cancelled) return null;
+        await for (final event in stream) {
           if (!authorityCurrent() || attemptCancel.cancelled || expired())
             break;
           assembler.add(event);

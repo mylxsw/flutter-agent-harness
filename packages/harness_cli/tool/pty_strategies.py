@@ -374,6 +374,20 @@ def main(candidate, baseline, output, crash_launcher=None):
                         assert recovery["actual_effects"] == 1 and recovery["duplicate_effects"] == 0
                         save_json(output / "restart.json", {"result": result, "metrics": recovery})
 
+                case = "strategy-in-flight-deadline"
+                command = cmd(case, manifest("supervisor", case, parallel=1, deadlineMs=4000))
+                fixture.hold_phase = "assign"
+                fixture.hold.clear()
+                try:
+                    result, sample = measure(command, env, store(case), fixture, expected=1)
+                    assert result["stopReason"] == "deadline"
+                    assert result["tasks"]["first"]["decisions"] == [] and "aggregate" not in result
+                    assert sample["provider_requests"] == 1 and sample["actual_effects"] == 0
+                    save_json(output / f"{case}.json", {"result": result, "metrics": sample})
+                finally:
+                    fixture.hold_phase = None
+                    fixture.hold.set()
+
                 if crash_launcher:
                     launcher = str(Path(crash_launcher).resolve())
                     for reason in ("cancelled", "deadline"):

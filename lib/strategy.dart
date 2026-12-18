@@ -154,6 +154,7 @@ final class StrategyRequest {
   final Json data;
   final Cancellation cancellation;
   final DateTime deadline;
+  final void Function()? refreshAuthority;
 
   StrategyRequest({
     required this.task,
@@ -163,7 +164,15 @@ final class StrategyRequest {
     required Json data,
     required this.cancellation,
     required this.deadline,
+    this.refreshAuthority,
   }) : data = Map.unmodifiable(data);
+
+  /// Check the wall clock after the host's synchronous authorization read.
+  void checkActive({bool refresh = true}) {
+    if (refresh) refreshAuthority?.call();
+    if (!DateTime.now().isBefore(deadline)) throw ToolFailure('deadline');
+    if (cancellation.cancelled) throw ToolFailure('cancelled');
+  }
 }
 
 typedef StrategyWorker = Future<Json> Function(StrategyRequest request);

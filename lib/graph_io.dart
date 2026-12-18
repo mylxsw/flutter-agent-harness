@@ -674,7 +674,9 @@ class _Execution {
   final String? pauseAfterReceipt;
   final DateTime? deadline;
   final Map<String, String> registrations;
-  final cancellation = Cancellation();
+  late final cancellation = Cancellation(
+    expired: () => deadline?.isAfter(DateTime.now()) == false,
+  );
   final issues = <String, Json>{};
   final _runningTasks = <String>{};
   final _interruptedAnswers = <String, String>{};
@@ -1500,52 +1502,56 @@ class _Execution {
           authority.revisions[actor] != registrations[actor]) {
         throw ToolFailure('revoked');
       }
-      final scope = Cancellation();
+      final scope = Cancellation(
+        expired: () => !DateTime.now().isBefore(deadline!),
+      );
       final release = cancellation.onCancel(scope.cancel);
       void check() {
-        if (!authority.permits(actor)) scope.cancel();
+        if (!scope.cancelled && !authority.permits(actor)) scope.cancel();
       }
 
       final changes = authority.changes?.listen(
         (_) => check(),
         onError: (Object error) => scope.cancel(),
       );
-      final binding = coordination.binding;
       try {
-        check();
-        if (scope.cancelled) throw ToolFailure(_stopReason ?? 'revoked');
-        final result = await authority.execute(
-          StrategyRequest(
-            task: task.id,
-            actor: actor,
-            phase: coordination.phase,
-            mode: coordination.step.mode,
-            data: coordination.data,
-            cancellation: scope,
-            deadline: deadline!,
-          ),
+        final request = StrategyRequest(
+          task: task.id,
+          actor: actor,
+          phase: coordination.phase,
+          mode: coordination.step.mode,
+          data: coordination.data,
+          cancellation: scope,
+          deadline: deadline!,
+          refreshAuthority: check,
         );
-        check();
-        if (scope.cancelled || _stopReason != null) {
-          throw ToolFailure(_stopReason ?? 'revoked');
+        final binding = coordination.bind(request.data);
+        void ensureActive({bool refresh = true}) {
+          if (refresh) check();
+          if (scope.cancelled || _stopReason != null) {
+            throw ToolFailure(_stopReason ?? 'revoked');
+          }
         }
+
+        ensureActive();
+        final result = await authority.execute(request);
+        ensureActive();
         final response = jsonDecode(graphJson(result)) as Json;
         try {
           coordination.apply(response);
         } on FormatException {
           throw ToolFailure('invalidDecision');
         }
+        final runId = 'attempt-$attempt';
+        final digest = coordination.receiptDigest(binding, runId, response);
+        ensureActive(refresh: false);
         try {
           child.record({
             'type': 'strategyReceipt',
-            'runId': 'attempt-$attempt',
+            'runId': runId,
             ...binding,
             'response': response,
-            'receiptDigest': coordination.receiptDigest(
-              binding,
-              'attempt-$attempt',
-              response,
-            ),
+            'receiptDigest': digest,
           });
           await point('afterStrategyReceipt', task.id);
         } catch (error, stack) {

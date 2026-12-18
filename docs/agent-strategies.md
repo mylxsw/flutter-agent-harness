@@ -69,7 +69,9 @@ and reference those role names in the manifest. Use `--model` or `--profile`
 for regular workflow steps. Status and operator resolution use the recorded
 role bindings after a strategy member is removed. Any new decision requires
 the member's original registration and current authority. Active coordination
-checks live configuration during requests and before committing decisions.
+checks live configuration before dispatch and before committing decisions.
+Synchronous authorization and request preparation count against the same
+absolute deadline used by the model runner.
 
 ## Dart SDK
 
