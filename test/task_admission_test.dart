@@ -1266,10 +1266,14 @@ void main() {
               installHistory(rows);
             }
             await reopen();
+            var modelRequests = 0;
             Future<TurnOutcome> resume({DateTime? deadline}) => session.submit(
               newId(),
               '',
-              (_, _) async => Reply.answer('done'),
+              (_, _) async {
+                modelRequests++;
+                return Reply.answer('done');
+              },
               (_) async => true,
               deadline: deadline,
               resume: true,
@@ -1308,13 +1312,36 @@ void main() {
                 deadline: DateTime.now().subtract(const Duration(seconds: 1)),
               );
               expect(late.status, 'paused');
+              expect(modelRequests, 0);
+              expect(starts, 1);
+              expect(engine.orchestrator!.tasks.records.single.id, original);
               final history = (await session.read()).events;
-              expect(history.last['taskWait']['taskIds'], [original]);
+              final checkpoint = history.last;
+              expect(checkpoint['reason'], 'deadline');
+              expect(checkpoint['taskWait']['taskIds'], [original]);
+              expect(checkpoint['taskWait'], wait);
+              expect(checkpoint['checkpoint']['next']['kind'], 'toolCalls');
+              expect(checkpoint['checkpoint']['next']['calls'], [call]);
+              final duringExpiry = history.where(
+                (row) => (row['sequence'] as int) > pending,
+              );
+              expect(
+                duringExpiry.map((row) => row['type']),
+                isNot(
+                  contains(
+                    anyOf(
+                      'toolStarted',
+                      'toolFinished',
+                      'taskDispatchRequested',
+                    ),
+                  ),
+                ),
+              );
               if (mode == 'legacy deadline') {
                 history.last.remove('taskWait');
                 installHistory(history);
-                await reopen();
               }
+              await reopen();
             }
             final next = await resume(
               deadline: mode.endsWith('deadline')
@@ -1329,6 +1356,7 @@ void main() {
             expect(starts, 1);
             expect(reopened.tasks.records.single.id, original);
             expect(next.status, 'completed');
+            if (mode.endsWith('deadline')) expect(modelRequests, 1);
             final result = (await session.read()).events.lastWhere(
               (r) => r['type'] == 'toolFinished',
             )['result'];
