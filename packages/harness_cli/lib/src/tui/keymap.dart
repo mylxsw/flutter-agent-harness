@@ -323,7 +323,7 @@ extension _Keyboard on _HarnessState {
       if (step != 0) {
         final total = picker.kind == PickerKind.approval
             ? numberedDiff(picker.detail).length
-            : picker.detail.split('\n').length;
+            : picker.detailLineCount ?? picker.detail.split('\n').length;
         picker.detailOffset = (picker.detailOffset + step).clamp(
           0,
           (total - 1).clamp(0, total),

@@ -7,7 +7,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'host.dart' show IoTerminal;
+import 'host.dart' show HarnessHost, IoTerminal;
 
 import 'package:path/path.dart' as p;
 import 'package:flutter_agent_harness/credential_redaction.dart';
@@ -63,6 +63,7 @@ const commands = '''/help                         Show commands.
 /rules [list|revoke ID]       Inspect or revoke permissions.
 /sessions                     List workspace sessions.
 /tasks                        Show current and completed tasks.
+/team                         Show shared work and accepted results.
 /agent                        Show the conversation owner.
 /return                       Cancel any paused expert turn and return.
 /resume-expert                Resume a paused expert turn.
@@ -215,6 +216,9 @@ class AgentController {
   Future<List<Json>> listTasks() async =>
       (await _taskCommand('task.list') as List).cast<Json>();
 
+  Future<List<Json>> listTeamWork() async =>
+      (await _taskCommand('task.team') as List).cast<Json>();
+
   Future<void> cancelTask(String id) async {
     await _taskCommand('task.cancel', {'taskId': id});
   }
@@ -233,9 +237,11 @@ class AgentController {
       throw FormatException(l('Task ledger unavailable.', '任务记录不可用。'));
     }
     final owner = p.basename(bound.directory.path);
-    return method == 'task.list'
-        ? tasks.listSession(owner)
-        : await tasks.cancel(owner, params['taskId'] as String);
+    return switch (method) {
+      'task.list' => tasks.listSession(owner),
+      'task.team' => await tasks.teamStatus(owner),
+      _ => await tasks.cancel(owner, params['taskId'] as String),
+    };
   }
 
   final Directory workspace;
@@ -501,6 +507,7 @@ class AgentController {
       pendingImagePaths = const [];
       active?.cancel();
       final bound = session;
+      _retireTeamAuthority();
       session = null;
       final sources = capabilities;
       _stopExpertWatch();
@@ -664,12 +671,38 @@ class AgentController {
       session ??
       bind(store.create(workspace, schedule: schedule, agent: member));
 
+  void Function()? _releaseTeamAuthority;
+
+  void _retireTeamAuthority() {
+    _releaseTeamAuthority?.call();
+    _releaseTeamAuthority = null;
+  }
+
+  static Iterable<TaskRole> Function() _teamRolesLoader(Settings current) {
+    final flags = Map<String, String>.unmodifiable(current.flags);
+    final source = current.host;
+    final host = HarnessHost(
+      IoTerminal(),
+      source.os,
+      Map.unmodifiable(source.environment),
+      source.cwd,
+    );
+    return () {
+      final fresh = Settings(host, flags);
+      if (!fresh.hasConfigSnapshot) {
+        throw StateError('Team configuration unavailable');
+      }
+      return Catalog(fresh).resolveSubagentRoles();
+    };
+  }
+
   Future<void> closeSession() async {
     _detachRemote();
     _stopExpertWatch();
     try {
       await session?.close();
     } finally {
+      _retireTeamAuthority();
       session = null;
       _setExpertOwner(null);
       await _closeExpertConnections();
@@ -984,6 +1017,7 @@ class AgentController {
     _authorityRevoked = false;
     _memberRevocation = null;
     _revokedRelease = null;
+    _retireTeamAuthority();
     session = null;
     _setExpertOwner(null);
     deferredPause = false;
@@ -1624,31 +1658,57 @@ class AgentController {
             orchestrator: orchestrator,
             taskEnvironment: orchestrator == null
                 ? null
-                : (tools, gate, deadline) => TaskEnvironment(
-                    workspace: workspace.path,
-                    model: () => catalog.build(taskProfile),
-                    roles: roles,
-                    permissionMode: permissionMode,
-                    tools: {...tools, ...taskToolNames},
-                    policy: gate,
-                    event: (event) => view.event(event),
-                    approve: execution == null ? view.approve : null,
-                    externalApprovals:
-                        engine?.externalApprovals == true && execution == null,
-                    approvalTtl:
-                        engine?.approvalTtl ?? const Duration(minutes: 15),
-                    outputReserve: profile['maxOutputTokens'] as int? ?? 8192,
-                    // Journal evidence includes prose such as denial feedback.
-                    // Preserve context while removing each known value.
-                    redact: (value) => s.redactInputCredentials(value, [
-                      ...config.secrets,
-                      ...capabilities.secrets,
-                    ]),
-                    redactScalar: isApprovalCredentialScalar,
-                    deadline: deadline,
-                    privatePaths: [config.file.absolute.path],
-                    resumeContext: taskResumeContext,
-                  ),
+                : (tools, gate, deadline) {
+                    final environment = TaskEnvironment(
+                      workspace: workspace.path,
+                      model: () => catalog.build(taskProfile),
+                      roles: roles,
+                      permissionMode: permissionMode,
+                      tools: {
+                        ...tools,
+                        ...taskToolNames,
+                        if (roles.any(
+                          (role) =>
+                              role.tools?.contains(teamWorkToolName) == true,
+                        ))
+                          teamWorkToolName,
+                      },
+                      policy: gate,
+                      event: (event) => view.event(event),
+                      approve: execution == null ? view.approve : null,
+                      externalApprovals:
+                          engine?.externalApprovals == true &&
+                          execution == null,
+                      approvalTtl:
+                          engine?.approvalTtl ?? const Duration(minutes: 15),
+                      outputReserve: profile['maxOutputTokens'] as int? ?? 8192,
+                      // Journal evidence includes prose such as denial feedback.
+                      // Preserve context while removing each known value.
+                      redact: (value) => s.redactInputCredentials(value, [
+                        ...config.secrets,
+                        ...capabilities.secrets,
+                      ]),
+                      redactScalar: isApprovalCredentialScalar,
+                      deadline: deadline,
+                      privatePaths: [config.file.absolute.path],
+                      resumeContext: taskResumeContext,
+                    );
+                    final sessionId = p.basename(s.directory.path);
+                    _retireTeamAuthority();
+                    _releaseTeamAuthority = orchestrator.setTeamAuthority(
+                      sessionId,
+                      environment,
+                      currentRoles: _teamRolesLoader(config),
+                    );
+                    // Authority may be temporarily unavailable. Leave active
+                    // leases intact until a later scheduling pass can verify them.
+                    try {
+                      orchestrator.reconcileTeamAuthority(sessionId);
+                    } on ToolFailure catch (error) {
+                      if (error.reason != 'teamAuthorityUnavailable') rethrow;
+                    }
+                    return environment;
+                  },
             outputReserve: profile['maxOutputTokens'],
             contextWindow: profile['contextWindow'],
             compactionRatio: profile['contextCompactionRatio'] as num?,

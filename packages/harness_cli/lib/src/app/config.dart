@@ -40,6 +40,8 @@ class Settings {
   final pendingConnections = <String>{};
   String? _original;
 
+  bool get hasConfigSnapshot => _original != null;
+
   String get configSource => flags.containsKey('--config')
       ? 'flag'
       : host.environment.containsKey('HARNESS_CONFIG')

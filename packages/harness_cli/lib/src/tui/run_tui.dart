@@ -191,11 +191,16 @@ Future<int> runTui(AgentController agent) async {
         });
       }
       terminal.attachRootComponent(
-        HarnessApp(ui, (result) {
-          if (code != 143) code = result;
-          terminal.shutdown();
-          backend.restored = true;
-        }, animate: true),
+        HarnessApp(
+          ui,
+          (result) {
+            if (code != 143) code = result;
+            terminal.shutdown();
+            backend.restored = true;
+          },
+          animate: true,
+          redrawTerminal: () => backend.redraw(screen.size),
+        ),
       );
       await terminal.runEventLoop();
     });

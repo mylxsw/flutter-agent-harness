@@ -31,7 +31,13 @@ class HarnessApp extends StatefulComponent {
   final ConversationScreen screen;
   final void Function(int) exitApp;
   final bool animate;
-  const HarnessApp(this.screen, this.exitApp, {this.animate = false});
+  final void Function()? redrawTerminal;
+  const HarnessApp(
+    this.screen,
+    this.exitApp, {
+    this.animate = false,
+    this.redrawTerminal,
+  });
   @override
   State<HarnessApp> createState() => _HarnessState();
 }
@@ -213,6 +219,9 @@ class _HarnessState extends State<HarnessApp> {
       // next @.
       files = null;
       hint = '';
+      // The transcript and composer can both change height as a turn
+      // settles. Clear the terminal's differential buffer at this boundary.
+      component.redrawTerminal?.call();
       refresh();
     }
   }

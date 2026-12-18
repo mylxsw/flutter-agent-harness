@@ -98,6 +98,7 @@ extension ConversationActions on ConversationScreen {
             '/rules',
             '/sessions',
             '/tasks',
+            '/team',
             '/compact',
           ].contains(words.first) ||
           words.first == '/rules' && words.contains('revoke') ||
@@ -123,6 +124,45 @@ extension ConversationActions on ConversationScreen {
     var header = <String>[];
     List<(String, String, String)> Function(Option)? preview;
     switch (message) {
+      case '/team':
+        final rows = await agent.listTeamWork();
+        if (rows.isEmpty) {
+          notice('No shared work.');
+          return;
+        }
+        final selected = await choose(
+          Picker(
+            'Shared work',
+            [
+              for (final row in rows)
+                Option(
+                  "${row['id']} · ${row['state']}",
+                  row['id'] as String,
+                  data: row,
+                ),
+            ],
+            filterable: true,
+            preview: (option) => [
+              if ((option.data as Json)['output'] case final String text)
+                ('Result', jsonEncode(text), 'text'),
+            ],
+            hint: 'Enter details · Esc close',
+          ),
+        );
+        if (selected != null) {
+          final row = rows.firstWhere((row) => row['id'] == selected);
+          await choose(
+            Picker(
+              clean(selected),
+              [Option('Close', 'close')],
+              kind: PickerKind.help,
+              detail: clean(row['output'] as String? ?? row['state'] as String),
+              wrapDetail: true,
+              hint: 'Esc close',
+            ),
+          );
+        }
+        return;
       case '/tasks':
         await showTasks();
         return;

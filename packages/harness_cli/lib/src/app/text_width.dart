@@ -41,3 +41,25 @@ String fitTail(String text, int width) {
   }
   return '…${String.fromCharCodes(out)}';
 }
+
+/// Wraps detail text to terminal cells without dropping its contents.
+List<String> wrapCells(String text, int width) {
+  final lines = <String>[];
+  for (final line in text.split('\n')) {
+    final current = StringBuffer();
+    var used = 0;
+    for (final rune in line.runes) {
+      final char = String.fromCharCode(rune);
+      final size = cells(char);
+      if (used > 0 && used + size > width) {
+        lines.add(current.toString());
+        current.clear();
+        used = 0;
+      }
+      current.write(char);
+      used += size;
+    }
+    lines.add(current.toString());
+  }
+  return lines;
+}
