@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/harness.dart';
@@ -129,6 +130,78 @@ void main() {
       },
     );
   }
+
+  for (final expires in [false, true]) {
+    test(
+      'beforeWorker stops before worker and model factory (deadline=$expires)',
+      () async {
+        final signal = Cancellation();
+        var factories = 0;
+        final modelWorker = Orchestrator.modelGraphWorker(() {
+          factories++;
+          throw StateError('Unexpected model construction');
+        }, {'out'});
+        final runner = GraphStore(
+          store,
+          _policy,
+          {
+            'plain': (work) {
+              workers++;
+              return modelWorker(work);
+            },
+          },
+          checkpoint: (point, _) async {
+            if (point != 'beforeWorker') return;
+            if (expires) {
+              await expire();
+            } else {
+              signal.cancel();
+            }
+          },
+          onProgress: (status) {
+            deadline = DateTime.parse(status['deadline'] as String);
+          },
+        );
+        final result = await runner.runPlan(
+          'run',
+          _plan([_step('work', 'plain')])..['deadlineMs'] = 1200,
+          cancellation: signal,
+        );
+        expect(workers, 0);
+        expect(factories, 0);
+        expect(result['stopReason'], expires ? 'deadline' : 'cancelled');
+        expect(result['tasks']['work']['status'], result['stopReason']);
+        expect(result['tasks']['work']['outputs'], isNull);
+        expect(result['aggregate'], isNull);
+      },
+    );
+  }
+
+  test('cancelling an active workflow discards its late result', () async {
+    final started = Completer<void>(), release = Completer<void>();
+    final signal = Cancellation();
+    final runner = GraphStore(store, _policy, {
+      'plain': (_) async {
+        workers++;
+        started.complete();
+        await release.future;
+        return {'out': 'late'};
+      },
+    });
+    final pending = runner.runPlan(
+      'run',
+      _plan([_step('work', 'plain')]),
+      cancellation: signal,
+    );
+    await started.future;
+    signal.cancel();
+    release.complete();
+    final result = await pending;
+    expect(workers, 1);
+    expect(result['tasks']['work']['status'], 'cancelled');
+    expect(result['tasks']['work']['outputs'], isNull);
+    expect(result['aggregate'], isNull);
+  });
 
   test(
     'skipping a keyed retry preserves the older uncertain dispatch',

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_agent_harness/harness.dart';
@@ -84,21 +85,117 @@ void main() {
   );
   tearDown(() => directory.deleteSync(recursive: true));
 
-  GraphStore store([StrategyWorker? worker, StrategyAuthority? authority]) =>
-      GraphStore(
-        directory,
-        _policy,
-        {
-          'work': (_) async => {'result': 'workflow'},
-          'join': (work) async => {'result': work.inputs['approved']!},
-        },
-        strategyAuthority:
-            authority ??
-            (worker == null ? null : StrategyAuthority(_revisions, worker)),
-      );
+  GraphStore store([
+    StrategyWorker? worker,
+    StrategyAuthority? authority,
+    GraphCheckpoint? checkpoint,
+  ]) => GraphStore(
+    directory,
+    _policy,
+    {
+      'work': (_) async => {'result': 'workflow'},
+      'join': (work) async => {'result': work.inputs['approved']!},
+    },
+    checkpoint: checkpoint,
+    strategyAuthority:
+        authority ??
+        (worker == null ? null : StrategyAuthority(_revisions, worker)),
+  );
 
   String value(Json result) => result['aggregate'][0]['value'] as String;
   Json task(Json result) => result['tasks']['item'] as Json;
+
+  for (final (mode, composed, lastReceipt, budget, corrupt) in [
+    ('supervisor', false, true, 5, false),
+    ('supervisor', false, true, 5, true),
+    ('supervisor', false, false, 5, false),
+    ('team', false, true, 6, false),
+    ('team', true, true, 7, false),
+  ]) {
+    test(
+      'restart from $mode receipts (composed=$composed, final=$lastReceipt, corrupt=$corrupt)',
+      () async {
+        var calls = 0;
+        final runner = store(
+          (request) async {
+            calls++;
+            return switch (request.phase) {
+              'assign' => _answer('assign', {
+                'member': 'a',
+                'instructions': 'Draft',
+              }),
+              'discover' => _answer('claim'),
+              'work' => _answer('submit', {
+                'outputs': {'result': 'draft'},
+              }),
+              'review' when mode == 'supervisor' => _answer('finalize', {
+                'version': 1,
+                'outputs': {'result': 'final'},
+              }),
+              _ => _answer('approve'),
+            };
+          },
+          null,
+          (point, _) async {
+            if (point == 'afterStrategyReceipt' &&
+                calls == (lastReceipt ? 3 : 2)) {
+              throw StateError('Simulated process interruption');
+            }
+          },
+        );
+        final manifest = _manifest(
+          composed ? 'workflow' : mode,
+          mode == 'supervisor' ? _supervisor : _team,
+          composed,
+        )..['budget'] = budget;
+        final interrupted = await runner.runPlan('run', manifest);
+        expect(interrupted['state'], 'incomplete');
+        if (mode == 'supervisor') {
+          // Keep precisely the prefix that would survive a process exit
+          // inside the checkpoint, before Run records its caught error.
+          final session = task(interrupted)['session'];
+          final journal = File(
+            '${directory.path}/run/workers/$session/events.jsonl',
+          );
+          final lines = journal.readAsLinesSync();
+          final last = lines.lastIndexWhere(
+            (line) => (jsonDecode(line) as Json)['type'] == 'strategyReceipt',
+          );
+          expect(last, greaterThanOrEqualTo(0));
+          if (corrupt) {
+            final row = jsonDecode(lines[last]) as Json;
+            lines[last] = jsonEncode(row..['input'] = 'invalid binding');
+          }
+          journal.writeAsStringSync('${lines.take(last + 1).join('\n')}\n');
+        }
+
+        // Reopen without a strategy executor. Recorded decisions can finish
+        // the same attempt even though no new model calls are authorized.
+        final reopened = store();
+        if (corrupt) {
+          await expectLater(reopened.resume('run'), throwsFormatException);
+          expect(calls, 3);
+          return;
+        }
+        final result = await reopened.resume('run');
+        expect(task(result)['attempt'], 1);
+        expect(calls, lastReceipt ? 3 : 2);
+        if (lastReceipt) {
+          expect(value(result), mode == 'supervisor' ? 'final' : 'draft');
+          expect(result['budget'], {
+            'charged': budget,
+            'reserved': 0,
+            'limit': budget,
+          });
+          expect(value(await reopened.status('run')), value(result));
+        } else {
+          expect(task(result)['status'], 'budget');
+          expect(result['budget']['reserved'], 5);
+          expect(result['aggregate'], isNull);
+        }
+      },
+    );
+  }
 
   test(
     'supervisor assigns a named member and approves the current delivery',

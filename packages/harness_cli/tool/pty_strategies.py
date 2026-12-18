@@ -2,6 +2,7 @@
 
 python3 packages/harness_cli/tool/pty_strategies.py CANDIDATE BASELINE OUTPUT [CRASH_LAUNCHER]
 """
+import datetime
 import json
 import os
 import signal
@@ -374,6 +375,62 @@ def main(candidate, baseline, output, crash_launcher=None):
                         save_json(output / "restart.json", {"result": result, "metrics": recovery})
 
                 if crash_launcher:
+                    launcher = str(Path(crash_launcher).resolve())
+                    for reason in ("cancelled", "deadline"):
+                        case = f"before-worker-{reason}"
+                        plan = manifest("workflow", case, parallel=1, deadlineMs=4000)
+                        command = cmd(case, plan)
+                        count = len(fixture.requests)
+                        pending = subprocess.Popen(
+                            [launcher, "holdBeforeWorker", *command[1:]],
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                        try:
+                            until(lambda: (store(case) / "worker-ready").exists())
+                            if reason == "cancelled":
+                                pending.send_signal(signal.SIGINT)
+                                time.sleep(0.2)
+                            else:
+                                header = next(row for row in rows(store(case))
+                                              if row["type"] == "graphCreated")
+                                deadline = datetime.datetime.fromisoformat(header["deadline"]).timestamp()
+                                time.sleep(max(0, deadline - time.time()) + 0.05)
+                            (store(case) / "worker-release").touch()
+                            output_bytes, errors = pending.communicate(timeout=15)
+                        finally:
+                            if pending.poll() is None:
+                                pending.kill()
+                                pending.communicate()
+                        assert pending.returncode == 1, errors.decode()
+                        result = json.loads(output_bytes)
+                        assert result["stopReason"] == reason and "aggregate" not in result
+                        assert result["tasks"]["first"]["status"] == reason
+                        assert not any(row["type"] in ("commit", "publish")
+                                       for row in rows(store(case)))
+                        assert len(fixture.requests) == count
+                        save_json(output / f"{case}.json", {"result": result, "requests": 0})
+
+                    case = "final-receipt-restart"
+                    plan = manifest("supervisor", case, parallel=1, budget=8)
+                    command = cmd(case, plan)
+                    count = len(fixture.requests)
+                    interrupted = subprocess.run(
+                        [launcher, "afterFinalStrategyReceipt", *command[1:]],
+                        env=env, capture_output=True, timeout=30)
+                    assert interrupted.returncode == -signal.SIGKILL, interrupted.stderr.decode()
+                    assert len(fixture.requests) - count == 3
+                    prefix = list(rows(store(case)))
+                    assert sum(row["type"] == "strategyReceipt" for row in prefix) == 3
+                    assert not any(row["type"] == "modelResponded" for row in prefix)
+                    result, recovery = measure(resume(command), env, store(case), fixture)
+                    assert result["state"] == "completed" and result["tasks"]["first"]["attempt"] == 1
+                    assert result["budget"] == {"limit": 8, "charged": 8, "reserved": 0}
+                    assert recovery["provider_requests"] == 3 and recovery["actual_effects"] == 1
+                    assert recovery["duplicate_dispatches"] == 0
+                    assert [row["approved_first_revision"] for row in fixture.requests[count:]
+                            if row["task"] == "join"] == ["supervisor final"]
+                    save_json(output / "final-receipt-restart.json",
+                              {"result": result, "initial_requests": 3, "resume_metrics": recovery})
+
                     case = "removed-reviewer-effect"
                     plan = manifest("combined", case)
                     data = json.loads(plan.read_text())

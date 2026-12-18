@@ -668,6 +668,7 @@ class _Execution {
   final cancellation = Cancellation();
   final issues = <String, Json>{};
   final _runningTasks = <String>{};
+  final _interruptedAnswers = <String, String>{};
   String? get _stopReason {
     if (deadline?.isAfter(DateTime.now()) == false) return 'deadline';
     if (cancellation.cancelled) return 'cancelled';
@@ -777,10 +778,21 @@ class _Execution {
         }
         continue;
       }
-      final input = _validateWorkerEvents(task, entry.value, rows);
+      final (input, interruptedOutputs) = _validateWorkerEvents(
+        task,
+        entry.value,
+        rows,
+      );
+      if (interruptedOutputs != null) {
+        _interruptedAnswers[task.id] = graphJson(
+          _validateOutputs(task, interruptedOutputs),
+        );
+      }
       // A durable answer may precede both runFinished and coordinator commit.
       // Verify it now, before an earlier task can dispatch another effect.
-      final answer = _answer(task, entry.value, rows, validatedInput: input);
+      final answer =
+          _answer(task, entry.value, rows, validatedInput: input) ??
+          _interruptedAnswers[task.id];
       final committed = state.commits[task.id];
       final conflict = state.conflicts[task.id];
       if (committed == null && conflict == null) continue;
@@ -804,7 +816,7 @@ class _Execution {
 
   // Graph workers use the tool-free, one-request Run path. Only prefixes
   // of that protocol are recoverable. Each retry owns a fresh attempt.
-  String _validateWorkerEvents(
+  (String, Map<String, String>?) _validateWorkerEvents(
     GraphTask task,
     GraphAdmission admission,
     List<Json> rows,
@@ -901,7 +913,16 @@ class _Execution {
     if (attempt < admission.attempt - 1 ||
         answered && attempt != admission.attempt)
       invalid();
-    return input;
+    // Only the currently admitted request can be completed from its
+    // receipts. Older attempts may supply context but cannot be reopened.
+    return (
+      input,
+      attempt == admission.attempt &&
+              (previous == 'modelRequested' && !stopped ||
+                  previous == 'runFinished' && !answered)
+          ? coordination?.outputs
+          : null,
+    );
   }
 
   void verifyPublished() {
@@ -1098,7 +1119,10 @@ class _Execution {
       ))
         return null;
       final started = _turn(history, 'runStarted', previous.attempt) != null;
-      if (!started || _answer(task, previous, history) != null) return previous;
+      if (!started ||
+          _interruptedAnswers.containsKey(task.id) ||
+          _answer(task, previous, history) != null)
+        return previous;
     }
     if (task.units > plan.budget - state.allocated) {
       issues[task.id] = {'status': 'budget'};
@@ -1212,6 +1236,23 @@ class _Execution {
       final rows = _history(task, admission);
       String? answer = _answer(task, admission, rows);
       final runId = 'attempt-${admission.attempt}';
+      final interruptedAnswer = _interruptedAnswers[task.id];
+      if (answer == null && interruptedAnswer != null) {
+        if (_stopReason case final reason?) {
+          issues[task.id] = {'status': reason};
+          return;
+        }
+        if (_turn(rows, 'runFinished', admission.attempt) == null) {
+          child.record({
+            'type': 'modelResponded',
+            'runId': runId,
+            'kind': 'answer',
+            'text': interruptedAnswer,
+            'recovered': true,
+          });
+        }
+        answer = interruptedAnswer;
+      }
       if (answer == null) {
         if ((task.strategy?.mode ?? AgentStrategy.workflow) ==
                 AgentStrategy.workflow &&
@@ -1289,6 +1330,7 @@ class _Execution {
               model: (_, _) async {
                 await point('beforeWorker', task.id);
                 try {
+                  if (_stopReason case final reason?) throw ToolFailure(reason);
                   final outputs = _validateOutputs(
                     task,
                     (task.strategy?.mode ?? AgentStrategy.workflow) ==
@@ -1685,7 +1727,9 @@ class _Execution {
         admission != null &&
         _turn(rows, 'runStarted', admission.attempt) != null;
     final finished =
-        admission != null && _answer(task, admission, rows) != null;
+        admission != null &&
+        (_interruptedAnswers.containsKey(task.id) ||
+            _answer(task, admission, rows) != null);
     if ((admission == null || start && !finished) &&
         task.units > plan.budget - state.allocated)
       return 'budget';

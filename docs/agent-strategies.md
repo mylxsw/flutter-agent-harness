@@ -26,6 +26,8 @@ All coordination calls handle text with no tools. Place external effects in
 separate workflow steps and use the existing effect receipt protocol. A receipt
 binds each committed coordination decision to its actor, phase and input.
 Resuming replays those decisions, including claims, review and handoffs.
+A final decision already recorded in the journal can finish its original
+attempt without another model request or budget reservation.
 A model request interrupted before its decision commits can run again within
 the shared budget. Workflow effects use their recorded dispatch key and
 require reconciliation when the outcome remains unknown. A stop after intent
