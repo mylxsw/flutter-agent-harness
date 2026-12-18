@@ -504,6 +504,7 @@ final class Orchestrator {
        _taskJournal = null,
        _workItemWriter = WorkItemWriter._() {
     _tasks = TaskStore(directory, workItemWriter: _workItemWriter);
+    tasks.onFailure = _rememberFailure;
     try {
       _recover();
     } catch (_) {
@@ -565,10 +566,7 @@ final class Orchestrator {
         retention,
         worktrees,
       );
-      runtime.tasks.onFailure = (error, stack) {
-        runtime._failure ??= (error, stack);
-        runtime._notify();
-      };
+      runtime.tasks.onFailure = runtime._rememberFailure;
       runtime._recover();
       await journal.flush();
       runtime._clears = externalWatches?.interventionCleared.listen((id) async {
@@ -1738,6 +1736,7 @@ final class Orchestrator {
         workItemReviewerBinding: reviewerBinding,
         workItemWriter: _workItemWriter,
         teamMember: teamMember,
+        teamPermissionMode: teamMember ? permissionMode : null,
         roleBinding: env._roleBinding(
           request.target,
           request.workspaceMode.wire,
@@ -1768,12 +1767,9 @@ final class Orchestrator {
     );
     _live[scope.parentTaskId]?.descendants.add(task.id);
     unawaited(
-      Future.microtask(() => _execute(task, active, resume: resume)).catchError(
-        (Object e, StackTrace st) {
-          _failure = (e, st);
-          _notify();
-        },
-      ),
+      Future.microtask(
+        () => _execute(task, active, resume: resume),
+      ).catchError(_rememberFailure),
     );
   }
 
@@ -1975,6 +1971,12 @@ final class Orchestrator {
   }
 
   (Object, StackTrace)? _failure;
+  void _rememberFailure(Object error, StackTrace stack) {
+    if (_failure != null) return;
+    _failure = (error, stack);
+    _notify();
+  }
+
   void _checkFailure() {
     if (_failure case final failure?)
       Error.throwWithStackTrace(failure.$1, failure.$2);
@@ -2657,8 +2659,13 @@ final class Orchestrator {
           'teamStopped': true,
         }, workItemWriter: _workItemWriter);
       }
-    } finally {
+    } catch (error, stack) {
+      _rememberFailure(error, stack);
+    }
+    try {
       live.token.cancel();
+    } catch (error, stack) {
+      _rememberFailure(error, stack);
     }
     for (final child in live.descendants.toList()) {
       _stop(child, TaskState.cancelled);
@@ -2940,17 +2947,29 @@ final class Orchestrator {
   }
 
   Future<void> close() => _closing ??= Future(() async {
-    await _clears?.cancel();
-    final entries = _live.entries.toList();
-    for (final entry in entries) {
-      _stop(entry.key, TaskState.cancelled);
+    Future<void> drain(FutureOr<void> Function() action) async {
+      try {
+        await action();
+      } catch (error, stack) {
+        _rememberFailure(error, stack);
+      }
     }
-    await Future.wait(entries.map((entry) => entry.value.finished.future));
+
     try {
-      await Future.wait([..._admissions.values, ..._merges.values]);
+      await drain(() => _clears?.cancel());
+      final entries = _live.entries.toList();
+      for (final entry in entries) {
+        _stop(entry.key, TaskState.cancelled);
+      }
+      await drain(
+        () => Future.wait(entries.map((entry) => entry.value.finished.future)),
+      );
+      await drain(
+        () => Future.wait([..._admissions.values, ..._merges.values]),
+      );
     } finally {
       _teamAuthorities.clear();
-      await tasks.finish();
+      await drain(tasks.finish);
     }
     _checkFailure();
   });

@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 
 import 'credential_redaction.dart' show isCredentialText, redactedCredential;
 import 'orchestrator.dart' show WorkItemWriter;
+import 'policy.dart' show permissionModes;
 import 'policy_host.dart' show digest;
 import 'private_file.dart';
 import 'runtime.dart';
@@ -404,6 +405,18 @@ bool _validTeamTaskAppend(TaskRecord? previous, TaskRecord next) {
           previous == null)) {
     return false;
   }
+  final mode = next._data['permissionMode'];
+  if (next.teamMember &&
+      (next._data.containsKey('permissionMode') &&
+              !permissionModes.contains(mode) ||
+          (next.state == TaskState.dispatching ||
+                  next.state == TaskState.running ||
+                  next._data.containsKey('executor')) &&
+              mode == null ||
+          previous?._data['permissionMode'] != null &&
+              previous!._data['permissionMode'] != mode)) {
+    return false;
+  }
   if (previous == null) return true;
   if (previous._data['teamStopped'] == true &&
       next._data['teamStopped'] != true) {
@@ -588,6 +601,8 @@ final class TaskStore {
       }
       final team = _teamJournal;
       if (team.existsSync()) {
+        // A failed creation may have left a file without private permissions.
+        restrictPrivateFile(team);
         for (final row in readTaskRows(team)) {
           switch (_ledgerKind(row)) {
             case 'teamEvent':
@@ -762,6 +777,7 @@ final class TaskStore {
 
   void appendTeamEvent(Json data, WorkItemWriter writer) {
     _verifyTeamWriter(writer);
+    _checkTeamAppend();
     final snapshot = _teamEvent(data);
     _validateTeamEvent(snapshot);
     final event = {'teamEvent': snapshot};
@@ -774,13 +790,31 @@ final class TaskStore {
     _indexTeamEvent(snapshot);
   }
 
-  void _appendTeamLine(String encoded) {
-    final file = _teamJournal;
-    if (!file.existsSync()) {
-      file.createSync(exclusive: true);
-      restrictPrivateFile(file);
+  (HostFailure, StackTrace)? _teamAppendFailure;
+
+  void _checkTeamAppend() {
+    if (_teamAppendFailure case final failure?) {
+      Error.throwWithStackTrace(failure.$1, failure.$2);
     }
-    file.writeAsStringSync('$encoded\n', mode: FileMode.append, flush: true);
+  }
+
+  void _appendTeamLine(String encoded) {
+    _checkTeamAppend();
+    try {
+      final file = _teamJournal;
+      if (!file.existsSync()) {
+        file.createSync(exclusive: true);
+        restrictPrivateFile(file);
+      }
+      file.writeAsStringSync('$encoded\n', mode: FileMode.append, flush: true);
+    } catch (error, stack) {
+      // Even when a complete line reached disk, its outcome is unknown to
+      // this writer. Only replay under a new lease can settle the result.
+      final failure = HostFailure('teamJournal', error);
+      _teamAppendFailure = (failure, stack);
+      onFailure?.call(failure, stack);
+      Error.throwWithStackTrace(failure, stack);
+    }
   }
 
   TaskStore.stored(JournalBuffer journal, {WorkItemWriter? workItemWriter})
@@ -838,6 +872,7 @@ final class TaskStore {
 
   void Function(HostFailure, StackTrace)? onFailure;
   Future<void> flush() async {
+    _checkTeamAppend();
     try {
       await _buffer?.flush();
     } catch (e, stack) {
@@ -922,6 +957,7 @@ final class TaskStore {
     required DateTime? deadlineAt,
     String? roleBinding,
     bool teamMember = false,
+    String? teamPermissionMode,
     String? workItemReviewerBinding,
     WorkItemWriter? workItemWriter,
     ({String binding, int turn})? subagentSession,
@@ -940,6 +976,7 @@ final class TaskStore {
       fileRoot,
       request.workspaceMode.wire,
       request.requestedPermissionMode,
+      teamPermissionMode,
     ].nonNulls) {
       if (redact(value) != value) throw ToolFailure('protectedTaskControl');
     }
@@ -967,6 +1004,7 @@ final class TaskStore {
       'target': request.target,
       if (roleBinding != null) 'roleBinding': roleBinding,
       if (teamMember) 'teamMember': true,
+      if (teamPermissionMode != null) 'permissionMode': teamPermissionMode,
       if (request.workItem case final item?) 'workItem': item.toJson(),
       if (workItemReviewerBinding != null)
         'workItemReviewerBinding': workItemReviewerBinding,
@@ -1023,6 +1061,7 @@ final class TaskStore {
       throw StateError('Task store is closed');
     final previous = _records[id];
     final next = TaskRecord._(data, state, sequence);
+    if (next.teamMember) _checkTeamAppend();
     final item = next.workItem;
     if ((item != null ||
             previous?.workItem != null ||

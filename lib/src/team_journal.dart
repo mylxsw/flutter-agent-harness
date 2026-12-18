@@ -41,7 +41,9 @@ void _checkTeamEvent(
         (terminal
             ? !task.state.terminal
             : task.state != TaskState.running ||
-                  task._data['teamStopped'] == true))
+                  task._data['teamStopped'] == true ||
+                  !permissionModes.contains(task._data['permissionMode']) ||
+                  task._data['permissionMode'] == 'plan'))
       invalid();
     return task;
   }

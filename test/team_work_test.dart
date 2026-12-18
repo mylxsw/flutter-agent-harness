@@ -125,6 +125,7 @@ void main() {
     bool install = true,
     BudgetLedger? ledger,
     PolicyGate? policy,
+    int? deadlineMs,
   }) {
     clients[role] = model;
     final root = scope(session: session, ledger: ledger, policy: policy);
@@ -137,6 +138,7 @@ void main() {
         'prompt': 'Look for shared work.',
         'workspaceMode': 'inherit_readonly',
         if (mode != 'default') 'permissionMode': mode,
+        if (deadlineMs != null) 'watch': {'deadlineMs': deadlineMs},
       }, defaultKey: newId()),
     );
   }
@@ -764,8 +766,164 @@ void main() {
             Directory('${file!.parent.path}/$id').deleteSync(recursive: true);
           }
         }
+        for (final changeAtAdmission in [true, false]) {
+          // A plan actor can discover, but no version of its receipt can
+          // authorize a write. Changing even one later row is also invalid.
+          install([
+            for (final row in saved)
+              if (row['task']?['taskId'] == submitter.id &&
+                  (changeAtAdmission || row['state'] == 'running'))
+                {
+                  ...row,
+                  'task': {...row['task'] as Json, 'permissionMode': 'plan'},
+                }
+              else
+                row,
+          ]);
+          await expectLater(reopen(), throwsFormatException);
+        }
+        // Older writers first persisted the effective mode at dispatch.
+        install([
+          for (final row in saved)
+            if (row['task']?['teamMember'] == true && row['state'] == 'queued')
+              {
+                ...row,
+                'task': {...row['task'] as Json}..remove('permissionMode'),
+              }
+            else
+              row,
+        ]);
+        runtime = await reopen();
+        configure(root);
+        expect(await runtime.teamWork(root, action('accepted')), expected);
+        await runtime.close();
         install(saved);
         runtime = await reopen();
+        final readOnly = await start(
+          'alpha',
+          TeamModel([action('discover')]),
+          mode: 'plan',
+        );
+        await finish(readOnly);
+        expect(runtime.statusFor(owner, readOnly.id)['state'], 'succeeded');
+        await runtime.close();
+        runtime = await reopen();
+        expect(runtime.statusFor(owner, readOnly.id)['permissionMode'], 'plan');
+      },
+    );
+  }
+
+  Matcher journalFailure(_TeamWriteFault fault) => isA<HostFailure>()
+      .having((e) => e.source, 'source', 'teamJournal')
+      .having((e) => e.cause, 'cause', same(fault.error));
+
+  for (final fullWrite in [false, true]) {
+    test(
+      'ambiguous submission is fenced until file replay (fullWrite=$fullWrite)',
+      () async {
+        await runtime.close();
+        runtime = openFile();
+        await publish('fact');
+        final file = File('${runtime.tasks.directory.path}/team.jsonl');
+        final fault = _TeamWriteFault(
+          file.path,
+          (row) => row['teamEvent']?['item']?['state'] == 'submitted',
+          fullWrite: fullWrite,
+        );
+        final member = await IOOverrides.runWithIOOverrides(
+          () => start(
+            'alpha',
+            TeamModel([
+              action('claim', id: 'fact'),
+              action('submit', id: 'fact', version: 1, text: 'Delivered'),
+            ]),
+          ),
+          fault,
+        );
+        await fault.hit.future.timeout(const Duration(seconds: 5));
+        await expectLater(finish(member), throwsA(journalFailure(fault)));
+        await expectLater(publish('blocked'), throwsA(journalFailure(fault)));
+        await expectLater(runtime.close(), throwsA(journalFailure(fault)));
+        expect(fault.laterWrites, 0);
+        expect(file.readAsStringSync(), fault.failedContents);
+
+        runtime = openFile();
+        configure(scope());
+        final before = (await runtime.teamStatus(owner)).single;
+        if (fullWrite) {
+          expect(before['state'], 'submitted');
+        } else {
+          expect(before['state'], 'available');
+          await run('beta', [
+            action('claim', id: 'fact'),
+            action('submit', id: 'fact', version: 2, text: 'Delivered'),
+          ]);
+        }
+        await run('review', [
+          action('inspect', id: 'fact'),
+          {
+            ...action('approve', id: 'fact', version: fullWrite ? 1 : 2),
+            'useReceipt': true,
+          },
+        ]);
+        final accepted = await runtime.teamWork(scope(), action('accepted'));
+        expect(accepted['accepted'], [containsPair('output', 'Delivered')]);
+        final rows = file.readAsLinesSync().map(
+          (row) => jsonDecode(row) as Json,
+        );
+        final sequences = <String, int>{};
+        var submissions = 0;
+        for (final row in rows) {
+          if (row['task'] case {'taskId': final String id}) {
+            final next = (sequences[id] ?? 0) + 1;
+            expect(row['sequence'], next);
+            sequences[id] = next;
+          }
+          if (row['teamEvent']?['item']?['state'] == 'submitted') submissions++;
+        }
+        expect(submissions, 1);
+      },
+    );
+  }
+
+  for (final timeout in [false, true]) {
+    test(
+      'stop write failure still drains members and releases file lock (timeout=$timeout)',
+      () async {
+        await runtime.close();
+        runtime = openFile();
+        final first = TeamModel([], hold: true);
+        final second = TeamModel([], hold: true);
+        final file = File('${runtime.tasks.directory.path}/team.jsonl');
+        final fault = _TeamWriteFault(
+          file.path,
+          (row) => row['task']?['teamStopped'] == true,
+          fullWrite: true,
+        );
+        await IOOverrides.runWithIOOverrides(() async {
+          await start('alpha', first, deadlineMs: timeout ? 800 : null);
+          await start('beta', second);
+          await Future.wait([first.reported.future, second.reported.future]);
+          if (timeout)
+            await fault.hit.future.timeout(const Duration(seconds: 5));
+          final closing = runtime.close();
+          expect(runtime.close(), same(closing));
+          await expectLater(closing, throwsA(journalFailure(fault)));
+          await expectLater(runtime.close(), throwsA(journalFailure(fault)));
+        }, fault);
+        await Future.wait([
+          first.stopped.future,
+          second.stopped.future,
+        ]).timeout(const Duration(seconds: 5));
+        expect(runtime.hasRunningTasks, isFalse);
+        expect(fault.laterWrites, 0);
+        expect(file.readAsStringSync(), fault.failedContents);
+        runtime = openFile();
+        expect(runtime.tasks.records, hasLength(2));
+        expect(
+          runtime.tasks.records.every((task) => task.state.terminal),
+          isTrue,
+        );
       },
     );
   }
@@ -1004,6 +1162,7 @@ class TeamModel implements ModelClient {
   final List<Json> calls;
   final bool hold;
   final reported = Completer<void>();
+  final stopped = Completer<void>();
   final results = <Json>[];
   Set<String> exposed = {};
   int _step = 0;
@@ -1039,7 +1198,13 @@ class TeamModel implements ModelClient {
     }
     reported.complete();
     if (failAfterCalls) throw StateError('Fixture worker failed');
-    if (hold) await cancellation.signal;
+    if (hold) {
+      try {
+        await cancellation.signal;
+      } finally {
+        stopped.complete();
+      }
+    }
     yield TextDelta('Finished');
     yield AttemptCompleted('endTurn', 'stop');
   }
@@ -1074,4 +1239,76 @@ class _DiscoveryBudget implements PolicyGate {
   Json persist(String answer, String name, Json decision, Json call) => {};
   @override
   Json snapshot() => {};
+}
+
+final class _TeamWriteFault extends IOOverrides {
+  _TeamWriteFault(this.path, this.matches, {required this.fullWrite});
+
+  final String path;
+  final bool Function(Json) matches;
+  final bool fullWrite;
+  final error = FileSystemException('Injected team journal write failure');
+  final hit = Completer<void>();
+  late String failedContents;
+  int laterWrites = 0;
+
+  @override
+  File createFile(String path) {
+    final file = super.createFile(path);
+    return path == this.path ? _FaultingTeamFile(file, this) : file;
+  }
+}
+
+final class _FaultingTeamFile implements File {
+  _FaultingTeamFile(this.delegate, this.fault);
+  final File delegate;
+  final _TeamWriteFault fault;
+
+  @override
+  String get path => delegate.path;
+
+  @override
+  bool existsSync() => delegate.existsSync();
+
+  @override
+  void createSync({bool recursive = false, bool exclusive = false}) =>
+      delegate.createSync(recursive: recursive, exclusive: exclusive);
+
+  @override
+  String readAsStringSync({Encoding encoding = utf8}) =>
+      delegate.readAsStringSync(encoding: encoding);
+
+  @override
+  void writeAsStringSync(
+    String contents, {
+    FileMode mode = FileMode.write,
+    Encoding encoding = utf8,
+    bool flush = false,
+  }) {
+    if (fault.hit.isCompleted) {
+      fault.laterWrites++;
+    } else if (fault.matches(jsonDecode(contents) as Json)) {
+      final written = fault.fullWrite
+          ? contents
+          : contents.substring(0, contents.length ~/ 2);
+      delegate.writeAsStringSync(
+        written,
+        mode: mode,
+        encoding: encoding,
+        flush: true,
+      );
+      fault.failedContents = delegate.readAsStringSync();
+      fault.hit.complete();
+      throw fault.error;
+    }
+    delegate.writeAsStringSync(
+      contents,
+      mode: mode,
+      encoding: encoding,
+      flush: flush,
+    );
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

@@ -194,7 +194,7 @@ extension TeamWork on Orchestrator {
         final failure = error is HostFailure
             ? error
             : HostFailure('teamWork', error);
-        _failure ??= (failure, stack);
+        _rememberFailure(failure, stack);
         Error.throwWithStackTrace(failure, stack);
       }
       _checkFailure();
@@ -514,6 +514,7 @@ extension TeamWork on Orchestrator {
       receipt.toJson()['roleBinding'] == bindings[receipt.target];
 
   void _verifyTeamAuthority(TaskRecord task, {Map<String, String>? bindings}) {
+    _checkFailure();
     if (_live[task.id]?.token.cancelled != false ||
         !_matchesTeamAdmission(
           task,
