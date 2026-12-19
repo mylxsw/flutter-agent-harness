@@ -192,6 +192,39 @@ void main() {
     );
   }
 
+  // macOS ships a Python without os.waitid, which takes the kqueue path.
+  final interpreters = [
+    'python3',
+    if (File('/usr/bin/python3').existsSync()) '/usr/bin/python3',
+  ];
+  for (final python in interpreters) {
+    test('CLI supervisor records the exit of its child ($python)', () async {
+      File('${workspace.path}/finish').createSync();
+      final adapter = CliAgentAdapter(
+        directory: Directory('${root.path}/cli'),
+        executable: wrapper.path,
+        protocol: ExternalCliProtocol.harness,
+        python: python,
+      );
+      final receipt = await adapter.dispatch(request());
+      final done = await pending(adapter, receipt, TaskState.succeeded);
+      expect(done.data['exitCode'], 0);
+      expect(done.data['answer'], 'read sample');
+    });
+
+    test('CLI supervisor records an immediate failure ($python)', () async {
+      final adapter = CliAgentAdapter(
+        directory: Directory('${root.path}/cli'),
+        executable: '/usr/bin/false',
+        protocol: ExternalCliProtocol.harness,
+        python: python,
+      );
+      final receipt = await adapter.dispatch(request());
+      final done = await pending(adapter, receipt, TaskState.failed);
+      expect(done.data['exitCode'], 1);
+    });
+  }
+
   test(
     'SIGKILL and restart restore the existing CLI job and wake the parent once',
     () async {
