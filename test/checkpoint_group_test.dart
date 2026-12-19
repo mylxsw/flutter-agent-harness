@@ -10,6 +10,7 @@ void main() {
   for (final (stop, signed, ids, mode) in [
     ('A', true, true, 'deadline'),
     ('B', true, true, 'deadline'),
+    ('B', true, true, 'expiredReplay'),
     ('B', true, false, 'deadline'),
     ('B', false, false, 'deadline'),
     ('B', true, false, 'stall'),
@@ -64,8 +65,8 @@ void main() {
             batch.rows.any((e) => e['type'] == 'approvalDecided')) {
           throw StateError('lost approval');
         }
-        if ((mode == 'deadline' || mode == 'cancel') &&
-            stops < 2 &&
+        if (const {'deadline', 'cancel', 'expiredReplay'}.contains(mode) &&
+            stops < (mode == 'expiredReplay' ? 1 : 2) &&
             batch.rows.any(
               (e) =>
                   e['type'] == 'toolStarted' && e['arguments']['value'] == stop,
@@ -96,7 +97,9 @@ void main() {
             (_) async => true,
             client: client,
             clock: () => now,
-            deadline: now.add(const Duration(minutes: 1)),
+            deadline: mode == 'expiredReplay' && i == 1
+                ? now
+                : now.add(const Duration(minutes: 1)),
             resume: i > 0 && !fresh,
             stallRepeat: mode == 'stall' ? 1 : null,
             cancel: i == 0 ? token : null,
@@ -113,6 +116,15 @@ void main() {
             continue;
           }
           final result = await submitted;
+          if (mode == 'expiredReplay' && i == 1) {
+            expect(requests, hasLength(1));
+            expect(executed, ['A']);
+            final pause = (await session.read()).pause!;
+            expect(pause['reason'], 'deadline');
+            final next = pause['checkpoint']['next'];
+            expect(next['kind'], 'toolCalls');
+            expect(next['calls'].map((call) => call['providerId']), ['B']);
+          }
           expect(
             result.status,
             mode == 'interrupt' && i == 0

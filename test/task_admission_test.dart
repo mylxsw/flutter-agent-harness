@@ -295,6 +295,7 @@ void main() {
             : await HarnessEngine.stored(ledgerStore, namespace: 'tasks');
         engine = await mixed();
         final runtime = engine.orchestrator!;
+        var childStarts = 0;
         await session.submit(
           'first',
           'go',
@@ -304,7 +305,10 @@ void main() {
           ]),
           (_) async => true,
           orchestrator: runtime,
-          taskEnvironment: (_, _, _) => env(() => _Client()),
+          taskEnvironment: (_, _, _) => env(() {
+            childStarts++;
+            return _Client();
+          }),
         );
         await runtime.wait(owner, {
           'taskIds': [runtime.tasks.records.single.id],
@@ -312,11 +316,15 @@ void main() {
         await session.setBudget('cap', 100, null, null);
         final client = _Client();
         final fault = stored ? db : ledgerStore;
+        final bindingError = StateError('failed binding');
+        var bindingFailures = 0;
         fault.beforeCommit = (batch) async {
           if (batch.rows.any(
             (e) => e['type'] == (stored ? 'taskTreeBound' : 'taskTreeOpened'),
-          ))
-            throw StateError('failed binding');
+          )) {
+            bindingFailures++;
+            throw bindingError;
+          }
         };
         await expectLater(
           session.submit(
@@ -328,7 +336,10 @@ void main() {
             client: client,
             orchestrator: runtime,
             outputReserve: 10,
-            taskEnvironment: (_, _, _) => env(() => _Client()),
+            taskEnvironment: (_, _, _) => env(() {
+              childStarts++;
+              return _Client();
+            }),
           ),
           throwsA(stored ? isA<StateError>() : isA<HostFailure>()),
         );
@@ -338,6 +349,8 @@ void main() {
         } else {
           await engine.close();
         }
+        expect(bindingFailures, 1);
+        expect(childStarts, 1);
         expect(client.calls, 0);
         expect(
           (await session.read()).events.where(
@@ -1266,10 +1279,14 @@ void main() {
               installHistory(rows);
             }
             await reopen();
+            var modelRequests = 0;
             Future<TurnOutcome> resume({DateTime? deadline}) => session.submit(
               newId(),
               '',
-              (_, _) async => Reply.answer('done'),
+              (_, _) async {
+                modelRequests++;
+                return Reply.answer('done');
+              },
               (_) async => true,
               deadline: deadline,
               resume: true,
@@ -1308,13 +1325,36 @@ void main() {
                 deadline: DateTime.now().subtract(const Duration(seconds: 1)),
               );
               expect(late.status, 'paused');
+              expect(modelRequests, 0);
+              expect(starts, 1);
+              expect(engine.orchestrator!.tasks.records.single.id, original);
               final history = (await session.read()).events;
-              expect(history.last['taskWait']['taskIds'], [original]);
+              final checkpoint = history.last;
+              expect(checkpoint['reason'], 'deadline');
+              expect(checkpoint['taskWait']['taskIds'], [original]);
+              expect(checkpoint['taskWait'], wait);
+              expect(checkpoint['checkpoint']['next']['kind'], 'toolCalls');
+              expect(checkpoint['checkpoint']['next']['calls'], [call]);
+              final duringExpiry = history.where(
+                (row) => (row['sequence'] as int) > pending,
+              );
+              expect(
+                duringExpiry.map((row) => row['type']),
+                isNot(
+                  contains(
+                    anyOf(
+                      'toolStarted',
+                      'toolFinished',
+                      'taskDispatchRequested',
+                    ),
+                  ),
+                ),
+              );
               if (mode == 'legacy deadline') {
                 history.last.remove('taskWait');
                 installHistory(history);
-                await reopen();
               }
+              await reopen();
             }
             final next = await resume(
               deadline: mode.endsWith('deadline')
@@ -1329,6 +1369,7 @@ void main() {
             expect(starts, 1);
             expect(reopened.tasks.records.single.id, original);
             expect(next.status, 'completed');
+            if (mode.endsWith('deadline')) expect(modelRequests, 1);
             final result = (await session.read()).events.lastWhere(
               (r) => r['type'] == 'toolFinished',
             )['result'];

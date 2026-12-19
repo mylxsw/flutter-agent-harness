@@ -736,7 +736,25 @@ final class TaskStore {
     childHeads[snapshot['childTask'] as String] = snapshot;
   }
 
+  static final _budgetRunId = RegExp(r'^[a-f0-9]{32}$');
+
   static void _validateBudgetRow(Json row, {required bool first}) {
+    final run = row['budgetRun'];
+    if (_ledgerKind(row) != 'budgetRun' || run is! String) {
+      throw const FormatException('Invalid budget journal row');
+    }
+    if (row['type'] == 'taskTreeOpened') {
+      // A task journal can commit before its session records taskTreeBound.
+      // Retrying that binding may append another zero-cost marker.
+      final version = row['schemaVersion'];
+      if (row.length != 3 ||
+          version is! int ||
+          version != 1 ||
+          !_budgetRunId.hasMatch(run)) {
+        throw const FormatException('Invalid budget journal row');
+      }
+      return;
+    }
     bool nonnegative(Object? value) => value is int && value >= 0;
     final actual = row['actual'];
     final charge =
@@ -766,9 +784,7 @@ final class TaskStore {
                 'budgetReleased' => true,
                 _ => false,
               };
-    if (_ledgerKind(row) != 'budgetRun' ||
-        row['budgetRun'] is! String ||
-        !valid) {
+    if (!valid) {
       throw const FormatException('Invalid budget journal row');
     }
   }
@@ -903,8 +919,8 @@ final class TaskStore {
     _buffer!.add(entry);
     _budgetRunsWithRows.add(run);
     final rows = budgets.putIfAbsent(run, () => []);
-    // Pending claims already consume capacity. Never release a claim or
-    // reduce its cost until the settlement is committed.
+    // Pending claims already consume capacity. Settlements and tree
+    // bindings are visible only after commit.
     if (entry['type'] == 'budgetReserved' || entry['carryForward'] == true) {
       rows.add(entry);
     } else {

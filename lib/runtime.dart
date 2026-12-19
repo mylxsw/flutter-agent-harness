@@ -941,6 +941,23 @@ class Run {
       await notify(callback, 'taskStateChanged', {'status': 'running'});
     }
 
+    Future<String> pauseToolCalls(
+      String reason,
+      List<Json> remaining, {
+      Json? waiting,
+    }) {
+      if (remaining.isEmpty) return pause(reason);
+      return pause(
+        reason,
+        details: waiting == null ? const {} : {'taskWait': waiting},
+        next: {
+          'kind': 'toolCalls',
+          'calls': remaining,
+          'toolCallIds': [for (final call in remaining) call['toolCallId']],
+        },
+      );
+    }
+
     Future<String?> dispatch(List<Json> calls) async {
       var revise = false, stalled = false;
       for (final (index, proposedCall) in calls.indexed) {
@@ -964,21 +981,12 @@ class Run {
           history.add({'role': 'tool', ...call, 'result': result});
           continue;
         }
-        Future<String> pauseCalls(String reason, {bool completed = false}) {
-          final remaining = calls.sublist(index + (completed ? 1 : 0));
-          if (remaining.isEmpty) return pause(reason);
-          return pause(
-            reason,
-            details: !completed && waiting != null
-                ? {'taskWait': waiting}
-                : const {},
-            next: {
-              'kind': 'toolCalls',
-              'calls': remaining,
-              'toolCallIds': [for (final c in remaining) c['toolCallId']],
-            },
-          );
-        }
+        Future<String> pauseCalls(String reason, {bool completed = false}) =>
+            pauseToolCalls(
+              reason,
+              calls.sublist(index + (completed ? 1 : 0)),
+              waiting: completed ? null : waiting,
+            );
 
         final exhausted = ledger?.exhausted;
         if (deadline != null && !now().isBefore(deadline!))
@@ -1747,7 +1755,17 @@ class Run {
     if (checkpointCalls.isNotEmpty) {
       await refreshInventory();
       if (cancellation.cancelled) return finish('cancelled');
-      if (expired()) return pause('deadline');
+      if (expired()) {
+        return pauseToolCalls(
+          'deadline',
+          checkpointCalls,
+          waiting:
+              toolCheckpoint?['toolCallId'] ==
+                  checkpointCalls.first['toolCallId']
+              ? toolCheckpoint
+              : null,
+        );
+      }
       // Durable replay already restored the entire assistant message. A
       // standalone Run can instead be given only the checkpoint.
       final assistant = history.where((m) => m['role'] != 'tool').lastOrNull;
