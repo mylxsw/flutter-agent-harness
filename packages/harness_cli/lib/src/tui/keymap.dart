@@ -217,10 +217,16 @@ extension _Keyboard on _HarnessState {
     // An answered prompt stays on top until its future runs, so what follows
     // it is only known afterwards. This happens when Enter and the next keys
     // arrive in one read.
-    if (ui.picker?.answer.isCompleted == true) {
-      Timer.run(() {
-        if (mounted) keepDraft(text);
-      });
+    // Text that arrives while some is still waiting queues behind it.
+    if (ui.picker?.answer.isCompleted == true || deferredDraft.isNotEmpty) {
+      if (deferredDraft.isEmpty) {
+        Timer.run(() {
+          final waiting = deferredDraft;
+          deferredDraft = '';
+          if (mounted) keepDraft(waiting);
+        });
+      }
+      deferredDraft += text;
     } else {
       keepDraft(text);
     }

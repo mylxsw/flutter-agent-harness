@@ -102,7 +102,9 @@ extension _Panels on _HarnessState {
       },
       onChanged: (s) {
         final edit = ui.picker?.textInput == true ? answer : composer;
-        final safe = secret ? s : ui.clean(s);
+        // A draft can reach a new prompt before this field is rebuilt, so
+        // ask the current prompt rather than the one the field was built for.
+        final safe = ui.picker?.secret == true ? s : ui.clean(s);
         if (s != safe) edit.text = safe;
         paletteIndex = 0;
         refresh();

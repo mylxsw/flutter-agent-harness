@@ -397,6 +397,66 @@ void main() {
     });
   });
 
+  test('a key that follows waiting text is kept behind it', () {
+    return testNocterm('draft order', (t) async {
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      late Future<String?> next;
+      late Future<void> later;
+      final opened = screen
+          .choose(Picker('Connection name', [], textInput: true))
+          .then((_) {
+            next = screen.choose(Picker('Model', [], textInput: true));
+            later = t.sendKeyEvent(
+              KeyboardEvent(logicalKey: LogicalKey.keyW, character: 'w'),
+            );
+          });
+      await t.pump();
+      screen.resolve('gw2');
+      await t.sendKeyEvent(
+        KeyboardEvent(logicalKey: LogicalKey.keyG, character: 'g'),
+      );
+      await opened;
+      await later;
+      await Future<void>.delayed(Duration.zero);
+      await t.pump();
+      await t.sendEnter();
+      expect(await next, 'gw');
+    });
+  });
+
+  // The field still on screen was built for the previous prompt, but the
+  // current prompt decides whether a saved key is cleaned from the draft.
+  for (final secret in [true, false]) {
+    final kind = secret ? 'kept by a secret' : 'cleaned from a plain';
+    test('a saved key pasted before repaint is $kind prompt', () {
+      return testNocterm('early saved key $secret', (t) async {
+        const key = 'sk-saved-0123456789';
+        agent.config.secrets.add(key);
+        await t.pumpComponent(HarnessApp(screen, (_) {}));
+        final old = screen.choose(
+          Picker('Previous', [], textInput: true, secret: !secret),
+        );
+        await t.pump();
+        // Lets the replaced composer field unmount, see the paste test below.
+        await t.pump();
+        screen.resolve('done');
+        await old;
+        final answer = screen.choose(
+          Picker('Next', [], textInput: true, secret: secret),
+        );
+        ClipboardManager.copy(key);
+        await t.sendKeyEvent(
+          KeyboardEvent(
+            logicalKey: LogicalKey.keyV,
+            modifiers: const ModifierKeys(ctrl: true),
+          ),
+        );
+        await t.sendEnter();
+        expect(await answer, secret ? key : '[redacted]');
+      });
+    });
+  }
+
   test('a stale frame cannot confirm, cancel or approve a new prompt', () {
     return testNocterm('early controls', (t) async {
       await t.pumpComponent(HarnessApp(screen, (_) {}));
