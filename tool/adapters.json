@@ -1,6 +1,7 @@
 {
   "openai": {
     "paths": [
+      "test/flutter_host_openai_test.dart",
       "lib/providers/openai_chat.dart",
       "lib/providers/openai_responses.dart",
       "test/live_openai_chat_test.dart",
@@ -21,6 +22,7 @@
   },
   "anthropic": {
     "paths": [
+      "test/flutter_host_anthropic_test.dart",
       "lib/providers/anthropic.dart",
       "test/live_anthropic_test.dart",
       "test/wire_anthropic_images_test.dart",
@@ -35,6 +37,7 @@
   },
   "gemini": {
     "paths": [
+      "test/flutter_host_gemini_test.dart",
       "lib/providers/gemini.dart",
       "test/live_gemini_test.dart",
       "test/wire_gemini_images_test.dart",
@@ -42,6 +45,7 @@
       "test/wire_gemini_test.dart",
       "test/wire_gemini_signature_test.dart",
       "test/portable_tasks_test.dart",
+      "test/task_role_checkpoint_test.dart",
       "test/checkpoint_group_test.dart"
     ]
   }
