@@ -929,6 +929,86 @@ void main() {
   }
 
   test(
+    'hosted task tree markers commit and replay without charging the run',
+    () async {
+      const key = (collection: 'tasks', id: 'team-test');
+      final run = 'a' * 32;
+      const marker = {'schemaVersion': 1, 'type': 'taskTreeOpened'};
+      BudgetLedger root() => BudgetLedger('root', 100, (_, _) {}, []);
+      final ledger = runtime.budget(run, root()).ledger!;
+      final tasks = runtime.tasks;
+
+      ledger.emit('taskTreeOpened', {});
+      store.beforeCommit = (batch) async {
+        expect(batch.rows, [
+          {...marker, 'budgetRun': run},
+        ]);
+        expect(tasks.budgets[run], isEmpty);
+      };
+      await tasks.flush();
+      store.beforeCommit = null;
+      expect(tasks.budgets[run], [
+        {...marker, 'budgetRun': run},
+      ]);
+
+      expect(ledger.reserve('attempt', 20), isTrue);
+      ledger.settle('attempt', 12, costMicros: 3);
+      await tasks.flush();
+      // The task side can survive a failed session commit and be bound again.
+      ledger.emit('taskTreeOpened', {});
+      expect(tasks.budgets[run], hasLength(3));
+      await tasks.flush();
+      final rows = store.data[key]!.rows;
+      expect(tasks.budgets[run], rows);
+      expect(rows.map((row) => row['type']), [
+        'taskTreeOpened',
+        'budgetReserved',
+        'budgetSettled',
+        'taskTreeOpened',
+      ]);
+      expect((ledger.settled, ledger.spent, ledger.reserved), (12, 3, 0));
+
+      final malformed = <(String, Json)>[
+        (run, {'type': 'taskTreeOpened'}),
+        (run, {...marker, 'schemaVersion': 1.0}),
+        (run, {...marker, 'schemaVersion': 2}),
+        (run, {...marker, 'type': 'taskTreeOpen'}),
+        (run, {...marker, 'reservationId': 'attempt'}),
+        (
+          run,
+          {
+            ...marker,
+            'actual': {'tokens': 0},
+          },
+        ),
+        (run, {...marker, 'carryForward': true}),
+        (run, {...marker, 'carryForward': false}),
+        (run, {...marker, 'teamEvent': {}}),
+        ('short', marker),
+        (run.toUpperCase(), marker),
+      ];
+      for (final (id, payload) in malformed) {
+        expect(() => tasks.recordBudget(id, payload), throwsFormatException);
+      }
+      await tasks.flush();
+      expect(store.data[key]!.rows, rows);
+      await runtime.close();
+      for (final (id, payload) in malformed) {
+        store.data[key] = JournalData([
+          ...rows,
+          {...payload, 'budgetRun': id},
+        ]);
+        await expectLater(openHosted(), throwsFormatException);
+      }
+      store.data[key] = JournalData(rows);
+      runtime = await openHosted();
+      expect(runtime.tasks.budgets[run], rows);
+      final replayed = runtime.budget(run, root()).ledger!;
+      expect((replayed.settled, replayed.spent, replayed.reserved), (12, 3, 0));
+    },
+  );
+
+  test(
     'hosted carry-forward is preserved, counted once, and shape checked',
     () async {
       const key = (collection: 'tasks', id: 'team-test');

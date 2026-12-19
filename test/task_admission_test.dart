@@ -295,6 +295,7 @@ void main() {
             : await HarnessEngine.stored(ledgerStore, namespace: 'tasks');
         engine = await mixed();
         final runtime = engine.orchestrator!;
+        var childStarts = 0;
         await session.submit(
           'first',
           'go',
@@ -304,7 +305,10 @@ void main() {
           ]),
           (_) async => true,
           orchestrator: runtime,
-          taskEnvironment: (_, _, _) => env(() => _Client()),
+          taskEnvironment: (_, _, _) => env(() {
+            childStarts++;
+            return _Client();
+          }),
         );
         await runtime.wait(owner, {
           'taskIds': [runtime.tasks.records.single.id],
@@ -312,11 +316,15 @@ void main() {
         await session.setBudget('cap', 100, null, null);
         final client = _Client();
         final fault = stored ? db : ledgerStore;
+        final bindingError = StateError('failed binding');
+        var bindingFailures = 0;
         fault.beforeCommit = (batch) async {
           if (batch.rows.any(
             (e) => e['type'] == (stored ? 'taskTreeBound' : 'taskTreeOpened'),
-          ))
-            throw StateError('failed binding');
+          )) {
+            bindingFailures++;
+            throw bindingError;
+          }
         };
         await expectLater(
           session.submit(
@@ -328,7 +336,10 @@ void main() {
             client: client,
             orchestrator: runtime,
             outputReserve: 10,
-            taskEnvironment: (_, _, _) => env(() => _Client()),
+            taskEnvironment: (_, _, _) => env(() {
+              childStarts++;
+              return _Client();
+            }),
           ),
           throwsA(stored ? isA<StateError>() : isA<HostFailure>()),
         );
@@ -338,6 +349,8 @@ void main() {
         } else {
           await engine.close();
         }
+        expect(bindingFailures, 1);
+        expect(childStarts, 1);
         expect(client.calls, 0);
         expect(
           (await session.read()).events.where(
