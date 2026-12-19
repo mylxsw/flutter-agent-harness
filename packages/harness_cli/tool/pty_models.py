@@ -2,8 +2,8 @@
 design describes: first setup against a gateway inside the full-screen UI,
 daily switching, a gateway without a model list, custom IDs on this or
 another connection, checking several models of a new connection into the
-favorites, reverse cycling, offline use of the cached list, and a schema 1
-configuration that keeps working after its upgrade.
+favorites, reverse cycling, offline use of the cached list, and rejection of
+a schema 1 configuration, which is no longer upgraded.
 
 Every model call goes to tool/model_fixture.dart, a deterministic HTTP
 fixture, whose request log shows which connection, key and model each chat
@@ -592,7 +592,9 @@ def main(executable):
                 terminal.see("Connection name")
                 type_slowly(terminal, "gw2")
                 terminal.send(b"\r")
-                terminal.see("API key for")
+                # Name the connection: "Saved API key for corp." from an
+                # earlier step is still on screen.
+                terminal.see("API key for gw2")
                 type_slowly(terminal, "gw-key")
                 terminal.send(b"\r")
                 terminal.see("Add models from gw2 to favorites")
@@ -695,32 +697,26 @@ def main(executable):
             finally:
                 terminal.close()
 
-            step("F a schema 1 profile keeps working; the file is upgraded with a backup")
-            fixture = Fixture(Path(directory, "requests-2.jsonl"))
+            step("F a schema 1 profile is rejected and left untouched")
             legacy = Path(directory, "legacy.json")
             original = json.dumps({
                 "schemaVersion": 1,
                 "defaultProfile": "work",
                 "profiles": {"work": {"provider": "openai", "model": "acme/coder-large",
-                                      "apiKeyEnv": "GW_TOKEN", "baseUrl": fixture.url("/gw/v1")}},
+                                      "apiKeyEnv": "GW_TOKEN"}},
             }, indent=2)
             legacy.write_text(original)
-            terminal = ScreenTerminal([executable, "--workspace", str(work), "--store", directory + "/legacy-store",
-                                 "--config", str(legacy)], env)
+            terminal = LineTerminal([executable, "--workspace", str(work), "--store", directory + "/legacy-store",
+                                     "--config", str(legacy)], env)
             try:
-                terminal.see("Describe a task")
-                terminal.see("Upgraded the configuration to schema 2")
-                submit(terminal, "hello")
-                chat = wait_chat(fixture, 1, terminal)
-                assert chat["body"]["model"] == "acme/coder-large" and chat["authorization"] == "Bearer gw-key", chat
-                terminal.see("Hello from acme/coder-large via gw")
-                finish(terminal)
+                terminal.expect(b"Invalid config schema version")
+                terminal.expect(b"HARNESS_SMOKE_EXIT_")
+                os.write(terminal.release_fd, b"verified\n")
+                assert terminal.process.wait(timeout=15) != 0
             finally:
                 terminal.close()
-            assert Path(directory, "config.v1.json").read_text() == original
-            upgraded = json.loads(legacy.read_text())
-            assert upgraded["schemaVersion"] == 2 and upgraded["defaultModel"] == "work", upgraded
-            assert upgraded["aliases"]["work"]["model"] == "local/acme/coder-large", upgraded
+            assert legacy.read_text() == original
+            assert not Path(directory, "config.v1.json").exists()
         finally:
             fixture.stop()
     print("PTY models: all scenarios passed", flush=True)

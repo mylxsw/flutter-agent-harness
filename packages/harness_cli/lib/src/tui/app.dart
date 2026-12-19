@@ -67,6 +67,9 @@ class _HarnessState extends State<HarnessApp> {
   }
 
   final composer = TextEditingController(), answer = TextEditingController();
+
+  /// Typed text waiting for an answered prompt to make way for the next one.
+  String deferredDraft = '';
   final scroll = AutoScrollController();
   int? anchorLines;
   void trackScroll() {
