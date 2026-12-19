@@ -259,6 +259,7 @@ const _supervisor = r'''
 import fcntl
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -283,24 +284,44 @@ def store(state, **fields):
 def cancelled():
     return os.path.exists(path('cancel.json'))
 
-def exited(child):
-    return os.waitid(os.P_PID, child.pid,
-                     os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+def watch_exit(child):
+    # Report the exit without reaping: the zombie keeps its process group id
+    # reserved until the group has been killed.
+    if hasattr(os, 'waitid'):
+        return lambda: os.waitid(os.P_PID, child.pid,
+                                 os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    # macOS has os.waitid only since Python 3.13; kqueue covers older versions.
+    queue = select.kqueue()
+    try:
+        queue.control([select.kevent(child.pid, select.KQ_FILTER_PROC,
+                                     select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0)
+    except ProcessLookupError:
+        return lambda: True
+    # The exit event is delivered once, so remember it.
+    events = []
 
-def send(child, sig):
+    def exited():
+        if not events:
+            events.extend(queue.control(None, 1, 0))
+        return bool(events)
+
+    return exited
+
+def send(child, sig, exited):
     try:
         os.killpg(child.pid, sig)
     except ProcessLookupError:
         pass
     except PermissionError:
         # Darwin returns EPERM for a group containing only zombies.
-        if not exited(child):
+        if not exited():
             raise
 
 if os.path.exists(path('status.json')):
     sys.exit(0)
 
 child = None
+exited = lambda: False
 try:
     store('starting', supervisor=os.getpid())
     with open(path('dispatch.json')) as f:
@@ -320,23 +341,24 @@ try:
         child = subprocess.Popen(spec['argv'], cwd=spec['workspace'],
                                  stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL,
                                  start_new_session=True)
+    exited = watch_exit(child)
     store('running', pid=child.pid, supervisor=os.getpid())
     while not cancelled():
-        if exited(child):
+        if exited():
             break
         time.sleep(0.05)
     stopped = cancelled()
     if stopped:
-        send(child, signal.SIGTERM)
+        send(child, signal.SIGTERM, exited)
         time.sleep(0.2)
-    send(child, signal.SIGKILL)
+    send(child, signal.SIGKILL, exited)
     code = child.wait()
     store('cancelled' if stopped else 'finished', exitCode=code)
 except Exception:
     try:
         if child is not None and child.returncode is None:
             try:
-                send(child, signal.SIGKILL)
+                send(child, signal.SIGKILL, exited)
             except OSError:
                 child.kill()
             child.wait()

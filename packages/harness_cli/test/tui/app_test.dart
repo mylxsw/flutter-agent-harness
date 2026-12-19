@@ -1368,6 +1368,7 @@ void main() {
           '\n   - nested bullet\n1. third\n\n- plain bullet\n\n```text\n8. literal code\n```';
       final row = {
         'type': 'modelResponded',
+        'runId': 'numbered',
         'kind': 'answer',
         'text': first + rest,
       };
