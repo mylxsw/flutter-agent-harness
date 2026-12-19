@@ -1,12 +1,6 @@
 import 'l10n.dart';
 
 const slashUsage = {
-  '/agents': '/agents [NAME]',
-  '/agent': '/agent',
-  '/return': '/return',
-  '/resume-expert': '/resume-expert',
-  '/resolve-expert': '/resolve-expert [CALL RECEIPT]',
-  '/archive': '/archive',
   '/model': '/model [MODEL|ALIAS]',
   '/connect': '/connect [NAME]',
   '/permissions': '/permissions [MODE]',
@@ -28,6 +22,14 @@ const slashUsage = {
   '/team': '/team',
   '/sessions': '/sessions',
   '/resolve': '/resolve CALL [--terminate]',
+  // Member and expert commands follow the everyday ones, so the palette's
+  // first page and prefix completion keep offering those first.
+  '/agents': '/agents [NAME]',
+  '/agent': '/agent',
+  '/return': '/return',
+  '/resume-expert': '/resume-expert',
+  '/resolve-expert': '/resolve-expert [CALL RECEIPT]',
+  '/archive': '/archive',
   '/exit': '/exit',
   '/quit': '/quit',
 };

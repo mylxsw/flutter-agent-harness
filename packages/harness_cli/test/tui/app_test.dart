@@ -21,7 +21,16 @@ import 'package:harness_cli/src/app/sessions.dart';
 import 'package:harness_cli/src/app/l10n.dart';
 import 'package:harness_cli/src/app/history.dart';
 import 'package:nocterm/nocterm_test.dart';
-import 'package:nocterm/nocterm.dart' show Color, FontWeight, Size, TextStyle;
+import 'package:nocterm/nocterm.dart'
+    show
+        ClipboardManager,
+        Color,
+        FontWeight,
+        KeyboardEvent,
+        LogicalKey,
+        ModifierKeys,
+        Size,
+        TextStyle;
 import 'package:test/test.dart';
 import '../support/cli_terminal.dart';
 
@@ -329,6 +338,135 @@ void main() {
     screen.resolve('/agents copywriter');
     expect(screen.picker, isNull);
     expect(await completed, '/agents copywriter');
+  });
+
+  // A prompt can be replaced before the next frame is painted, leaving the
+  // previous field or panel to receive the keys typed in between.
+  for (final from in ['composer', 'text prompt', 'list']) {
+    test('keys typed before a new text prompt is painted reach it: $from', () {
+      return testNocterm('early keys $from', (t) async {
+        await t.pumpComponent(HarnessApp(screen, (_) {}));
+        Future<String?>? previous;
+        if (from != 'composer') {
+          previous = screen.choose(
+            from == 'list'
+                ? Picker('What next?', [Option('Another key', 'key')])
+                : Picker('Connection name', [], textInput: true),
+          );
+          await t.pump();
+          screen.resolve('key');
+          await previous;
+        }
+        final answer = screen.choose(
+          Picker('API key', [], textInput: true, secret: true),
+        );
+        await t.sendKeyEvent(
+          KeyboardEvent(logicalKey: LogicalKey.keyG, character: 'g'),
+        );
+        await t.enterText('w-key');
+        await t.sendEnter();
+        expect(await answer, 'gw-key');
+      });
+    });
+  }
+
+  // Enter and the following keys can arrive in one read, before the answered
+  // prompt's future has run.
+  test('keys read together with the previous answer reach the next one', () {
+    return testNocterm('one read', (t) async {
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      late Future<String?> next;
+      final opened = screen
+          .choose(Picker('Connection name', [], textInput: true))
+          .then((_) {
+            next = screen.choose(
+              Picker('API key', [], textInput: true, secret: true),
+            );
+          });
+      await t.pump();
+      screen.resolve('gw2');
+      await t.sendKeyEvent(
+        KeyboardEvent(logicalKey: LogicalKey.keyG, character: 'g'),
+      );
+      await opened;
+      await Future<void>.delayed(Duration.zero);
+      await t.pump();
+      await t.enterText('w-key');
+      await t.sendEnter();
+      expect(await next, 'gw-key');
+    });
+  });
+
+  test('a stale frame cannot confirm, cancel or approve a new prompt', () {
+    return testNocterm('early controls', (t) async {
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      Future<String?> replace(Picker next) async {
+        final old = screen.choose(Picker('Name', [], textInput: true));
+        await t.pump();
+        screen.resolve('done');
+        await old;
+        return screen.choose(next);
+      }
+
+      for (final key in [LogicalKey.enter, LogicalKey.escape]) {
+        final next = Picker('API key', [], textInput: true);
+        final result = replace(next);
+        while (screen.picker != next) {
+          await Future<void>.delayed(Duration.zero);
+        }
+        await t.sendKey(key);
+        expect(next.answer.isCompleted, isFalse);
+        screen.resolve(null);
+        await result;
+      }
+
+      for (final next in [
+        Picker('Approval', [
+          Option('Allow once', 'once', key: '1'),
+        ], kind: PickerKind.approval),
+        Picker(
+          'Reason',
+          [],
+          textInput: true,
+          kind: PickerKind.approvalReason,
+          delay: const Duration(minutes: 1),
+        ),
+      ]) {
+        final result = replace(next);
+        while (screen.picker != next) {
+          await Future<void>.delayed(Duration.zero);
+        }
+        await t.sendKeyEvent(
+          KeyboardEvent(logicalKey: LogicalKey.digit1, character: '1'),
+        );
+        expect(next.answer.isCompleted, isFalse);
+        screen.resolve(null);
+        await result;
+        await t.pump();
+        expect(t.terminalState.getText(), isNot(contains('› 1')));
+      }
+    });
+  });
+
+  test('text pasted before a prompt closes is painted stays a draft', () {
+    return testNocterm('early paste', (t) async {
+      await t.pumpComponent(HarnessApp(screen, (_) {}));
+      final old = screen.choose(Picker('Name', [], textInput: true));
+      await t.pump();
+      // The composer field this prompt replaced is unmounted one frame later;
+      // until then nocterm asserts on writes to its controller.
+      await t.pump();
+      screen.resolve('done');
+      await old;
+      ClipboardManager.copy('pasted draft');
+      await t.sendKeyEvent(
+        KeyboardEvent(
+          logicalKey: LogicalKey.keyV,
+          modifiers: const ModifierKeys(ctrl: true),
+        ),
+      );
+      expect(t.terminalState, containsText('pasted draft'));
+    });
   });
 
   test(

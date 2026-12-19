@@ -95,7 +95,8 @@ extension _Panels on _HarnessState {
       minLines: 1,
       obscureText: secret,
       showCursor: !monochrome,
-      onKeyEvent: (event) => identical(picker, ui.picker) ? key(event) : true,
+      onKeyEvent: (event) =>
+          identical(picker, ui.picker) ? key(event) : staleKey(event),
       onSubmitted: (value) {
         if (identical(picker, ui.picker)) unawaited(submit(value));
       },

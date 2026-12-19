@@ -187,31 +187,62 @@ extension _Keyboard on _HarnessState {
   }
 
   bool inlinePickerKey(KeyboardEvent event, Picker rendered) {
-    if (!identical(rendered, ui.picker) && ui.picker != null) return true;
+    if (!identical(rendered, ui.picker) && ui.picker != null) {
+      return staleKey(event);
+    }
     if (!rendered.releaseInputOnAnswer ||
         !rendered.answer.isCompleted ||
         ui.picker != null) {
       return key(event);
     }
+    // The old panel can keep focus until the next frame.
+    return staleKey(event);
+  }
 
-    // The old panel can keep focus until the next frame. Treat keys in
-    // that frame as draft input and require a fresh Enter to submit it.
+  /// A key meant for whatever follows the field or panel that received it:
+  /// one painted before the current prompt, or one already answered. Typed
+  /// text is kept as a draft of the next text prompt or composer. It never
+  /// confirms, cancels or picks anything, so a fresh Enter submits it.
+  bool staleKey(KeyboardEvent event) {
     // Nocterm also represents an input burst as an internal paste event.
     final text = event.matches(LogicalKey.keyV, ctrl: true)
         ? ClipboardManager.paste()
         : !event.isControlPressed && !event.isAltPressed && !event.isMetaPressed
         ? event.character
         : null;
-    if (text != null &&
-        text.runes.every((rune) => rune >= 0x20 && rune != 0x7f)) {
-      composer.text = ui.clean(composer.text + text);
-      refresh();
+    if (text == null ||
+        !text.runes.every((rune) => rune >= 0x20 && rune != 0x7f)) {
+      return true;
+    }
+    // An answered prompt stays on top until its future runs, so what follows
+    // it is only known afterwards. This happens when Enter and the next keys
+    // arrive in one read.
+    if (ui.picker?.answer.isCompleted == true) {
+      Timer.run(() {
+        if (mounted) keepDraft(text);
+      });
+    } else {
+      keepDraft(text);
     }
     return true;
   }
 
+  void keepDraft(String text) {
+    final picker = ui.picker;
+    if (picker != null &&
+        (!picker.textInput ||
+            picker.answer.isCompleted ||
+            DateTime.now().isBefore(picker.armed))) {
+      return;
+    }
+    final draft = picker == null ? composer : answer;
+    final next = draft.text + text;
+    draft.text = picker?.secret == true ? next : ui.clean(next);
+    refresh();
+  }
+
   bool pickerKey(KeyboardEvent e, Picker picker) {
-    if (picker.answer.isCompleted) return true;
+    if (picker.answer.isCompleted) return staleKey(e);
     final k = e.logicalKey;
     if (k == LogicalKey.escape) {
       if (picker.kind == PickerKind.approval && picker.showDetail) {
