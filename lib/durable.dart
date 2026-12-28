@@ -2494,6 +2494,7 @@ class DurableSession {
     Model? model,
     Future<bool> Function(Json) approve, {
     ModelClient? client,
+    BindToolDependencies? bindToolDependencies,
     Map<String, Tool> tools = const {},
     PolicyGate? hostPolicy,
     bool resume = false,
@@ -3572,6 +3573,8 @@ class DurableSession {
                   keepFollowUps: status == 'completed',
                 );
               },
+        bindToolDependencies: bindToolDependencies,
+        dependencyEvents: resume ? state.events : const [],
         checkpointCalls: checkpointCalls,
         checkpointTaskRole: scope == null
             ? null

@@ -18,6 +18,9 @@ export 'durable.dart'
         GrantRecoveryRequired;
 export 'runtime.dart'
     show
+        BindToolDependencies,
+        ToolCallBatch,
+        ToolCallView,
         BufferedEventLog,
         ToolContext,
         ToolMeta,

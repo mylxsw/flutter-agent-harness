@@ -517,6 +517,36 @@ class Transcript {
         },
   ];
 
+  List<Json> _undispatched(Json response) {
+    final remaining = <Json>[];
+    for (final call in (response['calls'] as List).cast<Json>()) {
+      final latest = calls[call['toolCallId']];
+      // A denied decision still needs its terminal receipt below. Never
+      // dispatch a started call, even after an operator reconciles it.
+      if (latest == null ||
+          const {
+            'toolProposed',
+            'toolAttemptAborted',
+            'approvalRequested',
+          }.contains(latest['type']) ||
+          latest['type'] == 'approvalDecided' &&
+              latest['approved'] == true &&
+              call['name'] != 'task_dispatch') {
+        remaining.add(
+          latest == null
+              ? call
+              : {
+                  ...call,
+                  'arguments': latest['arguments'],
+                  if (latest['argumentsRedacted'] == true)
+                    'argumentsRedacted': true,
+                },
+        );
+      }
+    }
+    return remaining;
+  }
+
   /// Closes turns a crash left open. A turn that stopped at an approval
   /// nobody answered is paused instead, so resuming it asks again and only
   /// an explicit decision runs the call.
@@ -541,9 +571,23 @@ class Transcript {
       final intervention = external
           ? {'interventionRequired': true, 'requestId': resume['requestId']}
           : const <String, dynamic>{};
-      final awaiting = cancel == null && run['runId'] == last
+      final canResume = cancel == null && run['runId'] == last;
+      final awaiting = canResume
           ? awaitingApproval(run['runId'])
           : const <Json>[];
+      // Only a host-bound response is a complete dispatch checkpoint.
+      // Legacy response calls have no local IDs and must not be inferred.
+      final response = rows
+          .where(
+            (row) =>
+                row['type'] == 'modelResponded' &&
+                row['purpose'] != 'compaction' &&
+                row['sessionId'] == run['sessionId'],
+          )
+          .lastOrNull;
+      final remaining = response?['successDependencies'] is Json && canResume
+          ? _undispatched(response!)
+          : awaiting;
       for (final start in rows) {
         String? end, key;
         Json extra = {};
@@ -613,7 +657,7 @@ class Transcript {
       }
       for (final e in calls.values.where((e) => e['runId'] == run['runId'])) {
         if (['toolFinished', 'toolReconciled'].contains(e['type'])) continue;
-        if (awaiting.any((a) => a['toolCallId'] == e['toolCallId'])) continue;
+        if (remaining.any((a) => a['toolCallId'] == e['toolCallId'])) continue;
         final status = cancel != null
             ? 'cancelled'
             : switch (e['type']) {
@@ -633,25 +677,28 @@ class Transcript {
           'recovered': true,
         };
       }
-      if (awaiting.isNotEmpty) {
+      if (remaining.isNotEmpty) {
         final roleBindings = <String, String>{
-          for (final call in awaiting)
-            if (calls[call['toolCallId']]?['taskRoleBinding']
+          for (final call in remaining)
+            if ((calls[call['toolCallId']]?['taskRoleBinding'] ??
+                    response?['taskRoleBindings']?[call['toolCallId']])
                 case final String binding)
               call['toolCallId'] as String: binding,
         };
         yield {
           'runId': run['runId'],
           'type': 'runPaused',
-          'reason': 'awaitingApproval',
+          'reason': awaiting.isNotEmpty
+              ? 'awaitingApproval'
+              : 'pendingToolCalls',
           ...intervention,
           'recovered': true,
           'checkpoint': {
             if (roleBindings.isNotEmpty) 'taskRoleBindings': roleBindings,
             'next': {
               'kind': 'toolCalls',
-              'calls': awaiting,
-              'toolCallIds': [for (final c in awaiting) c['toolCallId']],
+              'calls': remaining,
+              'toolCallIds': [for (final c in remaining) c['toolCallId']],
             },
           },
         };
@@ -692,7 +739,7 @@ class Transcript {
       for (final call in checkpointCalls) call['toolCallId']: call,
     };
     int? expectedCalls;
-    var recoveredApproval = false;
+    var recoveredApproval = false, boundResponse = false;
     String? preamble;
     Json? continuation;
     void flush() {
@@ -702,7 +749,7 @@ class Transcript {
         final id = proposed['toolCallId'];
         // The task checkpoint carries the effective post-hook request.
         // The assistant message must retain the provider's original call.
-        final call = proposed['name'] == 'task_dispatch'
+        final call = boundResponse || proposed['name'] == 'task_dispatch'
             ? proposed
             : pending[id] ?? proposed;
         final latest = calls[id];
@@ -730,12 +777,19 @@ class Transcript {
             'parentToolCallId': call['parentToolCallId'],
         };
         messages.add(payload);
-        if (!pending.containsKey(id))
-          results.add({
+        if (!pending.containsKey(id)) {
+          final message = {
             'role': 'tool',
             ...payload,
             'result': result!['result'],
-          });
+          };
+          if (result['result']?['status'] == 'skipped' &&
+              !result.containsKey('arguments')) {
+            message.remove('arguments');
+            message['name'] = result['name'];
+          }
+          results.add(message);
+        }
       }
       final partial = expectedCalls != null && messages.length != expectedCalls;
       if (messages.isNotEmpty && partial && !recoveredApproval) {
@@ -779,6 +833,7 @@ class Transcript {
           flush();
           recoveredApproval = false;
           expectedCalls = null;
+          boundResponse = false;
           preamble = null;
           continuation = null;
           history.add({
@@ -794,6 +849,12 @@ class Transcript {
           flush();
           recoveredApproval = false;
           expectedCalls = (event['calls'] as List?)?.length;
+          boundResponse = event['successDependencies'] is Json;
+          if (includeTools && boundResponse) {
+            for (final call in (event['calls'] as List).cast<Json>()) {
+              if (seen.add(call['toolCallId'])) group.add(call);
+            }
+          }
           continuation = includeTools ? restoreContinuation?.call(event) : null;
           preamble =
               event['kind'] == 'call' &&
