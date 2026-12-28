@@ -1,9 +1,53 @@
 name: Dart milestone
-on: [push, pull_request]
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 19 * * *' # 03:17 in Shanghai
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
+
 jobs:
+  quick:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [cli, 0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.14.2
+      - run: dart pub get --enforce-lockfile
+      - run: dart pub get --enforce-lockfile
+        working-directory: packages/harness_cli
+      - name: Check formatting and analyze both packages
+        if: matrix.shard == 'cli'
+        run: |
+          dart format --output=none --set-exit-if-changed .
+          dart analyze --fatal-infos
+          cd packages/harness_cli
+          dart analyze --fatal-infos
+      - name: Test the CLI
+        if: matrix.shard == 'cli'
+        working-directory: packages/harness_cli
+        run: dart test
+      - name: Test core suites
+        if: matrix.shard != 'cli'
+        run: dart test -x isolation --shard-by-suite --total-shards=3 --shard-index=${{ matrix.shard }}
+
   verify:
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -50,6 +94,7 @@ jobs:
           dart pub global run harness_cli:harness --version
       - run: dart test -x isolation
   graph-arm64:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -65,6 +110,7 @@ jobs:
           dart pub get --enforce-lockfile
           dart test test/graph_cli_test.dart
   isolation:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
