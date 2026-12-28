@@ -129,7 +129,10 @@ interrupted.
 
 1. Obtain an independent full-diff review and an independent Mac binary
    reproduction on the PR head SHA.
-2. On that same SHA, verify all five jobs in `Dart milestone` passed
-   (`verify` on Linux, macOS and Windows, `graph-arm64`, and `isolation`).
+2. Routine PR checks cover formatting, static analysis, CLI tests and the
+   non-isolation core suites on Ubuntu. For a release, manually run
+   `Dart milestone` on the PR branch and confirm that all five full checks
+   passed on that same head SHA (`verify` on Linux, macOS and Windows,
+   `graph-arm64`, and `isolation`).
 3. After merging, verify all five on the resulting `main` SHA. Coordinate the
    v0.5.0 tag and Phase 2A only after confirming that SHA.
