@@ -17,12 +17,18 @@ permissions:
 
 jobs:
   quick:
+    name: quick (${{ matrix.suite }} ${{ matrix.shard }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    # Parallelize across runners. Co-located process launches can contend
+    # with the ACP self-loop and file-backed task store reopen tests.
     strategy:
       fail-fast: false
       matrix:
-        shard: [cli, 0, 1, 2]
+        suite: [core, cli]
+        shard: [0, 1, 2]
+        exclude:
+          - {suite: cli, shard: 2}
     steps:
       - uses: actions/checkout@v4
       - uses: dart-lang/setup-dart@v1
@@ -32,19 +38,19 @@ jobs:
       - run: dart pub get --enforce-lockfile
         working-directory: packages/harness_cli
       - name: Check formatting and analyze both packages
-        if: matrix.shard == 'cli'
+        if: matrix.suite == 'cli' && matrix.shard == 0
         run: |
           dart format --output=none --set-exit-if-changed .
           dart analyze --fatal-infos
           cd packages/harness_cli
           dart analyze --fatal-infos
       - name: Test the CLI
-        if: matrix.shard == 'cli'
+        if: matrix.suite == 'cli'
         working-directory: packages/harness_cli
-        run: dart test
+        run: dart test --concurrency=1 --shard-by-suite --total-shards=2 --shard-index=${{ matrix.shard }}
       - name: Test core suites
-        if: matrix.shard != 'cli'
-        run: dart test -x isolation --shard-by-suite --total-shards=3 --shard-index=${{ matrix.shard }}
+        if: matrix.suite == 'core'
+        run: dart test -x isolation --concurrency=1 --shard-by-suite --total-shards=3 --shard-index=${{ matrix.shard }}
 
   verify:
     if: github.event_name != 'pull_request'
