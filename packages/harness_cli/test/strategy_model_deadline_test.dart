@@ -57,7 +57,7 @@ void main() {
             'defaultModel': 'fixture/primary',
             'connections': {
               'fixture': {
-                'protocol': 'openai',
+                'protocol': providers.keys.first,
                 'baseUrl': 'http://127.0.0.1:1/v1',
                 'noAuth': true,
                 'discovery': 'off',

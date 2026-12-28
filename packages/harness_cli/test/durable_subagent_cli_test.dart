@@ -13,6 +13,7 @@ import 'package:harness_cli/src/app/catalog.dart';
 import 'package:harness_cli/src/app/config.dart';
 import 'package:harness_cli/src/app/host.dart';
 import 'package:harness_cli/src/app/l10n.dart';
+import 'package:harness_cli/src/app/providers.dart' show providers;
 import 'package:harness_cli/src/app/tool_summary.dart';
 import 'package:harness_cli/src/daemon/transport.dart';
 import 'package:path/path.dart' as p;
@@ -564,7 +565,12 @@ class Fixture {
   final childContext = <String, String>{};
 
   Future<void>? holdChild;
-  static const environment = {'SUBAGENT_FIXTURE': 'mock-provider-key'};
+  static final useAnthropic = !providers.containsKey('openai');
+  static const environment = {
+    'SUBAGENT_FIXTURE': 'mock-provider-key',
+    // Keep the seeded session and restarted daemon on the same budget.
+    'ANTHROPIC_THINKING_BUDGET': '',
+  };
 
   static Future<Fixture> start(
     String binary, {
@@ -582,6 +588,10 @@ class Fixture {
       try {
         final body =
             jsonDecode(await utf8.decoder.bind(request).join()) as Json;
+        if (useAnthropic) {
+          expect(request.uri.path, '/v1/messages');
+          expect(body['stream'], false);
+        }
         if (body['model'] == 'child') await f.holdChild;
         request.response.headers.contentType = ContentType.json;
         request.response.write(jsonEncode(f.reply(body)));
@@ -597,8 +607,9 @@ class Fixture {
         'schemaVersion': 2,
         'connections': {
           'fixture': {
-            'protocol': 'openai',
-            'baseUrl': 'http://127.0.0.1:${server.port}/v1',
+            'protocol': useAnthropic ? 'anthropic' : 'openai',
+            'baseUrl':
+                'http://127.0.0.1:${server.port}${useAnthropic ? '' : '/v1'}',
             'apiKeyEnv': 'SUBAGENT_FIXTURE',
             'stream': false,
             'models': ['parent', 'child'],
@@ -749,7 +760,29 @@ class Fixture {
           as Json;
 
   Json reply(Json body) {
-    final messages = (body['messages'] as List).cast<Json>();
+    final turns = (body['messages'] as List).cast<Json>();
+    // Anthropic groups adjacent messages and sends tool results as user blocks.
+    final messages = useAnthropic
+        ? [
+            for (final turn in turns)
+              for (final block in (turn['content'] as List).cast<Json>())
+                switch ((turn['role'], block['type'])) {
+                  ('user' || 'assistant', 'text') => {
+                    'role': turn['role'],
+                    'content': block['text'] as String,
+                  },
+                  ('user', 'tool_result') => {
+                    'role': 'tool',
+                    'content': block['content'] as String,
+                  },
+                  ('assistant', 'tool_use') => {
+                    'role': 'assistant',
+                    'content': null,
+                  },
+                  _ => throw StateError('Unexpected Anthropic block'),
+                },
+          ]
+        : turns;
     final lastUser = messages.lastIndexWhere((row) => row['role'] == 'user');
     final user = messages[lastUser]['content'] as String;
     final results = messages
@@ -779,9 +812,12 @@ class Fixture {
     count[0]++;
     final member = RegExp(r'^You are subagent:([a-z-]+)\.').firstMatch(user);
     if (teamChild[member?.group(1)] case final calls?) {
-      expect((body['tools'] as List).map((tool) => tool['function']['name']), [
-        'team_work',
-      ]);
+      expect(
+        (body['tools'] as List).map(
+          (tool) => useAnthropic ? tool['name'] : tool['function']['name'],
+        ),
+        ['team_work'],
+      );
       if (results.length >= calls.length) {
         return response(results.last['content'] as String);
       }
@@ -904,7 +940,25 @@ class Fixture {
     'wait': true,
   };
 
-  static Json response(String? answer, [String? name, Json? args]) => {
+  static Json response(String? answer, [String? name, Json? args]) {
+    if (useAnthropic) {
+      return {
+        'type': 'message',
+        'role': 'assistant',
+        'content': [
+          if (name == null)
+            {'type': 'text', 'text': answer}
+          else
+            {'type': 'tool_use', 'id': newId(), 'name': name, 'input': args},
+        ],
+        'stop_reason': name == null ? 'end_turn' : 'tool_use',
+        'usage': {'input_tokens': 128, 'output_tokens': 16},
+      };
+    }
+    return openAiResponse(answer, name, args);
+  }
+
+  static Json openAiResponse(String? answer, String? name, Json? args) => {
     'choices': [
       {
         'index': 0,

@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter_agent_harness/runtime.dart' show Json;
 import 'package:harness_cli/harness_cli.dart';
 import 'package:harness_cli/src/app/args.dart';
+import 'package:harness_cli/src/app/providers.dart' show providers;
 import 'package:harness_cli/src/app/exec_command.dart' show ExecView;
 import 'package:flutter_agent_harness/session.dart'
     show SessionStore, SessionWriter;
@@ -491,7 +492,7 @@ void main() {
         'schemaVersion': 2,
         'connections': {
           'test': {
-            'protocol': 'openai',
+            'protocol': providers.keys.first,
             'baseUrl': 'https://example.invalid/v1',
             'apiKeyEnv': 'HARNESS_TEST_KEY',
             'models': ['sample'],
