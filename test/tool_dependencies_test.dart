@@ -99,6 +99,7 @@ void main() {
   });
 
   Future<TurnOutcome> submit({
+    DurableSession? session,
     String? stop,
     bool resume = false,
     bool allow = false,
@@ -115,7 +116,7 @@ void main() {
       return path == 'a' && !allow ? 'deny' : 'once';
     }
 
-    return open(engine: engine).submit(
+    return (session ?? open(engine: engine)).submit(
       newId(),
       resume ? '' : 'Create files',
       null,
@@ -719,6 +720,98 @@ void main() {
       );
     },
   );
+
+  for (final stored in [false, true]) {
+    for (final empty in [false, true]) {
+      for (final interrupt in [false, true]) {
+        test('revision stays in its response: stored=$stored, '
+            'empty binder on resume=$empty, interrupted=$interrupt', () async {
+          client = _Client([
+            ['a', 'b'],
+            ['c'],
+          ]);
+          final sessions = Sessions(ExampleStore());
+          final repo = stored
+              ? sessions.session(
+                  await sessions.create(
+                    workspace: work.resolveSymbolicLinksSync(),
+                  ),
+                )
+              : null;
+          DurableSession reopen() => repo == null
+              ? open()
+              : DurableSession.stored(repo, suppliedWorkspace: work);
+
+          Future<TurnOutcome> run({bool resume = false, String? stop}) async {
+            final session = reopen();
+            try {
+              return await submit(
+                session: session,
+                resume: resume,
+                feedback: true,
+                stop: stop,
+              );
+            } finally {
+              await session.close();
+            }
+          }
+
+          // Only a bound response has a durable suffix before b is proposed.
+          bind = empty || interrupt ? (_) => {} : null;
+          if (interrupt) {
+            await expectLater(
+              run(stop: 'toolFinished'),
+              throwsA(isA<HostFailure>()),
+            );
+            if (!empty) bind = null;
+            await expectLater(
+              run(resume: true, stop: 'approvalRequested'),
+              throwsA(isA<HostFailure>()),
+            );
+            expect(asked, ['a']);
+            expect(file('c').existsSync(), isFalse);
+          }
+          expect((await run(resume: interrupt)).status, 'completed');
+          final session = reopen();
+          addTearDown(session.close);
+          expect(await session.recover(), isFalse);
+          final state = await session.read();
+          Iterable<Json> events(String type) =>
+              state.events.where((row) => row['type'] == type);
+          final finished = events('toolFinished').toList();
+          expect(finished.map((row) => row['result']['status']), [
+            'denied',
+            'skipped',
+            'ok',
+          ]);
+          expect(finished[1]['result']['reason'], 'approvalDenied');
+          final ids = finished.map((row) => row['toolCallId']).toList();
+          expect(ids.toSet(), hasLength(3));
+          expect(asked, ['a', 'c']);
+          expect(events('approvalRequested').map((row) => row['toolCallId']), [
+            ids.first,
+            if (interrupt) ids.last,
+            ids.last,
+          ]);
+          expect(events('approvalDecided').map((row) => row['approved']), [
+            false,
+            true,
+          ]);
+          expect(events('toolStarted').single['toolCallId'], ids.last);
+          expect(executions, 0);
+          expect(file('c').readAsStringSync(), 'fixture-c');
+          for (final history in [client.views.last, state.modelHistory()]) {
+            final results = history.where((row) => row['role'] == 'tool');
+            expect(results.map((row) => row['toolCallId']), ids);
+            expect(
+              results.map((row) => row['result']),
+              finished.map((row) => row['result']),
+            );
+          }
+        });
+      }
+    }
+  }
 
   test('a local ID from another session is not a prerequisite', () async {
     final first = directory;

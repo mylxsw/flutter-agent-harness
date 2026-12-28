@@ -25,18 +25,30 @@ typedef BindToolDependencies =
 /// contain other runs, and omit unfinished calls.
 final class _ToolDependencies {
   _ToolDependencies(this.sessionId, this.runId, Iterable<Json> events) {
+    List<Json> batch = const [];
     for (final row in events) {
       if (row['sessionId'] != sessionId || row['runId'] != runId) continue;
       switch (row['type']) {
-        case 'modelResponded' when row['successDependencies'] is Json:
-          _register(
-            (row['calls'] as List).cast<Json>(),
-            row['successDependencies'],
-          );
+        case 'modelResponded' when row['purpose'] != 'compaction':
+          // A new response ends revision even if the host stopped binding.
+          _revised.clear();
+          batch = const [];
+          if (row['successDependencies'] case final Json declarations) {
+            batch = (row['calls'] as List).cast<Json>();
+            _register(batch, declarations);
+          }
         case 'approvalRequested' when tracks(row['toolCallId']):
           approvals[row['toolCallId']] = row;
-        case 'approvalDecided' when row['reviseBatch'] == true:
-          revise = true;
+        case 'approvalDecided'
+            when row['approved'] == false && row['reviseBatch'] == true:
+          final index = batch.indexWhere(
+            (call) => call['toolCallId'] == row['toolCallId'],
+          );
+          if (index >= 0) {
+            for (final call in batch.skip(index + 1)) {
+              _revised.add(call['toolCallId']);
+            }
+          }
         case 'toolFinished' || 'toolReconciled':
           record(row);
       }
@@ -49,7 +61,9 @@ final class _ToolDependencies {
   final _blocks = <String, ({String reason, String? source})?>{};
   final approvals = <String, Json>{};
   final _selective = <String>{};
-  bool revise = false;
+  final _revised = <String>{};
+
+  bool revises(String id) => _revised.contains(id);
 
   bool selective(String id) => _selective.contains(id);
 
@@ -92,7 +106,6 @@ final class _ToolDependencies {
     if (accepted.values.any((refs) => refs == null || refs.isNotEmpty)) {
       _selective.addAll(calls.map((call) => call['toolCallId'] as String));
     }
-    revise = false;
     return accepted;
   }
 

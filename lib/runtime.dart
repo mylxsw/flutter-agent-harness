@@ -984,23 +984,25 @@ class Run {
     }
 
     Future<String?> dispatch(List<Json> calls) async {
-      var revise = identical(calls, checkpointCalls) && dependencies.revise,
-          stalled = false;
+      var revise = false, stalled = false;
       for (final (index, proposedCall) in calls.indexed) {
         var call = proposedCall;
+        final id = call['toolCallId'] as String;
+        final revising =
+            revise ||
+            identical(calls, checkpointCalls) && dependencies.revises(id);
         final waiting = toolCheckpoint?['toolCallId'] == call['toolCallId']
             ? toolCheckpoint
             : null;
-        if (revise || steering?.inputId != null) {
+        if (revising || steering?.inputId != null) {
           final result = {
             'status': 'skipped',
-            'reason': revise ? 'approvalDenied' : 'steered',
+            'reason': revising ? 'approvalDenied' : 'steered',
           };
           emit('toolFinished', {...call, 'result': result});
           addToolResult(call, result);
           continue;
         }
-        final id = call['toolCallId'] as String;
         if (dependencies.skip(id) case final result?) {
           final name = _tools.containsKey(call['name'])
               ? call['name']
