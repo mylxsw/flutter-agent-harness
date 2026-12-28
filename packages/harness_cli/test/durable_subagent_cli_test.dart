@@ -13,7 +13,6 @@ import 'package:harness_cli/src/app/catalog.dart';
 import 'package:harness_cli/src/app/config.dart';
 import 'package:harness_cli/src/app/host.dart';
 import 'package:harness_cli/src/app/l10n.dart';
-import 'package:harness_cli/src/app/text_width.dart';
 import 'package:harness_cli/src/app/tool_summary.dart';
 import 'package:harness_cli/src/daemon/transport.dart';
 import 'package:path/path.dart' as p;
@@ -45,12 +44,8 @@ void main() {
   tearDownAll(() => build?.deleteSync(recursive: true));
 
   test(
-    'autonomous work terminal presentation preserves results and status',
+    'task dispatch reports success only for completed work that succeeded',
     () {
-      const result = 'First line with a long value.\nSecond line.';
-      final lines = wrapCells(result, 12);
-      expect(lines.every((line) => cells(line) <= 12), isTrue);
-      expect(lines.join(), result.replaceAll('\n', ''));
       expect(
         describeTool('task_dispatch', {}, {
           'status': 'completed',

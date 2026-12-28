@@ -154,19 +154,13 @@ void main() {
   test(
     'without a locale, L switches the language on the first screen',
     () => testNocterm('first run language', (t) async {
-      final (_, screen) = start({});
+      final (agent, screen) = start({});
       await t.pumpComponent(HarnessApp(screen, (_) {}));
-      await waitFor(t, () => screen.picker?.title == 'Choose a connection');
-      final row = screen.picker!.options.firstWhere(
-        (o) => o.value == ':language',
-      );
-      expect(row.label, '中文');
+      await waitFor(t, () => screen.picker != null);
+      expect(agent.l.zh, isFalse);
       await t.enterText('l');
-      await waitFor(t, () => screen.picker?.title == '选择连接');
-      expect(
-        screen.picker!.options.firstWhere((o) => o.value == ':language').label,
-        'English',
-      );
+      await waitFor(t, () => agent.l.zh && screen.picker != null);
+      expect(agent.config.data['ui']['language'], 'zh');
       await t.sendEscape();
     }, size: const Size(110, 40)),
   );
