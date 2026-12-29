@@ -27,12 +27,21 @@ void main() {
       addTearDown(() => root.deleteSync(recursive: true));
       final workspace = Directory('${root.path}/workspace')..createSync();
       final store = Directory('${root.path}/store');
+      // Each dispatch starts a fresh CLI. Compile its Dart sources only once.
+      final kernel = File('${root.path}/harness.dill').absolute;
+      final build = await Process.run(Platform.resolvedExecutable, [
+        'compile',
+        'kernel',
+        'bin/harness.dart',
+        '-o',
+        kernel.path,
+      ]);
+      expect(build.exitCode, 0, reason: '${build.stdout}\n${build.stderr}');
       final adapter = AcpAgentAdapter(
         directory: Directory('${root.path}/adapter'),
         executable: Platform.resolvedExecutable,
         arguments: [
-          '--packages=${File('.dart_tool/package_config.json').absolute.path}',
-          File('bin/harness.dart').absolute.path,
+          kernel.path,
           'acp',
           '--model',
           'scripted:test',
