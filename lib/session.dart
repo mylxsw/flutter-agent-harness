@@ -175,6 +175,7 @@ abstract class SessionJournal
         }
         for (final field in [
           'toolCallIds',
+          'successDependencies',
           'taskWait',
           'taskReceipt',
           'taskInvocation',

@@ -14,6 +14,8 @@ import 'budget.dart';
 import 'context.dart';
 import 'hooks.dart';
 
+part 'src/tool_dependencies.dart';
+
 typedef Json = Map<String, dynamic>;
 typedef Model =
     Future<Reply> Function(List<Json> history, Map<String, Json> schemas);
@@ -382,7 +384,8 @@ class Run {
   final Future<String> Function(Json)? decide;
 
   /// When supplied, replaces [decide]. A denial returns the optional feedback
-  /// with the tool result and sends the remaining calls back as skipped.
+  /// with the tool result. Without explicit prerequisites it also skips
+  /// the remaining calls in the response.
   final Future<ApprovalDecision> Function(Json)? decideWithReason;
   final Future<void> Function()? shutdown, onPause;
   final EventLog log;
@@ -412,6 +415,8 @@ class Run {
 
   /// Called only after the terminal event was committed successfully.
   final FutureOr<void> Function(String)? onFinished;
+  final BindToolDependencies? bindToolDependencies;
+  final Iterable<Json> dependencyEvents;
   final List<Json> checkpointCalls;
   final String? Function(Json call)? checkpointTaskRole;
   final Map<String, Json> completedCalls;
@@ -498,6 +503,8 @@ class Run {
     this.bindTaskDispatch,
     this.finalizeInputs,
     this.onFinished,
+    this.bindToolDependencies,
+    this.dependencyEvents = const [],
     this.checkpointCalls = const [],
     this.checkpointTaskRole,
     this.completedCalls = const {},
@@ -596,6 +603,11 @@ class Run {
     bool expired() => deadline != null && !now().isBefore(deadline!);
     final blocks = [for (final image in images) image.toJson()];
     runId ??= newId();
+    final dependencies = _ToolDependencies(
+      log.sessionId,
+      runId,
+      dependencyEvents,
+    );
     final evidenceSecrets = evidenceCredentials ?? <String>{};
     final modelSecrets = switch (client) {
       final ModelCredentialSource source => source.credentialValues.toSet(),
@@ -671,12 +683,17 @@ class Run {
       if (sanitized['responseModel'] case final String name) {
         sanitized['responseModel'] = protectedText(name);
       }
-      if (modelSecrets.isNotEmpty) {
+      final bound =
+          bindToolDependencies != null || dependencies._calls.isNotEmpty;
+      if (modelSecrets.isNotEmpty || bound) {
         void maskProviderFields(Json row) {
           for (final field in ['providerId', 'name', 'rawStopReason']) {
             if (row[field] case final String value
-                when modelSecrets.any(value.contains)) {
-              row[field] = maskKnownCredentials(value, modelSecrets);
+                when modelSecrets.any(value.contains) ||
+                    bound && (known(value) || isCredentialText(value))) {
+              row[field] = bound
+                  ? protectedText(value)
+                  : maskKnownCredentials(value, modelSecrets);
               if (field == 'providerId' || field == 'name') {
                 row['argumentsRedacted'] = true;
               }
@@ -752,6 +769,7 @@ class Run {
       } catch (e, stack) {
         throw _JournalFailure(e, stack);
       }
+      if (type == 'toolFinished') dependencies.record(safe);
       if (observe == null) return;
       // Observers and approvers can edit their copy without changing
       // execution, the persisted event, or each other's view.
@@ -958,33 +976,62 @@ class Run {
       );
     }
 
+    void addToolResult(Json call, Json result) {
+      final message = {'role': 'tool', ...call, 'result': result};
+      history.add(
+        dependencies.tracks(call['toolCallId']) ? evidence(message) : message,
+      );
+    }
+
     Future<String?> dispatch(List<Json> calls) async {
       var revise = false, stalled = false;
       for (final (index, proposedCall) in calls.indexed) {
         var call = proposedCall;
+        final id = call['toolCallId'] as String;
+        final revising =
+            revise ||
+            identical(calls, checkpointCalls) && dependencies.revises(id);
         final waiting = toolCheckpoint?['toolCallId'] == call['toolCallId']
             ? toolCheckpoint
             : null;
-        if (revise || steering?.inputId != null) {
+        if (revising || steering?.inputId != null) {
           final result = {
             'status': 'skipped',
-            'reason': revise ? 'approvalDenied' : 'steered',
+            'reason': revising ? 'approvalDenied' : 'steered',
           };
           emit('toolFinished', {...call, 'result': result});
-          history.add({'role': 'tool', ...call, 'result': result});
+          addToolResult(call, result);
+          continue;
+        }
+        if (dependencies.skip(id) case final result?) {
+          final name = _tools.containsKey(call['name'])
+              ? call['name']
+              : 'unknown';
+          emit('toolFinished', {
+            'toolCallId': id,
+            'name': name,
+            'result': result,
+          });
+          addToolResult({
+            'toolCallId': id,
+            'name': name,
+            'providerId': call['providerId'],
+          }, result);
           continue;
         }
         if (identical(calls, checkpointCalls) &&
             completedCalls.containsKey(call['toolCallId'])) {
           final result = completedCalls[call['toolCallId']]!;
           emit('toolFinished', {...call, 'result': result, 'recovered': true});
-          history.add({'role': 'tool', ...call, 'result': result});
+          addToolResult(call, result);
           continue;
         }
         Future<String> pauseCalls(String reason, {bool completed = false}) =>
             pauseToolCalls(
               reason,
-              calls.sublist(index + (completed ? 1 : 0)),
+              dependencies.tracks(id) && !completed
+                  ? [call, ...calls.skip(index + 1)]
+                  : calls.sublist(index + (completed ? 1 : 0)),
               waiting: completed ? null : waiting,
             );
 
@@ -995,6 +1042,17 @@ class Run {
           return strictLimits
               ? finish('incomplete', {'reason': exhausted, 'limit': exhausted})
               : pauseCalls(exhausted);
+        }
+        // Keep the effective request that the user saw, including any
+        // hook edits or observed file version, across repeated interruptions.
+        final previousApproval = dependencies.approvals[id];
+        if (previousApproval != null) {
+          call = {
+            ...call,
+            'arguments': previousApproval['arguments'],
+            if (previousApproval['argumentsRedacted'] == true)
+              'argumentsRedacted': true,
+          };
         }
         var arguments = call['arguments'] as Json;
         // The resume is already durable. Group the read-only policy audit
@@ -1017,7 +1075,18 @@ class Run {
         });
         final tool = _tools[call['name']];
         Json result = {'status': 'unavailable'};
-        var unknownEffect = false, started = false, modifiedByHook = false;
+        var unknownEffect = false, started = false;
+        var modifiedByHook =
+            previousApproval != null &&
+            digest(dependencies._calls[id]!.arguments) != digest(arguments);
+        bool startedEffect() =>
+            started &&
+            (const {
+                  'write_file',
+                  'edit_file',
+                  'delete_file',
+                }.contains(call['name']) ||
+                tool!.metaFor(call['name']).sideEffect != SideEffect.read);
         if (tool != null) {
           try {
             if (call['argumentsRedacted'] == true) {
@@ -1149,6 +1218,7 @@ class Run {
                     throw PolicyDenied({'reason': 'hookPolicyElevation'});
                   }
                   modifiedByHook =
+                      modifiedByHook ||
                       jsonEncode(original) != jsonEncode(arguments);
                 } on ToolFailure catch (failure) {
                   throw PolicyDenied({
@@ -1207,10 +1277,21 @@ class Run {
                 ...proposal!['deciding'],
               });
             }
+            if (previousApproval != null &&
+                (previousApproval['fingerprint'] != proposal?['fingerprint'] ||
+                    digest(previousApproval['arguments']) !=
+                        digest(arguments))) {
+              throw PolicyDenied({
+                'reason': 'stale',
+                'cause': 'fingerprintChanged',
+              });
+            }
             final diff = tool.diff?.call(arguments);
-            final ask = proposal == null
-                ? diff != null
-                : proposal['verdict'] == 'ask';
+            final ask =
+                previousApproval != null ||
+                (proposal == null
+                    ? diff != null
+                    : proposal['verdict'] == 'ask');
             var allowed = true;
             Json denial = const {};
             Json saved = {};
@@ -1218,7 +1299,10 @@ class Run {
               final offers = (gate?.offers(proposal!) ?? ['once'])
                   .where(
                     (grant) =>
-                        grant == 'once' || !onceOnly && !protectedScope(),
+                        grant == 'once' ||
+                        previousApproval == null &&
+                            !onceOnly &&
+                            !protectedScope(),
                   )
                   .toList(growable: false);
               final remainingEditPaths = <String>{
@@ -1248,6 +1332,7 @@ class Run {
                   if (name == 'run_command' || name == 'run_shell')
                     'command': proposal?['resource'],
                   ...proposal!,
+                  if (previousApproval != null) 'offers': offers,
                 },
               }..remove('taskRoleBinding');
               void recordApproval(Json visible) {
@@ -1341,13 +1426,19 @@ class Run {
                   deadline != null &&
                   !now().isBefore(deadline!))
                 return await pauseCalls('deadline');
+              if (dependencies.tracks(id) &&
+                  !cancellation.cancelled &&
+                  (ticket?.status == ApprovalStatus.expired ||
+                      ticket?.status == ApprovalStatus.cancelled)) {
+                return await pauseCalls('awaitingApproval');
+              }
               allowed =
                   offers.contains(answer.grant) &&
                   (answer.grant == 'once' || !onceOnly && !protectedScope());
               if (!cancellation.cancelled) {
                 final reason = answer.reason?.trim();
                 if (!allowed && decideWithReason != null) {
-                  revise = true;
+                  revise = !dependencies.selective(id);
                   denial = reason == null || reason.isEmpty
                       ? {'reason': 'userDeniedWithoutReason'}
                       : {'feedback': reason};
@@ -1419,6 +1510,7 @@ class Run {
                   if (ticket != null) ...ticket.envelope,
                   if (ticket != null) 'approvalStatus': ticket.status.name,
                   'approved': allowed,
+                  if (revise && dependencies.tracks(id)) 'reviseBatch': true,
                   if (gate != null && allowed) 'grant': answer.grant,
                   ...denial,
                   if (operation != null) 'operationId': operation,
@@ -1645,6 +1737,10 @@ class Run {
           } on _JournalFailure {
             rethrow;
           } on ToolSuspension catch (e) {
+            if (dependencies.tracks(id) && startedEffect()) {
+              // A suspension after dispatch cannot certify a safe retry.
+              return pauseCalls('unknownEffect', completed: true);
+            }
             return pause(
               e.reason,
               details: e.details,
@@ -1693,6 +1789,11 @@ class Run {
             'result': result,
           });
         }
+        if (dependencies.tracks(id) &&
+            result['status'] == 'unknown' &&
+            (unknownEffect || startedEffect())) {
+          return pauseCalls('unknownEffect', completed: true);
+        }
         if (unknownEffect) {
           return finish('failed', {'reason': result['reason']});
         }
@@ -1704,7 +1805,7 @@ class Run {
               'detail': detail,
           });
         }
-        history.add({'role': 'tool', ...call, 'result': result});
+        addToolResult(call, result);
         if (stallRepeat != null) {
           final fingerprint = jsonEncode([call['name'], arguments, result]);
           repeats = fingerprint == lastFingerprint ? repeats + 1 : 1;
@@ -2000,8 +2101,10 @@ class Run {
         onAccounting: (data) =>
             emit('modelUsageReported', {'attemptId': attemptId, ...data}),
         redactArgumentError: (name, raw) {
-          // Malformed MCP payloads cannot be inspected for credential fields.
-          if (isMcpInvocation(name)) return null;
+          // Malformed payloads cannot be screened for credential fields
+          // before storing a complete batch or an MCP invocation.
+          if (isMcpInvocation(name) || bindToolDependencies != null)
+            return null;
           final safe = maskKnownCredentials(
             protectedText(raw),
             displaySecrets(),
@@ -2268,62 +2371,6 @@ class Run {
           validationError = 'The answer validator failed.';
         }
       }
-      final responseCalls = [
-        for (final c in reply.calls) {'name': c.name, 'arguments': c.arguments},
-      ];
-      final checkedCalls = evidence({'calls': responseCalls})['calls'] as List;
-      if (!authorityCurrent() || cancellation.cancelled)
-        return finish('cancelled');
-      emit('modelResponded', {
-        ...metadata,
-        if (planner != null) 'nextCalibration': planner!.calibration,
-        if (validationError == null &&
-            continuation != null &&
-            saveContinuation != null &&
-            !protectedTurn &&
-            (modelSecrets.isEmpty ||
-                !displaySecrets().any(jsonEncode(continuation).contains)) &&
-            !checkedCalls.any((call) => call['argumentsRedacted'] == true))
-          'continuation': saveContinuation!(
-            attemptId,
-            native!.adapter,
-            continuation,
-          ),
-        'kind': validationError == null ? reply.kind : 'incomplete',
-        if (validationError == null) 'text': checkedAnswer,
-        if (native != null) ...{
-          if (validationError == null)
-            'content': reply.kind == 'answer' && validateAnswer != null
-                ? checkedAnswer
-                : assembler.text.toString(),
-          'stopReason': assembler.terminal!.reason,
-          'rawStopReason': assembler.terminal!.raw,
-          ...assembler.accounting(),
-          'calls': responseCalls,
-        },
-      });
-      // The session projection publishes actual usage on commit. Do not
-      // dispatch calls or publish a final answer against the old claim.
-      if (ledger != null && (pending != null || commitDependencies != null)) {
-        await commit();
-      }
-      if (cancellation.cancelled) return finish('cancelled');
-      if (strictLimits && ledger?.costOverrun == true) {
-        return finish('incomplete', {
-          'reason': 'costBudget',
-          'limit': 'costBudget',
-        });
-      }
-      if (validationError != null) {
-        return finish('failed', {
-          'reason': 'answerValidation',
-          'detail': validationError,
-        });
-      }
-      if (reply.kind == 'answer')
-        return finish('completed', {'answer': checkedAnswer});
-      if (reply.kind == 'incomplete')
-        return finish('incomplete', {'reason': reply.text});
       final previousTools = history.reversed.takeWhile(
         (row) => row['role'] == 'tool',
       );
@@ -2354,13 +2401,92 @@ class Run {
               'argumentsError': request.argumentsError,
           },
       ];
+      final bind = reply.kind == 'call' ? bindToolDependencies : null;
+      if (bind != null) {
+        for (final call in calls) {
+          redactCredentialPayload(call['arguments'], found: rememberSecret);
+        }
+      }
+      final responseCalls = bind != null
+          ? calls
+          : [
+              for (final c in reply.calls)
+                {'name': c.name, 'arguments': c.arguments},
+            ];
+      final checkedCalls = evidence({'calls': responseCalls})['calls'] as List;
+      if (!authorityCurrent() || cancellation.cancelled)
+        return finish('cancelled');
+      final bindings = bind == null
+          ? null
+          : dependencies.bind(checkedCalls.cast<Json>(), bind);
+      emit('modelResponded', {
+        ...metadata,
+        if (bindings != null) ...{
+          'successDependencies': bindings,
+          'calls': calls,
+          'taskRoleBindings': {
+            for (final call in calls)
+              if (checkpointTaskRole?.call(call) case final String role)
+                call['toolCallId']: role,
+          },
+        },
+        if (planner != null) 'nextCalibration': planner!.calibration,
+        if (validationError == null &&
+            continuation != null &&
+            saveContinuation != null &&
+            !protectedTurn &&
+            (modelSecrets.isEmpty ||
+                !displaySecrets().any(jsonEncode(continuation).contains)) &&
+            !checkedCalls.any((call) => call['argumentsRedacted'] == true))
+          'continuation': saveContinuation!(
+            attemptId,
+            native!.adapter,
+            continuation,
+          ),
+        'kind': validationError == null ? reply.kind : 'incomplete',
+        if (validationError == null) 'text': checkedAnswer,
+        if (native != null) ...{
+          if (validationError == null)
+            'content': reply.kind == 'answer' && validateAnswer != null
+                ? checkedAnswer
+                : assembler.text.toString(),
+          'stopReason': assembler.terminal!.reason,
+          'rawStopReason': assembler.terminal!.raw,
+          ...assembler.accounting(),
+          if (bindings == null) 'calls': responseCalls,
+        },
+      });
+      // The session projection publishes actual usage on commit. Do not
+      // dispatch calls or publish a final answer against the old claim.
+      if ((ledger != null || bindings != null) &&
+          (pending != null || commitDependencies != null)) {
+        await commit();
+      }
+      if (cancellation.cancelled) return finish('cancelled');
+      if (strictLimits && ledger?.costOverrun == true) {
+        return finish('incomplete', {
+          'reason': 'costBudget',
+          'limit': 'costBudget',
+        });
+      }
+      if (validationError != null) {
+        return finish('failed', {
+          'reason': 'answerValidation',
+          'detail': validationError,
+        });
+      }
+      if (reply.kind == 'answer')
+        return finish('completed', {'answer': checkedAnswer});
+      if (reply.kind == 'incomplete')
+        return finish('incomplete', {'reason': reply.text});
+      final visibleCalls = bindings == null ? calls : checkedCalls.cast<Json>();
       history.add({
         'role': 'assistant',
         if (preamble != null) 'preamble': preamble,
         if (continuation != null)
           'continuation': {'adapter': native!.adapter, 'data': continuation},
-        if (calls.length == 1) ...calls.first,
-        'calls': calls,
+        if (visibleCalls.length == 1) ...visibleCalls.first,
+        'calls': visibleCalls,
       });
       final status = await dispatch(calls);
       if (status != null) return status;

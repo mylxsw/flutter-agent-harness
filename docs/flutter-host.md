@@ -73,6 +73,55 @@ Future<TurnOutcome> sendMessage({
   events with `await session.read()`. The live thinking buffer belongs to the
   UI and may be discarded on disconnect.
 
+## Require successful tool calls
+
+Pass a synchronous host binding when you have independently verified a
+relationship between specific calls. For example, the host can associate a
+reviewed script with a particular write in its own workflow.
+
+```dart
+Future<TurnOutcome> sendWithChecks(
+  DurableSession session,
+  ModelClient client,
+  String message,
+  Future<String> Function(Json) decide,
+  ({String scriptId, String writeId})? Function(ToolCallBatch) verifiedPair,
+) => session.submit(
+  newId(),
+  message,
+  null,
+  (_) async => false,
+  client: client,
+  policy: PolicyOptions(decide: decide),
+  bindToolDependencies: (batch) {
+    final pair = verifiedPair(batch);
+    return pair == null ? {} : {pair.scriptId: [pair.writeId]};
+  },
+);
+```
+
+Use `batch.sessionId`, `batch.runId` and immutable `batch.calls` to verify the
+current target. Each view has a local `toolCallId`, name, arguments and an
+`argumentsRedacted` flag. Sources must be earlier local IDs in this batch or
+in `batch.previous` from the same run. Never infer edges from model text,
+paths, ordering or provider IDs. Supply the binder on each submit for new
+responses. Recovery uses the saved batch without calling the binder again.
+GraphPlan artifact bindings apply only to graph tasks.
+
+All sources must finish with `status: ok` and a zero exit code if present.
+Normal tool availability, approval and execution checks still apply.
+A nonempty dependency declaration replaces whole-batch revision for that
+response. Denial feedback stays on the denied call. With no binding or an
+empty declaration, `decideWithReason` still revises the entire remaining batch.
+
+A blocked call emits `toolFinished` without a proposal or approval. Its name
+is on the event. Its result contains `status: skipped`, `toolCallId`, and
+`reason` (`dependencyDenied`, `dependencyFailed`, `dependencyPending`,
+`dependencyUnknown` or `invalidDependency`). A verified root cause also
+includes `dependencyToolCallId`. An unanswered approval remains pending.
+Reconcile uncertain effects before resuming. Reconciliation alone never
+establishes success.
+
 ## Edit a completed reply
 
 Render `(await session.read()).visibleTurns` in turn order. Each
