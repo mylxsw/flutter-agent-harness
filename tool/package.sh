@@ -7,8 +7,8 @@ fail() {
 }
 
 case ${1:-} in
-  build|dist|package|dist-all|install) action=$1 ;;
-  *) fail "Usage: $0 {build|dist|package|dist-all|install}" ;;
+  build|build-berth|build-in-berth|dist|package|dist-all|install) action=$1 ;;
+  *) fail "Usage: $0 {build|build-berth|dist|package|dist-all|install}" ;;
 esac
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -37,6 +37,10 @@ case $action in
       [[ $host != linux-arm ]] || fail 'Linux cross-compilation requires a 64-bit Dart SDK.'
     fi
     ;;
+  build-berth|build-in-berth)
+    [[ $host == macos-* || $host == linux-* ]] || fail 'BuildBerth requires macOS or Linux. Use make build.'
+    [[ ${TARGET:-$host} == "$host" ]] || fail 'Use make build for cross-compilation.'
+    ;;
   dist-all)
     targets=("$host")
     if [[ $host != linux-arm ]]; then
@@ -59,6 +63,49 @@ if [[ -z $version ]]; then
      [[ $(git rev-parse HEAD) != "$(git rev-parse --verify --quiet "refs/tags/v$version^{commit}")" ]]; then
     version="$version-dev.$short_sha"
   fi
+fi
+
+if [[ $action == build-berth ]]; then
+  command -v buildberth >/dev/null || fail 'BuildBerth is missing from PATH. Use make build.'
+  dart_bin=$(cd -- "$(dirname -- "$(command -v dart)")" && pwd -P)
+  pub_cache=${PUB_CACHE:-$HOME/.pub-cache}
+  mkdir -p -- "$out_dir" "$pub_cache"
+  out_dir=$(cd -- "$out_dir" && pwd -P)
+  pub_cache=$(cd -- "$pub_cache" && pwd -P)
+  checksum=(sha256sum)
+  if ! command -v sha256sum >/dev/null; then checksum=(shasum -a 256); fi
+  profile=$(printf '%s\n' "$dart_bin" "$sdk" "$pub_cache" | "${checksum[@]}")
+  PATH="$dart_bin:$PATH" PUB_CACHE="$pub_cache" VERSION="$version" OUT_DIR="$out_dir" \
+    exec buildberth run --project flutter-agent-harness --profile "native-v1-${profile:0:24}" \
+      --keep dist -- bash tool/package.sh build-in-berth
+fi
+
+if [[ $action == build-in-berth ]]; then
+  [[ -n ${BUILDBERTH_COMMIT:-} && ! -e .git && $out_dir == /* ]] ||
+    fail 'BuildBerth slot and absolute output path required.'
+  key="$BUILDBERTH_COMMIT $version"
+  if [[ -x dist/harness && -f dist/.buildberth-input && $(<dist/.buildberth-input) == "$key" ]] &&
+     [[ $(dist/harness --version) == "harness $version" ]]; then
+    printf 'BuildBerth cache hit for %s\n' "$key"
+  else
+    OUT_DIR=dist bash tool/package.sh build
+    printf '%s\n' "$key" > dist/.buildberth-input
+  fi
+
+  # Stage on the caller's filesystem so concurrent builds publish whole binaries.
+  stage=$(mktemp -d "$out_dir/.harness-package.XXXXXX")
+  trap 'rm -rf -- "$stage"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  [[ ! -d $out_dir/harness ]] || fail "$out_dir/harness is a directory."
+  if [[ $host == macos-* ]]; then
+    cp -cp -- dist/harness "$stage/harness"
+  else
+    cp -p -- dist/harness "$stage/harness"
+  fi
+  mv -f -- "$stage/harness" "$out_dir/harness"
+  printf 'Built %s/harness\n' "$out_dir"
+  exit 0
 fi
 
 pub_get() (
