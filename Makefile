@@ -4,9 +4,9 @@ OUT_DIR ?= dist
 INSTALL_DIR ?= $(HOME)/.local/bin
 export TARGET VERSION OUT_DIR INSTALL_DIR
 
-.PHONY: build dist package dist-all install clean help
+.PHONY: build build-berth dist package dist-all install clean help
 
-build dist dist-all install:
+build build-berth dist dist-all install:
 	@bash tool/package.sh $@
 
 package: dist
@@ -20,6 +20,7 @@ clean:
 help:
 	@printf '%s\n' \
 		'make [build]  Build a standalone binary (native by default)' \
+		'make build-berth  Reuse a native build from the same committed revision' \
 		'make dist     Package one target and update SHA256SUMS (alias: package)' \
 		'make dist-all Package the native target and supported Linux cross-targets' \
 		'make install  Build and install the native binary' \

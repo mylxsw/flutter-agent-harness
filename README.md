@@ -39,6 +39,16 @@ Run `make build` (or `make`) to write the native binary to `dist/harness`
 The single executable includes the built-in daemon and runs without a Dart SDK
 on the target machine.
 
+With [BuildBerth](https://github.com/mylxsw/buildberth) on macOS or Linux,
+`make build-berth` builds a native executable from a clean worktree and writes
+it to the same `OUT_DIR` as `make build`. Worktrees with the same commit, Dart
+SDK and build version reuse the already compiled binary. Each slot retains
+its latest successful binary. A changed commit recompiles with the locked
+dependencies, and Dart shares package downloads through `PUB_CACHE` (by
+default `~/.pub-cache`). Use `make build` for local edits or cross-compilation.
+For a custom `OUT_DIR`, use an ignored directory or a path outside the worktree
+so later builds can still start from a clean checkout.
+
 A daemon keeps the build it was launched from. When a command finds an idle
 daemon from a different build, it stops that daemon and starts the new one, so
 `make install` takes effect on the next command. Work in flight is never cut;
