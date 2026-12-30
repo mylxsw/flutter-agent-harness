@@ -20,7 +20,7 @@ clean:
 help:
 	@printf '%s\n' \
 		'make [build]  Build a standalone binary (native by default)' \
-		'make build-berth  Reuse a native build from the same committed revision' \
+	  'make build-berth  Reuse a committed build or build local edits natively' \
 		'make dist     Package one target and update SHA256SUMS (alias: package)' \
 		'make dist-all Package the native target and supported Linux cross-targets' \
 		'make install  Build and install the native binary' \

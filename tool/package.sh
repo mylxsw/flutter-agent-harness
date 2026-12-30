@@ -12,6 +12,20 @@ case ${1:-} in
 esac
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+if [[ $action == build-berth ]]; then
+  if ! command -v buildberth >/dev/null; then
+    printf 'BuildBerth is missing from PATH. Building in the current checkout.\n' >&2
+    action=build
+  elif ! changes=$(git --no-optional-locks status --porcelain --untracked-files=normal); then
+    printf 'Cannot check Git status. Building in the current checkout.\n' >&2
+    action=build
+  elif [[ -n $changes ]]; then
+    printf 'Local changes detected. Building in the current checkout.\n' >&2
+    action=build
+  fi
+fi
+
 cli_dir=packages/harness_cli
 out_dir=${OUT_DIR:-dist}
 linux_targets=(linux-x64 linux-arm64 linux-arm linux-riscv64)
@@ -66,7 +80,6 @@ if [[ -z $version ]]; then
 fi
 
 if [[ $action == build-berth ]]; then
-  command -v buildberth >/dev/null || fail 'BuildBerth is missing from PATH. Use make build.'
   dart_bin=$(cd -- "$(dirname -- "$(command -v dart)")" && pwd -P)
   pub_cache=${PUB_CACHE:-$HOME/.pub-cache}
   mkdir -p -- "$out_dir" "$pub_cache"
@@ -81,6 +94,9 @@ if [[ $action == build-berth ]]; then
 fi
 
 if [[ $action == build-in-berth ]]; then
+  # This cache key identifies a commit, so it cannot distinguish local edits.
+  [[ ${BUILDBERTH_INPUT:-} != worktree ]] ||
+    fail 'Harness binary reuse requires a committed snapshot. Use make build for local edits.'
   [[ -n ${BUILDBERTH_COMMIT:-} && ! -e .git && $out_dir == /* ]] ||
     fail 'BuildBerth slot and absolute output path required.'
   key="$BUILDBERTH_COMMIT $version"

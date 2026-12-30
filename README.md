@@ -45,7 +45,9 @@ it to the same `OUT_DIR` as `make build`. Worktrees with the same commit, Dart
 SDK and build version reuse the already compiled binary. Each slot retains
 its latest successful binary. A changed commit recompiles with the locked
 dependencies, and Dart shares package downloads through `PUB_CACHE` (by
-default `~/.pub-cache`). Use `make build` for local edits or cross-compilation.
+default `~/.pub-cache`). With local edits or without BuildBerth on `PATH`,
+`make build-berth` reports the native fallback and builds the current checkout.
+Use `make build` for cross-compilation.
 For a custom `OUT_DIR`, use an ignored directory or a path outside the worktree
 so later builds can still start from a clean checkout.
 
