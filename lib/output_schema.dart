@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:json_schema/json_schema.dart';
 
+import 'src/strict_schema_validator.dart';
+
 /// A compiled JSON Schema for validating final output. References are resolved
 /// locally, without network requests. The default dialect is Draft 7.
 final class OutputSchema {
@@ -68,19 +70,18 @@ final class OutputSchema {
   /// Throws [FormatException] when a decoded JSON value violates the schema.
   void validate(Object? value) {
     _checkFinite(value);
-    final ValidationResults result;
+    final List<String> errors;
     try {
-      result = _validator.validate(value, validateFormats: true);
+      errors = strictSchemaErrors(_validator, value);
     } catch (_) {
       throw const FormatException(
         'Could not validate the answer against the JSON Schema.',
       );
     }
-    if (result.isValid) return;
+    if (errors.isEmpty) return;
     // Schema paths give repair prompts actionable constraints without echoing
     // arbitrary content from the rejected model output.
-    final paths = result.errors
-        .map((error) => error.schemaPath)
+    final paths = errors
         .where((path) => path.isNotEmpty && path.length <= 160)
         .toSet()
         .take(4)

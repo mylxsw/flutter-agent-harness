@@ -83,6 +83,89 @@ void main() {
     expect(OutputSchema(true).decode('null'), isNull);
   });
 
+  test('the SDK enforces both numeric bounds in either direction', () async {
+    for (final (schema, rejected, accepted) in [
+      ({'minimum': 10, 'exclusiveMinimum': 0}, '5', '10'),
+      ({'minimum': 0, 'exclusiveMinimum': 10}, '10', '11'),
+      ({'maximum': 10, 'exclusiveMaximum': 20}, '15', '10'),
+      ({'maximum': 20, 'exclusiveMaximum': 10}, '10', '9'),
+    ]) {
+      for (final (text, valid) in [(rejected, false), (accepted, true)]) {
+        final result = await generateStructured(
+          'extract',
+          client: _Model((_, _, _) => answer(text)),
+          schema: schema,
+          maxOutputRepairs: 0,
+        );
+        expect(
+          result,
+          valid
+              ? isA<StructuredSuccess<Object?>>()
+              : failure(StructuredFailureKind.validation, 'answerValidation'),
+        );
+      }
+    }
+  });
+
+  test('formats are asserted inside combinators and referenced branches', () {
+    const email = {'type': 'string', 'format': 'email'};
+    const dialect = {
+      r'$schema': 'https://json-schema.org/draft/2020-12/schema',
+    };
+    for (final keyword in ['anyOf', 'oneOf']) {
+      final schema = OutputSchema({
+        ...dialect,
+        r'$defs': {'email': email},
+        keyword: [
+          {r'$ref': r'#/$defs/email'},
+          {'type': 'null'},
+        ],
+      });
+      expect(schema.decode('null'), isNull);
+      expect(schema.decode('"reader@example.com"'), 'reader@example.com');
+      expect(() => schema.decode('"invalid"'), throwsFormatException);
+    }
+    final all = OutputSchema({
+      ...dialect,
+      'allOf': [
+        email,
+        {'minLength': 3},
+      ],
+    });
+    expect(() => all.decode('"invalid"'), throwsFormatException);
+    final not = OutputSchema({...dialect, 'not': email});
+    expect(not.decode('"invalid"'), 'invalid');
+    expect(() => not.decode('"reader@example.com"'), throwsFormatException);
+    final conditional = OutputSchema({
+      ...dialect,
+      'if': email,
+      'then': {'const': 'reader@example.com'},
+      'else': {'const': 'invalid'},
+    });
+    expect(conditional.decode('"invalid"'), 'invalid');
+    expect(
+      () => conditional.decode('"other@example.com"'),
+      throwsFormatException,
+    );
+    final contains = OutputSchema({...dialect, 'contains': email});
+    expect(() => contains.decode('["invalid"]'), throwsFormatException);
+  });
+
+  test('decimal multipleOf uses exact base-10 divisibility', () {
+    final schema = OutputSchema({
+      'oneOf': [
+        {'type': 'number', 'multipleOf': 0.1},
+        {'type': 'null'},
+      ],
+    });
+    expect(schema.decode('0.3'), 0.3);
+    expect(schema.decode('-3e-1'), -0.3);
+    expect(schema.decode('null'), isNull);
+    expect(() => schema.decode('0.30000000000000004'), throwsFormatException);
+    expect(() => schema.decode('0.31'), throwsFormatException);
+    expect(OutputSchema({'multipleOf': 1e-100}).decode('3e-100'), 3e-100);
+  });
+
   test('invalid and unresolved schemas fail before model dispatch', () async {
     final model = _Model((_, _, _) => throw StateError('unexpected dispatch'));
     for (final schema in [
@@ -364,6 +447,70 @@ void main() {
       outputReserve: 10,
     );
     expect(result, failure(StructuredFailureKind.limit, 'tokenBudget'));
+  });
+
+  test(
+    'output repair cannot replay a previously dispatched write ID',
+    () async {
+      var attempts = 0, effects = 0, approvals = 0;
+      final result = await generateStructured(
+        'extract',
+        client: _Model((_, _, _) async* {
+          if (++attempts == 2) {
+            yield* answer('invalid answer');
+          } else {
+            yield CallFragment(0, '{}', name: 'record', id: 'write-1');
+            yield AttemptCompleted('toolUse', 'toolUse');
+          }
+        }),
+        tools: {
+          'record': Tool(
+            (_) => {'effect': ++effects},
+            diff: (_) => 'add record',
+          ),
+        },
+        approve: (_) async {
+          approvals++;
+          return true;
+        },
+        schema: _schema,
+      );
+      expect(
+        result,
+        failure(StructuredFailureKind.runFailed, 'replayedToolCall'),
+      );
+      expect((attempts, effects, approvals), (3, 1, 1));
+    },
+  );
+
+  test('a pending local approval expires and ignores late allow', () async {
+    final requested = Completer<void>();
+    final decision = Completer<bool>();
+    var effects = 0;
+    final result = generateStructured(
+      'extract',
+      client: _Model((_, _, _) async* {
+        yield CallFragment(0, '{}', name: 'record', id: 'write-1');
+        yield AttemptCompleted('toolUse', 'toolUse');
+      }),
+      tools: {
+        'record': Tool((_) => {'effect': ++effects}, diff: (_) => 'add record'),
+      },
+      approve: (_) {
+        requested.complete();
+        return decision.future;
+      },
+      schema: _schema,
+      deadline: DateTime.now().add(const Duration(milliseconds: 250)),
+    );
+    await requested.future.timeout(const Duration(seconds: 2));
+    expect(
+      await result.timeout(const Duration(seconds: 2)),
+      failure(StructuredFailureKind.limit, 'deadline'),
+    );
+    decision.complete(true);
+    await Future<void>.delayed(Duration.zero);
+    expect(effects, 0);
   });
 
   test('tool calls cannot cycle beyond the turn limit', () async {

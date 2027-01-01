@@ -922,6 +922,8 @@ class Run {
         nativeSchema is Json &&
         client is StructuredModelClient;
     var outputRepairs = 0;
+    var recoveringOutput = false;
+    final dispatchedProviderIds = <String>{};
     String? repairFeedback;
 
     bool repairOutput(String feedback) {
@@ -930,6 +932,7 @@ class Run {
           expired())
         return false;
       outputRepairs++;
+      recoveringOutput = true;
       useNativeOutput = false;
       repairFeedback = feedback;
       return true;
@@ -1400,12 +1403,31 @@ class Run {
                 recordApproval(request);
                 if (pending != null || commitDependencies != null)
                   await commit();
-                answer = await Future.any([
-                  answerLocally(request),
-                  cancellation.signal.then(
-                    (_) => const ApprovalDecision('deny'),
-                  ),
-                ]);
+                if (cancellation.cancelled) return await finish('cancelled');
+                if (expired()) return await pauseCalls('deadline');
+                final interrupted = Completer<ApprovalDecision?>();
+                void interrupt(ApprovalDecision? decision) {
+                  if (!interrupted.isCompleted) interrupted.complete(decision);
+                }
+
+                final stop = cancellation.onCancel(
+                  () => interrupt(const ApprovalDecision('deny')),
+                );
+                final remaining = deadline?.difference(now());
+                final timer = remaining == null
+                    ? null
+                    : Timer(remaining, () => interrupt(null));
+                try {
+                  final decision = await Future.any([
+                    answerLocally(request),
+                    interrupted.future,
+                  ]);
+                  if (decision == null) return await pauseCalls('deadline');
+                  answer = decision;
+                } finally {
+                  timer?.cancel();
+                  stop();
+                }
               } else {
                 final timeout = now().add(approvalTtl);
                 final expiresAt =
@@ -2356,6 +2378,14 @@ class Run {
               ? await finish('cancelled')
               : await pause('deadline');
         }
+        if (recoveringOutput) {
+          final ids = {...dispatchedProviderIds};
+          for (final call in response.calls) {
+            if (call.providerId case final id? when !ids.add(id)) {
+              throw const ModelError('replayedToolCall');
+            }
+          }
+        }
         showDelta(display.flush());
         showThinking(thinkingDisplay.flush());
         reply = response;
@@ -2414,6 +2444,7 @@ class Run {
             ...interruptedEvidence(estimateMissing: true),
           });
           if (!retry) return finish('incomplete', {'reason': error.kind});
+          recoveringOutput = true;
           useNativeOutput = false;
           attempt = 1;
           continue;
@@ -2662,6 +2693,11 @@ class Run {
         if (visibleCalls.length == 1) ...visibleCalls.first,
         'calls': visibleCalls,
       });
+      if (schema != null) {
+        dispatchedProviderIds.addAll(
+          reply.calls.map((call) => call.providerId).whereType<String>(),
+        );
+      }
       final status = await dispatch(calls);
       if (status != null) return status;
     }

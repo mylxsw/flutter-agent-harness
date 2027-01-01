@@ -317,6 +317,65 @@ void main() {
     }
   });
 
+  test(
+    'task output enforces both bounds and formats within branches',
+    () async {
+      for (final (schema, output, valid) in [
+        (
+          {
+            'properties': {
+              'value': {'minimum': 10, 'exclusiveMinimum': 0},
+            },
+          },
+          5,
+          false,
+        ),
+        (
+          {
+            r'$schema': 'https://json-schema.org/draft/2020-12/schema',
+            'properties': {
+              'value': {
+                'anyOf': [
+                  {'type': 'string', 'format': 'email'},
+                  {'type': 'null'},
+                ],
+              },
+            },
+          },
+          'invalid',
+          false,
+        ),
+        (
+          {
+            'properties': {
+              'value': {'multipleOf': 0.1},
+            },
+          },
+          0.3,
+          true,
+        ),
+      ]) {
+        final owner = scope(
+          () => _Model((_, _, _) async* {
+            yield TextDelta(jsonEncode({'value': output}));
+            yield AttemptCompleted('endTurn', 'stop');
+          }),
+        );
+        final task = runtime.dispatch(
+          owner,
+          request('value $output', extra: {'outputSchema': schema}),
+        );
+        final result = await settled(task);
+        if (valid) {
+          expect(result['output'], {'value': output});
+        } else {
+          expect(result, containsPair('reason', 'invalidTaskOutput'));
+          expect(result['output'], isNull);
+        }
+      }
+    },
+  );
+
   for (final expected in [
     TaskState.timedOut,
     TaskState.cancelled,

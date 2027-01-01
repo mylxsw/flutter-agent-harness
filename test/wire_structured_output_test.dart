@@ -423,4 +423,135 @@ void main() {
       );
     },
   );
+
+  for (final (name, extra, status, output, expected) in [
+    (
+      'completed snapshot contradicts a valid prefix',
+      <Json>[],
+      'completed',
+      '421',
+      StructuredFailureKind.runFailed,
+    ),
+    (
+      'completed text event contradicts a valid prefix',
+      <Json>[
+        {'type': 'response.output_text.done', 'text': '421'},
+      ],
+      'completed',
+      '42',
+      StructuredFailureKind.runFailed,
+    ),
+    (
+      'nested status is incomplete',
+      <Json>[],
+      'incomplete',
+      '42',
+      StructuredFailureKind.incomplete,
+    ),
+    (
+      'done message is incomplete',
+      <Json>[
+        {
+          'type': 'response.output_item.done',
+          'item': {
+            'type': 'message',
+            'status': 'incomplete',
+            'content': [
+              {'type': 'output_text', 'text': '42'},
+            ],
+          },
+        },
+      ],
+      'completed',
+      '42',
+      StructuredFailureKind.incomplete,
+    ),
+    (
+      'refusal done event is retained',
+      <Json>[
+        {'type': 'response.refusal.done', 'refusal': 'Refused'},
+      ],
+      'completed',
+      '42',
+      StructuredFailureKind.refused,
+    ),
+  ]) {
+    test('Responses $name', () async {
+      final client = OpenAiResponsesClient(
+        'fixture',
+        '',
+        (_, _, _, _, _) {
+          return Stream.fromIterable([
+            {'type': 'response.output_text.delta', 'delta': '42'},
+            ...extra,
+            {
+              'type': 'response.completed',
+              'response': {
+                'status': status,
+                'output': [
+                  {
+                    'type': 'message',
+                    'content': [
+                      {'type': 'output_text', 'text': output},
+                    ],
+                  },
+                ],
+              },
+            },
+          ]);
+        },
+        true,
+        100,
+      );
+      expect(
+        await generateStructured(
+          'extract',
+          client: client,
+          schema: {'type': 'integer'},
+          maxTurns: 1,
+        ),
+        isA<StructuredFailure<Object?>>().having(
+          (r) => r.kind,
+          'kind',
+          expected,
+        ),
+      );
+    });
+  }
+
+  for (final event in ['error', 'response.failed']) {
+    test('Responses $event negotiates unsupported native format', () async {
+      final requests = <Json>[];
+      const error = {'code': 'unsupported_parameter', 'param': 'text.format'};
+      final client = OpenAiResponsesClient(
+        'fixture',
+        '',
+        (_, _, body, _, _) {
+          requests.add(body);
+          if (requests.length == 1) {
+            return Stream.value({
+              'type': event,
+              if (event == 'error') ...error else 'response': {'error': error},
+            });
+          }
+          return Stream.fromIterable(
+            _frames('openai-responses', true, _valid, _Stop.done),
+          );
+        },
+        true,
+        100,
+      );
+      final result = await generateStructured(
+        'extract',
+        client: client,
+        schema: _schema,
+        maxOutputRepairs: 0,
+      );
+      expect(result, isA<StructuredSuccess<Object?>>());
+      expect(requests.map((r) => _format('openai-responses', r)), [
+        _expectedFormat('openai-responses'),
+        null,
+      ]);
+    });
+  }
 }
