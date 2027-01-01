@@ -200,7 +200,7 @@ int? _budgetMicros(String? value) {
 
 OutputSchema _schema(File file) {
   try {
-    return OutputSchema(jsonDecode(file.readAsStringSync()));
+    return OutputSchema(OutputSchema.parse(file.readAsStringSync()));
   } on Exception {
     throw const FormatException('Could not load a valid JSON Schema.');
   }

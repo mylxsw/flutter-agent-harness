@@ -52,8 +52,6 @@ import 'package:json_schema/src/json_schema/formats/validators.dart';
 import 'package:json_schema/src/json_schema/models/concrete_validation_context.dart';
 // ignore: implementation_imports
 import 'package:json_schema/src/json_schema/models/instance.dart';
-// ignore: implementation_imports
-import 'package:json_schema/src/json_schema/models/instance_ref_pair.dart';
 
 /// Validates a compiled schema and reports the failing schema paths.
 List<String> strictSchemaErrors(JsonSchema schema, Object? value) =>
@@ -64,19 +62,18 @@ class _InvalidInstance implements Exception {
 }
 
 class _StrictValidator {
-  _StrictValidator(this._rootSchema);
+  _StrictValidator(this._rootSchema) : _refsEncountered = {};
 
   /// A private constructor for recursive validations.
-  /// [inEvaluatedItemsContext] and [inEvaluatedPropertiesContext] are used to pass in the parents context state.
+  /// Branch evaluation can collect annotations for the parent instance.
   _StrictValidator._(
     this._rootSchema, {
-    List<bool>? inEvaluatedItemsContext,
+    Instance? evaluatedArray,
     bool inEvaluatedPropertiesContext = false,
     Map<JsonSchema, JsonSchema>? initialDynamicParents,
-  }) {
-    if (inEvaluatedItemsContext != null) {
-      _pushEvaluatedItemsContext(inEvaluatedItemsContext.length);
-    }
+    required Set<(String, Uri)> activeReferences,
+  }) : _refsEncountered = activeReferences {
+    if (evaluatedArray != null) _pushEvaluatedItemsContext(evaluatedArray);
     if (inEvaluatedPropertiesContext) {
       _pushEvaluatedPropertiesContext();
     }
@@ -85,10 +82,9 @@ class _StrictValidator {
     }
   }
 
-  /// Keep track of the number of evaluated items contexts in a list, treating the list as a stack.
-  /// The context is an [List] of [bool], representing the number of successful evaluations for the list in the
-  /// given context.
-  final List<List<bool>> _evaluatedItemsContext = [];
+  // Each annotation frame belongs to one array instance. Applying a keyword
+  // to an array element must never mark positions in its parent's array.
+  final _evaluatedItemsContext = <({Instance instance, List<bool> items})>[];
 
   /// Keep track of the evaluated properties contexts in a list, treating the list as a stack.
   /// The context is a [Set] of [Instance], keeping track of the instances that have been evaluated
@@ -105,9 +101,9 @@ class _StrictValidator {
   /// https://json-schema.org/draft/2019-09/json-schema-core.html#rfc.section.7.1
   ///
   /// This Map keeps track of schemas when a reference is resolved.
-  final Map<JsonSchema, JsonSchema> _dynamicParents = {};
+  final _dynamicParents = Map<JsonSchema, JsonSchema>.identity();
 
-  final Set<InstanceRefPair> _refsEncountered = {};
+  final Set<(String, Uri)> _refsEncountered;
 
   get _evaluatedProperties => _evaluatedPropertiesContext.isNotEmpty
       ? _evaluatedPropertiesContext.last
@@ -285,7 +281,7 @@ class _StrictValidator {
           path: '${instance.path}/$i',
         );
         _validate(items![i], itemInstance);
-        _setItemAsEvaluated(i);
+        _setItemAsEvaluated(instance, i);
       }
     }
 
@@ -296,7 +292,7 @@ class _StrictValidator {
           path: '${instance.path}/$i',
         );
         _validate(schema.items!, itemInstance);
-        _setItemAsEvaluated(i);
+        _setItemAsEvaluated(instance, i);
       }
     }
   }
@@ -312,7 +308,7 @@ class _StrictValidator {
         instance.data.asMap().forEach((index, item) {
           final itemInstance = Instance(item, path: '${instance.path}/$index');
           _validate(singleSchema, itemInstance);
-          _setItemAsEvaluated(index);
+          _setItemAsEvaluated(instance, index);
         });
       } else {
         final items = schema.itemsList;
@@ -331,7 +327,7 @@ class _StrictValidator {
               path: '${instance.path}/$i',
             );
             _validate(schema, itemInstance);
-            _setItemAsEvaluated(i);
+            _setItemAsEvaluated(instance, i);
           }
           final additionalItemsSchema = schema.additionalItemsSchema;
           final additionalItemsBool = schema.additionalItemsBool;
@@ -342,6 +338,7 @@ class _StrictValidator {
                 path: '${instance.path}/$i',
               );
               _validate(additionalItemsSchema, itemInstance);
+              _setItemAsEvaluated(instance, i);
             }
           } else if (additionalItemsBool != null) {
             if (!additionalItemsBool && actual > end) {
@@ -352,7 +349,7 @@ class _StrictValidator {
               );
             } else {
               // All the items in this list have been evaluated.
-              _setAllItemsAsEvaluated();
+              _evaluatedItems(instance)?.fillRange(0, actual, true);
             }
           }
         }
@@ -403,10 +400,10 @@ class _StrictValidator {
         var item = instance.data[i];
         final res = _validateAndCaptureEvaluations(
           schema.contains,
-          Instance(item),
+          Instance(item, path: '${instance.path}/$i'),
         );
         if (res) {
-          _setItemAsEvaluated(i);
+          _setItemAsEvaluated(instance, i);
           containsItems.add(item);
         }
       }
@@ -424,11 +421,10 @@ class _StrictValidator {
 
   _validateUnevaluatedItems(JsonSchema schema, Instance instance) {
     final unevaluatedItems = schema.unevaluatedItems;
-    if (unevaluatedItems != null && schema.additionalItemsBool is! bool) {
-      final actual = instance.data.length;
+    if (unevaluatedItems != null) {
+      final evaluated = _evaluatedItems(instance)!;
       if (unevaluatedItems.schemaBool != null) {
-        if (unevaluatedItems.schemaBool == false &&
-            actual > _evaluatedItemCount) {
+        if (unevaluatedItems.schemaBool == false && evaluated.contains(false)) {
           _err(
             'unevaluatedItems false',
             instance.path,
@@ -436,9 +432,8 @@ class _StrictValidator {
           );
         }
       } else {
-        var evaluatedItemsList = _evaluatedItemsContext.last;
-        for (int i = 0; i < evaluatedItemsList.length; i++) {
-          if (evaluatedItemsList[i] == false) {
+        for (int i = 0; i < evaluated.length; i++) {
+          if (!evaluated[i]) {
             final itemInstance = Instance(
               instance.data[i],
               path: '${instance.path}/$i',
@@ -447,8 +442,7 @@ class _StrictValidator {
           }
         }
       }
-      // If we passed these test, then all the items have been evaluated.
-      _setAllItemsAsEvaluated();
+      evaluated.fillRange(0, evaluated.length, true);
     }
   }
 
@@ -456,15 +450,14 @@ class _StrictValidator {
   bool _validateAndCaptureEvaluations(JsonSchema? s, Instance instance) {
     final validator = _StrictValidator._(
       s!,
-      inEvaluatedItemsContext: _evaluatedItemsContext.lastOrNull,
+      evaluatedArray: _evaluatedItems(instance) != null ? instance : null,
       inEvaluatedPropertiesContext: _isInEvaluatedPropertiesContext,
       initialDynamicParents: _dynamicParents,
+      activeReferences: _refsEncountered,
     );
     final isValid = validator.validate(instance).isEmpty;
     if (isValid) {
-      if (_isInEvaluatedItemContext) {
-        _mergeEvaluatedItems(validator._evaluatedItemsContext.lastOrNull);
-      }
+      _mergeEvaluatedItems(instance, validator._evaluatedItems(instance));
       if (_isInEvaluatedPropertiesContext) {
         validator._evaluatedProperties.forEach((e) => _addEvaluatedProp(e));
       }
@@ -486,7 +479,7 @@ class _StrictValidator {
 
   void _validateAnyOf(JsonSchema schema, Instance instance) {
     bool anyOfValid = false;
-    if (!_isInEvaluatedItemsOrPropertiesContext) {
+    if (_evaluatedItems(instance) == null && !_isInEvaluatedPropertiesContext) {
       anyOfValid = schema.anyOf.any(
         (s) => _validateAndCaptureEvaluations(s, instance),
       );
@@ -524,7 +517,12 @@ class _StrictValidator {
   }
 
   void _validateNot(JsonSchema schema, Instance instance) {
-    if (_StrictValidator(schema.notSchema!).validate(instance).isEmpty) {
+    final validator = _StrictValidator._(
+      schema.notSchema!,
+      initialDynamicParents: _dynamicParents,
+      activeReferences: _refsEncountered,
+    );
+    if (validator.validate(instance).isEmpty) {
       _err(
         '${schema.notSchema?.path}: not violated',
         instance.path,
@@ -705,7 +703,8 @@ class _StrictValidator {
   JsonSchema? _findAnchorParent(JsonSchema schema) {
     JsonSchema? lastFound = schema.recursiveAnchor ? schema : null;
     JsonSchema? possibleAnchor = _dynamicParents[schema] ?? schema.parent;
-    while (possibleAnchor != null) {
+    final seen = Set<JsonSchema>.identity();
+    while (possibleAnchor != null && seen.add(possibleAnchor)) {
       if (possibleAnchor.recursiveAnchor) {
         lastFound = possibleAnchor;
       }
@@ -721,7 +720,8 @@ class _StrictValidator {
     }
     JsonSchema? lastFound;
     JsonSchema? parent = schema;
-    while (parent != null) {
+    final seen = Set<JsonSchema>.identity();
+    while (parent != null && seen.add(parent)) {
       var nextCandidate = parent.resolveDynamicAnchor(anchorName);
       if (nextCandidate != null) {
         lastFound = nextCandidate;
@@ -733,30 +733,41 @@ class _StrictValidator {
 
   /// A helper function to deal with infinite loops at evaluation time.
   /// If we see the same data/ref pair twice, we're in a loop.
-  void _withRefScope(Uri? refScope, Instance instance, Function() fn) {
-    var irp = InstanceRefPair(instance.path, refScope);
-    if (!_refsEncountered.add(irp)) {
+  void _withRefScope(Uri refScope, Instance instance, void Function() fn) {
+    final key = (instance.path, refScope);
+    if (!_refsEncountered.add(key)) {
       // Throw if cycle is detected while evaluating refs.
       throw FormatException('Cycle detected at path: "$refScope"');
     }
-    fn();
-    _refsEncountered.remove(irp);
+    try {
+      fn();
+    } finally {
+      _refsEncountered.remove(key);
+    }
   }
 
   void _validate(JsonSchema schema, Instance instance) {
-    if (schema.unevaluatedItems != null) {
-      var length = instance.data is List ? instance.data.length : 0;
-      _pushEvaluatedItemsContext(length);
+    final trackItems = instance.data is List && schema.unevaluatedItems != null;
+    final trackProperties = schema.unevaluatedProperties != null;
+    if (trackItems) _pushEvaluatedItemsContext(instance);
+    if (trackProperties) _pushEvaluatedPropertiesContext();
+    try {
+      _validateSchema(schema, instance);
+    } finally {
+      if (trackItems) {
+        final checked = _evaluatedItemsContext.removeLast();
+        _mergeEvaluatedItems(instance, checked.items);
+      }
+      if (trackProperties) _popEvaluatedPropertiesContext();
     }
-    if (schema.unevaluatedProperties != null) {
-      _pushEvaluatedPropertiesContext();
-    }
+  }
 
+  void _validateSchema(JsonSchema schema, Instance instance) {
     /// If the [JsonSchema] being validated is a ref, pull the ref
     /// from the [refMap] instead.
-    if (schema.ref != null) {
-      _withRefScope(schema.ref, instance, () {
-        JsonSchema nextSchema = schema.resolvePath(schema.ref);
+    if (schema.ref case final reference?) {
+      _withRefScope(reference, instance, () {
+        final nextSchema = _resolveReference(schema, reference);
         final prevParent = _setDynamicParent(nextSchema, schema);
         _validate(nextSchema, instance);
         _setDynamicParent(nextSchema, prevParent);
@@ -769,9 +780,9 @@ class _StrictValidator {
 
     /// If the [JsonSchema] being validated is a recursiveRef, pull the ref
     /// from the [refMap] instead.
-    if (schema.recursiveRef != null) {
-      _withRefScope(schema.recursiveRef, instance, () {
-        JsonSchema nextSchema = schema.resolvePath(schema.recursiveRef);
+    if (schema.recursiveRef case final reference?) {
+      _withRefScope(reference, instance, () {
+        var nextSchema = _resolveReference(schema, reference);
         if (nextSchema.recursiveAnchor == true) {
           nextSchema = _findAnchorParent(nextSchema) ?? nextSchema;
           _validate(nextSchema, instance);
@@ -786,9 +797,9 @@ class _StrictValidator {
       }
     }
 
-    if (schema.dynamicRef != null) {
-      _withRefScope(schema.recursiveRef, instance, () {
-        JsonSchema nextSchema = schema.resolvePath(schema.dynamicRef);
+    if (schema.dynamicRef case final reference?) {
+      _withRefScope(reference, instance, () {
+        final nextSchema = _resolveReference(schema, reference);
         var anchorParent = _findDynamicAnchorParent(
           schema,
           nextSchema.dynamicAnchor,
@@ -796,7 +807,9 @@ class _StrictValidator {
         if (anchorParent != null) {
           _validate(anchorParent, instance);
         } else {
+          final prevParent = _setDynamicParent(nextSchema, schema);
           _validate(nextSchema, instance);
+          _setDynamicParent(nextSchema, prevParent);
         }
       });
     }
@@ -827,13 +840,6 @@ class _StrictValidator {
     if (instance.data is List) _validateUnevaluatedItems(schema, instance);
     if (schema.format != null) _validateFormat(schema, instance);
     if (instance.data is Map) _objectValidation(schema, instance);
-
-    if (schema.unevaluatedItems != null) {
-      _popEvaluatedItemsContext();
-    }
-    if (schema.unevaluatedProperties != null) {
-      _popEvaluatedPropertiesContext();
-    }
   }
 
   bool _ifThenElseValidation(JsonSchema schema, Instance instance) {
@@ -865,49 +871,31 @@ class _StrictValidator {
     return false;
   }
 
-  //////
-  // Helper functions to deal with evaluatedItems.
-  //////
-  _pushEvaluatedItemsContext(int length) {
-    _evaluatedItemsContext.add(List.filled(length, false));
+  void _pushEvaluatedItemsContext(Instance instance) {
+    _evaluatedItemsContext.add((
+      instance: instance,
+      items: List<bool>.filled((instance.data as List).length, false),
+    ));
   }
 
-  _popEvaluatedItemsContext() {
-    var last = _evaluatedItemsContext.removeLast();
-    _mergeEvaluatedItems(last);
+  List<bool>? _evaluatedItems(Instance instance) {
+    final frame = _evaluatedItemsContext.lastOrNull;
+    return frame != null && identical(frame.instance, instance)
+        ? frame.items
+        : null;
   }
 
-  bool get _isInEvaluatedItemContext => _evaluatedItemsContext.isNotEmpty;
+  void _setItemAsEvaluated(Instance instance, int position) {
+    _evaluatedItems(instance)?[position] = true;
+  }
 
-  bool get _isInEvaluatedItemsOrPropertiesContext =>
-      _isInEvaluatedItemContext || _isInEvaluatedPropertiesContext;
-
-  _setItemAsEvaluated(int position) {
-    if (_isInEvaluatedItemContext) {
-      _evaluatedItemsContext.last[position] = true;
+  void _mergeEvaluatedItems(Instance instance, List<bool>? annotations) {
+    final evaluated = _evaluatedItems(instance);
+    if (evaluated == null || annotations == null) return;
+    for (var i = 0; i < annotations.length; i++) {
+      if (annotations[i]) evaluated[i] = true;
     }
   }
-
-  _setAllItemsAsEvaluated() {
-    if (_isInEvaluatedItemContext) {
-      for (var i = 0; i < _evaluatedItemsContext.last.length; i++) {
-        _evaluatedItemsContext.last[i] = true;
-      }
-    }
-  }
-
-  _mergeEvaluatedItems(List<bool>? evaluatedItems) {
-    if (_isInEvaluatedItemContext) {
-      evaluatedItems?.forEachIndexed((index, element) {
-        if (element) {
-          _setItemAsEvaluated(index);
-        }
-      });
-    }
-  }
-
-  int? get _evaluatedItemCount =>
-      _evaluatedItemsContext.lastOrNull?.where((element) => element).length;
 
   //////
   // Helper functions to deal with unevaluatedProperties.
@@ -955,3 +943,86 @@ class _StrictValidator {
   final _errors = <String>[];
   late bool _allErrors;
 }
+
+/// Resolve the pointer's document first, then apply RFC 6901 token decoding
+/// before looking up any object key. The upstream resolver tries literal keys
+/// first, which can select a different schema when escaped keys collide.
+JsonSchema _resolveReference(JsonSchema source, Uri reference) {
+  final fragment = reference.fragment;
+  if (!fragment.startsWith('/')) return source.resolvePath(reference);
+
+  final base = source.resolvePath(reference.replace(fragment: ''));
+  final tokens = fragment.substring(1).split('/').map((token) {
+    if (_invalidPointerEscape.hasMatch(token)) {
+      throw const FormatException('Invalid JSON Schema pointer');
+    }
+    return token.replaceAll('~1', '/').replaceAll('~0', '~');
+  });
+  Object? raw = base.schemaMap;
+  Object? compiled = base;
+  for (final token in tokens) {
+    raw = _pointerChild(raw, token);
+    compiled = switch (compiled) {
+      final JsonSchema node => _schemaChild(node, token),
+      _ => _pointerChild(compiled, token),
+    };
+  }
+  if (compiled is JsonSchema &&
+      const DeepCollectionEquality().equals(
+        raw,
+        compiled.schemaMap ?? compiled.schemaBool,
+      )) {
+    return compiled;
+  }
+
+  // The upstream compiler also indexes schemas under extension keywords.
+  // Only trust that lookup when it matches the decoded pointer's raw target.
+  if (raw is Map || raw is bool) {
+    final target = source.resolvePath(reference);
+    if (const DeepCollectionEquality().equals(
+      raw,
+      target.schemaMap ?? target.schemaBool,
+    )) {
+      return target;
+    }
+  }
+  throw const FormatException('Could not resolve JSON Schema pointer');
+}
+
+final _invalidPointerEscape = RegExp(r'~(?![01])');
+final _pointerIndex = RegExp(r'^(0|[1-9][0-9]*)$');
+
+Object? _pointerChild(Object? value, String token) => switch (value) {
+  final Map map => map[token],
+  final List list when _pointerIndex.hasMatch(token) => list.elementAtOrNull(
+    int.tryParse(token) ?? list.length,
+  ),
+  _ => null,
+};
+
+Object? _schemaChild(JsonSchema schema, String token) => switch (token) {
+  r'$defs' => schema.defs,
+  'definitions' => schema.definitions,
+  'properties' => schema.properties,
+  'patternProperties' => {
+    for (final entry in schema.patternProperties.entries)
+      entry.key.pattern: entry.value,
+  },
+  'dependencies' || 'dependentSchemas' => schema.schemaDependencies,
+  'propertyNames' => schema.propertyNamesSchema,
+  'additionalProperties' => schema.additionalPropertiesSchema,
+  'unevaluatedProperties' => schema.unevaluatedProperties,
+  'items' => schema.items ?? schema.itemsList,
+  'prefixItems' => schema.prefixItems,
+  'additionalItems' => schema.additionalItemsSchema,
+  'unevaluatedItems' => schema.unevaluatedItems,
+  'contains' => schema.contains,
+  'allOf' => schema.allOf,
+  'anyOf' => schema.anyOf,
+  'oneOf' => schema.oneOf,
+  'not' => schema.notSchema,
+  'if' => schema.ifSchema,
+  'then' => schema.thenSchema,
+  'else' => schema.elseSchema,
+  _ => null,
+};

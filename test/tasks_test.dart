@@ -376,6 +376,32 @@ void main() {
     },
   );
 
+  test(
+    'task output rejects a rounded numeric token before redaction',
+    () async {
+      final owner = scope(
+        () => _Model((_, _, _) async* {
+          yield TextDelta('{"value":0.30000000000000001}');
+          yield AttemptCompleted('endTurn', 'stop');
+        }),
+      );
+      final task = runtime.dispatch(
+        owner,
+        request(
+          'precise value',
+          extra: {
+            'outputSchema': {
+              'properties': {
+                'value': {'multipleOf': 0.1},
+              },
+            },
+          },
+        ),
+      );
+      expect(await settled(task), containsPair('reason', 'invalidTaskOutput'));
+    },
+  );
+
   for (final expected in [
     TaskState.timedOut,
     TaskState.cancelled,

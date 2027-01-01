@@ -166,6 +166,142 @@ void main() {
     expect(OutputSchema({'multipleOf': 1e-100}).decode('3e-100'), 3e-100);
   });
 
+  test('nested arrays cannot contribute annotations to the outer array', () {
+    const draft = {r'$schema': 'https://json-schema.org/draft/2020-12/schema'};
+    final prefix = {
+      'prefixItems': [
+        {'items': true},
+      ],
+    };
+    for (final applicator in [
+      prefix,
+      {
+        'allOf': [prefix],
+      },
+      {
+        'contains': {
+          'type': 'array',
+          'items': {'type': 'integer'},
+        },
+      },
+    ]) {
+      final schema = OutputSchema({
+        ...draft,
+        ...applicator,
+        'unevaluatedItems': false,
+      });
+      expect(schema.decode('[[1,2]]'), [
+        [1, 2],
+      ]);
+      expect(() => schema.decode('[[1,2],3]'), throwsFormatException);
+    }
+    final nested = OutputSchema({
+      ...draft,
+      'prefixItems': [
+        {
+          'prefixItems': [true],
+          'unevaluatedItems': false,
+        },
+      ],
+      'unevaluatedItems': false,
+    });
+    expect(nested.decode('[[1]]'), [
+      [1],
+    ]);
+    expect(() => nested.decode('[[1,2]]'), throwsFormatException);
+    expect(() => nested.decode('[[1],2]'), throwsFormatException);
+  });
+
+  test('escaped pointer tokens select the decoded schema key', () {
+    const draft = {r'$schema': 'https://json-schema.org/draft/2020-12/schema'};
+    const defs = {
+      r'$defs': {
+        'a/b': {'minimum': 10},
+        'a~1b': {'minimum': 0},
+      },
+    };
+    final escapedSlash = OutputSchema({
+      ...draft,
+      ...defs,
+      r'$ref': r'#/$defs/a~1b',
+    });
+    expect(escapedSlash.decode('10'), 10);
+    expect(() => escapedSlash.decode('5'), throwsFormatException);
+    final escapedTilde = OutputSchema({
+      ...draft,
+      ...defs,
+      r'$ref': r'#/$defs/a~01b',
+    });
+    expect(escapedTilde.decode('5'), 5);
+    expect(() => escapedTilde.decode('-1'), throwsFormatException);
+    final relative = OutputSchema({
+      ...draft,
+      r'$id': 'https://schemas.example.test/root',
+      r'$defs': {
+        'nested': {r'$id': 'child', ...defs},
+      },
+      r'$ref': r'child#/$defs/a%7E1b',
+    });
+    expect(relative.decode('10'), 10);
+    expect(() => relative.decode('5'), throwsFormatException);
+  });
+
+  test('distinct dynamic references can chain at the same instance', () {
+    final schema = OutputSchema({
+      r'$schema': 'https://json-schema.org/draft/2020-12/schema',
+      r'$id': 'https://schemas.example.test/chain',
+      r'$dynamicRef': '#intermediate',
+      r'$defs': {
+        'intermediate': {
+          r'$dynamicAnchor': 'intermediate',
+          r'$dynamicRef': '#number',
+        },
+        'number': {
+          r'$dynamicAnchor': 'number',
+          'type': 'number',
+          'minimum': 10,
+        },
+      },
+    });
+    expect(schema.decode('10'), 10);
+    expect(() => schema.decode('5'), throwsFormatException);
+  });
+
+  test(
+    'number tokens that round or underflow cannot satisfy an exact schema',
+    () async {
+      final schema = OutputSchema({'multipleOf': 0.1});
+      for (final value in ['0.30000000000000001', '1e-400']) {
+        final result = await generateStructured(
+          'extract',
+          client: _Model((_, _, _) => answer(value)),
+          schema: schema,
+          maxOutputRepairs: 0,
+        );
+        expect(
+          result,
+          failure(StructuredFailureKind.validation, 'answerValidation'),
+        );
+        expect(
+          (result as StructuredFailure).detail,
+          contains('precision loss'),
+        );
+      }
+      expect(schema.decode('3.0000e-1'), 0.3);
+      expect(schema.decode('-0e-400'), 0.0);
+      expect(
+        OutputSchema.parse(
+          jsonEncode(['0.30000000000000001', 'quote "1e-400']),
+        ),
+        ['0.30000000000000001', 'quote "1e-400'],
+      );
+      expect(
+        () => OutputSchema.parse('{"number":1e-400}'),
+        throwsFormatException,
+      );
+    },
+  );
+
   test('invalid and unresolved schemas fail before model dispatch', () async {
     final model = _Model((_, _, _) => throw StateError('unexpected dispatch'));
     for (final schema in [

@@ -856,6 +856,8 @@ fi
           false,
         ),
         ({'multipleOf': 0.1}, '0.3', true),
+        ({'multipleOf': 0.1}, '0.30000000000000001', false),
+        ({'multipleOf': 0.1}, '1e-400', false),
       ]) {
         schema.writeAsStringSync(jsonEncode(spec));
         final result = await run(flags, clients: _Answer(value));

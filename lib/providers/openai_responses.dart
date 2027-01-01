@@ -137,10 +137,10 @@ class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
 
   @override
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
-    final reasoning = <int, Json>{}, fragments = <int, StringBuffer>{};
-    var refusal = false, incompleteMessage = false;
+    final reasoning = <int, Json>{};
+    final calls = <int, _ResponseCall>{};
+    var refusal = false, incompleteItem = false, terminal = false;
     final text = _ResponseText();
-    final finished = <int>{};
     final summaries = <(int, int), StringBuffer>{};
     String summarySuffix(int index, int part, String text) {
       final shown = summaries.putIfAbsent((index, part), StringBuffer.new);
@@ -163,7 +163,15 @@ class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
     }
 
     await for (final frame in frames) {
+      if (terminal) throw const ModelError('protocol');
       final response = streaming ? frame['response'] : frame;
+      final event = streaming
+          ? frame['type']
+          : switch (frame['status']) {
+              'completed' => 'response.completed',
+              'failed' => 'response.failed',
+              _ => 'response.incomplete',
+            };
       if (response?['model'] case final String model) {
         yield ResponseModelReported(model);
       }
@@ -178,53 +186,8 @@ class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
                 usage['output_tokens_details']['reasoning_tokens'],
         });
       }
-      if (!streaming && frame['status'] == 'failed') {
-        throw mappedError(frame['error']);
-      }
-      if (!streaming && frame['output'] is List) {
-        for (final (i, item) in (frame['output'] as List).indexed) {
-          switch (item['type']) {
-            case 'function_call':
-              fragments[i] = StringBuffer(item['arguments']);
-              yield CallFragment(
-                i,
-                item['arguments'],
-                name: item['name'],
-                id: item['call_id'],
-              );
-            case 'reasoning':
-              reasoning[i] = item;
-              for (final delta in readSummary(i, item)) {
-                yield delta;
-              }
-            case 'message':
-              for (final part in item['content']) {
-                if (part['type'] == 'refusal') {
-                  refusal = true;
-                  yield TextDelta(part['refusal']);
-                }
-                if (part['type'] == 'output_text')
-                  yield TextDelta(part['text']);
-              }
-          }
-        }
-        final raw = frame['incomplete_details']?['reason'] ?? frame['status'];
-        yield AttemptCompleted(
-          refusal
-              ? 'refusal'
-              : switch (raw) {
-                  'completed' => fragments.isEmpty ? 'endTurn' : 'toolUse',
-                  'max_output_tokens' => 'maxOutputTokens',
-                  'content_filter' => 'contentFilter',
-                  _ => 'other',
-                },
-          raw,
-          continuation: reasoning.isEmpty ? null : reasoning.values.toList(),
-        );
-        continue;
-      }
       final item = frame['item'], index = frame['output_index'] as int? ?? 0;
-      switch (frame['type']) {
+      switch (event) {
         case 'response.output_text.delta':
           final part = frame['content_index'] as int? ?? 0;
           final delta = frame['delta'] as String;
@@ -240,10 +203,11 @@ class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
           yield TextDelta(frame['delta']);
         case 'response.refusal.done':
           refusal = true;
-        case 'response.content_part.done':
+        case 'response.content_part.added' || 'response.content_part.done':
           final part = frame['part'] as Json;
           refusal |= part['type'] == 'refusal';
-          if (part['type'] == 'output_text') {
+          if (event == 'response.content_part.done' &&
+              part['type'] == 'output_text') {
             final partIndex = frame['content_index'] as int? ?? 0;
             for (final delta in text.complete((
               index,
@@ -252,8 +216,12 @@ class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
               yield delta;
             }
           }
+        case 'response.output_item.added' when item['type'] == 'message':
+          refusal |= _messageParts(
+            item,
+          ).any((part) => part['type'] == 'refusal');
         case 'response.output_item.done' when item['type'] == 'message':
-          incompleteMessage |= _incompleteMessage(item);
+          incompleteItem |= _incompleteItem(item);
           final parts = _messageParts(item);
           refusal |= parts.any((part) => part['type'] == 'refusal');
           for (final (position, part) in parts.indexed) {
@@ -267,25 +235,23 @@ class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
             }
           }
         case 'response.output_item.added' when item['type'] == 'function_call':
-          fragments[index] = StringBuffer();
-          yield CallFragment(
-            index,
-            '',
-            name: item['name'],
-            id: item['call_id'],
-          );
+          if (calls.containsKey(index)) throw const ModelError('protocol');
+          final call = calls[index] = _ResponseCall(item);
+          final arguments = item['arguments'] as String? ?? '';
+          call.add(frame, arguments);
+          yield CallFragment(index, arguments, name: call.name, id: call.id);
         case 'response.function_call_arguments.delta':
-          if (finished.contains(index)) throw const ModelError('protocol');
-          fragments[index]!.write(frame['delta']);
-          yield CallFragment(index, frame['delta']);
+          final call = calls[index] ?? (throw const ModelError('protocol'));
+          final delta = frame['delta'] as String;
+          call.add(frame, delta);
+          yield CallFragment(index, delta);
         case 'response.function_call_arguments.done':
-          finished.add(index);
-          if (frame['arguments'] != fragments[index].toString())
-            throw FormatException('Inconsistent tool arguments');
+          final call = calls[index] ?? (throw const ModelError('protocol'));
+          call.complete(frame);
         case 'response.output_item.done' when item['type'] == 'function_call':
-          if (item['arguments'] != fragments[index]?.toString())
-            throw const ModelError('protocol');
-          finished.add(index);
+          incompleteItem |= _incompleteItem(item);
+          final call = calls[index] ?? (throw const ModelError('protocol'));
+          if (!_incompleteItem(item)) call.complete(item, finalItem: true);
         case 'response.reasoning_summary_text.delta':
           final part = frame['summary_index'] as int? ?? 0;
           if (frame['delta'] case final String text when text.isNotEmpty) {
@@ -307,45 +273,88 @@ class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
             yield delta;
           }
         case 'response.completed' || 'response.incomplete':
+          terminal = true;
           final details = response['incomplete_details'];
           final output = response.containsKey('output')
               ? response['output'] as List
               : null;
           final snapshot = <(int, int), String>{};
+          final finalCalls = <int, Json>{};
           if (output != null) {
-            for (final (i, entry) in output.indexed) {
-              if (entry is Json && entry['type'] == 'message') {
-                incompleteMessage |= _incompleteMessage(entry);
-                for (final (position, part) in _messageParts(entry).indexed) {
-                  refusal |= part['type'] == 'refusal';
-                  if (part['type'] == 'output_text') {
-                    snapshot[(i, position)] = part['text'] as String;
+            for (final (i, rawItem) in output.indexed) {
+              final entry = rawItem as Json;
+              switch (entry['type']) {
+                case 'message':
+                  incompleteItem |= _incompleteItem(entry);
+                  for (final (position, part) in _messageParts(entry).indexed) {
+                    if (part['type'] == 'refusal') {
+                      refusal = true;
+                      if (part['refusal'] case final String message
+                          when !streaming) {
+                        yield TextDelta(message);
+                      }
+                    } else if (part['type'] == 'output_text') {
+                      final value = part['text'] as String;
+                      if (streaming) {
+                        snapshot[(i, position)] = value;
+                      } else {
+                        yield TextDelta(value);
+                      }
+                    }
                   }
-                }
-              }
-              if (entry is Json && entry['type'] == 'reasoning') {
-                reasoning.putIfAbsent(i, () => entry);
-                for (final delta in readSummary(i, entry)) {
-                  yield delta;
-                }
+                case 'function_call':
+                  incompleteItem |= _incompleteItem(entry);
+                  finalCalls[i] = entry;
+                case 'reasoning':
+                  reasoning.putIfAbsent(i, () => entry);
+                  for (final delta in readSummary(i, entry)) {
+                    yield delta;
+                  }
               }
             }
           }
           final completed =
-              frame['type'] == 'response.completed' &&
+              event == 'response.completed' &&
               (!response.containsKey('status') ||
                   response['status'] == 'completed') &&
               details == null &&
-              !incompleteMessage;
-          if (completed && !refusal && output != null) {
-            for (final delta in text.verify(snapshot)) {
-              yield delta;
+              !incompleteItem;
+          if (completed && !refusal) {
+            if (streaming && output != null) {
+              for (final delta in text.verify(snapshot)) {
+                yield delta;
+              }
             }
-          }
-          if (completed &&
-              !refusal &&
-              fragments.keys.any((i) => !finished.contains(i))) {
-            throw const ModelError('protocol');
+            if (streaming) {
+              if (output != null) {
+                if (calls.length != finalCalls.length) {
+                  throw const ModelError('protocol');
+                }
+                for (final entry in finalCalls.entries) {
+                  final call =
+                      calls[entry.key] ?? (throw const ModelError('protocol'));
+                  call.complete(entry.value, finalItem: true);
+                }
+              }
+              if (calls.values.any((call) => !call.finished)) {
+                throw const ModelError('protocol');
+              }
+            } else {
+              for (final entry in finalCalls.entries) {
+                final call = calls[entry.key] = _ResponseCall(entry.value);
+                final arguments = _finalArguments(entry.value);
+                yield CallFragment(
+                  entry.key,
+                  arguments,
+                  name: call.name,
+                  id: call.id,
+                );
+              }
+            }
+            if (calls.values.map((call) => call.id).toSet().length !=
+                calls.length) {
+              throw const ModelError('protocol');
+            }
           }
           final raw =
               details?['reason'] as String? ??
@@ -357,26 +366,69 @@ class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
                     'max_output_tokens' => 'maxOutputTokens',
                     'content_filter' => 'contentFilter',
                     'completed' when completed =>
-                      fragments.isEmpty ? 'endTurn' : 'toolUse',
+                      calls.isEmpty ? 'endTurn' : 'toolUse',
                     _ => 'other',
                   },
             raw,
             continuation: reasoning.isEmpty ? null : reasoning.values.toList(),
           );
         case 'error' || 'response.failed':
-          throw mappedError(
-            frame['response']?['error'] ?? frame['error'] ?? frame,
-          );
+          throw mappedError(response?['error'] ?? frame['error'] ?? frame);
       }
     }
   }
 }
 
-bool _incompleteMessage(Json item) =>
+bool _incompleteItem(Json item) =>
     item.containsKey('status') && item['status'] != 'completed';
 
 List<Json> _messageParts(Json item) =>
     (item['content'] as List? ?? const []).cast<Json>();
+
+String _finalArguments(Json item) {
+  if (item['arguments'] case final String arguments when arguments.isNotEmpty) {
+    return arguments;
+  }
+  throw const ModelError('protocol');
+}
+
+/// A call may be dispatched only after its final evidence confirms the stream.
+final class _ResponseCall {
+  _ResponseCall(Json item)
+    : id = item['call_id'] as String,
+      name = item['name'] as String,
+      itemId = item['id'] as String? {
+    if (id.isEmpty || name.isEmpty) throw const ModelError('protocol');
+  }
+
+  final String id, name;
+  final String? itemId;
+  final _arguments = StringBuffer();
+  bool finished = false;
+
+  void add(Json frame, String delta) {
+    if (finished ||
+        (itemId != null &&
+            frame.containsKey('item_id') &&
+            frame['item_id'] != itemId)) {
+      throw const ModelError('protocol');
+    }
+    _arguments.write(delta);
+  }
+
+  void complete(Json frame, {bool finalItem = false}) {
+    final itemKey = finalItem ? 'id' : 'item_id';
+    if ((finalItem || frame.containsKey('name')) && frame['name'] != name ||
+        (finalItem || frame.containsKey('call_id')) && frame['call_id'] != id ||
+        itemId != null &&
+            frame.containsKey(itemKey) &&
+            frame[itemKey] != itemId ||
+        _finalArguments(frame) != _arguments.toString()) {
+      throw const ModelError('protocol');
+    }
+    finished = true;
+  }
+}
 
 /// Reconciles the streamed text with the provider's finalized content.
 final class _ResponseText {

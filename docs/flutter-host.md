@@ -50,7 +50,9 @@ output. A refusal returns a typed failure. Truncation and invalid JSON can
 consume a repair attempt. Every final value is checked locally against the
 original schema before the decoder runs. Local references and recognized
 formats are validated, and external references must be bundled into the
-schema. Draft 7 is the default dialect.
+schema. Draft 7 is the default dialect. Parsed JSON numbers must retain their
+decimal value in Dart. Tokens that would round, overflow, or underflow fail
+validation.
 
 For an embedded run with a host-owned event log, pass
 `outputSchema: OutputSchema(schema)` to `Run`.

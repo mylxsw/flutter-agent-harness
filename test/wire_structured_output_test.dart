@@ -147,6 +147,43 @@ List<Json> _frames(String adapter, bool streaming, String text, _Stop stop) {
   }
 }
 
+const _responseCall = {
+  'id': 'item-1',
+  'type': 'function_call',
+  'call_id': 'write-1',
+  'name': 'record',
+  'arguments': '{}',
+  'status': 'completed',
+};
+
+Json _completedResponse(List<Json> output) => {
+  'type': 'response.completed',
+  'response': {'status': 'completed', 'output': output},
+};
+
+List<Json> _streamedCall(Json finalCall, {Json? done}) => [
+  {
+    'type': 'response.output_item.added',
+    'output_index': 0,
+    'item': {..._responseCall, 'arguments': '', 'status': 'in_progress'},
+  },
+  {
+    'type': 'response.function_call_arguments.delta',
+    'output_index': 0,
+    'item_id': 'item-1',
+    'delta': '{}',
+  },
+  {
+    'type': 'response.function_call_arguments.done',
+    'output_index': 0,
+    'item_id': 'item-1',
+    'arguments': '{}',
+  },
+  if (done != null)
+    {'type': 'response.output_item.done', 'output_index': 0, 'item': done},
+  _completedResponse([finalCall]),
+];
+
 void main() {
   for (final MapEntry(key: adapter, value: build) in _providers.entries) {
     for (final streaming in [false, true]) {
@@ -517,6 +554,227 @@ void main() {
         ),
       );
     });
+  }
+
+  test('nonstream Responses rejects an incomplete message', () async {
+    final client = OpenAiResponsesClient(
+      'fixture',
+      '',
+      (_, _, _, _, _) {
+        return Stream.value({
+          'status': 'completed',
+          'output': [
+            {
+              'type': 'message',
+              'status': 'incomplete',
+              'content': [
+                {'type': 'output_text', 'text': '42'},
+              ],
+            },
+          ],
+        });
+      },
+      false,
+      100,
+    );
+    expect(
+      await generateStructured(
+        'extract',
+        client: client,
+        schema: {'type': 'integer'},
+        maxTurns: 1,
+      ),
+      isA<StructuredFailure<Object?>>().having(
+        (result) => result.kind,
+        'kind',
+        StructuredFailureKind.incomplete,
+      ),
+    );
+  });
+
+  for (final late in [false, true]) {
+    test(
+      'Responses rejects refusal evidence ${late ? 'after terminal' : 'in an added part'}',
+      () async {
+        final refusal = late
+            ? {'type': 'response.refusal.done', 'refusal': 'Refused'}
+            : {
+                'type': 'response.content_part.added',
+                'part': {'type': 'refusal', 'refusal': ''},
+              };
+        final client = OpenAiResponsesClient(
+          'fixture',
+          '',
+          (_, _, _, _, _) {
+            return Stream.fromIterable([
+              if (!late) refusal,
+              ..._frames('openai-responses', true, _valid, _Stop.done),
+              if (late) refusal,
+            ]);
+          },
+          true,
+          100,
+        );
+        expect(
+          await generateStructured(
+            'extract',
+            client: client,
+            schema: _schema,
+            maxTurns: 1,
+          ),
+          isA<StructuredFailure<Object?>>().having(
+            (result) => result.kind,
+            'kind',
+            late
+                ? StructuredFailureKind.runFailed
+                : StructuredFailureKind.refused,
+          ),
+        );
+      },
+    );
+  }
+
+  for (final (name, frames, streaming) in [
+    (
+      'incomplete nonstream call',
+      <Json>[
+        {
+          'status': 'completed',
+          'output': [
+            {..._responseCall, 'status': 'incomplete'},
+          ],
+        },
+      ],
+      false,
+    ),
+    (
+      'incomplete final call',
+      _streamedCall({..._responseCall, 'status': 'incomplete'}),
+      true,
+    ),
+    (
+      'incomplete done call',
+      _streamedCall(
+        _responseCall,
+        done: {..._responseCall, 'status': 'incomplete'},
+      ),
+      true,
+    ),
+    (
+      'changed final arguments',
+      _streamedCall({..._responseCall, 'arguments': '{"a":1}'}),
+      true,
+    ),
+    (
+      'changed final call ID',
+      _streamedCall({..._responseCall, 'call_id': 'different'}),
+      true,
+    ),
+    (
+      'changed done name',
+      _streamedCall(
+        _responseCall,
+        done: {..._responseCall, 'name': 'different'},
+      ),
+      true,
+    ),
+    (
+      'missing final call',
+      [..._streamedCall(_responseCall).take(3), _completedResponse([])],
+      true,
+    ),
+  ]) {
+    test('Responses blocks $name before approval', () async {
+      var approvals = 0, effects = 0;
+      final client = OpenAiResponsesClient(
+        'fixture',
+        '',
+        (_, _, _, _, _) {
+          return Stream.fromIterable(frames);
+        },
+        streaming,
+        100,
+      );
+      final result = await generateStructured(
+        'extract',
+        client: client,
+        schema: _schema,
+        maxTurns: 1,
+        tools: {
+          'record': Tool((_) => {'effect': ++effects}, diff: (_) => 'record'),
+        },
+        approve: (_) async {
+          approvals++;
+          return true;
+        },
+      );
+      expect(result, isA<StructuredFailure<Object?>>());
+      expect((approvals, effects), (0, 0));
+    });
+  }
+
+  for (final transient in [false, true]) {
+    test(
+      'Responses ${transient ? 'transport' : 'protocol'} retry cannot repeat a write',
+      () async {
+        var requests = 0, effects = 0, approvals = 0;
+        final client = OpenAiResponsesClient(
+          'fixture',
+          '',
+          (_, _, _, _, _) {
+            switch (++requests) {
+              case 1 || 3:
+                return Stream.fromIterable(
+                  _streamedCall(_responseCall, done: _responseCall),
+                );
+              case 2 when transient:
+                return Stream.error(
+                  const ModelError('transient', retryAfter: Duration.zero),
+                );
+              case 2:
+                return Stream.fromIterable([
+                  {'type': 'response.output_text.delta', 'delta': '4'},
+                  _completedResponse([
+                    {
+                      'type': 'message',
+                      'content': [
+                        {'type': 'output_text', 'text': '42'},
+                      ],
+                    },
+                  ]),
+                ]);
+              default:
+                return Stream.fromIterable(
+                  _frames('openai-responses', true, '42', _Stop.done),
+                );
+            }
+          },
+          true,
+          100,
+        );
+        final result = await generateStructured(
+          'extract',
+          client: client,
+          schema: {'type': 'integer'},
+          tools: {
+            'record': Tool((_) => {'effect': ++effects}, diff: (_) => 'record'),
+          },
+          approve: (_) async {
+            approvals++;
+            return true;
+          },
+        );
+        expect(
+          result,
+          isA<StructuredFailure<Object?>>().having(
+            (failure) => failure.reason,
+            'reason',
+            'replayedToolCall',
+          ),
+        );
+        expect((requests, approvals, effects), (3, 1, 1));
+      },
+    );
   }
 
   for (final event in ['error', 'response.failed']) {

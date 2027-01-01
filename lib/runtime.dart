@@ -922,8 +922,17 @@ class Run {
         nativeSchema is Json &&
         client is StructuredModelClient;
     var outputRepairs = 0;
-    var recoveringOutput = false;
-    final dispatchedProviderIds = <String>{};
+    final dispatchedProviderIds = <String>{
+      if (schema != null)
+        for (final call in checkpointCalls)
+          if (call['providerId'] case final String id) id,
+      if (schema != null && resumed)
+        for (final message in this.history.reversed.takeWhile(
+          (row) => row['role'] != 'user',
+        ))
+          if (message['role'] == 'tool')
+            if (message['providerId'] case final String id) id,
+    };
     String? repairFeedback;
 
     bool repairOutput(String feedback) {
@@ -932,7 +941,6 @@ class Run {
           expired())
         return false;
       outputRepairs++;
-      recoveringOutput = true;
       useNativeOutput = false;
       repairFeedback = feedback;
       return true;
@@ -1403,8 +1411,6 @@ class Run {
                 recordApproval(request);
                 if (pending != null || commitDependencies != null)
                   await commit();
-                if (cancellation.cancelled) return await finish('cancelled');
-                if (expired()) return await pauseCalls('deadline');
                 final interrupted = Completer<ApprovalDecision?>();
                 void interrupt(ApprovalDecision? decision) {
                   if (!interrupted.isCompleted) interrupted.complete(decision);
@@ -2378,7 +2384,7 @@ class Run {
               ? await finish('cancelled')
               : await pause('deadline');
         }
-        if (recoveringOutput) {
+        if (schema != null && response.calls.isNotEmpty) {
           final ids = {...dispatchedProviderIds};
           for (final call in response.calls) {
             if (call.providerId case final id? when !ids.add(id)) {
@@ -2444,7 +2450,6 @@ class Run {
             ...interruptedEvidence(estimateMissing: true),
           });
           if (!retry) return finish('incomplete', {'reason': error.kind});
-          recoveringOutput = true;
           useNativeOutput = false;
           attempt = 1;
           continue;

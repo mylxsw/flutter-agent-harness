@@ -41,8 +41,8 @@ final class OutputSchema {
     _ => value,
   };
 
-  /// Parses a single JSON value and rejects values outside Dart's finite
-  /// numeric range.
+  /// Parses a single JSON value with finite numbers that retain their
+  /// decimal value when represented as Dart numbers.
   static Object? parse(String answer) {
     final Object? value;
     try {
@@ -51,7 +51,57 @@ final class OutputSchema {
       throw const FormatException('Schema validation requires a JSON answer.');
     }
     _checkFinite(value);
+    _checkNumberPrecision(answer);
     return value;
+  }
+
+  static final _number = RegExp(
+    r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?',
+  );
+
+  static void _checkNumberPrecision(String source) {
+    // JSON syntax has already been checked. Scan the original tokens so bits
+    // lost to rounding or underflow cannot satisfy an exact constraint.
+    var inString = false;
+    for (var offset = 0; offset < source.length; offset++) {
+      final code = source.codeUnitAt(offset);
+      if (code == 0x22) {
+        inString = !inString;
+      } else if (inString) {
+        if (code == 0x5c) offset++;
+      } else if (code == 0x2d || code >= 0x30 && code <= 0x39) {
+        final match = _number.matchAsPrefix(source, offset)!;
+        final token = match.group(0)!;
+        final parsed = jsonDecode(token) as num;
+        if (_decimalValue(token) != _decimalValue(parsed.toString())) {
+          throw const FormatException(
+            'Schema validation requires JSON numbers without precision loss.',
+          );
+        }
+        offset = match.end - 1;
+      }
+    }
+  }
+
+  static final _exponentMarker = RegExp('[eE]');
+  static final _leadingZeros = RegExp(r'^0+');
+  static final _trailingZeros = RegExp(r'0+$');
+
+  static (String, BigInt) _decimalValue(String token) {
+    final parts = token.split(_exponentMarker);
+    final negative = parts.first.startsWith('-');
+    final significand = negative ? parts.first.substring(1) : parts.first;
+    final point = significand.indexOf('.');
+    final places = point < 0 ? 0 : significand.length - point - 1;
+    final digits = significand
+        .replaceAll('.', '')
+        .replaceFirst(_leadingZeros, '');
+    if (digits.isEmpty) return ('0', BigInt.zero);
+    final normalized = digits.replaceFirst(_trailingZeros, '');
+    final exponent = parts.length == 1 ? BigInt.zero : BigInt.parse(parts.last);
+    final scale =
+        exponent + BigInt.from(digits.length - normalized.length - places);
+    return (negative ? '-$normalized' : normalized, scale);
   }
 
   static void _checkFinite(Object? value) {
