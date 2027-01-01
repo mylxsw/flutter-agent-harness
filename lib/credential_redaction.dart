@@ -93,13 +93,17 @@ Object? redactCredentialPayload(
   bool Function(String)? known,
   bool Function(Object?)? knownScalar,
   void Function(String)? found,
+  void Function()? onRedacted,
 }) {
   final learned = <String>{};
   final removed = <String>{};
 
   void collect(Object? data, Set<String> values) {
     if (data is String && data.isNotEmpty) {
+      // An earlier field can echo only the credential embedded in a URL
+      // or header, without the surrounding text.
       values.add(data);
+      values.addAll(credentialValuesInText(data));
     } else if (data is num) {
       values.add(data.toString());
     } else if (data is Map) {
@@ -128,6 +132,7 @@ Object? redactCredentialPayload(
     if (data is Map<String, dynamic>) {
       final pair = isCredentialPair(data);
       for (final entry in data.entries) {
+        if (isCredentialText(entry.key)) collect(entry.key, learned);
         if (sensitiveField(entry.key, pair) || known?.call(entry.key) == true) {
           collect(entry.value, learned);
         } else {
@@ -152,6 +157,7 @@ Object? redactCredentialPayload(
       known?.call(value) == true || learned.any(value.contains);
 
   Object? hide(Object? data) {
+    onRedacted?.call();
     collect(data, removed);
     return redactedCredential;
   }

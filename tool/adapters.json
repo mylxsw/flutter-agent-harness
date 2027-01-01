@@ -1,6 +1,8 @@
 {
   "openai": {
     "paths": [
+      "test/foliarc_wire_test.dart",
+      "test/wire_structured_output_test.dart",
       "test/flutter_host_openai_test.dart",
       "lib/providers/openai_chat.dart",
       "lib/providers/openai_responses.dart",
@@ -22,6 +24,8 @@
   },
   "anthropic": {
     "paths": [
+      "test/foliarc_wire_test.dart",
+      "test/wire_structured_output_test.dart",
       "test/flutter_host_anthropic_test.dart",
       "lib/providers/anthropic.dart",
       "test/live_anthropic_test.dart",
@@ -29,6 +33,7 @@
       "test/wire_anthropic_plain_test.dart",
       "test/wire_anthropic_test.dart",
       "test/wire_anthropic_blocks_test.dart",
+      "test/wire_anthropic_pause_test.dart",
       "test/wire_anthropic_count_test.dart",
       "test/wire_anthropic_error_test.dart",
       "test/terminal_commit_test.dart",
@@ -37,6 +42,8 @@
   },
   "gemini": {
     "paths": [
+      "test/foliarc_wire_test.dart",
+      "test/wire_structured_output_test.dart",
       "test/flutter_host_gemini_test.dart",
       "lib/providers/gemini.dart",
       "test/live_gemini_test.dart",

@@ -73,7 +73,8 @@ export 'model.dart'
         ThinkingLevel,
         CallFragment,
         AttemptCompleted,
-        UsageReported;
+        UsageReported,
+        CitationReported;
 export 'workspace.dart' show Workspace;
 export 'hooks.dart';
 export 'watcher.dart';

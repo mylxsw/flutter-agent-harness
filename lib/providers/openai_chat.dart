@@ -27,8 +27,9 @@ class OpenAiChatClient extends WireClient {
     super.publicAttributionHeaders,
     super.endpointPath,
     this.includeStreamUsage = true,
+    this.disableThinking = false,
   });
-  final bool includeStreamUsage;
+  final bool includeStreamUsage, disableThinking;
 
   @override
   String get adapter => 'openai-chat';
@@ -38,6 +39,7 @@ class OpenAiChatClient extends WireClient {
   Map<String, String> get headers => {
     if (key.isNotEmpty) 'Authorization': 'Bearer $key',
   };
+
   @override
   Json request(List<Json> messages, Map<String, Json> tools) {
     final lastUser = messages.lastIndexWhere((m) => m['role'] == 'user');
@@ -105,13 +107,23 @@ class OpenAiChatClient extends WireClient {
       if (streaming) 'stream': true,
       if (streaming && includeStreamUsage)
         'stream_options': {'include_usage': true},
-      if (thinkingEffort case final String effort) 'reasoning_effort': effort,
+      if (disableThinking) 'thinking': {'type': 'disabled'},
+      if (!disableThinking && thinkingEffort != null)
+        'reasoning_effort': thinkingEffort,
       if (maxOutputTokens != null) 'max_tokens': maxOutputTokens,
     };
   }
 
   @override
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
+    final offered = <String>{
+      if (frames is WireFrames)
+        for (final tool in frames.body['tools'] as List? ?? const [])
+          if (tool['function']?['name'] case final String name) name,
+    };
+    // Some compatible servers stream prefixes or successive name fragments.
+    // Only assemble these against offered names, never join conflicting calls.
+    final pending = <int, ({String name, String? id, StringBuffer args})>{};
     String? reason;
     var refusal = false;
     final reasoning = StringBuffer();
@@ -156,20 +168,16 @@ class OpenAiChatClient extends WireClient {
           yield ThinkingDelta(text);
         }
         if (m['content'] is String) yield TextDelta(m['content']);
+        for (final citation
+            in (m['annotations'] as List? ?? []).whereType<Json>()) {
+          yield CitationReported('openai-chat', citation);
+        }
         var index = 0;
         for (final call in m['tool_calls'] ?? []) {
           final f = call['function'];
           final position = call['index'] as int? ?? index;
           index++;
-          final name = f['name'] as String?, id = call['id'] as String?;
-          final previous = started[position];
-          if (previous == null) {
-            started[position] = (name, id);
-          } else if (!streaming ||
-              (name != null && name != previous.$1) ||
-              (id != null && id != previous.$2)) {
-            throw const ModelError('protocol');
-          }
+          var name = f['name'] as String?, id = call['id'] as String?;
           var arg = f['arguments'] as String? ?? '';
           if (streaming && arg.isNotEmpty) {
             // Some proxies send an empty object before the real arguments.
@@ -178,9 +186,50 @@ class OpenAiChatClient extends WireClient {
               arg = '';
             } else if (pendingEmptyObjects.remove(position) &&
                 !arg.trimLeft().startsWith('{')) {
-              yield CallFragment(position, '{}');
+              arg = '{}$arg';
             }
-          } else if (pendingEmptyObjects.contains(position)) {
+          }
+          if (streaming && name == '') name = null;
+          if (streaming && !started.containsKey(position)) {
+            final prefix = pending[position];
+            if (prefix != null) {
+              if (id != null && prefix.id != null && id != prefix.id)
+                throw const ModelError('protocol');
+              id ??= prefix.id;
+              name = name == null || name.startsWith(prefix.name)
+                  ? name ?? prefix.name
+                  : prefix.name + name;
+            }
+            final candidate = name ?? '';
+            final partial = offered.any(
+              (tool) =>
+                  tool.length > candidate.length && tool.startsWith(candidate),
+            );
+            if (prefix != null && !partial && !offered.contains(candidate)) {
+              throw const ModelError('protocol');
+            }
+            if (partial) {
+              final args = prefix?.args ?? StringBuffer();
+              args.write(arg);
+              pending[position] = (name: candidate, id: id, args: args);
+              continue;
+            }
+            if (prefix != null) {
+              pending.remove(position);
+              arg = prefix.args.toString() + arg;
+            }
+          }
+          final previous = started[position];
+          if (previous == null) {
+            started[position] = (name, id);
+          } else if (!streaming ||
+              (name != null && name != previous.$1) ||
+              (id != null && id != previous.$2)) {
+            throw const ModelError('protocol');
+          }
+          if (previous != null &&
+              arg.isEmpty &&
+              pendingEmptyObjects.contains(position)) {
             continue;
           }
           yield CallFragment(
@@ -192,6 +241,19 @@ class OpenAiChatClient extends WireClient {
         }
         reason = c['finish_reason'] ?? reason;
       }
+    }
+    // An exact name can also be a prefix. Commit the shorter match only
+    // after all fragments for its slot have arrived.
+    for (final entry in pending.entries) {
+      final call = entry.value;
+      if (!offered.contains(call.name)) throw const ModelError('protocol');
+      started[entry.key] = (call.name, call.id);
+      yield CallFragment(
+        entry.key,
+        call.args.toString(),
+        name: call.name,
+        id: call.id,
+      );
     }
     for (final position in pendingEmptyObjects) {
       yield CallFragment(position, '{}');

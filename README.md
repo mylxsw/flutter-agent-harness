@@ -335,3 +335,29 @@ Select a native endpoint with `send --model live --provider NAME`. Each adapter 
 | `gemini` | `GEMINI_API_KEY` | `GEMINI_MODEL` | `GEMINI_BASE_URL` |
 
 `dart test -t live` runs credentialed checks for configured providers. `dart test -t isolation` deletes one adapter family at a time in temporary checkouts and exercises the remaining endpoints. Interactive runs have no default turn cap. Explicit constraints include `--token-budget`, `--cost-budget` with `--price-table`, `--deadline`, `--time-limit`, and `--stall-repeat`.
+
+### Provider search and compatible gateways
+
+`OpenAiResponsesClient`, `AnthropicClient`, and `GeminiClient` accept
+`webSearch: true` to enable their native search tools alongside function
+tools. The provider and model must support the selected native tool. Search
+citations are exposed as `CitationReported` model deltas and collected in the
+`citations` field of the runtime's model completion event; each entry contains
+a `provider` and its original `data` (Gemini grounding metadata, OpenAI
+annotations, or Anthropic citations). OpenAI Chat also exposes annotations
+returned by compatible gateways, but does not configure a native search tool.
+
+With `webSearch: true`, `AnthropicClient.stream` resumes a
+[`pause_turn`](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#pause_turn)
+up to three times per attempt, for both JSON and SSE. Each request reuses the
+tools and appends the paused assistant content. Usage accumulates across the
+requests. A fourth pause ends the attempt as incomplete (`pauseTurn`).
+
+A null output limit omits the limit for OpenAI Chat, OpenAI Responses, and
+Gemini. Anthropic retains its 8192 default; for compatible endpoints that do
+not support `max_tokens`, use `omitMaxOutputTokens: true` with a null limit.
+For compatible DeepSeek endpoints use `disableThinking: true` on Chat or
+Anthropic to send `thinking: {type: disabled}` explicitly. These options are
+opt-in because standard provider APIs differ. When using `ModelProfile.build`,
+pass a factory closure to configure provider-specific constructor options.
+Custom transports remain responsible for their own URL and network policy.

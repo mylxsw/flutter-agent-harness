@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'runtime.dart';
 import 'model.dart';
@@ -32,6 +33,15 @@ String? errorCode(Object? error) {
   return null;
 }
 
+/// Couples a response to its originating request, including any native
+/// output format. Concurrent requests never share mutable decoder state.
+final class WireFrames extends StreamView<Json> {
+  final String endpoint;
+  final Json body;
+  final Cancellation cancel;
+  WireFrames._(super.stream, this.endpoint, this.body, this.cancel);
+}
+
 abstract class WireClient
     implements
         ModelClient,
@@ -54,6 +64,18 @@ abstract class WireClient
   );
 
   Stream<Json> frames(
+    String endpoint,
+    Json body,
+    bool stream,
+    Cancellation cancel,
+  ) => WireFrames._(
+    _send(endpoint, body, stream, cancel),
+    endpoint,
+    body,
+    cancel,
+  );
+
+  Stream<Json> _send(
     String endpoint,
     Json body,
     bool stream,
@@ -145,6 +167,7 @@ abstract class WireClient
 
   @override
   Iterable<String> get credentialValues sync* {
+    if (key.isNotEmpty) yield key;
     for (final MapEntry(key: name, :value) in _customHeaders.entries) {
       final trimmed = value.trim();
       final auth = RegExp(

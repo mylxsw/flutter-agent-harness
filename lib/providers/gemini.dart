@@ -77,7 +77,9 @@ class GeminiClient extends WireClient {
     super.extraHeaders,
     super.publicAttributionHeaders,
     super.endpointPath,
+    this.webSearch = false,
   });
+  final bool webSearch;
   @override
   String get adapter => 'gemini';
   @override
@@ -208,21 +210,23 @@ class GeminiClient extends WireClient {
           ],
         },
       'generationConfig': {
-        'maxOutputTokens': maxOutputTokens ?? 8192,
+        if (maxOutputTokens != null) 'maxOutputTokens': maxOutputTokens,
         if (_thinkingConfig() case final Json config) 'thinkingConfig': config,
       },
-      if (tools.isNotEmpty)
+      if (tools.isNotEmpty || webSearch)
         'tools': [
-          {
-            'functionDeclarations': [
-              for (final t in tools.entries)
-                {
-                  'name': t.key,
-                  'description': t.value['description'] ?? '',
-                  'parameters': schema(t.value),
-                },
-            ],
-          },
+          if (webSearch) {'google_search': {}},
+          if (tools.isNotEmpty)
+            {
+              'functionDeclarations': [
+                for (final t in tools.entries)
+                  {
+                    'name': t.key,
+                    'description': t.value['description'] ?? '',
+                    'parameters': schema(t.value),
+                  },
+              ],
+            },
         ],
       if (tools.isNotEmpty)
         'toolConfig': {
@@ -271,6 +275,9 @@ class GeminiClient extends WireClient {
       for (final c in (frame['candidates'] as List? ?? []).where(
         (c) => (c['index'] ?? 0) == 0,
       )) {
+        if (c['groundingMetadata'] case final Json metadata) {
+          yield CitationReported('gemini', metadata);
+        }
         for (final part in c['content']?['parts'] ?? []) {
           parts.add(part);
           signed |= part['thoughtSignature'] != null || part['thought'] == true;
