@@ -37,6 +37,7 @@ elif [[ $action == build || $action == build-berth ]]; then
         ( $host == macos-* || $host == linux-* ) && ${TARGET:-$host} == "$host" ]]; then
     berth_input=()
     local_changes='(^|[[:cntrl:]])(\?\?|DD|AU|UD|UA|DU|AA|UU) '
+    hidden_input='(^|[[:cntrl:]])[a-zS] '
     if ! command -v buildberth >/dev/null; then
       printf 'BuildBerth is missing from PATH. Building in the current checkout.\n' >&2
     elif [[ -e pubspec_overrides.yaml || -L pubspec_overrides.yaml ||
@@ -46,7 +47,7 @@ elif [[ $action == build || $action == build-berth ]]; then
       printf 'Cannot check Git status. Building in the current checkout.\n' >&2
     elif [[ "$changes" =~ $local_changes ]]; then
       printf 'Untracked files or unresolved conflicts detected. Building in the current checkout.\n' >&2
-    elif ! paths=$(LC_ALL=C git ls-files -v) || [[ "$paths" =~ (^|[[:cntrl:]])[a-z]\  ]]; then
+    elif ! paths=$(LC_ALL=C git ls-files -v) || [[ "$paths" =~ $hidden_input ]]; then
       printf 'Git index hides local changes or cannot be inspected. Building in the current checkout.\n' >&2
     elif [[ -z $changes ]]; then
       action=build-berth

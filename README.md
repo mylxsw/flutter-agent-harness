@@ -50,7 +50,7 @@ through `PUB_CACHE` (default `~/.pub-cache`).
 Set `HARNESS_BUILDBERTH=0` to build directly in the checkout. CI, cross-compiles,
 Windows, unavailable snapshot support, local Pub overrides, merge conflicts
 and untracked files also use the native checkout. Indexed edits in a sparse
-checkout and files marked assume-unchanged also use the native checkout. Use an ignored or external
+checkout and files marked skip-worktree or assume-unchanged also use the native checkout. Use an ignored or external
 path for a custom `OUT_DIR` to keep subsequent builds eligible for reuse.
 
 A daemon keeps the build it was launched from. When a command finds an idle
