@@ -2452,6 +2452,8 @@ class Run {
                 : assembler.text.toString(),
           'stopReason': assembler.terminal!.reason,
           'rawStopReason': assembler.terminal!.raw,
+          if (assembler.citations.isNotEmpty)
+            'citations': _protectCitations(assembler.citations, protectedText),
           ...assembler.accounting(),
           if (bindings == null) 'calls': responseCalls,
         },
@@ -2546,4 +2548,15 @@ String? _stale(
   }
   if (!human && execution['verdict'] != 'allow') return 'policyChanged';
   return null;
+}
+
+Object? _protectCitations(Object? value, String Function(String) protect) {
+  if (value is String) return protect(value);
+  if (value is List)
+    return value.map((v) => _protectCitations(v, protect)).toList();
+  if (value is Map)
+    return {
+      for (final e in value.entries) e.key: _protectCitations(e.value, protect),
+    };
+  return value;
 }

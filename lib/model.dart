@@ -138,6 +138,13 @@ class CallFragment extends ModelDelta {
   CallFragment(this.index, this.arguments, {this.name, this.id});
 }
 
+/// Provider search citation or grounding metadata, in its native format.
+class CitationReported extends ModelDelta {
+  final String provider;
+  final Json data;
+  CitationReported(this.provider, this.data);
+}
+
 class UsageReported extends ModelDelta {
   final Json usage;
   UsageReported(this.usage);
@@ -181,6 +188,7 @@ class ResponseAssembler {
   int _outputBytes = 0;
   int get estimatedOutputTokens => (_outputBytes + 2) ~/ 3;
 
+  final citations = <Json>[];
   final usage = <String, dynamic>{};
   String? responseModel;
   AttemptCompleted? terminal;
@@ -214,6 +222,8 @@ class ResponseAssembler {
           event.id,
         );
         call.arguments.write(event.arguments);
+      case CitationReported():
+        citations.add({'provider': event.provider, 'data': event.data});
       case UsageReported():
         // Streaming usage frames carry cumulative values. An omitted field
         // cannot erase a value reported earlier by the same attempt.

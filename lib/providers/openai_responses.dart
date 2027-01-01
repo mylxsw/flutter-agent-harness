@@ -23,7 +23,9 @@ class OpenAiResponsesClient extends WireClient {
     super.extraHeaders,
     super.publicAttributionHeaders,
     super.endpointPath,
+    this.webSearch = false,
   });
+  final bool webSearch;
   @override
   String get adapter => 'openai-responses';
   @override
@@ -42,7 +44,7 @@ class OpenAiResponsesClient extends WireClient {
     if (thinkingEffort case final String effort)
       'reasoning': {'effort': effort, 'summary': 'auto'},
     'include': ['reasoning.encrypted_content'],
-    'max_output_tokens': maxOutputTokens ?? 8192,
+    if (maxOutputTokens != null) 'max_output_tokens': maxOutputTokens,
     'input': [
       for (final m in messages) ...[
         if (m['continuation']?['adapter'] == adapter)
@@ -79,8 +81,9 @@ class OpenAiResponsesClient extends WireClient {
           },
       ],
     ],
-    if (tools.isNotEmpty)
+    if (tools.isNotEmpty || webSearch)
       'tools': [
+        if (webSearch) {'type': 'web_search_preview'},
         for (final t in tools.entries)
           {
             'type': 'function',
@@ -158,8 +161,14 @@ class OpenAiResponsesClient extends WireClient {
                   refusal = true;
                   yield TextDelta(part['refusal']);
                 }
-                if (part['type'] == 'output_text')
+                if (part['type'] == 'output_text') {
                   yield TextDelta(part['text']);
+                  for (final citation
+                      in (part['annotations'] as List? ?? [])
+                          .whereType<Json>()) {
+                    yield CitationReported('openai-responses', citation);
+                  }
+                }
               }
           }
         }
@@ -180,6 +189,10 @@ class OpenAiResponsesClient extends WireClient {
       }
       final item = frame['item'], index = frame['output_index'] as int? ?? 0;
       switch (frame['type']) {
+        case 'response.output_text.annotation.added':
+          if (frame['annotation'] case final Json citation) {
+            yield CitationReported('openai-responses', citation);
+          }
         case 'response.output_text.delta':
           yield TextDelta(frame['delta']);
         case 'response.refusal.delta':

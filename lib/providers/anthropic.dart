@@ -40,7 +40,11 @@ class AnthropicClient extends WireClient {
     super.extraHeaders,
     super.publicAttributionHeaders,
     super.endpointPath,
+    this.webSearch = false,
+    this.omitMaxOutputTokens = false,
+    this.disableThinking = false,
   });
+  final bool webSearch, omitMaxOutputTokens, disableThinking;
   @override
   String get adapter => 'anthropic';
   @override
@@ -115,10 +119,13 @@ class AnthropicClient extends WireClient {
     return {
       'model': model,
       'stream': streaming,
-      'max_tokens': maxTokens,
+      if (!omitMaxOutputTokens || maxOutputTokens != null)
+        'max_tokens': maxTokens,
+      if (disableThinking) 'thinking': {'type': 'disabled'},
       'messages': turns,
       if (instructions != null) 'system': instructions,
-      if (budget != null &&
+      if (!disableThinking &&
+          budget != null &&
           budget > 0 &&
           maxTokens > 1024 &&
           !messages.any(
@@ -129,8 +136,9 @@ class AnthropicClient extends WireClient {
           'type': 'enabled',
           'budget_tokens': budget.clamp(1024, maxTokens - 1),
         },
-      if (tools.isNotEmpty)
+      if (tools.isNotEmpty || webSearch)
         'tools': [
+          if (webSearch) {'type': 'web_search_20250305', 'name': 'web_search'},
           for (final t in tools.entries)
             {
               'name': t.key,
@@ -148,6 +156,8 @@ class AnthropicClient extends WireClient {
     final thinking = <Json>[];
     final activeThinking = <int, Json>{};
     final openCalls = <int>{};
+    final serverInputs = <int, StringBuffer>{};
+    final serverBlocks = <int, Json>{};
     await for (final frame in frames) {
       if (!streaming && frame['type'] == 'message') {
         if (frame['model'] case final String model) {
@@ -160,6 +170,10 @@ class AnthropicClient extends WireClient {
           switch (block['type']) {
             case 'text':
               yield TextDelta(block['text']);
+              for (final citation
+                  in (block['citations'] as List? ?? []).whereType<Json>()) {
+                yield CitationReported('anthropic', citation);
+              }
             case 'thinking':
               if (block['thinking'] case final String text
                   when text.isNotEmpty) {
@@ -167,6 +181,8 @@ class AnthropicClient extends WireClient {
               }
               thinking.add(block);
             case 'redacted_thinking':
+            case 'server_tool_use':
+            case 'web_search_tool_result':
               thinking.add(block);
             case 'tool_use':
               yield CallFragment(
@@ -211,12 +227,28 @@ class AnthropicClient extends WireClient {
             }
           }
           if (block['type'] == 'redacted_thinking') thinking.add(block);
+          if (block['type'] == 'server_tool_use') {
+            final current = {...(block as Json)};
+            thinking.add(current);
+            serverBlocks[frame['index']] = current;
+            serverInputs[frame['index']] = StringBuffer();
+          }
+          if (block['type'] == 'web_search_tool_result') thinking.add(block);
         case 'content_block_delta':
           switch (delta['type']) {
             case 'text_delta':
               yield TextDelta(delta['text']);
+            case 'citations_delta':
+              if (delta['citation'] case final Json citation) {
+                yield CitationReported('anthropic', citation);
+              }
             case 'input_json_delta':
-              yield CallFragment(frame['index'], delta['partial_json']);
+              final serverInput = serverInputs[frame['index']];
+              if (serverInput != null) {
+                serverInput.write(delta['partial_json']);
+              } else {
+                yield CallFragment(frame['index'], delta['partial_json']);
+              }
             case 'thinking_delta':
               final current =
                   activeThinking[frame['index']] ??
@@ -232,6 +264,13 @@ class AnthropicClient extends WireClient {
                   (current['signature'] ?? '') + delta['signature'];
           }
         case 'content_block_stop':
+          final serverInput = serverInputs.remove(frame['index']);
+          final serverBlock = serverBlocks.remove(frame['index']);
+          if (serverInput != null && serverInput.isNotEmpty) {
+            final input = jsonDecode(serverInput.toString());
+            if (input is! Json) throw const ModelError('protocol');
+            serverBlock!['input'] = input;
+          }
           openCalls.remove(frame['index']);
           activeThinking.remove(frame['index']);
         case 'message_delta':
@@ -243,6 +282,7 @@ class AnthropicClient extends WireClient {
             yield UsageReported(normalizeUsage(cumulativeUsage));
           }
         case 'message_stop':
+          if (serverInputs.isNotEmpty) throw const ModelError('protocol');
           if (openCalls.isNotEmpty && reason == 'tool_use')
             throw const ModelError('protocol');
           if (reason == null) throw FormatException('Missing stop reason');

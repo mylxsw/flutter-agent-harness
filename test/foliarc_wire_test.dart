@@ -1,0 +1,339 @@
+import 'package:test/test.dart';
+import 'package:flutter_agent_harness/model.dart';
+import 'package:flutter_agent_harness/runtime.dart';
+import 'package:flutter_agent_harness/providers/anthropic.dart';
+import 'package:flutter_agent_harness/providers/gemini.dart';
+import 'package:flutter_agent_harness/providers/openai_chat.dart';
+import 'package:flutter_agent_harness/providers/openai_responses.dart';
+
+Stream<Json> unused(
+  String p,
+  Map<String, String> h,
+  Json b,
+  bool s,
+  Cancellation c,
+) => const Stream.empty();
+
+void main() {
+  test('output limits and explicit DeepSeek thinking controls', () {
+    expect(
+      OpenAiResponsesClient('m', '', unused, true, null).request([], {}),
+      isNot(contains('max_output_tokens')),
+    );
+    expect(
+      OpenAiResponsesClient(
+        'm',
+        '',
+        unused,
+        true,
+        20,
+      ).request([], {})['max_output_tokens'],
+      20,
+    );
+    expect(
+      GeminiClient(
+        'm',
+        '',
+        unused,
+        true,
+        null,
+      ).request([], {})['generationConfig'],
+      isNot(contains('maxOutputTokens')),
+    );
+    expect(
+      GeminiClient(
+        'm',
+        '',
+        unused,
+        true,
+        20,
+      ).request([], {})['generationConfig']['maxOutputTokens'],
+      20,
+    );
+    expect(
+      AnthropicClient(
+        'm',
+        '',
+        unused,
+        true,
+        null,
+      ).request([], {})['max_tokens'],
+      8192,
+    );
+    final a = AnthropicClient(
+      'm',
+      '',
+      unused,
+      true,
+      null,
+      omitMaxOutputTokens: true,
+      disableThinking: true,
+    ).request([], {});
+    expect(a, isNot(contains('max_tokens')));
+    expect(a['thinking'], {'type': 'disabled'});
+    final chat = OpenAiChatClient(
+      'm',
+      '',
+      unused,
+      true,
+      null,
+      disableThinking: true,
+      thinkingLevel: ThinkingLevel.high,
+    ).request([], {});
+    expect(chat['thinking'], {'type': 'disabled'});
+    expect(chat, isNot(contains('reasoning_effort')));
+  });
+  test('native search can coexist with function tools', () {
+    final tools = <String, Json>{
+      'f': {'type': 'object'},
+    };
+    expect(
+      AnthropicClient(
+        'm',
+        '',
+        unused,
+        true,
+        null,
+        webSearch: true,
+      ).request([], tools)['tools'],
+      hasLength(2),
+    );
+    expect(
+      OpenAiResponsesClient(
+        'm',
+        '',
+        unused,
+        true,
+        null,
+        webSearch: true,
+      ).request([], tools)['tools'],
+      hasLength(2),
+    );
+    expect(
+      GeminiClient(
+        'm',
+        '',
+        unused,
+        true,
+        null,
+        webSearch: true,
+      ).request([], tools)['tools'],
+      hasLength(2),
+    );
+  });
+  test('citation metadata survives plain and stream decoding', () async {
+    final a = AnthropicClient('m', '', unused, false, null);
+    final ad = await a
+        .decode(
+          Stream.value({
+            'type': 'message',
+            'content': [
+              {
+                'type': 'text',
+                'text': 'x',
+                'citations': [
+                  {'url': 'https://example.com'},
+                ],
+              },
+            ],
+            'stop_reason': 'end_turn',
+          }),
+        )
+        .toList();
+    expect(
+      ad.whereType<CitationReported>().single.data['url'],
+      'https://example.com',
+    );
+    final r = OpenAiResponsesClient('m', '', unused, true, null);
+    final rd = await r
+        .decode(
+          Stream.fromIterable([
+            {
+              'type': 'response.output_text.annotation.added',
+              'annotation': {'url': 'https://example.com'},
+            },
+            {'type': 'response.completed', 'response': {}},
+          ]),
+        )
+        .toList();
+    expect(
+      rd.whereType<CitationReported>().single.data['url'],
+      'https://example.com',
+    );
+    final g = GeminiClient('m', '', unused, false, null);
+    final gd = await g
+        .decode(
+          Stream.value({
+            'candidates': [
+              {
+                'content': {
+                  'parts': [
+                    {'text': 'x'},
+                  ],
+                },
+                'groundingMetadata': {
+                  'groundingChunks': [
+                    {
+                      'web': {'uri': 'https://example.com'},
+                    },
+                  ],
+                },
+                'finishReason': 'STOP',
+              },
+            ],
+          }),
+        )
+        .toList();
+    expect(
+      gd.whereType<CitationReported>().single.data,
+      contains('groundingChunks'),
+    );
+  });
+  test('duplicate tool names are accepted only when consistent', () async {
+    final c = OpenAiChatClient('m', '', unused, true, null);
+    Json frame(String name, String args, String? reason) => {
+      'choices': [
+        {
+          'index': 0,
+          'delta': {
+            'tool_calls': [
+              {
+                'index': 0,
+                'id': 'id',
+                'function': {'name': name, 'arguments': args},
+              },
+            ],
+          },
+          'finish_reason': reason,
+        },
+      ],
+    };
+    final events = await c
+        .decode(
+          Stream.fromIterable([
+            frame('f', '{"x":', null),
+            frame('f', '1}', 'tool_calls'),
+          ]),
+        )
+        .toList();
+    final assembler = ResponseAssembler();
+    for (final event in events) {
+      assembler.add(event);
+    }
+    expect(assembler.finish().calls.single.arguments, {'x': 1});
+    expect(
+      c
+          .decode(
+            Stream.fromIterable([
+              frame('f', '', null),
+              frame('g', '', 'tool_calls'),
+            ]),
+          )
+          .toList(),
+      throwsA(isA<ModelError>()),
+    );
+  });
+  test('runtime publishes citations with credential redaction', () async {
+    final client = OpenAiResponsesClient(
+      'm',
+      '',
+      (p, h, b, s, c) => Stream.fromIterable([
+        {'type': 'response.output_text.delta', 'delta': 'answer'},
+        {
+          'type': 'response.output_text.annotation.added',
+          'annotation': {
+            'url': 'https://example.com',
+            'title': 'private-secret',
+          },
+        },
+        {'type': 'response.completed', 'response': {}},
+      ]),
+      true,
+      null,
+    );
+    final log = MemoryLog();
+    final result = await Run(
+      log: log,
+      client: client,
+      evidenceCredentials: {'private-secret'},
+    ).execute('hello');
+    expect(result, 'completed');
+    final event = log.events.singleWhere((e) => e['type'] == 'modelResponded');
+    expect(event['citations'].toString(), contains('https://example.com'));
+    expect(event['citations'].toString(), isNot(contains('private-secret')));
+  });
+  test(
+    'Anthropic search blocks survive a streamed client-tool exchange',
+    () async {
+      final client = AnthropicClient(
+        'm',
+        '',
+        unused,
+        true,
+        null,
+        webSearch: true,
+      );
+      final frames = <Json>[
+        {
+          'type': 'content_block_start',
+          'index': 0,
+          'content_block': {
+            'type': 'server_tool_use',
+            'id': 'srv',
+            'name': 'web_search',
+            'input': {},
+          },
+        },
+        {
+          'type': 'content_block_delta',
+          'index': 0,
+          'delta': {
+            'type': 'input_json_delta',
+            'partial_json': '{"query":"test"}',
+          },
+        },
+        {'type': 'content_block_stop', 'index': 0},
+        {
+          'type': 'content_block_start',
+          'index': 1,
+          'content_block': {
+            'type': 'web_search_tool_result',
+            'tool_use_id': 'srv',
+            'content': [],
+          },
+        },
+        {'type': 'content_block_stop', 'index': 1},
+        {
+          'type': 'content_block_start',
+          'index': 2,
+          'content_block': {
+            'type': 'tool_use',
+            'id': 'client',
+            'name': 'f',
+            'input': {},
+          },
+        },
+        {
+          'type': 'content_block_delta',
+          'index': 2,
+          'delta': {'type': 'input_json_delta', 'partial_json': '{}'},
+        },
+        {'type': 'content_block_stop', 'index': 2},
+        {
+          'type': 'message_delta',
+          'delta': {'stop_reason': 'tool_use'},
+        },
+        {'type': 'message_stop'},
+      ];
+      final events = await client.decode(Stream.fromIterable(frames)).toList();
+      final assembler = ResponseAssembler();
+      for (final e in events) {
+        assembler.add(e);
+      }
+      expect(assembler.finish().calls.single.name, 'f');
+      final continuation = assembler.terminal!.continuation as List;
+      expect(continuation[0]['input'], {'query': 'test'});
+      expect(continuation[1]['type'], 'web_search_tool_result');
+    },
+  );
+}

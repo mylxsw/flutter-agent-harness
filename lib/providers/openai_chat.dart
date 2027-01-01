@@ -27,8 +27,9 @@ class OpenAiChatClient extends WireClient {
     super.publicAttributionHeaders,
     super.endpointPath,
     this.includeStreamUsage = true,
+    this.disableThinking = false,
   });
-  final bool includeStreamUsage;
+  final bool includeStreamUsage, disableThinking;
 
   @override
   String get adapter => 'openai-chat';
@@ -105,7 +106,9 @@ class OpenAiChatClient extends WireClient {
       if (streaming) 'stream': true,
       if (streaming && includeStreamUsage)
         'stream_options': {'include_usage': true},
-      if (thinkingEffort case final String effort) 'reasoning_effort': effort,
+      if (disableThinking) 'thinking': {'type': 'disabled'},
+      if (!disableThinking && thinkingEffort != null)
+        'reasoning_effort': thinkingEffort,
       if (maxOutputTokens != null) 'max_tokens': maxOutputTokens,
     };
   }
@@ -156,6 +159,10 @@ class OpenAiChatClient extends WireClient {
           yield ThinkingDelta(text);
         }
         if (m['content'] is String) yield TextDelta(m['content']);
+        for (final citation
+            in (m['annotations'] as List? ?? []).whereType<Json>()) {
+          yield CitationReported('openai-chat', citation);
+        }
         var index = 0;
         for (final call in m['tool_calls'] ?? []) {
           final f = call['function'];
