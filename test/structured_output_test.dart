@@ -212,6 +212,74 @@ void main() {
     expect(() => nested.decode('[[1],2]'), throwsFormatException);
   });
 
+  test('nested properties cannot annotate slash-delimited sibling names', () {
+    const draft = {r'$schema': 'https://json-schema.org/draft/2020-12/schema'};
+    const object = {
+      'properties': {
+        'a': {
+          'properties': {'b': true},
+          'unevaluatedProperties': false,
+        },
+      },
+    };
+    for (final rules in [
+      object,
+      {
+        'allOf': [object],
+      },
+    ]) {
+      final schema = OutputSchema({
+        ...draft,
+        ...rules,
+        'unevaluatedProperties': false,
+      });
+      expect(schema.decode('{"a":{"b":1}}'), {
+        'a': {'b': 1},
+      });
+      expect(
+        () => schema.decode('{"a":{"b":1},"a/b":2}'),
+        throwsFormatException,
+      );
+      expect(() => schema.decode('{"a":{"unknown":1}}'), throwsFormatException);
+    }
+    final annotated = OutputSchema({
+      ...draft,
+      'allOf': [
+        {
+          'unevaluatedProperties': {'type': 'integer'},
+        },
+      ],
+      'unevaluatedProperties': false,
+    });
+    expect(annotated.decode('{"a/b":1}'), {'a/b': 1});
+  });
+
+  test('percent-encoded pointers resolve the decoded key exactly once', () {
+    const draft = {r'$schema': 'https://json-schema.org/draft/2020-12/schema'};
+    for (final includeAlias in [false, true]) {
+      final schema = OutputSchema({
+        ...draft,
+        r'$defs': {
+          'a b/c': {'minimum': 10},
+          if (includeAlias) 'a%20b/c': {'minimum': 0},
+        },
+        r'$ref': r'#/$defs/a%20b~1c',
+      });
+      expect(schema.decode('10'), 10);
+      expect(() => schema.decode('5'), throwsFormatException);
+    }
+    final literalPercent = OutputSchema({
+      ...draft,
+      r'$defs': {
+        'a b/c': {'minimum': 0},
+        'a%20b/c': {'minimum': 10},
+      },
+      r'$ref': r'#/$defs/a%2520b~1c',
+    });
+    expect(literalPercent.decode('10'), 10);
+    expect(() => literalPercent.decode('5'), throwsFormatException);
+  });
+
   test('escaped pointer tokens select the decoded schema key', () {
     const draft = {r'$schema': 'https://json-schema.org/draft/2020-12/schema'};
     const defs = {
@@ -298,6 +366,63 @@ void main() {
       expect(
         () => OutputSchema.parse('{"number":1e-400}'),
         throwsFormatException,
+      );
+    },
+  );
+
+  test(
+    'whole-number tokens are checked against their actual integral value',
+    () async {
+      const intended = 1000000000000000100;
+      const actual = 1000000000000000128;
+      for (final spec in [
+        {'const': actual},
+        {'minimum': actual},
+        {'multipleOf': 128},
+      ]) {
+        final result = await generateStructured(
+          'extract',
+          client: _Model((_, _, _) => answer('1000000000000000100.0')),
+          schema: spec,
+          maxOutputRepairs: 0,
+        );
+        expect(
+          result,
+          failure(StructuredFailureKind.validation, 'answerValidation'),
+        );
+        expect(
+          (result as StructuredFailure).detail,
+          contains('precision loss'),
+        );
+        expect(OutputSchema(spec).decode('1000000000000000128.0'), actual);
+      }
+      expect(OutputSchema({'const': intended}).decode('$intended'), intended);
+    },
+  );
+
+  test(
+    'exact mixed numeric constraints distinguish neighboring whole numbers',
+    () {
+      const lower = 1000000000000000100;
+      const higher = '1000000000000000128.0';
+      for (final spec in [
+        {'const': lower},
+        {'maximum': lower},
+        {'exclusiveMinimum': lower + 28},
+      ]) {
+        expect(() => OutputSchema(spec).decode(higher), throwsFormatException);
+      }
+      expect(
+        () => OutputSchema({
+          'enum': [
+            [lower],
+          ],
+        }).decode('[$higher]'),
+        throwsFormatException,
+      );
+      expect(
+        OutputSchema({'uniqueItems': true}).decode('[$lower,$higher]'),
+        hasLength(2),
       );
     },
   );
@@ -616,6 +741,109 @@ void main() {
         failure(StructuredFailureKind.runFailed, 'replayedToolCall'),
       );
       expect((attempts, effects, approvals), (3, 1, 1));
+    },
+  );
+
+  Json checkpointCall(String id, String providerId) => {
+    'toolCallId': id,
+    'providerId': providerId,
+    'name': 'record',
+    'arguments': {'id': id},
+  };
+  final priorCall = checkpointCall('prior', 'c1');
+  const receipt = <String, Object?>{
+    'status': 'ok',
+    'value': 'already recorded',
+  };
+  final priorResult = {'role': 'tool', ...priorCall, 'result': receipt};
+
+  for (final (name, checkpoint, history, receipts) in [
+    (
+      'two pending checkpoint calls',
+      [checkpointCall('first', 'c1'), checkpointCall('second', 'c1')],
+      <Json>[],
+      <String, Json>{},
+    ),
+    (
+      'a pending checkpoint call and its historical provider ID',
+      [checkpointCall('pending', 'c1')],
+      [
+        priorResult,
+        {'role': 'user', 'text': 'Continue after the previous write'},
+      ],
+      <String, Json>{},
+    ),
+    (
+      'a pending checkpoint call and a later recorded result',
+      [checkpointCall('pending', 'c1'), priorCall],
+      <Json>[],
+      <String, Json>{'prior': receipt},
+    ),
+  ]) {
+    test('structured resume rejects replay across $name', () async {
+      var approvals = 0, effects = 0, requests = 0;
+      final log = MemoryLog();
+      final status = await Run(
+        log: log,
+        resumed: true,
+        history: history,
+        checkpointCalls: checkpoint,
+        completedCalls: receipts,
+        outputSchema: OutputSchema(_schema),
+        client: _Model((_, _, _) {
+          requests++;
+          return answer(_valid);
+        }),
+        tools: {
+          'record': Tool((_) => {'effect': ++effects}, diff: (_) => 'record'),
+        },
+        approve: (_) async {
+          approvals++;
+          return true;
+        },
+      ).execute('');
+      expect(status, 'failed');
+      expect(log.events.last, containsPair('reason', 'replayedToolCall'));
+      expect((approvals, effects, requests), (0, 0, 0));
+    });
+  }
+
+  test(
+    'structured resume recovers a receipt and dispatches a distinct call',
+    () async {
+      final log = MemoryLog(), effects = <String>[];
+      var approvals = 0;
+      final pending = checkpointCall('pending', 'c2');
+      final status = await Run(
+        log: log,
+        resumed: true,
+        checkpointCalls: [priorCall, pending],
+        completedCalls: {'prior': receipt},
+        outputSchema: OutputSchema(_schema),
+        client: _Model((history, _, _) {
+          final results = history.where((row) => row['role'] == 'tool');
+          expect(results.first['result'], receipt);
+          expect(results.last['toolCallId'], 'pending');
+          return answer(_valid);
+        }),
+        tools: {
+          'record': Tool((args) {
+            effects.add(args['id'] as String);
+            return {'status': 'ok'};
+          }, diff: (_) => 'record'),
+        },
+        approve: (_) async {
+          approvals++;
+          return true;
+        },
+      ).execute('');
+      expect(status, 'completed');
+      expect(approvals, 1);
+      expect(effects, ['pending']);
+      expect(
+        log.events.where((row) => row['recovered'] == true).single['result'],
+        receipt,
+      );
     },
   );
 

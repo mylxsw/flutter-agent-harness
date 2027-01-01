@@ -69,14 +69,13 @@ class _StrictValidator {
   _StrictValidator._(
     this._rootSchema, {
     Instance? evaluatedArray,
-    bool inEvaluatedPropertiesContext = false,
+    Instance? evaluatedObject,
     Map<JsonSchema, JsonSchema>? initialDynamicParents,
     required Set<(String, Uri)> activeReferences,
   }) : _refsEncountered = activeReferences {
     if (evaluatedArray != null) _pushEvaluatedItemsContext(evaluatedArray);
-    if (inEvaluatedPropertiesContext) {
-      _pushEvaluatedPropertiesContext();
-    }
+    if (evaluatedObject != null)
+      _pushEvaluatedPropertiesContext(evaluatedObject);
     if (initialDynamicParents != null) {
       _dynamicParents.addAll(initialDynamicParents);
     }
@@ -86,10 +85,10 @@ class _StrictValidator {
   // to an array element must never mark positions in its parent's array.
   final _evaluatedItemsContext = <({Instance instance, List<bool> items})>[];
 
-  /// Keep track of the evaluated properties contexts in a list, treating the list as a stack.
-  /// The context is a [Set] of [Instance], keeping track of the instances that have been evaluated
-  /// in a given context.
-  final List<Set<Instance>> _evaluatedPropertiesContext = [];
+  // Property names belong to one object, even when a literal name contains
+  // the same slash-delimited text as a path through a child object.
+  final _evaluatedPropertiesContext =
+      <({Instance instance, Set<String> keys})>[];
 
   /// Lexical and dynamic scopes align until a reference keyword is encountered.
   /// While following the reference keyword moves processing from one lexical scope into a different one,
@@ -104,10 +103,6 @@ class _StrictValidator {
   final _dynamicParents = Map<JsonSchema, JsonSchema>.identity();
 
   final Set<(String, Uri)> _refsEncountered;
-
-  get _evaluatedProperties => _evaluatedPropertiesContext.isNotEmpty
-      ? _evaluatedPropertiesContext.last
-      : <Instance>{};
 
   List<String> validate(Instance instance, {bool allErrors = false}) {
     _allErrors = allErrors;
@@ -153,7 +148,7 @@ class _StrictValidator {
     final exclusiveMinimum = schema.exclusiveMinimum;
 
     if (exclusiveMaximum != null) {
-      if (n >= exclusiveMaximum) {
+      if (_compareNumbers(n, exclusiveMaximum) >= 0) {
         _err(
           'exclusiveMaximum exceeded ($n >= $exclusiveMaximum)',
           instance.path,
@@ -162,13 +157,13 @@ class _StrictValidator {
       }
     }
     if (maximum != null) {
-      if (n > maximum) {
+      if (_compareNumbers(n, maximum) > 0) {
         _err('maximum exceeded ($n > $maximum)', instance.path, schema.path!);
       }
     }
 
     if (exclusiveMinimum != null) {
-      if (n <= exclusiveMinimum) {
+      if (_compareNumbers(n, exclusiveMinimum) <= 0) {
         _err(
           'exclusiveMinimum violated ($n <= $exclusiveMinimum)',
           instance.path,
@@ -177,7 +172,7 @@ class _StrictValidator {
       }
     }
     if (minimum != null) {
-      if (n < minimum) {
+      if (_compareNumbers(n, minimum) < 0) {
         _err('minimum violated ($n < $minimum)', instance.path, schema.path!);
       }
     }
@@ -193,21 +188,8 @@ class _StrictValidator {
   static bool _isDecimalMultiple(num value, num divisor) {
     if (divisor <= 0) return false;
     if (value is int && divisor is int) return value.remainder(divisor) == 0;
-    final (valueDigits, valueScale) = _decimalParts(value);
-    final (divisorDigits, divisorScale) = _decimalParts(divisor);
-    final scale = max(valueScale, divisorScale);
-    final ten = BigInt.from(10);
-    final numerator = valueDigits * ten.pow(scale - valueScale);
-    final denominator = divisorDigits * ten.pow(scale - divisorScale);
+    final (numerator, denominator) = _alignDecimals(value, divisor);
     return numerator.remainder(denominator) == BigInt.zero;
-  }
-
-  static (BigInt, int) _decimalParts(num value) {
-    final parts = value.toString().split('e');
-    final digits = parts.first.split('.');
-    final scale = digits.length == 1 ? 0 : digits.last.length;
-    final exponent = parts.length == 1 ? 0 : int.parse(parts.last);
-    return (BigInt.parse(digits.join()), scale - exponent);
   }
 
   void _typeValidation(JsonSchema schema, dynamic instance) {
@@ -225,7 +207,7 @@ class _StrictValidator {
 
   void _constValidation(JsonSchema schema, dynamic instance) {
     if (schema.hasConst &&
-        !DeepCollectionEquality().equals(instance.data, schema.constValue)) {
+        !_jsonEquality.equals(instance.data, schema.constValue)) {
       _err('const violated $instance', instance.path, schema.path!);
     }
   }
@@ -234,9 +216,7 @@ class _StrictValidator {
     final enumValues = schema.enumValues;
     if (enumValues?.isNotEmpty == true) {
       try {
-        enumValues!.singleWhere(
-          (v) => DeepCollectionEquality().equals(instance.data, v),
-        );
+        enumValues!.singleWhere((v) => _jsonEquality.equals(instance.data, v));
       } on StateError {
         _err('enum violated $instance', instance.path, schema.path!);
       }
@@ -377,10 +357,7 @@ class _StrictValidator {
       final penultimate = end - 1;
       for (int i = 0; i < penultimate; i++) {
         for (int j = i + 1; j < end; j++) {
-          if (DeepCollectionEquality().equals(
-            instance.data[i],
-            instance.data[j],
-          )) {
+          if (_jsonEquality.equals(instance.data[i], instance.data[j])) {
             _err(
               'uniqueItems violated: $instance [$i]==[$j]',
               instance.path,
@@ -451,16 +428,15 @@ class _StrictValidator {
     final validator = _StrictValidator._(
       s!,
       evaluatedArray: _evaluatedItems(instance) != null ? instance : null,
-      inEvaluatedPropertiesContext: _isInEvaluatedPropertiesContext,
+      evaluatedObject: _evaluatedProperties(instance) != null ? instance : null,
       initialDynamicParents: _dynamicParents,
       activeReferences: _refsEncountered,
     );
     final isValid = validator.validate(instance).isEmpty;
     if (isValid) {
       _mergeEvaluatedItems(instance, validator._evaluatedItems(instance));
-      if (_isInEvaluatedPropertiesContext) {
-        validator._evaluatedProperties.forEach((e) => _addEvaluatedProp(e));
-      }
+      final keys = validator._evaluatedProperties(instance);
+      if (keys != null) _evaluatedProperties(instance)?.addAll(keys);
     }
     return isValid;
   }
@@ -479,7 +455,8 @@ class _StrictValidator {
 
   void _validateAnyOf(JsonSchema schema, Instance instance) {
     bool anyOfValid = false;
-    if (_evaluatedItems(instance) == null && !_isInEvaluatedPropertiesContext) {
+    if (_evaluatedItems(instance) == null &&
+        _evaluatedProperties(instance) == null) {
       anyOfValid = schema.anyOf.any(
         (s) => _validateAndCaptureEvaluations(s, instance),
       );
@@ -563,11 +540,14 @@ class _StrictValidator {
       // Validate property names against the provided schema, if any.
       final propertyNamesSchema = schema.propertyNamesSchema;
       if (propertyNamesSchema != null) {
-        final propertyNamesInstance = Instance(k, path: '${instance.path}/$k');
+        final propertyNamesInstance = Instance(
+          k,
+          path: _propertyPath(instance, k),
+        );
         _validate(propertyNamesSchema, propertyNamesInstance);
       }
 
-      final newInstance = Instance(v, path: '${instance.path}/$k');
+      final newInstance = Instance(v, path: _propertyPath(instance, k));
 
       bool propCovered = false;
       final JsonSchema? propSchema = schema.properties[k];
@@ -584,12 +564,12 @@ class _StrictValidator {
       });
 
       if (propCovered) {
-        _addEvaluatedProp(newInstance);
+        _evaluatedProperties(instance)?.add(k);
       } else {
         final additionalPropertiesSchema = schema.additionalPropertiesSchema;
         if (additionalPropertiesSchema != null) {
           _validate(additionalPropertiesSchema, newInstance);
-          _addEvaluatedProp(newInstance);
+          _evaluatedProperties(instance)?.add(k);
         } else if (propMustValidate) {
           _err(
             'unallowed additional property $k',
@@ -597,7 +577,7 @@ class _StrictValidator {
             '${schema.path!}/additionalProperties',
           );
         } else if (schema.additionalPropertiesBool == true) {
-          _addEvaluatedProp(newInstance);
+          _evaluatedProperties(instance)?.add(k);
         }
       }
     });
@@ -612,8 +592,6 @@ class _StrictValidator {
             instance.path,
             '${schema.path!}/dependencies',
           );
-        } else {
-          _addEvaluatedProp(instance);
         }
       }
     });
@@ -628,8 +606,6 @@ class _StrictValidator {
             instance.path,
             otherSchema.path!,
           );
-        } else {
-          _addEvaluatedProp(instance);
         }
       }
     });
@@ -667,7 +643,7 @@ class _StrictValidator {
           // Another error for the property on the root object. (Allows consumers to identify errors for individual fields)
           _err(
             'required prop missing: $prop from $instance',
-            '${instance.path}/$prop',
+            _propertyPath(instance, prop),
             '${schema.path!}/required',
           );
         }
@@ -682,21 +658,20 @@ class _StrictValidator {
 
     final unevaluatedProperties = schema.unevaluatedProperties;
     if (unevaluatedProperties != null) {
-      if (schema.unevaluatedProperties?.schemaBool == true) {
-        instance.data.forEach((k, v) {
-          var i = Instance(v, path: '${instance.path}/$k');
-          _addEvaluatedProp(i);
-        });
-      } else {
-        instance.data.forEach((k, v) {
-          var i = Instance(v, path: '${instance.path}/$k');
-          if (!_evaluatedProperties.contains(i)) {
-            _validate(unevaluatedProperties, i);
-          }
-        });
-      }
+      final evaluated = _evaluatedProperties(instance)!;
+      instance.data.forEach((key, value) {
+        if (evaluated.contains(key)) return;
+        _validate(
+          unevaluatedProperties,
+          Instance(value, path: _propertyPath(instance, key)),
+        );
+        evaluated.add(key);
+      });
     }
   }
+
+  static String _propertyPath(Instance instance, String key) =>
+      "${instance.path}/${key.replaceAll('~', '~0').replaceAll('/', '~1')}";
 
   /// Find the furthest away parent [JsonSchema] the that is a recursive anchor
   /// or null of there is no recursiveAnchor found.
@@ -748,9 +723,10 @@ class _StrictValidator {
 
   void _validate(JsonSchema schema, Instance instance) {
     final trackItems = instance.data is List && schema.unevaluatedItems != null;
-    final trackProperties = schema.unevaluatedProperties != null;
+    final trackProperties =
+        instance.data is Map && schema.unevaluatedProperties != null;
     if (trackItems) _pushEvaluatedItemsContext(instance);
-    if (trackProperties) _pushEvaluatedPropertiesContext();
+    if (trackProperties) _pushEvaluatedPropertiesContext(instance);
     try {
       _validateSchema(schema, instance);
     } finally {
@@ -758,7 +734,10 @@ class _StrictValidator {
         final checked = _evaluatedItemsContext.removeLast();
         _mergeEvaluatedItems(instance, checked.items);
       }
-      if (trackProperties) _popEvaluatedPropertiesContext();
+      if (trackProperties) {
+        final checked = _evaluatedPropertiesContext.removeLast();
+        _evaluatedProperties(instance)?.addAll(checked.keys);
+      }
     }
   }
 
@@ -897,29 +876,15 @@ class _StrictValidator {
     }
   }
 
-  //////
-  // Helper functions to deal with unevaluatedProperties.
-  //////
-
-  _pushEvaluatedPropertiesContext() {
-    _evaluatedPropertiesContext.add(<Instance>{});
+  void _pushEvaluatedPropertiesContext(Instance instance) {
+    _evaluatedPropertiesContext.add((instance: instance, keys: <String>{}));
   }
 
-  _popEvaluatedPropertiesContext() {
-    var last = _evaluatedPropertiesContext.removeLast();
-    if (_evaluatedPropertiesContext.isNotEmpty) {
-      _evaluatedPropertiesContext.last.addAll(last);
-    }
-  }
-
-  bool get _isInEvaluatedPropertiesContext =>
-      _evaluatedPropertiesContext.isNotEmpty;
-
-  void _addEvaluatedProp(Instance i) {
-    if (_evaluatedPropertiesContext.isNotEmpty) {
-      var context = _evaluatedPropertiesContext.last;
-      context.add(i);
-    }
+  Set<String>? _evaluatedProperties(Instance instance) {
+    final frame = _evaluatedPropertiesContext.lastOrNull;
+    return frame != null && identical(frame.instance, instance)
+        ? frame.keys
+        : null;
   }
 
   JsonSchema? _setDynamicParent(JsonSchema child, JsonSchema? dynamicParent) {
@@ -944,11 +909,53 @@ class _StrictValidator {
   late bool _allErrors;
 }
 
+// Mixed int/double comparisons can round a neighboring int to the same
+// double. Compare their schema values as decimals before testing a constraint.
+int _compareNumbers(num left, num right) {
+  if (left is int && right is int) return left.compareTo(right);
+  final (a, b) = _alignDecimals(left, right);
+  return a.compareTo(b);
+}
+
+(BigInt, BigInt) _alignDecimals(num left, num right) {
+  final (leftDigits, leftScale) = _decimalParts(left);
+  final (rightDigits, rightScale) = _decimalParts(right);
+  final scale = max(leftScale, rightScale);
+  final ten = BigInt.from(10);
+  return (
+    leftDigits * ten.pow(scale - leftScale),
+    rightDigits * ten.pow(scale - rightScale),
+  );
+}
+
+(BigInt, int) _decimalParts(num value) {
+  if (value.remainder(1) == 0) return (BigInt.from(value), 0);
+  final parts = value.toString().split('e');
+  final digits = parts.first.split('.');
+  final scale = digits.length == 1 ? 0 : digits.last.length;
+  final exponent = parts.length == 1 ? 0 : int.parse(parts.last);
+  return (BigInt.parse(digits.join()), scale - exponent);
+}
+
+const _jsonEquality = DeepCollectionEquality(_JsonScalarEquality());
+
+final class _JsonScalarEquality extends DefaultEquality<Object?> {
+  const _JsonScalarEquality();
+
+  @override
+  bool equals(Object? left, Object? right) => left is num && right is num
+      ? _compareNumbers(left, right) == 0
+      : super.equals(left, right);
+
+  @override
+  int hash(Object? value) => value is num ? 0 : super.hash(value);
+}
+
 /// Resolve the pointer's document first, then apply RFC 6901 token decoding
 /// before looking up any object key. The upstream resolver tries literal keys
 /// first, which can select a different schema when escaped keys collide.
 JsonSchema _resolveReference(JsonSchema source, Uri reference) {
-  final fragment = reference.fragment;
+  final fragment = Uri.decodeComponent(reference.fragment);
   if (!fragment.startsWith('/')) return source.resolvePath(reference);
 
   final base = source.resolvePath(reference.replace(fragment: ''));
@@ -968,10 +975,7 @@ JsonSchema _resolveReference(JsonSchema source, Uri reference) {
     };
   }
   if (compiled is JsonSchema &&
-      const DeepCollectionEquality().equals(
-        raw,
-        compiled.schemaMap ?? compiled.schemaBool,
-      )) {
+      _jsonEquality.equals(raw, compiled.schemaMap ?? compiled.schemaBool)) {
     return compiled;
   }
 
@@ -979,10 +983,7 @@ JsonSchema _resolveReference(JsonSchema source, Uri reference) {
   // Only trust that lookup when it matches the decoded pointer's raw target.
   if (raw is Map || raw is bool) {
     final target = source.resolvePath(reference);
-    if (const DeepCollectionEquality().equals(
-      raw,
-      target.schemaMap ?? target.schemaBool,
-    )) {
+    if (_jsonEquality.equals(raw, target.schemaMap ?? target.schemaBool)) {
       return target;
     }
   }

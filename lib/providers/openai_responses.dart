@@ -139,7 +139,8 @@ class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
     final reasoning = <int, Json>{};
     final calls = <int, _ResponseCall>{};
-    var refusal = false, incompleteItem = false, terminal = false;
+    var refusal = false, terminal = false;
+    final items = _ResponseItems();
     final text = _ResponseText();
     final summaries = <(int, int), StringBuffer>{};
     String summarySuffix(int index, int part, String text) {
@@ -187,23 +188,36 @@ class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
         });
       }
       final item = frame['item'], index = frame['output_index'] as int? ?? 0;
+      if (event == 'response.output_item.added' ||
+          event == 'response.output_item.done') {
+        items.observe(
+          index,
+          item as Json,
+          finalItem: event == 'response.output_item.done',
+        );
+      }
       switch (event) {
         case 'response.output_text.delta':
+          items.observePart(index, 'message', frame);
           final part = frame['content_index'] as int? ?? 0;
           final delta = frame['delta'] as String;
           text.add((index, part), delta);
           yield TextDelta(delta);
         case 'response.output_text.done':
+          items.observePart(index, 'message', frame);
           final part = frame['content_index'] as int? ?? 0;
           for (final delta in text.complete((index, part), frame['text'])) {
             yield delta;
           }
         case 'response.refusal.delta':
+          items.observePart(index, 'message', frame);
           refusal = true;
           yield TextDelta(frame['delta']);
         case 'response.refusal.done':
+          items.observePart(index, 'message', frame);
           refusal = true;
         case 'response.content_part.added' || 'response.content_part.done':
+          items.observePart(index, 'message', frame);
           final part = frame['part'] as Json;
           refusal |= part['type'] == 'refusal';
           if (event == 'response.content_part.done' &&
@@ -221,7 +235,6 @@ class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
             item,
           ).any((part) => part['type'] == 'refusal');
         case 'response.output_item.done' when item['type'] == 'message':
-          incompleteItem |= _incompleteItem(item);
           final parts = _messageParts(item);
           refusal |= parts.any((part) => part['type'] == 'refusal');
           for (final (position, part) in parts.indexed) {
@@ -238,18 +251,19 @@ class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
           if (calls.containsKey(index)) throw const ModelError('protocol');
           final call = calls[index] = _ResponseCall(item);
           final arguments = item['arguments'] as String? ?? '';
-          call.add(frame, arguments);
+          call.add(arguments);
           yield CallFragment(index, arguments, name: call.name, id: call.id);
         case 'response.function_call_arguments.delta':
+          items.observePart(index, 'function_call', frame);
           final call = calls[index] ?? (throw const ModelError('protocol'));
           final delta = frame['delta'] as String;
-          call.add(frame, delta);
+          call.add(delta);
           yield CallFragment(index, delta);
         case 'response.function_call_arguments.done':
+          items.observePart(index, 'function_call', frame);
           final call = calls[index] ?? (throw const ModelError('protocol'));
           call.complete(frame);
         case 'response.output_item.done' when item['type'] == 'function_call':
-          incompleteItem |= _incompleteItem(item);
           final call = calls[index] ?? (throw const ModelError('protocol'));
           if (!_incompleteItem(item)) call.complete(item, finalItem: true);
         case 'response.reasoning_summary_text.delta':
@@ -283,9 +297,9 @@ class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
           if (output != null) {
             for (final (i, rawItem) in output.indexed) {
               final entry = rawItem as Json;
+              items.observe(i, entry, finalItem: true);
               switch (entry['type']) {
                 case 'message':
-                  incompleteItem |= _incompleteItem(entry);
                   for (final (position, part) in _messageParts(entry).indexed) {
                     if (part['type'] == 'refusal') {
                       refusal = true;
@@ -303,7 +317,6 @@ class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
                     }
                   }
                 case 'function_call':
-                  incompleteItem |= _incompleteItem(entry);
                   finalCalls[i] = entry;
                 case 'reasoning':
                   reasoning.putIfAbsent(i, () => entry);
@@ -318,7 +331,7 @@ class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
               (!response.containsKey('status') ||
                   response['status'] == 'completed') &&
               details == null &&
-              !incompleteItem;
+              !items.incomplete;
           if (completed && !refusal) {
             if (streaming && output != null) {
               for (final delta in text.verify(snapshot)) {
@@ -379,6 +392,43 @@ class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
   }
 }
 
+/// Tracks item identity from its first wire event through the final snapshot.
+final class _ResponseItems {
+  final _byIndex = <int, ({String type, String? id})>{};
+  final _indicesById = <String, int>{};
+  var incomplete = false;
+
+  void observe(int index, Json item, {required bool finalItem}) {
+    final type = item['type'] as String;
+    _bind(index, type, item['id'] as String?);
+    if ((type == 'message' || type == 'function_call') &&
+        item.containsKey('status')) {
+      final status = item['status'];
+      incomplete |=
+          status != 'completed' && (finalItem || status != 'in_progress');
+    }
+  }
+
+  void observePart(int index, String type, Json frame) {
+    final id = frame['item_id'] as String?;
+    // Some compatible endpoints omit addressing on text-only frames.
+    if (id != null || frame.containsKey('output_index')) _bind(index, type, id);
+  }
+
+  void _bind(int index, String type, String? id) {
+    final prior = _byIndex[index];
+    if (prior != null &&
+        (prior.type != type ||
+            prior.id != null && id != null && prior.id != id)) {
+      throw const ModelError('protocol');
+    }
+    if (id != null && _indicesById.putIfAbsent(id, () => index) != index) {
+      throw const ModelError('protocol');
+    }
+    _byIndex[index] = (type: type, id: prior?.id ?? id);
+  }
+}
+
 bool _incompleteItem(Json item) =>
     item.containsKey('status') && item['status'] != 'completed';
 
@@ -396,33 +446,22 @@ String _finalArguments(Json item) {
 final class _ResponseCall {
   _ResponseCall(Json item)
     : id = item['call_id'] as String,
-      name = item['name'] as String,
-      itemId = item['id'] as String? {
+      name = item['name'] as String {
     if (id.isEmpty || name.isEmpty) throw const ModelError('protocol');
   }
 
   final String id, name;
-  final String? itemId;
   final _arguments = StringBuffer();
   bool finished = false;
 
-  void add(Json frame, String delta) {
-    if (finished ||
-        (itemId != null &&
-            frame.containsKey('item_id') &&
-            frame['item_id'] != itemId)) {
-      throw const ModelError('protocol');
-    }
+  void add(String delta) {
+    if (finished) throw const ModelError('protocol');
     _arguments.write(delta);
   }
 
   void complete(Json frame, {bool finalItem = false}) {
-    final itemKey = finalItem ? 'id' : 'item_id';
     if ((finalItem || frame.containsKey('name')) && frame['name'] != name ||
         (finalItem || frame.containsKey('call_id')) && frame['call_id'] != id ||
-        itemId != null &&
-            frame.containsKey(itemKey) &&
-            frame[itemKey] != itemId ||
         _finalArguments(frame) != _arguments.toString()) {
       throw const ModelError('protocol');
     }

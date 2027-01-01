@@ -377,28 +377,34 @@ void main() {
   );
 
   test(
-    'task output rejects a rounded numeric token before redaction',
+    'task output rejects rounded decimal and integral tokens before redaction',
     () async {
-      final owner = scope(
-        () => _Model((_, _, _) async* {
-          yield TextDelta('{"value":0.30000000000000001}');
-          yield AttemptCompleted('endTurn', 'stop');
-        }),
-      );
-      final task = runtime.dispatch(
-        owner,
-        request(
-          'precise value',
-          extra: {
-            'outputSchema': {
-              'properties': {
-                'value': {'multipleOf': 0.1},
+      for (final (value, constraint) in [
+        ('0.30000000000000001', {'multipleOf': 0.1}),
+        ('1000000000000000100.0', {'const': 1000000000000000128}),
+      ]) {
+        final owner = scope(
+          () => _Model((_, _, _) async* {
+            yield TextDelta('{"value":$value}');
+            yield AttemptCompleted('endTurn', 'stop');
+          }),
+        );
+        final task = runtime.dispatch(
+          owner,
+          request(
+            'precise value $value',
+            extra: {
+              'outputSchema': {
+                'properties': {'value': constraint},
               },
             },
-          },
-        ),
-      );
-      expect(await settled(task), containsPair('reason', 'invalidTaskOutput'));
+          ),
+        );
+        expect(
+          await settled(task),
+          containsPair('reason', 'invalidTaskOutput'),
+        );
+      }
     },
   );
 

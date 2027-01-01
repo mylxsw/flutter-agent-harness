@@ -73,7 +73,7 @@ final class OutputSchema {
         final match = _number.matchAsPrefix(source, offset)!;
         final token = match.group(0)!;
         final parsed = jsonDecode(token) as num;
-        if (_decimalValue(token) != _decimalValue(parsed.toString())) {
+        if (!_retainsDecimalValue(token, parsed)) {
           throw const FormatException(
             'Schema validation requires JSON numbers without precision loss.',
           );
@@ -81,6 +81,17 @@ final class OutputSchema {
         offset = match.end - 1;
       }
     }
+  }
+
+  static bool _retainsDecimalValue(String token, num parsed) {
+    final decimal = _decimalValue(token);
+    if (decimal.$2 < BigInt.zero) {
+      return decimal == _decimalValue(parsed.toString());
+    }
+    // Shortest double formatting can print the same decimal token even
+    // when the underlying whole number is different.
+    if (!parsed.isFinite || parsed.remainder(1) != 0) return false;
+    return decimal == _decimalValue(BigInt.from(parsed).toString());
   }
 
   static final _exponentMarker = RegExp('[eE]');

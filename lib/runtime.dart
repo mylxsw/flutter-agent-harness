@@ -922,16 +922,13 @@ class Run {
         nativeSchema is Json &&
         client is StructuredModelClient;
     var outputRepairs = 0;
+    final restoredToolResults =
+        schema == null || !resumed && checkpointCalls.isEmpty
+        ? const <Json>[]
+        : this.history.where((row) => row['role'] == 'tool').toList();
     final dispatchedProviderIds = <String>{
-      if (schema != null)
-        for (final call in checkpointCalls)
-          if (call['providerId'] case final String id) id,
-      if (schema != null && resumed)
-        for (final message in this.history.reversed.takeWhile(
-          (row) => row['role'] != 'user',
-        ))
-          if (message['role'] == 'tool')
-            if (message['providerId'] case final String id) id,
+      for (final row in restoredToolResults)
+        if (row['providerId'] case final String id) id,
     };
     String? repairFeedback;
 
@@ -1934,6 +1931,30 @@ class Run {
               ? toolCheckpoint
               : null,
         );
+      }
+      if (schema != null) {
+        final toolCallIds = <String>{
+          ...completedCalls.keys,
+          for (final result in restoredToolResults)
+            if (result['toolCallId'] case final String id) id,
+        };
+        // Reserve IDs for receipts before checking pending calls, even if a
+        // receipt appears later in the batch. Its existing result is reusable.
+        for (final call in checkpointCalls) {
+          if (call['providerId'] case final String id
+              when completedCalls.containsKey(call['toolCallId'])) {
+            dispatchedProviderIds.add(id);
+          }
+        }
+        for (final call in checkpointCalls) {
+          final id = call['toolCallId'] as String;
+          if (completedCalls.containsKey(id)) continue;
+          final providerId = call['providerId'] as String?;
+          if (!toolCallIds.add(id) ||
+              providerId != null && !dispatchedProviderIds.add(providerId)) {
+            return finish('failed', {'reason': 'replayedToolCall'});
+          }
+        }
       }
       // Durable replay already restored the entire assistant message. A
       // standalone Run can instead be given only the checkpoint.

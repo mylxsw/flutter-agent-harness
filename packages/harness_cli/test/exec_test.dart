@@ -858,6 +858,8 @@ fi
         ({'multipleOf': 0.1}, '0.3', true),
         ({'multipleOf': 0.1}, '0.30000000000000001', false),
         ({'multipleOf': 0.1}, '1e-400', false),
+        ({'const': 1000000000000000128}, '1000000000000000100.0', false),
+        ({'maximum': 1000000000000000100}, '1000000000000000128.0', false),
       ]) {
         schema.writeAsStringSync(jsonEncode(spec));
         final result = await run(flags, clients: _Answer(value));

@@ -161,11 +161,15 @@ Json _completedResponse(List<Json> output) => {
   'response': {'status': 'completed', 'output': output},
 };
 
-List<Json> _streamedCall(Json finalCall, {Json? done}) => [
+List<Json> _streamedCall(
+  Json finalCall, {
+  Json? done,
+  String addedStatus = 'in_progress',
+}) => [
   {
     'type': 'response.output_item.added',
     'output_index': 0,
-    'item': {..._responseCall, 'arguments': '', 'status': 'in_progress'},
+    'item': {..._responseCall, 'arguments': '', 'status': addedStatus},
   },
   {
     'type': 'response.function_call_arguments.delta',
@@ -486,6 +490,18 @@ void main() {
       StructuredFailureKind.incomplete,
     ),
     (
+      'added message is incomplete',
+      <Json>[
+        {
+          'type': 'response.output_item.added',
+          'item': {'type': 'message', 'status': 'incomplete'},
+        },
+      ],
+      'completed',
+      '42',
+      StructuredFailureKind.incomplete,
+    ),
+    (
       'done message is incomplete',
       <Json>[
         {
@@ -646,6 +662,29 @@ void main() {
         },
       ],
       false,
+    ),
+    (
+      'incomplete added call',
+      _streamedCall(_responseCall, addedStatus: 'incomplete'),
+      true,
+    ),
+    (
+      'done item changes a call to a message',
+      _streamedCall(
+        _responseCall,
+        done: {
+          'type': 'message',
+          'id': _responseCall['id'],
+          'status': 'completed',
+          'content': [],
+        },
+      ),
+      true,
+    ),
+    (
+      'snapshot changes an observed item ID',
+      _streamedCall({..._responseCall, 'id': 'different-item'}),
+      true,
     ),
     (
       'incomplete final call',
