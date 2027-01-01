@@ -4,6 +4,59 @@ Use `flutter_agent_harness` from Dart code in your Flutter app. The package
 does not depend on Flutter. Keep UI state in the host and close session and
 capability resources when their owner is disposed.
 
+## Generate structured output
+
+Use `generateStructured` for an extraction or another turn that must return a
+JSON value. The optional decoder converts validated JSON to your Dart type.
+
+```dart
+import 'package:flutter_agent_harness/harness.dart';
+
+Future<StructuredResult<String>> extractCity(ModelClient client, String text) =>
+    generateStructured(
+      text,
+      client: client,
+      schema: {
+        'type': 'object',
+        'properties': {
+          'city': {'type': 'string'},
+        },
+        'required': ['city'],
+        'additionalProperties': false,
+      },
+      decode: (json) => (json as Json)['city'] as String,
+    );
+
+Future<void> showCity(ModelClient client, String text) async {
+  switch (await extractCity(client, text)) {
+    case StructuredSuccess(:final value):
+      print(value);
+    case StructuredFailure(:final kind, :final reason):
+      print('$kind ($reason)');
+  }
+}
+```
+
+Omit `decode` to receive the validated JSON value. The same API accepts images,
+tools, an approval callback, a cancellation token, and a deadline. Use
+`maxTurns` to bound model requests, `maxOutputRepairs` to bound validation
+feedback, and `tokenBudget` to gate requests by estimated token usage. The
+SDK also checks the usage reported by the provider before returning a result.
+
+The four built-in adapters request native output constraints with the given
+schema. Models that reject the native format can continue with a JSON prompt.
+Set `preferNativeOutput: false` for an endpoint known to require prompt-only
+output. A refusal returns a typed failure. Truncation and invalid JSON can
+consume a repair attempt. Every final value is checked locally against the
+original schema before the decoder runs. Local references and recognized
+formats are validated, and external references must be bundled into the
+schema. Draft 7 is the default dialect. Parsed JSON numbers must retain their
+decimal value in Dart. Tokens that would round, overflow, or underflow fail
+validation.
+
+For an embedded run with a host-owned event log, pass
+`outputSchema: OutputSchema(schema)` to `Run`.
+
 ## Consume turn events
 
 Create a `DurableSession` over a `SessionRepository`, or use `SessionStore`

@@ -5,7 +5,7 @@ import 'dart:io';
 import 'package:flutter_agent_harness/runtime.dart';
 import 'package:flutter_agent_harness/engine.dart' show HarnessEngine;
 import 'package:flutter_agent_harness/policy.dart' show parsePermissionMode;
-import 'package:json_schema/json_schema.dart';
+import 'package:flutter_agent_harness/output_schema.dart';
 import 'package:path/path.dart' as p;
 
 import 'agent_settings.dart';
@@ -32,7 +32,7 @@ int execFailure(
 int execArgumentError(Terminal terminal, String message) =>
     ExecView(terminal, json: true).fail(1, message);
 
-({Directory workspace, ExecOptions execution, JsonSchema? schema})
+({Directory workspace, ExecOptions execution, OutputSchema? schema})
 validateExecOptions(Settings config) {
   final flags = config.flags;
   if (flags.containsKey('--resume') ||
@@ -198,44 +198,32 @@ int? _budgetMicros(String? value) {
   return micros;
 }
 
-JsonSchema _schema(File file) {
+OutputSchema _schema(File file) {
   try {
-    return JsonSchema.create(file.readAsStringSync());
+    return OutputSchema(OutputSchema.parse(file.readAsStringSync()));
   } on Exception {
-    throw const FormatException('Could not load a valid JSON Schema.');
-  } on ArgumentError {
     throw const FormatException('Could not load a valid JSON Schema.');
   }
 }
 
-String _validatedOutput(JsonSchema schema, Settings config, String answer) {
-  final Object? value;
-  try {
-    value = jsonDecode(answer);
-  } on FormatException {
-    throw const FormatException('Schema validation requires a JSON answer.');
-  }
+String _validatedOutput(OutputSchema schema, Settings config, String answer) {
   // Check the canonical form that can be written to stdout and the journal.
-  final String output;
-  try {
-    output = config.redact(jsonEncode(value));
-  } on JsonUnsupportedObjectError {
-    throw const FormatException(
-      'Schema validation requires finite JSON numbers.',
-    );
-  }
-  final bool valid;
-  try {
-    valid = schema.validate(jsonDecode(output)).isValid;
-  } catch (_) {
-    throw const FormatException(
-      'Could not validate the answer against the JSON Schema.',
-    );
-  }
-  if (!valid)
-    throw const FormatException('Answer does not match the JSON Schema.');
+  final output = config.redact(_encodeExactJson(OutputSchema.parse(answer)));
+  schema.decode(output);
   return output;
 }
+
+// Dart's shortest double rendering can spell a different whole number.
+// Keep integral doubles exact while retaining their JSON number syntax.
+String _encodeExactJson(Object? value) => switch (value) {
+  final double number
+      when number.isFinite && number != 0 && number.remainder(1) == 0 =>
+    '${BigInt.from(number)}.0',
+  final Map<String, dynamic> object =>
+    '{${object.entries.map((entry) => '${jsonEncode(entry.key)}:${_encodeExactJson(entry.value)}').join(',')}}',
+  final List<Object?> array => '[${array.map(_encodeExactJson).join(',')}]',
+  _ => jsonEncode(value),
+};
 
 Future<String> readExecInput(Terminal terminal, Cancellation cancel) async {
   final real = terminal is IoTerminal;
@@ -268,7 +256,7 @@ final class ExecView implements AgentView {
   void emit(String type, [Json fields = const {}]) {
     if (!json) return;
     terminal.write(
-      '${jsonEncode({'type': type, if (sessionId != null) 'sessionId': sessionId, if (turnId != null) 'turnId': turnId, ...fields})}\n',
+      '${_encodeExactJson({'type': type, if (sessionId != null) 'sessionId': sessionId, if (turnId != null) 'turnId': turnId, ...fields})}\n',
     );
   }
 

@@ -4,7 +4,7 @@ import '../runtime.dart';
 import '../model.dart';
 import '../http_transport.dart';
 
-class AnthropicClient extends WireClient {
+class AnthropicClient extends WireClient with StructuredWireOutput {
   @override
   Map<String, String> get errorKinds => const {
     'rate_limit_error': 'rateLimited',
@@ -230,6 +230,18 @@ class AnthropicClient extends WireClient {
         ],
     };
   }
+
+  @override
+  Json structuredRequest(
+    List<Json> messages,
+    Map<String, Json> tools,
+    Json outputSchema,
+  ) => {
+    ...request(messages, tools),
+    'output_config': {
+      'format': {'type': 'json_schema', 'schema': outputSchema},
+    },
+  };
 
   @override
   Stream<ModelDelta> decode(Stream<Json> frames) async* {

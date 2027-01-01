@@ -837,6 +837,79 @@ fi
     },
   );
 
+  test(
+    'exec enforces numeric bounds and formats inside modern branches',
+    () async {
+      final schema = File('${root.path}/schema.json');
+      final flags = ['exec', '--json', '--schema', schema.path, 'answer'];
+      for (final (spec, value, valid) in [
+        ({'minimum': 10, 'exclusiveMinimum': 0}, '5', false),
+        (
+          {
+            r'$schema': 'https://json-schema.org/draft/2020-12/schema',
+            'anyOf': [
+              {'type': 'string', 'format': 'email'},
+              {'type': 'null'},
+            ],
+          },
+          '"invalid"',
+          false,
+        ),
+        ({'multipleOf': 0.1}, '0.3', true),
+        ({'multipleOf': 0.1}, '0.30000000000000001', false),
+        ({'multipleOf': 0.1}, '1e-400', false),
+        ({'const': 1000000000000000128}, '1000000000000000100.0', false),
+        ({'maximum': 1000000000000000100}, '1000000000000000128.0', false),
+      ]) {
+        schema.writeAsStringSync(jsonEncode(spec));
+        final result = await run(flags, clients: _Answer(value));
+        expect(result.code, valid ? 0 : 1, reason: result.errors);
+        final rows = events(result.out);
+        if (valid) {
+          expect(rows.last['answer'], 0.3);
+        } else {
+          expect(rows.last, isNot(contains('answer')));
+          expect(
+            rows.map((row) => row['type']),
+            isNot(contains('assistant_delta')),
+          );
+        }
+      }
+    },
+  );
+
+  test(
+    'exec retains exact integral doubles in JSON output and the journal',
+    () async {
+      final schema = File('${root.path}/schema.json')
+        ..writeAsStringSync(
+          '{"properties":{"values":{"prefixItems":[{"const":1000000000000000128},'
+          '{"type":"number"}]}},"\$schema":"https://json-schema.org/draft/2020-12/schema"}',
+        );
+      const answer = '{"values":[1000000000000000128.0,9223372036854775808.0]}';
+      final result = await run([
+        'exec',
+        '--json',
+        '--schema',
+        schema.path,
+        'answer',
+      ], clients: const _Answer(answer));
+      expect(result.code, 0, reason: result.errors);
+      final rows = events(result.out);
+      final finalAnswer = rows.last['answer'] as Json;
+      final values = finalAnswer['values'] as List;
+      expect(BigInt.from(values[0] as num), BigInt.from(1000000000000000128));
+      expect(BigInt.from(values[1] as num), BigInt.one << 63);
+      expect(result.out, contains('"answer":$answer'));
+      expect(
+        recorded(
+          rows.first['sessionId'],
+        ).finishes[rows.last['turnId']]?['answer'],
+        answer,
+      );
+    },
+  );
+
   test('default approval and plan refusal exit 2 without writing', () async {
     for (final flags in [
       ['--permission-mode', 'default'],
