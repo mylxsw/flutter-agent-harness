@@ -276,6 +276,47 @@ void main() {
     },
   );
 
+  test('task output enforces references, patterns, and formats', () async {
+    const schema = {
+      'type': 'object',
+      'properties': {
+        'email': {r'$ref': '#/definitions/contact'},
+      },
+      'required': ['email'],
+      'definitions': {
+        'contact': {
+          'type': 'string',
+          'pattern': r'@example\.com$',
+          'format': 'email',
+        },
+      },
+    };
+    for (final (email, valid) in [
+      ('reader@example.com', true),
+      ('reader@invalid.com', false),
+      ('@example.com', false),
+    ]) {
+      final owner = scope(
+        () => _Model((_, _, _) async* {
+          yield TextDelta(jsonEncode({'email': email}));
+          yield AttemptCompleted('endTurn', 'stop');
+        }),
+      );
+      final task = runtime.dispatch(
+        owner,
+        request(email, extra: {'outputSchema': schema}),
+      );
+      final result = await settled(task);
+      if (valid) {
+        expect(result['output'], {'email': email});
+      } else {
+        expect(result, containsPair('state', 'failed'));
+        expect(result, containsPair('reason', 'invalidTaskOutput'));
+        expect(result['output'], isNull);
+      }
+    }
+  });
+
   for (final expected in [
     TaskState.timedOut,
     TaskState.cancelled,

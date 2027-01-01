@@ -4,7 +4,7 @@ import '../runtime.dart';
 import '../model.dart';
 import '../http_transport.dart';
 
-class OpenAiChatClient extends WireClient {
+class OpenAiChatClient extends WireClient with StructuredWireOutput {
   @override
   Map<String, String> get errorKinds => const {
     'insufficient_quota': 'quotaExhausted',
@@ -109,6 +109,23 @@ class OpenAiChatClient extends WireClient {
       if (maxOutputTokens != null) 'max_tokens': maxOutputTokens,
     };
   }
+
+  @override
+  Json structuredRequest(
+    List<Json> messages,
+    Map<String, Json> tools,
+    Json outputSchema,
+  ) => {
+    ...request(messages, tools),
+    'response_format': {
+      'type': 'json_schema',
+      'json_schema': {
+        'name': 'structured_output',
+        'strict': true,
+        'schema': outputSchema,
+      },
+    },
+  };
 
   @override
   Stream<ModelDelta> decode(Stream<Json> frames) async* {

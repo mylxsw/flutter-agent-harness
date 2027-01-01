@@ -4,7 +4,7 @@ import '../runtime.dart';
 import '../model.dart';
 import '../http_transport.dart';
 
-class OpenAiResponsesClient extends WireClient {
+class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
   @override
   Map<String, String> get errorKinds => const {
     'insufficient_quota': 'quotaExhausted',
@@ -91,6 +91,23 @@ class OpenAiResponsesClient extends WireClient {
           },
       ],
   };
+  @override
+  Json structuredRequest(
+    List<Json> messages,
+    Map<String, Json> tools,
+    Json outputSchema,
+  ) => {
+    ...request(messages, tools),
+    'text': {
+      'format': {
+        'type': 'json_schema',
+        'name': 'structured_output',
+        'strict': true,
+        'schema': outputSchema,
+      },
+    },
+  };
+
   @override
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
     final reasoning = <int, Json>{}, fragments = <int, StringBuffer>{};
@@ -231,6 +248,11 @@ class OpenAiResponsesClient extends WireClient {
             throw const ModelError('protocol');
           if (response['output'] case final List output) {
             for (final (i, entry) in output.indexed) {
+              if (entry is Json && entry['type'] == 'message') {
+                refusal |= (entry['content'] as List? ?? const [])
+                    .whereType<Json>()
+                    .any((part) => part['type'] == 'refusal');
+              }
               if (entry is Json && entry['type'] == 'reasoning') {
                 reasoning.putIfAbsent(i, () => entry);
                 for (final delta in readSummary(i, entry)) {
@@ -239,7 +261,11 @@ class OpenAiResponsesClient extends WireClient {
               }
             }
           }
-          final raw = response['incomplete_details']?['reason'] ?? 'completed';
+          final raw =
+              response['incomplete_details']?['reason'] ??
+              (frame['type'] == 'response.completed'
+                  ? 'completed'
+                  : 'incomplete');
           yield AttemptCompleted(
             refusal
                 ? 'refusal'

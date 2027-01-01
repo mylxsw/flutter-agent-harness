@@ -109,6 +109,16 @@ abstract interface class ModelClient {
   );
 }
 
+/// Optional capability for model clients that accept a response JSON Schema.
+abstract interface class StructuredModelClient implements ModelClient {
+  Stream<ModelDelta> streamStructured(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel, {
+    required Json outputSchema,
+  });
+}
+
 sealed class ModelDelta {
   const ModelDelta();
 }

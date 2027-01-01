@@ -13,6 +13,7 @@ import 'graph.dart';
 import 'graph_io.dart';
 import 'strategy.dart';
 import 'model.dart';
+import 'output_schema.dart';
 import 'policy.dart';
 import 'policy_host.dart' show digest;
 import 'private_file.dart';
@@ -2496,14 +2497,14 @@ final class Orchestrator {
       try {
         final original = log.end?['answer'] as String? ?? '';
         final output = redactTaskData(
-          {'output': jsonDecode(original)},
+          {'output': OutputSchema.parse(original)},
           env.redact,
           scalar: env.redactScalar,
         )['output'];
-        if (schemaErrors(schema, output).isEmpty)
-          return {'status': status, 'output': output};
+        OutputSchema(schema).validate(output);
+        return {'status': status, 'output': output};
       } on FormatException {
-        // Structured output failed decoding.
+        // Structured output failed decoding or validation.
       }
       return const {
         'status': 'failed',

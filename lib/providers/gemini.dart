@@ -4,7 +4,7 @@ import '../runtime.dart';
 import '../model.dart';
 import '../http_transport.dart';
 
-class GeminiClient extends WireClient {
+class GeminiClient extends WireClient with StructuredWireOutput {
   @override
   Map<String, String> get errorKinds => const {
     'RESOURCE_EXHAUSTED': 'rateLimited',
@@ -228,6 +228,23 @@ class GeminiClient extends WireClient {
         'toolConfig': {
           'functionCallingConfig': {'mode': 'AUTO'},
         },
+    };
+  }
+
+  @override
+  Json structuredRequest(
+    List<Json> messages,
+    Map<String, Json> tools,
+    Json outputSchema,
+  ) {
+    final body = request(messages, tools);
+    return {
+      ...body,
+      'generationConfig': {
+        ...body['generationConfig'] as Json,
+        'responseMimeType': 'application/json',
+        'responseJsonSchema': outputSchema,
+      },
     };
   }
 

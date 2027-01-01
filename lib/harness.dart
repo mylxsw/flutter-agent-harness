@@ -65,6 +65,7 @@ export 'model.dart'
         TokenCounter,
         ModelInstructions,
         StreamingMode,
+        StructuredModelClient,
         ModelError,
         ResponseModelReported,
         ModelDelta,
@@ -81,3 +82,6 @@ export 'external_agent.dart';
 export 'schedule.dart';
 
 export 'strategy.dart';
+
+export 'output_schema.dart';
+export 'structured_output.dart';
