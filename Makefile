@@ -2,7 +2,7 @@
 
 OUT_DIR ?= dist
 INSTALL_DIR ?= $(HOME)/.local/bin
-export TARGET VERSION OUT_DIR INSTALL_DIR
+export TARGET VERSION OUT_DIR INSTALL_DIR HARNESS_BUILDBERTH
 
 .PHONY: build build-berth dist package dist-all install clean help
 
@@ -19,13 +19,14 @@ clean:
 
 help:
 	@printf '%s\n' \
-		'make [build]  Build a standalone binary (native by default)' \
-	  'make build-berth  Reuse a committed build or build local edits natively' \
+		'make [build]  Build a standalone binary using BuildBerth when available' \
+	  'make build-berth  Alias for make build' \
 		'make dist     Package one target and update SHA256SUMS (alias: package)' \
 		'make dist-all Package the native target and supported Linux cross-targets' \
 		'make install  Build and install the native binary' \
 		'make clean    Remove packaging outputs from OUT_DIR' \
 		'' \
+		'HARNESS_BUILDBERTH=0  Build in the current checkout' \
 		'TARGET       Target for build or dist, e.g. linux-x64 (default: native)' \
 		'VERSION      Override the version from the CLI pubspec and Git' \
 		'OUT_DIR      Binary and archive directory (default: dist)' \
