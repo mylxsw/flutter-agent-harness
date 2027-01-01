@@ -650,6 +650,97 @@ void main() {
     );
   }
 
+  test('Responses rejects a snapshot that drops an observed message', () async {
+    const message = {
+      'type': 'message',
+      'content': [
+        {'type': 'output_text', 'text': '42'},
+      ],
+    };
+    final client = OpenAiResponsesClient(
+      'fixture',
+      '',
+      (_, _, _, _, _) {
+        return Stream.fromIterable([
+          {
+            'type': 'response.output_item.added',
+            'output_index': 1,
+            'item': {
+              'type': 'message',
+              'id': 'missing',
+              'status': 'in_progress',
+            },
+          },
+          {
+            'type': 'response.output_text.delta',
+            'output_index': 0,
+            'delta': '42',
+          },
+          _completedResponse([message]),
+        ]);
+      },
+      true,
+      100,
+    );
+    expect(
+      await generateStructured(
+        'extract',
+        client: client,
+        schema: {'type': 'integer'},
+        maxTurns: 1,
+      ),
+      isA<StructuredFailure<Object?>>().having(
+        (failure) => failure.reason,
+        'reason',
+        'protocol',
+      ),
+    );
+  });
+
+  test(
+    'Responses accepts omitted optional item IDs and normal transitions',
+    () async {
+      final finalItem = Map<String, dynamic>.of(_responseCall)..remove('id');
+      final frames = _streamedCall(finalItem);
+      frames[1].remove('item_id');
+      frames[2].remove('item_id');
+      var requests = 0, effects = 0, approvals = 0;
+      final client = OpenAiResponsesClient(
+        'fixture',
+        '',
+        (_, _, _, _, _) {
+          return Stream.fromIterable(
+            ++requests == 1
+                ? frames
+                : _frames('openai-responses', true, _valid, _Stop.done),
+          );
+        },
+        true,
+        100,
+      );
+      final result = await generateStructured(
+        'extract',
+        client: client,
+        schema: _schema,
+        tools: {
+          'record': Tool((_) => {'effect': ++effects}, diff: (_) => 'record'),
+        },
+        approve: (_) async {
+          approvals++;
+          return true;
+        },
+      );
+      expect(result, isA<StructuredSuccess<Object?>>());
+      expect((requests, approvals, effects), (2, 1, 1));
+    },
+  );
+
+  List<Json> withArgumentItemId(Object? id) {
+    final frames = _streamedCall(_responseCall);
+    frames[1]['item_id'] = id;
+    return frames;
+  }
+
   for (final (name, frames, streaming) in [
     (
       'incomplete nonstream call',
@@ -715,6 +806,70 @@ void main() {
         _responseCall,
         done: {..._responseCall, 'name': 'different'},
       ),
+      true,
+    ),
+    for (final invalid in [null, '', 42]) ...[
+      (
+        'argument item ID explicitly set to $invalid',
+        withArgumentItemId(invalid),
+        true,
+      ),
+      (
+        'final item ID explicitly set to $invalid',
+        _streamedCall({..._responseCall, 'id': invalid}),
+        true,
+      ),
+    ],
+    (
+      'reasoning summary addressed to a function call',
+      [
+        ..._streamedCall(_responseCall).take(3),
+        {
+          'type': 'response.reasoning_summary_text.delta',
+          'output_index': 0,
+          'item_id': 'item-1',
+          'summary_index': 0,
+          'delta': 'contradiction',
+        },
+        _completedResponse([_responseCall]),
+      ],
+      true,
+    ),
+    (
+      'incomplete reasoning in the completed snapshot',
+      [
+        ..._streamedCall(_responseCall).take(3),
+        _completedResponse([
+          _responseCall,
+          {'type': 'reasoning', 'id': 'reason-1', 'status': 'incomplete'},
+        ]),
+      ],
+      true,
+    ),
+    (
+      'incomplete reasoning in a single response',
+      <Json>[
+        {
+          'status': 'completed',
+          'output': [
+            _responseCall,
+            {'type': 'reasoning', 'id': 'reason-1', 'status': 'incomplete'},
+          ],
+        },
+      ],
+      false,
+    ),
+    (
+      'final snapshot drops addressed reasoning',
+      [
+        ..._streamedCall(_responseCall).take(3),
+        {
+          'type': 'response.reasoning_summary_part.added',
+          'output_index': 1,
+          'item_id': 'reason-1',
+        },
+        _completedResponse([_responseCall]),
+      ],
       true,
     ),
     (

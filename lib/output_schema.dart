@@ -20,7 +20,7 @@ final class OutputSchema {
           throw const FormatException();
         }
       }
-      return OutputSchema._(document!, encoded, JsonSchema.create(document));
+      return OutputSchema._(document!, encoded, compileOutputSchema(document));
     } catch (_) {
       throw const FormatException('Could not load a valid JSON Schema.');
     }

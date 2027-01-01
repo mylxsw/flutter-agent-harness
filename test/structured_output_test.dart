@@ -280,6 +280,40 @@ void main() {
     expect(() => literalPercent.decode('5'), throwsFormatException);
   });
 
+  test(
+    'encoded pointer separators resolve during compilation and validation',
+    () {
+      const draft = {
+        r'$schema': 'https://json-schema.org/draft/2020-12/schema',
+      };
+      for (final reference in [
+        r'#/$defs/x',
+        r'#/$defs%2Fx',
+        r'#%2F$defs%2Fx',
+      ]) {
+        final schema = OutputSchema({
+          ...draft,
+          r'$defs': {
+            'x': {'minimum': 10},
+          },
+          'properties': {
+            'value': {r'$ref': reference},
+          },
+        });
+        expect(schema.decode('{"value":10}'), {'value': 10});
+        expect(() => schema.decode('{"value":5}'), throwsFormatException);
+        expect(schema.json, contains(reference));
+      }
+      final literal = OutputSchema({
+        ...draft,
+        'const': {r'$ref': r'#%2F$defs%2Fx'},
+      });
+      expect(literal.decode(r'{"$ref":"#%2F$defs%2Fx"}'), {
+        r'$ref': r'#%2F$defs%2Fx',
+      });
+    },
+  );
+
   test('escaped pointer tokens select the decoded schema key', () {
     const draft = {r'$schema': 'https://json-schema.org/draft/2020-12/schema'};
     const defs = {

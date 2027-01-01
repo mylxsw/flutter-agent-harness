@@ -208,10 +208,22 @@ OutputSchema _schema(File file) {
 
 String _validatedOutput(OutputSchema schema, Settings config, String answer) {
   // Check the canonical form that can be written to stdout and the journal.
-  final output = config.redact(jsonEncode(OutputSchema.parse(answer)));
+  final output = config.redact(_encodeExactJson(OutputSchema.parse(answer)));
   schema.decode(output);
   return output;
 }
+
+// Dart's shortest double rendering can spell a different whole number.
+// Keep integral doubles exact while retaining their JSON number syntax.
+String _encodeExactJson(Object? value) => switch (value) {
+  final double number
+      when number.isFinite && number != 0 && number.remainder(1) == 0 =>
+    '${BigInt.from(number)}.0',
+  final Map<String, dynamic> object =>
+    '{${object.entries.map((entry) => '${jsonEncode(entry.key)}:${_encodeExactJson(entry.value)}').join(',')}}',
+  final List<Object?> array => '[${array.map(_encodeExactJson).join(',')}]',
+  _ => jsonEncode(value),
+};
 
 Future<String> readExecInput(Terminal terminal, Cancellation cancel) async {
   final real = terminal is IoTerminal;
@@ -244,7 +256,7 @@ final class ExecView implements AgentView {
   void emit(String type, [Json fields = const {}]) {
     if (!json) return;
     terminal.write(
-      '${jsonEncode({'type': type, if (sessionId != null) 'sessionId': sessionId, if (turnId != null) 'turnId': turnId, ...fields})}\n',
+      '${_encodeExactJson({'type': type, if (sessionId != null) 'sessionId': sessionId, if (turnId != null) 'turnId': turnId, ...fields})}\n',
     );
   }
 

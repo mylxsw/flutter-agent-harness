@@ -878,6 +878,38 @@ fi
     },
   );
 
+  test(
+    'exec retains exact integral doubles in JSON output and the journal',
+    () async {
+      final schema = File('${root.path}/schema.json')
+        ..writeAsStringSync(
+          '{"properties":{"values":{"prefixItems":[{"const":1000000000000000128},'
+          '{"type":"number"}]}},"\$schema":"https://json-schema.org/draft/2020-12/schema"}',
+        );
+      const answer = '{"values":[1000000000000000128.0,9223372036854775808.0]}';
+      final result = await run([
+        'exec',
+        '--json',
+        '--schema',
+        schema.path,
+        'answer',
+      ], clients: const _Answer(answer));
+      expect(result.code, 0, reason: result.errors);
+      final rows = events(result.out);
+      final finalAnswer = rows.last['answer'] as Json;
+      final values = finalAnswer['values'] as List;
+      expect(BigInt.from(values[0] as num), BigInt.from(1000000000000000128));
+      expect(BigInt.from(values[1] as num), BigInt.one << 63);
+      expect(result.out, contains('"answer":$answer'));
+      expect(
+        recorded(
+          rows.first['sessionId'],
+        ).finishes[rows.last['turnId']]?['answer'],
+        answer,
+      );
+    },
+  );
+
   test('default approval and plan refusal exit 2 without writing', () async {
     for (final flags in [
       ['--permission-mode', 'default'],

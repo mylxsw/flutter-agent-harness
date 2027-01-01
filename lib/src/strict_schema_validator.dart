@@ -951,12 +951,67 @@ final class _JsonScalarEquality extends DefaultEquality<Object?> {
   int hash(Object? value) => value is num ? 0 : super.hash(value);
 }
 
+/// Compile an internal copy with canonical URI pointers. The pinned compiler
+/// splits on literal separators before decoding tokens.
+JsonSchema compileOutputSchema(Object document) =>
+    JsonSchema.create(_compilerSchema(document)!);
+
+Object? _compilerSchema(Object? value) {
+  if (value is! Map<String, dynamic>) return value;
+  return {
+    for (final entry in value.entries)
+      entry.key: switch (entry.key) {
+        r'$ref' ||
+        r'$dynamicRef' ||
+        r'$recursiveRef' => _compilerReference(entry.value),
+        r'$defs' ||
+        'definitions' ||
+        'properties' ||
+        'patternProperties' ||
+        'dependencies' ||
+        'dependentSchemas' when entry.value is Map => (entry.value as Map).map(
+          (key, child) => MapEntry(key, _compilerSchema(child)),
+        ),
+        'allOf' || 'anyOf' || 'oneOf' || 'prefixItems' || 'items'
+            when entry.value is List =>
+          (entry.value as List).map(_compilerSchema).toList(),
+        'items' ||
+        'additionalItems' ||
+        'unevaluatedItems' ||
+        'contains' ||
+        'additionalProperties' ||
+        'unevaluatedProperties' ||
+        'propertyNames' ||
+        'not' ||
+        'if' ||
+        'then' ||
+        'else' ||
+        'contentSchema' => _compilerSchema(entry.value),
+        _ => entry.value,
+      },
+  };
+}
+
+Object? _compilerReference(Object? value) {
+  if (value is! String) return value;
+  final reference = Uri.parse(value);
+  final fragment = _pointerFragment(reference);
+  if (fragment == null) return value;
+  final encoded = fragment.split('/').map(Uri.encodeComponent).join('/');
+  return '${reference.removeFragment()}#$encoded';
+}
+
+String? _pointerFragment(Uri reference) {
+  final fragment = Uri.decodeComponent(reference.fragment);
+  return fragment.startsWith('/') ? fragment : null;
+}
+
 /// Resolve the pointer's document first, then apply RFC 6901 token decoding
 /// before looking up any object key. The upstream resolver tries literal keys
 /// first, which can select a different schema when escaped keys collide.
 JsonSchema _resolveReference(JsonSchema source, Uri reference) {
-  final fragment = Uri.decodeComponent(reference.fragment);
-  if (!fragment.startsWith('/')) return source.resolvePath(reference);
+  final fragment = _pointerFragment(reference);
+  if (fragment == null) return source.resolvePath(reference);
 
   final base = source.resolvePath(reference.replace(fragment: ''));
   final tokens = fragment.substring(1).split('/').map((token) {
