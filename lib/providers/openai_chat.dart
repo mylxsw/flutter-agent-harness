@@ -40,6 +40,16 @@ class OpenAiChatClient extends WireClient {
     if (key.isNotEmpty) 'Authorization': 'Bearer $key',
   };
   @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) => _decode(
+    frames(endpointPath ?? path, request(history, schemas), streaming, cancel),
+    schemas.keys.toSet(),
+  );
+
+  @override
   Json request(List<Json> messages, Map<String, Json> tools) {
     final lastUser = messages.lastIndexWhere((m) => m['role'] == 'user');
     return {
@@ -115,6 +125,13 @@ class OpenAiChatClient extends WireClient {
 
   @override
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
+    yield* _decode(frames, const {});
+  }
+
+  Stream<ModelDelta> _decode(Stream<Json> frames, Set<String> offered) async* {
+    // Some compatible servers stream prefixes or successive name fragments.
+    // Only assemble these against offered names, never join conflicting calls.
+    final pending = <int, ({String name, String? id, StringBuffer args})>{};
     String? reason;
     var refusal = false;
     final reasoning = StringBuffer();
@@ -168,15 +185,7 @@ class OpenAiChatClient extends WireClient {
           final f = call['function'];
           final position = call['index'] as int? ?? index;
           index++;
-          final name = f['name'] as String?, id = call['id'] as String?;
-          final previous = started[position];
-          if (previous == null) {
-            started[position] = (name, id);
-          } else if (!streaming ||
-              (name != null && name != previous.$1) ||
-              (id != null && id != previous.$2)) {
-            throw const ModelError('protocol');
-          }
+          var name = f['name'] as String?, id = call['id'] as String?;
           var arg = f['arguments'] as String? ?? '';
           if (streaming && arg.isNotEmpty) {
             // Some proxies send an empty object before the real arguments.
@@ -185,9 +194,49 @@ class OpenAiChatClient extends WireClient {
               arg = '';
             } else if (pendingEmptyObjects.remove(position) &&
                 !arg.trimLeft().startsWith('{')) {
-              yield CallFragment(position, '{}');
+              arg = '{}$arg';
             }
-          } else if (pendingEmptyObjects.contains(position)) {
+          }
+          if (streaming && name == '') name = null;
+          if (streaming && !started.containsKey(position)) {
+            final prefix = pending[position];
+            if (prefix != null) {
+              if (id != null && prefix.id != null && id != prefix.id)
+                throw const ModelError('protocol');
+              id ??= prefix.id;
+              name = name == null || name.startsWith(prefix.name)
+                  ? name ?? prefix.name
+                  : prefix.name + name;
+            }
+            final candidate = name ?? '';
+            final partial =
+                !offered.contains(candidate) &&
+                offered.any((tool) => tool.startsWith(candidate));
+            if (prefix != null && !partial && !offered.contains(candidate)) {
+              throw const ModelError('protocol');
+            }
+            if (partial) {
+              final args = prefix?.args ?? StringBuffer();
+              args.write(arg);
+              pending[position] = (name: candidate, id: id, args: args);
+              continue;
+            }
+            if (prefix != null) {
+              pending.remove(position);
+              arg = prefix.args.toString() + arg;
+            }
+          }
+          final previous = started[position];
+          if (previous == null) {
+            started[position] = (name, id);
+          } else if (!streaming ||
+              (name != null && name != previous.$1) ||
+              (id != null && id != previous.$2)) {
+            throw const ModelError('protocol');
+          }
+          if (previous != null &&
+              arg.isEmpty &&
+              pendingEmptyObjects.contains(position)) {
             continue;
           }
           yield CallFragment(
@@ -200,6 +249,7 @@ class OpenAiChatClient extends WireClient {
         reason = c['finish_reason'] ?? reason;
       }
     }
+    if (pending.isNotEmpty) throw const ModelError('protocol');
     for (final position in pendingEmptyObjects) {
       yield CallFragment(position, '{}');
     }

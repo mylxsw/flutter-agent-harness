@@ -160,6 +160,32 @@ void main() {
       rd.whereType<CitationReported>().single.data['url'],
       'https://example.com',
     );
+    final plain = OpenAiResponsesClient('m', '', unused, false, null);
+    final response = await plain
+        .decode(
+          Stream.value({
+            'status': 'completed',
+            'output': [
+              {
+                'type': 'message',
+                'content': [
+                  {
+                    'type': 'output_text',
+                    'text': 'answer',
+                    'annotations': [
+                      {'url': 'https://example.com'},
+                    ],
+                  },
+                ],
+              },
+            ],
+          }),
+        )
+        .toList();
+    expect(response.whereType<CitationReported>().single.data, {
+      'url': 'https://example.com',
+    });
+    expect(response.whereType<TextDelta>().single.text, 'answer');
     final g = GeminiClient('m', '', unused, false, null);
     final gd = await g
         .decode(
@@ -189,25 +215,99 @@ void main() {
       contains('groundingChunks'),
     );
   });
-  test('duplicate tool names are accepted only when consistent', () async {
-    final c = OpenAiChatClient('m', '', unused, true, null);
-    Json frame(String name, String args, String? reason) => {
-      'choices': [
-        {
-          'index': 0,
-          'delta': {
-            'tool_calls': [
+  test('Anthropic search results expose only URL and title', () async {
+    final client = AnthropicClient(
+      'm',
+      '',
+      unused,
+      false,
+      null,
+      webSearch: true,
+    );
+    final events = await client
+        .decode(
+          Stream.value({
+            'type': 'message',
+            'stop_reason': 'end_turn',
+            'content': [
               {
-                'index': 0,
-                'id': 'id',
-                'function': {'name': name, 'arguments': args},
+                'type': 'web_search_tool_result',
+                'content': [
+                  {
+                    'type': 'web_search_result',
+                    'url': 'https://example.com',
+                    'title': 'ok',
+                    'encrypted_content': 'private',
+                  },
+                ],
               },
             ],
-          },
-          'finish_reason': reason,
-        },
+          }),
+        )
+        .toList();
+    expect(events.whereType<CitationReported>().single.data, {
+      'url': 'https://example.com',
+      'title': 'ok',
+    });
+  });
+  test('duplicate tool names are accepted only when consistent', () async {
+    final c = OpenAiChatClient('m', '', unused, true, null);
+    Json frame(String name, String args, String? reason, [String id = 'id']) =>
+        {
+          'choices': [
+            {
+              'index': 0,
+              'delta': {
+                'tool_calls': [
+                  {
+                    'index': 0,
+                    'id': id,
+                    'function': {'name': name, 'arguments': args},
+                  },
+                ],
+              },
+              'finish_reason': reason,
+            },
+          ],
+        };
+    Stream<ModelDelta> proxy(List<Json> frames) => OpenAiChatClient(
+      'm',
+      '',
+      (_, _, _, _, _) => Stream.fromIterable(frames),
+      true,
+      null,
+    ).stream([], {'read_page': {}}, Cancellation());
+    for (final frames in [
+      for (final names in [
+        ['read_', 'page'],
+        ['read_', 'read_page'],
+        ['read_page', ''],
+        ['', 'read_page'],
+      ])
+        [
+          frame(names.first, '{"x":', null),
+          frame(names.last, '1}', 'tool_calls'),
+        ],
+      [
+        frame('read_', '{}', null),
+        frame('read_', '', null),
+        frame('page', '{"x":1}', 'tool_calls'),
       ],
-    };
+    ]) {
+      final assembled = ResponseAssembler();
+      await proxy(frames).forEach(assembled.add);
+      final call = assembled.finish().calls.single;
+      expect(call.name, 'read_page');
+      expect(call.providerId, 'id');
+      expect(call.arguments, {'x': 1});
+    }
+    for (final frames in [
+      [frame('read_', '{}', 'tool_calls')],
+      [frame('read_', '', null), frame('page', '{}', 'tool_calls', 'changed')],
+      [frame('read_', '', null), frame('other', '{}', 'tool_calls')],
+    ]) {
+      await expectLater(proxy(frames).toList(), throwsA(isA<ModelError>()));
+    }
     final events = await c
         .decode(
           Stream.fromIterable([
@@ -299,7 +399,13 @@ void main() {
           'content_block': {
             'type': 'web_search_tool_result',
             'tool_use_id': 'srv',
-            'content': [],
+            'content': [
+              {
+                'type': 'web_search_result',
+                'url': 'https://example.org',
+                'encrypted_content': 'opaque',
+              },
+            ],
           },
         },
         {'type': 'content_block_stop', 'index': 1},
@@ -330,6 +436,9 @@ void main() {
       for (final e in events) {
         assembler.add(e);
       }
+      expect(assembler.citations.single['data'], {
+        'url': 'https://example.org',
+      });
       expect(assembler.finish().calls.single.name, 'f');
       final continuation = assembler.terminal!.continuation as List;
       expect(continuation[0]['input'], {'query': 'test'});
