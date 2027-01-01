@@ -40,16 +40,17 @@ The single executable includes the built-in daemon and runs without a Dart SDK
 on the target machine.
 
 With [BuildBerth](https://github.com/mylxsw/buildberth) on macOS or Linux,
-`make build-berth` builds a native executable from a clean worktree and writes
-it to the same `OUT_DIR` as `make build`. Worktrees with the same commit, Dart
-SDK and build version reuse the already compiled binary. Each slot retains
-its latest successful binary. A changed commit recompiles with the locked
-dependencies, and Dart shares package downloads through `PUB_CACHE` (by
-default `~/.pub-cache`). With local edits or without BuildBerth on `PATH`,
-`make build-berth` reports the native fallback and builds the current checkout.
-Use `make build` for cross-compilation.
-For a custom `OUT_DIR`, use an ignored directory or a path outside the worktree
-so later builds can still start from a clean checkout.
+`make build` and `make build-berth` use it by default. Clean worktrees with the
+same commit, Dart SDK and build version reuse the compiled binary. With
+indexed edits, BuildBerth versions that support `--worktree` build the current
+sources and recompile on each run. Use `git add -N` to include new sources.
+Both modes publish to the normal `OUT_DIR` and share locked Pub downloads
+through `PUB_CACHE` (default `~/.pub-cache`).
+
+Set `HARNESS_BUILDBERTH=0` to build directly in the checkout. CI, cross-compiles,
+Windows, unavailable snapshot support, local Pub overrides, merge conflicts
+and untracked files also use the native checkout. Use an ignored or external
+path for a custom `OUT_DIR` to keep subsequent builds eligible for reuse.
 
 A daemon keeps the build it was launched from. When a command finds an idle
 daemon from a different build, it stops that daemon and starts the new one, so

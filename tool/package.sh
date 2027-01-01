@@ -7,24 +7,11 @@ fail() {
 }
 
 case ${1:-} in
-  build|build-berth|build-in-berth|dist|package|dist-all|install) action=$1 ;;
-  *) fail "Usage: $0 {build|build-berth|dist|package|dist-all|install}" ;;
+  build|build-native|build-berth|build-in-berth|dist|package|dist-all|install) action=$1 ;;
+  *) fail "Usage: $0 {build|build-native|build-berth|dist|package|dist-all|install}" ;;
 esac
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-
-if [[ $action == build-berth ]]; then
-  if ! command -v buildberth >/dev/null; then
-    printf 'BuildBerth is missing from PATH. Building in the current checkout.\n' >&2
-    action=build
-  elif ! changes=$(git --no-optional-locks status --porcelain --untracked-files=normal); then
-    printf 'Cannot check Git status. Building in the current checkout.\n' >&2
-    action=build
-  elif [[ -n $changes ]]; then
-    printf 'Local changes detected. Building in the current checkout.\n' >&2
-    action=build
-  fi
-fi
 
 cli_dir=packages/harness_cli
 out_dir=${OUT_DIR:-dist}
@@ -40,6 +27,38 @@ case $host in
   macos-arm64|macos-x64|linux-x64|linux-arm64|linux-arm|linux-riscv64|windows-x64|windows-arm64) ;;
   *) fail "Unsupported native Dart SDK: $sdk" ;;
 esac
+
+# Explicit builds and the slot child share the original native compile path.
+if [[ $action == build-native ]]; then
+  action=build
+elif [[ $action == build || $action == build-berth ]]; then
+  action=build
+  if [[ -z ${CI:-} && ${HARNESS_BUILDBERTH:-1} != 0 &&
+        ( $host == macos-* || $host == linux-* ) && ${TARGET:-$host} == "$host" ]]; then
+    berth_input=()
+    local_changes='(^|[[:cntrl:]])(\?\?|DD|AU|UD|UA|DU|AA|UU) '
+    if ! command -v buildberth >/dev/null; then
+      printf 'BuildBerth is missing from PATH. Building in the current checkout.\n' >&2
+    elif [[ -e pubspec_overrides.yaml || -L pubspec_overrides.yaml ||
+            -e $cli_dir/pubspec_overrides.yaml || -L $cli_dir/pubspec_overrides.yaml ]]; then
+      printf 'Local Dart dependency overrides detected. Building in the current checkout.\n' >&2
+    elif ! changes=$(git --no-optional-locks status --porcelain --untracked-files=normal); then
+      printf 'Cannot check Git status. Building in the current checkout.\n' >&2
+    elif [[ "$changes" =~ $local_changes ]]; then
+      printf 'Untracked files or unresolved conflicts detected. Building in the current checkout.\n' >&2
+    elif [[ -z $changes ]]; then
+      action=build-berth
+    else
+      worktree_option='(^|[[:cntrl:]])[[:blank:]]+-{1,2}worktree([[:space:]]|$)'
+      if run_help=$(buildberth run --help 2>&1) && [[ "$run_help" =~ $worktree_option ]]; then
+        berth_input=(--worktree)
+        action=build-berth
+      else
+        printf 'BuildBerth does not support worktree snapshots. Building in the current checkout.\n' >&2
+      fi
+    fi
+  fi
+fi
 
 case $action in
   build|dist|package)
@@ -90,22 +109,21 @@ if [[ $action == build-berth ]]; then
   profile=$(printf '%s\n' "$dart_bin" "$sdk" "$pub_cache" | "${checksum[@]}")
   PATH="$dart_bin:$PATH" PUB_CACHE="$pub_cache" VERSION="$version" OUT_DIR="$out_dir" \
     exec buildberth run --project flutter-agent-harness --profile "native-v1-${profile:0:24}" \
-      --keep dist -- bash tool/package.sh build-in-berth
+      ${berth_input[@]+"${berth_input[@]}"} --keep dist -- bash tool/package.sh build-in-berth
 fi
 
 if [[ $action == build-in-berth ]]; then
-  # This cache key identifies a commit, so it cannot distinguish local edits.
-  [[ ${BUILDBERTH_INPUT:-} != worktree ]] ||
-    fail 'Harness binary reuse requires a committed snapshot. Use make build for local edits.'
   [[ -n ${BUILDBERTH_COMMIT:-} && ! -e .git && $out_dir == /* ]] ||
     fail 'BuildBerth slot and absolute output path required.'
   key="$BUILDBERTH_COMMIT $version"
-  if [[ -x dist/harness && -f dist/.buildberth-input && $(<dist/.buildberth-input) == "$key" ]] &&
-     [[ $(dist/harness --version) == "harness $version" ]]; then
+  if [[ ${BUILDBERTH_INPUT:-} != worktree && -x dist/harness && -f dist/.buildberth-input &&
+        $(<dist/.buildberth-input) == "$key" && $(dist/harness --version) == "harness $version" ]]; then
     printf 'BuildBerth cache hit for %s\n' "$key"
   else
-    OUT_DIR=dist bash tool/package.sh build
-    printf '%s\n' "$key" > dist/.buildberth-input
+    OUT_DIR=dist bash tool/package.sh build-native
+    if [[ ${BUILDBERTH_INPUT:-} != worktree ]]; then
+      printf '%s\n' "$key" > dist/.buildberth-input
+    fi
   fi
 
   # Stage on the caller's filesystem so concurrent builds publish whole binaries.
