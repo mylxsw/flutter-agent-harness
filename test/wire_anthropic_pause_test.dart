@@ -57,6 +57,88 @@ List<Json> end(String reason) => [
 ];
 
 void main() {
+  test('resuming native requests retains their output format', () async {
+    final requests = <Json>[];
+    final client = AnthropicClient(
+      'm',
+      '',
+      (_, _, body, _, _) {
+        requests.add(body);
+        return Stream.value(
+          requests.length == 1
+              ? message('pause_turn', [search])
+              : message('end_turn', [
+                  {'type': 'text', 'text': '{}'},
+                ]),
+        );
+      },
+      false,
+      null,
+      webSearch: true,
+    );
+    final body = client.request([], {})
+      ..['output_config'] = {
+        'format': {'type': 'json_schema'},
+      };
+    final assembled = ResponseAssembler();
+    await client
+        .decode(client.frames('v1/messages', body, false, Cancellation()))
+        .forEach(assembled.add);
+    expect(assembled.finish().text, '{}');
+    expect(requests, hasLength(2));
+    expect(requests.last['output_config'], body['output_config']);
+  });
+
+  for (final key in ['url', 'password', null]) {
+    test(
+      key == null
+          ? 'safe search results remain available for replay'
+          : 'sensitive search $key prevents continuation persistence',
+      () async {
+        final hit = {
+          'type': 'web_search_result',
+          'url': 'https://example.org',
+          if (key != null)
+            key: key == 'url'
+                ? 'https://example.org/?api_key=demo-value'
+                : 'hidden-value',
+        };
+        final client = AnthropicClient(
+          'm',
+          '',
+          (_, _, _, _, _) => Stream.value(
+            message('end_turn', [
+              search,
+              {
+                ...result,
+                'content': [hit],
+              },
+              answer,
+            ]),
+          ),
+          false,
+          null,
+          webSearch: true,
+        );
+        Object? saved;
+        final log = MemoryLog();
+        expect(
+          await Run(
+            client: client,
+            log: log,
+            saveContinuation: (_, _, data) {
+              saved = data;
+              return {};
+            },
+          ).execute('news'),
+          'completed',
+        );
+        expect(saved, key == null ? isNotNull : isNull);
+        expect(log.events.toString(), isNot(contains('demo-value')));
+      },
+    );
+  }
+
   test('multiple plain pauses complete within one runtime turn', () async {
     final bodies = <Json>[];
     final client = AnthropicClient(

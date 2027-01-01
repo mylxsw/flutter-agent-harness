@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../runtime.dart';
+import '../src/digest.dart' show digest;
 import '../model.dart';
 import '../http_transport.dart';
 
@@ -100,6 +101,7 @@ class OpenAiResponsesClient extends WireClient {
     bool refusal = false;
     final finished = <int>{};
     final summaries = <(int, int), StringBuffer>{};
+    final streamedAnnotations = <(int, int, String)>{};
     String summarySuffix(int index, int part, String text) {
       final shown = summaries.putIfAbsent((index, part), StringBuffer.new);
       if (!text.startsWith(shown.toString())) return '';
@@ -128,18 +130,28 @@ class OpenAiResponsesClient extends WireClient {
       if (streaming &&
           frame['type'] == 'response.output_text.annotation.added') {
         if (frame['annotation'] case final Json citation) {
+          streamedAnnotations.add((
+            frame['output_index'] as int? ?? 0,
+            frame['content_index'] as int? ?? 0,
+            digest(citation),
+          ));
           yield CitationReported(adapter, citation);
         }
-      } else if (!streaming &&
-          frame['status'] != 'failed' &&
-          frame['output'] is List) {
-        for (final item in frame['output']) {
+      } else if ((!streaming || frame['type'] == 'response.completed') &&
+          response?['status'] != 'failed' &&
+          response?['output'] is List) {
+        // Some gateways expose annotations only in the final snapshot.
+        for (final (i, item) in (response['output'] as List).indexed) {
           if (item['type'] != 'message') continue;
-          for (final part in item['content']) {
+          for (final (j, part)
+              in (item['content'] as List? ?? const []).indexed) {
             if (part['type'] != 'output_text') continue;
             for (final citation
                 in (part['annotations'] as List? ?? []).whereType<Json>()) {
-              yield CitationReported(adapter, citation);
+              if (!streaming ||
+                  !streamedAnnotations.contains((i, j, digest(citation)))) {
+                yield CitationReported(adapter, citation);
+              }
             }
           }
         }

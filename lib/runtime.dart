@@ -641,17 +641,6 @@ class Run {
       );
     }
 
-    Object? protectCitations(Object? value) {
-      if (value is String) return protectedText(value);
-      if (value is List) return value.map(protectCitations).toList();
-      if (value is Map)
-        return {
-          for (final e in value.entries)
-            protectedText(e.key as String): protectCitations(e.value),
-        };
-      return value;
-    }
-
     String inputEvidence(String text) {
       final evidence = redactInputEvidence?.call(text, rememberSecret) ?? text;
       if (evidence != text) protectedTurn = true;
@@ -2425,6 +2414,30 @@ class Run {
                 {'name': c.name, 'arguments': c.arguments},
             ];
       final checkedCalls = evidence({'calls': responseCalls})['calls'] as List;
+      // Inspect native search data before any opaque continuation can be
+      // persisted. A search result may carry more fields than its citation.
+      final replayData = [
+        if (continuation is List)
+          for (final block in continuation.whereType<Json>())
+            if (block.containsKey('content') ||
+                block.containsKey('input') ||
+                block['type'] == 'text' ||
+                block.containsKey('citations'))
+              block,
+      ];
+      Object? citations;
+      if (replayData.isNotEmpty || assembler.citations.isNotEmpty) {
+        // Learn across the whole payload before masking any field. The
+        // original blocks stay intact for the in-memory tool exchange.
+        final safe = redactCredentialPayload(
+          [assembler.citations, replayData],
+          known: known,
+          knownScalar: knownScalar,
+          found: rememberSecret,
+          onRedacted: () => protectedTurn = true,
+        );
+        if (assembler.citations.isNotEmpty) citations = (safe as List).first;
+      }
       if (!authorityCurrent() || cancellation.cancelled)
         return finish('cancelled');
       final bindings = bind == null
@@ -2463,8 +2476,7 @@ class Run {
                 : assembler.text.toString(),
           'stopReason': assembler.terminal!.reason,
           'rawStopReason': assembler.terminal!.raw,
-          if (assembler.citations.isNotEmpty)
-            'citations': protectCitations(assembler.citations),
+          if (citations != null) 'citations': citations,
           ...assembler.accounting(),
           if (bindings == null) 'calls': responseCalls,
         },

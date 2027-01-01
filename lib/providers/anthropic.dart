@@ -67,27 +67,21 @@ class AnthropicClient extends WireClient {
   // to this subscription so callers see one terminal event and one usage total.
   static const _maxResumes = 3;
 
-  @override
-  Stream<ModelDelta> stream(
-    List<Json> history,
-    Map<String, Json> schemas,
-    Cancellation cancel,
-  ) async* {
-    if (!webSearch) {
-      yield* super.stream(history, schemas, cancel);
-      return;
-    }
-    var body = request(history, schemas);
+  Stream<ModelDelta> _search(WireFrames first) async* {
+    var body = first.body;
+    final cancel = first.cancel;
     final previous = <Json>[];
     final totals = <String, int>{};
     for (var resumes = 0; ; resumes++) {
       if (cancel.cancelled) throw const ModelError('cancelled');
-      final page = frames(endpointPath ?? path, body, streaming, cancel);
+      final page = resumes == 0
+          ? first
+          : frames(first.endpoint, body, streaming, cancel);
       final usage = <String, int>{};
       AttemptCompleted? end;
       var clientCall = false;
       String? container;
-      await for (final event in decode(
+      await for (final event in _decodePage(
         page.map((frame) {
           final message = frame['message'] ?? frame['delta'] ?? frame;
           if (message case {'container': {'id': final String id}}) {
@@ -239,6 +233,14 @@ class AnthropicClient extends WireClient {
 
   @override
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
+    if (webSearch && frames is WireFrames) {
+      yield* _search(frames);
+    } else {
+      yield* _decodePage(frames);
+    }
+  }
+
+  Stream<ModelDelta> _decodePage(Stream<Json> frames) async* {
     String? reason;
     final cumulativeUsage = <String, dynamic>{};
     final replay = <Json>[];

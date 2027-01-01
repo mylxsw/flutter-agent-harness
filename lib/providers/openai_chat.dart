@@ -39,15 +39,6 @@ class OpenAiChatClient extends WireClient {
   Map<String, String> get headers => {
     if (key.isNotEmpty) 'Authorization': 'Bearer $key',
   };
-  @override
-  Stream<ModelDelta> stream(
-    List<Json> history,
-    Map<String, Json> schemas,
-    Cancellation cancel,
-  ) => _decode(
-    frames(endpointPath ?? path, request(history, schemas), streaming, cancel),
-    schemas.keys.toSet(),
-  );
 
   @override
   Json request(List<Json> messages, Map<String, Json> tools) {
@@ -125,10 +116,11 @@ class OpenAiChatClient extends WireClient {
 
   @override
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
-    yield* _decode(frames, const {});
-  }
-
-  Stream<ModelDelta> _decode(Stream<Json> frames, Set<String> offered) async* {
+    final offered = <String>{
+      if (frames is WireFrames)
+        for (final tool in frames.body['tools'] as List? ?? const [])
+          if (tool['function']?['name'] case final String name) name,
+    };
     // Some compatible servers stream prefixes or successive name fragments.
     // Only assemble these against offered names, never join conflicting calls.
     final pending = <int, ({String name, String? id, StringBuffer args})>{};
@@ -209,9 +201,10 @@ class OpenAiChatClient extends WireClient {
                   : prefix.name + name;
             }
             final candidate = name ?? '';
-            final partial =
-                !offered.contains(candidate) &&
-                offered.any((tool) => tool.startsWith(candidate));
+            final partial = offered.any(
+              (tool) =>
+                  tool.length > candidate.length && tool.startsWith(candidate),
+            );
             if (prefix != null && !partial && !offered.contains(candidate)) {
               throw const ModelError('protocol');
             }
@@ -249,7 +242,19 @@ class OpenAiChatClient extends WireClient {
         reason = c['finish_reason'] ?? reason;
       }
     }
-    if (pending.isNotEmpty) throw const ModelError('protocol');
+    // An exact name can also be a prefix. Commit the shorter match only
+    // after all fragments for its slot have arrived.
+    for (final entry in pending.entries) {
+      final call = entry.value;
+      if (!offered.contains(call.name)) throw const ModelError('protocol');
+      started[entry.key] = (call.name, call.id);
+      yield CallFragment(
+        entry.key,
+        call.args.toString(),
+        name: call.name,
+        id: call.id,
+      );
+    }
     for (final position in pendingEmptyObjects) {
       yield CallFragment(position, '{}');
     }

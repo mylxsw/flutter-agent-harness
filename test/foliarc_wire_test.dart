@@ -250,6 +250,49 @@ void main() {
       'title': 'ok',
     });
   });
+  test(
+    'Responses fills missing citations from the snapshot only once',
+    () async {
+      final client = OpenAiResponsesClient('m', '', unused, true, null);
+      final events = await client
+          .decode(
+            Stream.fromIterable([
+              {
+                'type': 'response.output_text.annotation.added',
+                'annotation': {'url': 'one', 'title': 'first'},
+              },
+              {'type': 'response.output_text.delta', 'delta': 'answer'},
+              {
+                'type': 'response.completed',
+                'response': {
+                  'status': 'completed',
+                  'output': [
+                    {
+                      'type': 'message',
+                      'content': [
+                        {
+                          'type': 'output_text',
+                          'text': 'answer',
+                          'annotations': [
+                            {'title': 'first', 'url': 'one'},
+                            {'url': 'two'},
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ]),
+          )
+          .toList();
+      expect(events.whereType<CitationReported>().map((e) => e.data['url']), [
+        'one',
+        'two',
+      ]);
+    },
+  );
+
   test('duplicate tool names are accepted only when consistent', () async {
     final c = OpenAiChatClient('m', '', unused, true, null);
     Json frame(String name, String args, String? reason, [String id = 'id']) =>
@@ -276,9 +319,11 @@ void main() {
       (_, _, _, _, _) => Stream.fromIterable(frames),
       true,
       null,
-    ).stream([], {'read_page': {}}, Cancellation());
+    ).stream([], {'read': {}, 'read_page': {}}, Cancellation());
     for (final frames in [
       for (final names in [
+        ['read', '_page'],
+        ['read', 'read_page'],
         ['read_', 'page'],
         ['read_', 'read_page'],
         ['read_page', ''],
@@ -301,8 +346,17 @@ void main() {
       expect(call.providerId, 'id');
       expect(call.arguments, {'x': 1});
     }
+    final short = ResponseAssembler();
+    await proxy([
+      frame('read', '{}', null),
+      frame('', '{"x":2}', 'tool_calls'),
+    ]).forEach(short.add);
+    final shortCall = short.finish().calls.single;
+    expect(shortCall.name, 'read');
+    expect(shortCall.arguments, {'x': 2});
     for (final frames in [
       [frame('read_', '{}', 'tool_calls')],
+      [frame('read', '', null), frame('_page', '{}', 'tool_calls', 'changed')],
       [frame('read_', '', null), frame('page', '{}', 'tool_calls', 'changed')],
       [frame('read_', '', null), frame('other', '{}', 'tool_calls')],
     ]) {
@@ -333,10 +387,44 @@ void main() {
       throwsA(isA<ModelError>()),
     );
   });
+  test('a Gemini thought signature remains available for replay', () async {
+    final client = GeminiClient(
+      'm',
+      '',
+      (_, _, _, _, _) => Stream.value({
+        'candidates': [
+          {
+            'content': {
+              'parts': [
+                {'text': 'answer', 'thoughtSignature': 'opaque'},
+              ],
+            },
+            'groundingMetadata': {'groundingChunks': []},
+            'finishReason': 'STOP',
+          },
+        ],
+      }),
+      false,
+      null,
+      webSearch: true,
+    );
+    Object? saved;
+    final result = await Run(
+      log: MemoryLog(),
+      client: client,
+      saveContinuation: (_, _, data) {
+        saved = data;
+        return {};
+      },
+    ).execute('news');
+    expect(result, 'completed');
+    expect((saved as List).single['thoughtSignature'], 'opaque');
+  });
+
   test('runtime publishes citations with credential redaction', () async {
     final client = OpenAiResponsesClient(
       'm',
-      '',
+      'fixture-api-key',
       (p, h, b, s, c) => Stream.fromIterable([
         {'type': 'response.output_text.delta', 'delta': 'answer'},
         {
@@ -344,7 +432,14 @@ void main() {
           'annotation': {
             'url': 'https://example.com',
             'title': 'private-secret',
+            'custom': {'start_index': 72941, 'password': 'sensitive-field'},
+            'source': 'demo-value',
+            'providerEcho': 'fixture-api-key',
           },
+        },
+        {
+          'type': 'response.output_text.annotation.added',
+          'annotation': {'url': 'https://example.com/?api_key=demo-value'},
         },
         {'type': 'response.completed', 'response': {}},
       ]),
@@ -355,12 +450,20 @@ void main() {
     final result = await Run(
       log: log,
       client: client,
-      evidenceCredentials: {'private-secret'},
+      evidenceCredentials: {'private-secret', '72941'},
     ).execute('hello');
     expect(result, 'completed');
     final event = log.events.singleWhere((e) => e['type'] == 'modelResponded');
     expect(event['citations'].toString(), contains('https://example.com'));
-    expect(event['citations'].toString(), isNot(contains('private-secret')));
+    for (final marker in [
+      'private-secret',
+      'demo-value',
+      '72941',
+      'sensitive-field',
+      'fixture-api-key',
+    ]) {
+      expect(event['citations'].toString(), isNot(contains(marker)));
+    }
   });
   test(
     'Anthropic search blocks survive a streamed client-tool exchange',
