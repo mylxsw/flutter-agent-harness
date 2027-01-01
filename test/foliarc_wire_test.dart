@@ -189,6 +189,41 @@ void main() {
       contains('groundingChunks'),
     );
   });
+  test('Anthropic search results expose only URL and title', () async {
+    final client = AnthropicClient(
+      'm',
+      '',
+      unused,
+      false,
+      null,
+      webSearch: true,
+    );
+    final events = await client
+        .decode(
+          Stream.value({
+            'type': 'message',
+            'stop_reason': 'end_turn',
+            'content': [
+              {
+                'type': 'web_search_tool_result',
+                'content': [
+                  {
+                    'type': 'web_search_result',
+                    'url': 'https://example.com',
+                    'title': 'ok',
+                    'encrypted_content': 'private',
+                  },
+                ],
+              },
+            ],
+          }),
+        )
+        .toList();
+    expect(events.whereType<CitationReported>().single.data, {
+      'url': 'https://example.com',
+      'title': 'ok',
+    });
+  });
   test('duplicate tool names are accepted only when consistent', () async {
     final c = OpenAiChatClient('m', '', unused, true, null);
     Json frame(String name, String args, String? reason) => {
@@ -208,6 +243,29 @@ void main() {
         },
       ],
     };
+    for (final names in [
+      ['read_', 'page'],
+      ['read_', 'read_page'],
+      ['read_page', ''],
+    ]) {
+      final proxy = OpenAiChatClient(
+        'm',
+        '',
+        (_, _, _, _, _) => Stream.fromIterable([
+          frame(names.first, '{"x":', null),
+          frame(names.last, '1}', 'tool_calls'),
+        ]),
+        true,
+        null,
+      );
+      final assembled = ResponseAssembler();
+      await proxy
+          .stream([], {'read_page': {}}, Cancellation())
+          .forEach(assembled.add);
+      final call = assembled.finish().calls.single;
+      expect(call.name, 'read_page');
+      expect(call.arguments, {'x': 1});
+    }
     final events = await c
         .decode(
           Stream.fromIterable([

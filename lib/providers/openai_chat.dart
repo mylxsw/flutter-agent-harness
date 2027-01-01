@@ -131,7 +131,25 @@ class OpenAiChatClient extends WireClient with StructuredWireOutput {
   };
 
   @override
-  Stream<ModelDelta> decode(Stream<Json> frames) async* {
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) => _decode(
+    frames(endpointPath ?? path, request(history, schemas), streaming, cancel),
+    schemas.keys,
+  );
+
+  @override
+  Stream<ModelDelta> decode(Stream<Json> frames) => _decode(frames, const []);
+
+  Stream<ModelDelta> _decode(
+    Stream<Json> frames,
+    Iterable<String> offered,
+  ) async* {
+    // Some compatible servers stream prefixes or successive name fragments.
+    // Only assemble these against offered names, never join conflicting calls.
+    final pending = <int, (String, String?, StringBuffer)>{};
     String? reason;
     var refusal = false;
     final reasoning = StringBuffer();
@@ -185,7 +203,34 @@ class OpenAiChatClient extends WireClient with StructuredWireOutput {
           final f = call['function'];
           final position = call['index'] as int? ?? index;
           index++;
-          final name = f['name'] as String?, id = call['id'] as String?;
+          var name = f['name'] as String?, id = call['id'] as String?;
+          var arg = f['arguments'] as String? ?? '';
+          if (streaming && name == '') name = null;
+          if (streaming && !started.containsKey(position)) {
+            final prefix = pending[position];
+            if (prefix != null) {
+              if (id != null && prefix.$2 != null && id != prefix.$2)
+                throw const ModelError('protocol');
+              id ??= prefix.$2;
+              name = name == null || name.startsWith(prefix.$1)
+                  ? name ?? prefix.$1
+                  : prefix.$1 + name;
+              if (!offered.any((tool) => tool.startsWith(name!)))
+                throw const ModelError('protocol');
+            }
+            if (name != null &&
+                !offered.contains(name) &&
+                offered.any((tool) => tool.startsWith(name!))) {
+              final args = prefix?.$3 ?? StringBuffer();
+              args.write(arg);
+              pending[position] = (name, id, args);
+              continue;
+            }
+            if (prefix != null) {
+              pending.remove(position);
+              arg = prefix.$3.toString() + arg;
+            }
+          }
           final previous = started[position];
           if (previous == null) {
             started[position] = (name, id);
@@ -194,7 +239,6 @@ class OpenAiChatClient extends WireClient with StructuredWireOutput {
               (id != null && id != previous.$2)) {
             throw const ModelError('protocol');
           }
-          var arg = f['arguments'] as String? ?? '';
           if (streaming && arg.isNotEmpty) {
             // Some proxies send an empty object before the real arguments.
             if (receivedArguments.add(position) && arg.trim() == '{}') {
@@ -217,6 +261,7 @@ class OpenAiChatClient extends WireClient with StructuredWireOutput {
         reason = c['finish_reason'] ?? reason;
       }
     }
+    if (pending.isNotEmpty) throw const ModelError('protocol');
     for (final position in pendingEmptyObjects) {
       yield CallFragment(position, '{}');
     }

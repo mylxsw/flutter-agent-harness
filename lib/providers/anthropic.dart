@@ -256,6 +256,21 @@ class AnthropicClient extends WireClient with StructuredWireOutput {
     final replay = <Json>[];
     // Client calls are rebuilt from validated arguments in request(). All
     // other search blocks must be replayed in their original order.
+    Iterable<ModelDelta> searchHits(Json block) sync* {
+      if (!webSearch ||
+          block['type'] != 'web_search_tool_result' ||
+          block['content'] is! List)
+        return;
+      for (final hit in (block['content'] as List).whereType<Json>()) {
+        if (hit['type'] == 'web_search_result' && hit['url'] is String) {
+          yield CitationReported(adapter, {
+            'url': hit['url'],
+            if (hit['title'] is String) 'title': hit['title'],
+          });
+        }
+      }
+    }
+
     void retain(Json block) {
       final type = block['type'];
       if (webSearch
@@ -284,6 +299,9 @@ class AnthropicClient extends WireClient with StructuredWireOutput {
         }
         for (final (index, block) in (frame['content'] as List).indexed) {
           retain(block);
+          for (final hit in searchHits(block)) {
+            yield hit;
+          }
           switch (block['type']) {
             case 'text':
               yield TextDelta(block['text']);
@@ -322,6 +340,9 @@ class AnthropicClient extends WireClient with StructuredWireOutput {
         case 'content_block_start':
           final block = {...frame['content_block'] as Json};
           retain(block);
+          for (final hit in searchHits(block)) {
+            yield hit;
+          }
           if (webSearch && block['type'] == 'text') {
             activeText[frame['index']] = (
               block,
