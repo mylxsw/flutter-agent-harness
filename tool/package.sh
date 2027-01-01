@@ -46,8 +46,12 @@ elif [[ $action == build || $action == build-berth ]]; then
       printf 'Cannot check Git status. Building in the current checkout.\n' >&2
     elif [[ "$changes" =~ $local_changes ]]; then
       printf 'Untracked files or unresolved conflicts detected. Building in the current checkout.\n' >&2
+    elif ! paths=$(LC_ALL=C git ls-files -v) || [[ "$paths" =~ (^|[[:cntrl:]])[a-z]\  ]]; then
+      printf 'Git index hides local changes or cannot be inspected. Building in the current checkout.\n' >&2
     elif [[ -z $changes ]]; then
       action=build-berth
+    elif [[ $(git config --bool core.sparseCheckout) == true ]]; then
+      printf 'Sparse checkouts require a native build for local edits. Building in the current checkout.\n' >&2
     else
       worktree_option='(^|[[:cntrl:]])[[:blank:]]+-{1,2}worktree([[:space:]]|$)'
       if run_help=$(buildberth run --help 2>&1) && [[ "$run_help" =~ $worktree_option ]]; then
