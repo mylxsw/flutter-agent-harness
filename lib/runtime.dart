@@ -10,6 +10,7 @@ import 'credential_redaction.dart';
 import 'package:crypto/crypto.dart';
 import 'mcp_evidence.dart';
 import 'model.dart';
+import 'output_schema.dart';
 import 'budget.dart';
 import 'context.dart';
 import 'hooks.dart';
@@ -396,6 +397,11 @@ class Run {
   final bool logDeltas, nonInteractive, strictLimits, pauseOnUnansweredQuestion;
   final SessionHooks? hooks;
   final String Function(String)? validateAnswer;
+
+  /// Validates complete final answers and suppresses unvalidated text deltas.
+  final OutputSchema? outputSchema;
+  final int maxOutputRepairs;
+  final bool preferNativeOutput;
   final void Function(Json)? onDelta;
 
   /// Ephemeral thinking text. See [onDelta] for answer text.
@@ -491,6 +497,9 @@ class Run {
     this.logDeltas = true,
     this.hooks,
     this.validateAnswer,
+    this.outputSchema,
+    this.maxOutputRepairs = 2,
+    this.preferNativeOutput = true,
     this.nonInteractive = false,
     this.pauseOnUnansweredQuestion = true,
     this.strictLimits = false,
@@ -544,6 +553,10 @@ class Run {
       throw ArgumentError('Supply exactly one model or client');
     if (maxTurns != null && maxTurns! < 1)
       throw ArgumentError.value(maxTurns, 'maxTurns', 'Must be positive');
+    if (maxOutputRepairs < 0)
+      throw ArgumentError.value(maxOutputRepairs, 'maxOutputRepairs');
+    if (outputSchema != null && validateAnswer != null)
+      throw ArgumentError('Supply outputSchema or validateAnswer');
   }
   Future<String> execute(
     String message, {
@@ -913,6 +926,36 @@ class Run {
     }
 
     String? lastFingerprint;
+    final schema = outputSchema;
+    final nativeSchema = schema?.document;
+    var useNativeOutput =
+        preferNativeOutput &&
+        nativeSchema is Json &&
+        client is StructuredModelClient;
+    var outputRepairs = 0;
+    var recoveringOutput = false;
+    final dispatchedProviderIds = <String>{};
+    String? repairFeedback;
+
+    bool repairOutput(String feedback) {
+      if (outputRepairs >= maxOutputRepairs ||
+          cancellation.cancelled ||
+          expired())
+        return false;
+      outputRepairs++;
+      recoveringOutput = true;
+      useNativeOutput = false;
+      repairFeedback = feedback;
+      return true;
+    }
+
+    String? budgetOverrun() {
+      if (!strictLimits) return null;
+      if (ledger?.costOverrun == true) return 'costBudget';
+      if (schema != null && ledger?.tokenOverrun == true) return 'tokenBudget';
+      return null;
+    }
+
     var repeats = 0, attempt = 1;
     var forceReduce = false;
     ContinuationRecovery? recovery;
@@ -1371,12 +1414,31 @@ class Run {
                 recordApproval(request);
                 if (pending != null || commitDependencies != null)
                   await commit();
-                answer = await Future.any([
-                  answerLocally(request),
-                  cancellation.signal.then(
-                    (_) => const ApprovalDecision('deny'),
-                  ),
-                ]);
+                if (cancellation.cancelled) return await finish('cancelled');
+                if (expired()) return await pauseCalls('deadline');
+                final interrupted = Completer<ApprovalDecision?>();
+                void interrupt(ApprovalDecision? decision) {
+                  if (!interrupted.isCompleted) interrupted.complete(decision);
+                }
+
+                final stop = cancellation.onCancel(
+                  () => interrupt(const ApprovalDecision('deny')),
+                );
+                final remaining = deadline?.difference(now());
+                final timer = remaining == null
+                    ? null
+                    : Timer(remaining, () => interrupt(null));
+                try {
+                  final decision = await Future.any([
+                    answerLocally(request),
+                    interrupted.future,
+                  ]);
+                  if (decision == null) return await pauseCalls('deadline');
+                  answer = decision;
+                } finally {
+                  timer?.cancel();
+                  stop();
+                }
               } else {
                 final timeout = now().add(approvalTtl);
                 final expiresAt =
@@ -1908,7 +1970,19 @@ class Run {
       }
       if (deadline != null && !now().isBefore(deadline!))
         return pause('deadline');
+      if ((schema == null ? null : ledger?.remaining) case final int available
+          when available < outputReserve) {
+        if (strictLimits) {
+          return finish('incomplete', {
+            'reason': 'tokenBudget',
+            'limit': 'tokenBudget',
+          });
+        }
+        return pause('tokenBudget', details: {'remaining': available});
+      }
       final native = client;
+      final canRetry =
+          schema == null || maxTurns == null || turn + 1 < maxTurns!;
       final attemptId = newId();
       final metadata = <String, dynamic>{
         if (native != null) ...{
@@ -1920,11 +1994,32 @@ class Run {
           if (modelIdentity?.isNotEmpty == true) 'model': modelIdentity,
         },
       };
-      var view = history;
+      var requestHistory = history;
+      if (schema != null) {
+        final lastUser = history.lastIndexWhere((row) => row['role'] == 'user');
+        final prompt = [
+          'Return the final answer as exactly one JSON value, without Markdown.',
+          'The final answer must match this JSON Schema: ${schema.json}',
+          if (repairFeedback != null)
+            'Correct the previous final answer. $repairFeedback',
+        ].join('\n');
+        requestHistory = [
+          ...history,
+          if (lastUser < 0) {'role': 'user', 'text': prompt},
+        ];
+        if (lastUser >= 0) {
+          final row = history[lastUser];
+          requestHistory[lastUser] = {
+            ...row,
+            'text': '${row['text'] ?? ''}\n\n$prompt',
+          };
+        }
+      }
+      var view = requestHistory;
       try {
         if (planner != null)
           view = await planner!.prepare(
-            history,
+            requestHistory,
             _schemas,
             cancellation,
             force: forceReduce,
@@ -1942,7 +2037,7 @@ class Run {
         // let the normal-turn ledger enforce the actual request budget.
         try {
           view = await planner!.prepare(
-            history,
+            requestHistory,
             _schemas,
             cancellation,
             skipCompaction: true,
@@ -1994,25 +2089,43 @@ class Run {
           beforeModelDispatch?.call();
           if (cancellation.cancelled) return await finish('cancelled');
           if (expired()) return await pause('deadline');
-          counted = await (native as TokenCounter).countInput(
-            view,
-            _schemas,
-            cancellation,
-          );
+          final counter = native as TokenCounter;
+          if (schema == null) {
+            counted = await counter.countInput(view, _schemas, cancellation);
+          } else {
+            final countCancel = Cancellation(expired: expired);
+            final stop = cancellation.onCancel(countCancel.cancel);
+            final remaining = deadline?.difference(now());
+            final timer = remaining == null
+                ? null
+                : Timer(remaining, countCancel.cancel);
+            try {
+              counted = await Future.any([
+                counter.countInput(view, _schemas, countCancel),
+                countCancel.signal.then((_) => null),
+              ]);
+            } finally {
+              timer?.cancel();
+              stop();
+            }
+          }
         } on ModelError catch (e) {
           if (cancellation.cancelled) return finish('cancelled');
+          if (schema != null && expired()) return pause('deadline');
           return e.retryable
               ? await pause('providerUnavailable')
               : await finish('failed', {'reason': e.kind});
         }
       }
       if (cancellation.cancelled) return finish('cancelled');
+      if (schema != null && expired()) return pause('deadline');
       final inputEstimate =
-          counted ??
-          (native == null
-              ? 0
-              : planner?.calibratedSize(view, _schemas) ??
-                    estimate(view, _schemas) + instructionTokenEstimate);
+          (counted ??
+              (native == null && schema == null
+                  ? 0
+                  : planner?.calibratedSize(view, _schemas) ??
+                        estimate(view, _schemas) + instructionTokenEstimate)) +
+          (useNativeOutput ? tokens(schema!.json) : 0);
       if (planner != null && inputEstimate > planner!.usable) {
         if (!forceReduce) {
           forceReduce = true;
@@ -2186,22 +2299,38 @@ class Run {
       Future<Reply?> request() async {
         if (!authorityCurrent()) throw StateError('Agent authority changed');
         final requestView = List<Json>.unmodifiable(
-          native == null ? history : view,
+          native == null && schema == null ? history : view,
         );
         beforeModelDispatch?.call();
         if (cancellation.cancelled || attemptCancel.cancelled) return null;
         if (native == null) return model!(requestView, _schemas);
-        final stream = native.stream(requestView, _schemas, attemptCancel);
+        final stream = useNativeOutput && native is StructuredModelClient
+            ? native.streamStructured(
+                requestView,
+                _schemas,
+                attemptCancel,
+                outputSchema: nativeSchema as Json,
+              )
+            : native.stream(requestView, _schemas, attemptCancel);
         if (cancellation.cancelled || attemptCancel.cancelled) return null;
-        await for (final event in stream) {
+        await for (final event
+            in schema == null
+                ? stream
+                : _untilCancelled(stream, attemptCancel)) {
           if (!authorityCurrent() || attemptCancel.cancelled || expired())
             break;
           assembler.add(event);
-          if (streaming && onDelta != null && event is TextDelta) {
+          if (schema == null &&
+              streaming &&
+              onDelta != null &&
+              event is TextDelta) {
             showDelta(display.add(event.text));
           }
           if (streaming && logDeltas) {
-            if (event is TextDelta && mcp == null && evidenceSecrets.isEmpty)
+            if (schema == null &&
+                event is TextDelta &&
+                mcp == null &&
+                evidenceSecrets.isEmpty)
               buffered.write(event.text);
             if (event is CallFragment) {
               final previous = progress[event.index];
@@ -2260,6 +2389,14 @@ class Run {
               ? await finish('cancelled')
               : await pause('deadline');
         }
+        if (recoveringOutput) {
+          final ids = {...dispatchedProviderIds};
+          for (final call in response.calls) {
+            if (call.providerId case final id? when !ids.add(id)) {
+              throw const ModelError('replayedToolCall');
+            }
+          }
+        }
         showDelta(display.flush());
         showThinking(thinkingDisplay.flush());
         reply = response;
@@ -2281,7 +2418,49 @@ class Run {
         }
         if (native == null) return finish('failed', {'reason': e.toString()});
         final error = e is ModelError ? e : const ModelError('protocol');
-        if (error is ContinuationRecovery && recovery == null) {
+        final budgetFailure = schema == null ? null : budgetOverrun();
+        if (budgetFailure != null) {
+          emit('modelAttemptFailed', {
+            ...metadata,
+            'error': error.toJson(),
+            'disposition': 'fail',
+            ...interruptedEvidence(estimateMissing: true),
+          });
+          return finish('incomplete', {
+            'reason': budgetFailure,
+            'limit': budgetFailure,
+          });
+        }
+        final rejectedNative =
+            useNativeOutput &&
+            error is! ContinuationRecovery &&
+            (error.kind == 'invalidRequest' ||
+                error.kind == 'unsupportedStructuredOutput');
+        final missingAnswer =
+            schema != null &&
+            (error.kind == 'emptyResponse' || error.kind == 'truncatedStream');
+        if (rejectedNative || missingAnswer) {
+          final retry =
+              canRetry &&
+              (rejectedNative ||
+                  repairOutput(
+                    error.kind == 'emptyResponse'
+                        ? 'The response contained no final JSON value.'
+                        : 'The response stream ended before the final JSON was complete.',
+                  ));
+          emit('modelAttemptFailed', {
+            ...metadata,
+            'error': error.toJson(),
+            'disposition': retry ? 'retry' : 'fail',
+            ...interruptedEvidence(estimateMissing: true),
+          });
+          if (!retry) return finish('incomplete', {'reason': error.kind});
+          recoveringOutput = true;
+          useNativeOutput = false;
+          attempt = 1;
+          continue;
+        }
+        if (canRetry && error is ContinuationRecovery && recovery == null) {
           emit('modelAttemptFailed', {
             ...metadata,
             'error': error.toJson(),
@@ -2290,11 +2469,11 @@ class Run {
           });
           recovery = error;
           attempt++;
-          turn--;
+          if (schema == null) turn--;
           continue;
         }
         if (error.kind == 'contextOverflow') {
-          final retry = !forceReduce;
+          final retry = canRetry && !forceReduce;
           if (planner != null)
             planner!.calibration = max(1, planner!.calibration * 1.25);
           emit('modelAttemptFailed', {
@@ -2311,7 +2490,7 @@ class Run {
           if (!retry) return pause('contextOverflow');
           forceReduce = true;
           attempt++;
-          turn--;
+          if (schema == null) turn--;
           continue;
         }
         final limit = error.retryable
@@ -2324,7 +2503,8 @@ class Run {
             Duration(
               milliseconds: Random().nextInt(1000 * (1 << (attempt - 1))),
             );
-        final retry = attempt < limit && delay <= const Duration(seconds: 60);
+        final retry =
+            canRetry && attempt < limit && delay <= const Duration(seconds: 60);
         emit('modelAttemptFailed', {
           ...metadata,
           'error': error.toJson(),
@@ -2348,7 +2528,7 @@ class Run {
           attemptCancel.signal,
         ]);
         attempt++;
-        turn--;
+        if (schema == null) turn--;
         continue;
       } finally {
         steering?.attempt = null;
@@ -2373,6 +2553,17 @@ class Run {
       }
       var checkedAnswer = reply.text;
       String? validationError;
+      if (reply.kind == 'answer' && schema != null) {
+        try {
+          checkedAnswer = maskKnownCredentials(
+            protectedText(reply.text),
+            displaySecrets(),
+          );
+          schema.decode(checkedAnswer);
+        } on FormatException catch (error) {
+          validationError = error.message;
+        }
+      }
       if (reply.kind == 'answer' && validateAnswer != null) {
         try {
           checkedAnswer = validateAnswer!(protectedText(reply.text));
@@ -2443,6 +2634,7 @@ class Run {
         },
         if (planner != null) 'nextCalibration': planner!.calibration,
         if (validationError == null &&
+            (schema == null || reply.kind == 'call') &&
             continuation != null &&
             saveContinuation != null &&
             !protectedTurn &&
@@ -2457,8 +2649,11 @@ class Run {
         'kind': validationError == null ? reply.kind : 'incomplete',
         if (validationError == null) 'text': checkedAnswer,
         if (native != null) ...{
-          if (validationError == null)
-            'content': reply.kind == 'answer' && validateAnswer != null
+          if (validationError == null &&
+              (schema == null || reply.kind == 'answer'))
+            'content':
+                reply.kind == 'answer' &&
+                    (schema != null || validateAnswer != null)
                 ? checkedAnswer
                 : assembler.text.toString(),
           'stopReason': assembler.terminal!.reason,
@@ -2476,13 +2671,14 @@ class Run {
         await commit();
       }
       if (cancellation.cancelled) return finish('cancelled');
-      if (strictLimits && ledger?.costOverrun == true) {
-        return finish('incomplete', {
-          'reason': 'costBudget',
-          'limit': 'costBudget',
-        });
+      if (schema != null && expired()) return pause('deadline');
+      if (budgetOverrun() case final reason?) {
+        return finish('incomplete', {'reason': reason, 'limit': reason});
       }
       if (validationError != null) {
+        if (canRetry && schema != null && repairOutput(validationError)) {
+          continue;
+        }
         return finish('failed', {
           'reason': 'answerValidation',
           'detail': validationError,
@@ -2490,8 +2686,17 @@ class Run {
       }
       if (reply.kind == 'answer')
         return finish('completed', {'answer': checkedAnswer});
-      if (reply.kind == 'incomplete')
+      if (reply.kind == 'incomplete') {
+        if (canRetry &&
+            schema != null &&
+            reply.text == 'maxOutputTokens' &&
+            repairOutput(
+              'The final answer was cut off. Produce a shorter JSON value.',
+            )) {
+          continue;
+        }
         return finish('incomplete', {'reason': reply.text});
+      }
       final visibleCalls = bindings == null ? calls : checkedCalls.cast<Json>();
       history.add({
         'role': 'assistant',
@@ -2501,6 +2706,11 @@ class Run {
         if (visibleCalls.length == 1) ...visibleCalls.first,
         'calls': visibleCalls,
       });
+      if (schema != null) {
+        dispatchedProviderIds.addAll(
+          reply.calls.map((call) => call.providerId).whereType<String>(),
+        );
+      }
       final status = await dispatch(calls);
       if (status != null) return status;
     }
@@ -2559,4 +2769,25 @@ String? _stale(
   }
   if (!human && execution['verdict'] != 'allow') return 'policyChanged';
   return null;
+}
+
+/// Cancels the subscription even when a custom model sends no more events.
+Stream<ModelDelta> _untilCancelled(
+  Stream<ModelDelta> stream,
+  Cancellation cancel,
+) async* {
+  if (cancel.cancelled) return;
+  final iterator = StreamIterator(stream);
+  final stop = cancel.onCancel(() {
+    unawaited(iterator.cancel().catchError((Object _) {}));
+  });
+  try {
+    while (!cancel.cancelled && await iterator.moveNext()) {
+      if (cancel.cancelled) return;
+      yield iterator.current;
+    }
+  } finally {
+    stop();
+    await iterator.cancel();
+  }
 }

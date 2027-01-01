@@ -205,6 +205,30 @@ abstract class WireClient
   );
 }
 
+/// Adds request-local structured output to a wire adapter.
+mixin StructuredWireOutput on WireClient implements StructuredModelClient {
+  Json structuredRequest(
+    List<Json> messages,
+    Map<String, Json> tools,
+    Json outputSchema,
+  );
+
+  @override
+  Stream<ModelDelta> streamStructured(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel, {
+    required Json outputSchema,
+  }) => decode(
+    frames(
+      endpointPath ?? path,
+      structuredRequest(history, schemas, outputSchema),
+      streaming,
+      cancel,
+    ),
+  );
+}
+
 /// Validates a request target without including it in exception messages.
 Uri endpointReference(String path) {
   final reference = Uri.tryParse(path);

@@ -4,7 +4,7 @@ import '../runtime.dart';
 import '../model.dart';
 import '../http_transport.dart';
 
-class OpenAiResponsesClient extends WireClient {
+class OpenAiResponsesClient extends WireClient with StructuredWireOutput {
   @override
   Map<String, String> get errorKinds => const {
     'insufficient_quota': 'quotaExhausted',
@@ -12,6 +12,33 @@ class OpenAiResponsesClient extends WireClient {
     'server_error': 'transient',
     'rate_limit_exceeded': 'rateLimited',
   };
+  @override
+  ModelError mappedError(
+    Object? payload, [
+    ModelError fallback = const ModelError('protocol'),
+  ]) {
+    final parameter = payload is Map ? payload['param'] : null;
+    if (parameter is String &&
+        const {
+          'unsupported_parameter',
+          'unknown_parameter',
+          'invalid_parameter',
+          'invalid_json_schema',
+          'unsupported_value',
+          'invalid_request_error',
+        }.contains(errorCode(payload)) &&
+        (parameter == 'text' ||
+            parameter == 'text.format' ||
+            parameter.startsWith('text.format.') ||
+            parameter.startsWith('text.format['))) {
+      return ModelError(
+        'unsupportedStructuredOutput',
+        httpStatus: fallback.httpStatus,
+      );
+    }
+    return super.mappedError(payload, fallback);
+  }
+
   OpenAiResponsesClient(
     super.model,
     super.key,
@@ -95,9 +122,27 @@ class OpenAiResponsesClient extends WireClient {
       ],
   };
   @override
+  Json structuredRequest(
+    List<Json> messages,
+    Map<String, Json> tools,
+    Json outputSchema,
+  ) => {
+    ...request(messages, tools),
+    'text': {
+      'format': {
+        'type': 'json_schema',
+        'name': 'structured_output',
+        'strict': true,
+        'schema': outputSchema,
+      },
+    },
+  };
+
+  @override
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
     final reasoning = <int, Json>{}, fragments = <int, StringBuffer>{};
-    bool refusal = false;
+    var refusal = false, incompleteMessage = false;
+    final text = _ResponseText();
     final finished = <int>{};
     final summaries = <(int, int), StringBuffer>{};
     String summarySuffix(int index, int part, String text) {
@@ -194,10 +239,46 @@ class OpenAiResponsesClient extends WireClient {
             yield CitationReported('openai-responses', citation);
           }
         case 'response.output_text.delta':
-          yield TextDelta(frame['delta']);
+          final part = frame['content_index'] as int? ?? 0;
+          final delta = frame['delta'] as String;
+          text.add((index, part), delta);
+          yield TextDelta(delta);
+        case 'response.output_text.done':
+          final part = frame['content_index'] as int? ?? 0;
+          for (final delta in text.complete((index, part), frame['text'])) {
+            yield delta;
+          }
         case 'response.refusal.delta':
           refusal = true;
           yield TextDelta(frame['delta']);
+        case 'response.refusal.done':
+          refusal = true;
+        case 'response.content_part.done':
+          final part = frame['part'] as Json;
+          refusal |= part['type'] == 'refusal';
+          if (part['type'] == 'output_text') {
+            final partIndex = frame['content_index'] as int? ?? 0;
+            for (final delta in text.complete((
+              index,
+              partIndex,
+            ), part['text'])) {
+              yield delta;
+            }
+          }
+        case 'response.output_item.done' when item['type'] == 'message':
+          incompleteMessage |= _incompleteMessage(item);
+          final parts = _messageParts(item);
+          refusal |= parts.any((part) => part['type'] == 'refusal');
+          for (final (position, part) in parts.indexed) {
+            if (part['type'] == 'output_text') {
+              for (final delta in text.complete((
+                index,
+                position,
+              ), part['text'])) {
+                yield delta;
+              }
+            }
+          }
         case 'response.output_item.added' when item['type'] == 'function_call':
           fragments[index] = StringBuffer();
           yield CallFragment(
@@ -239,11 +320,22 @@ class OpenAiResponsesClient extends WireClient {
             yield delta;
           }
         case 'response.completed' || 'response.incomplete':
-          if (frame['type'] == 'response.completed' &&
-              fragments.keys.any((i) => !finished.contains(i)))
-            throw const ModelError('protocol');
-          if (response['output'] case final List output) {
+          final details = response['incomplete_details'];
+          final output = response.containsKey('output')
+              ? response['output'] as List
+              : null;
+          final snapshot = <(int, int), String>{};
+          if (output != null) {
             for (final (i, entry) in output.indexed) {
+              if (entry is Json && entry['type'] == 'message') {
+                incompleteMessage |= _incompleteMessage(entry);
+                for (final (position, part) in _messageParts(entry).indexed) {
+                  refusal |= part['type'] == 'refusal';
+                  if (part['type'] == 'output_text') {
+                    snapshot[(i, position)] = part['text'] as String;
+                  }
+                }
+              }
               if (entry is Json && entry['type'] == 'reasoning') {
                 reasoning.putIfAbsent(i, () => entry);
                 for (final delta in readSummary(i, entry)) {
@@ -252,14 +344,33 @@ class OpenAiResponsesClient extends WireClient {
               }
             }
           }
-          final raw = response['incomplete_details']?['reason'] ?? 'completed';
+          final completed =
+              frame['type'] == 'response.completed' &&
+              (!response.containsKey('status') ||
+                  response['status'] == 'completed') &&
+              details == null &&
+              !incompleteMessage;
+          if (completed && !refusal && output != null) {
+            for (final delta in text.verify(snapshot)) {
+              yield delta;
+            }
+          }
+          if (completed &&
+              !refusal &&
+              fragments.keys.any((i) => !finished.contains(i))) {
+            throw const ModelError('protocol');
+          }
+          final raw =
+              details?['reason'] as String? ??
+              (completed ? 'completed' : 'incomplete');
           yield AttemptCompleted(
             refusal
                 ? 'refusal'
                 : switch (raw) {
                     'max_output_tokens' => 'maxOutputTokens',
                     'content_filter' => 'contentFilter',
-                    'completed' => fragments.isEmpty ? 'endTurn' : 'toolUse',
+                    'completed' when completed =>
+                      fragments.isEmpty ? 'endTurn' : 'toolUse',
                     _ => 'other',
                   },
             raw,
@@ -270,6 +381,45 @@ class OpenAiResponsesClient extends WireClient {
             frame['response']?['error'] ?? frame['error'] ?? frame,
           );
       }
+    }
+  }
+}
+
+bool _incompleteMessage(Json item) =>
+    item.containsKey('status') && item['status'] != 'completed';
+
+List<Json> _messageParts(Json item) =>
+    (item['content'] as List? ?? const []).cast<Json>();
+
+/// Reconciles the streamed text with the provider's finalized content.
+final class _ResponseText {
+  final _parts = <(int, int), StringBuffer>{};
+  final _finalized = <(int, int)>{};
+  final _emitted = StringBuffer();
+
+  void add((int, int) key, String delta) {
+    if (_finalized.contains(key)) throw const ModelError('protocol');
+    _parts.putIfAbsent(key, StringBuffer.new).write(delta);
+    _emitted.write(delta);
+  }
+
+  Iterable<TextDelta> complete((int, int) key, String finalText) sync* {
+    final streamed = _parts[key];
+    if (streamed == null) {
+      add(key, finalText);
+      if (finalText.isNotEmpty) yield TextDelta(finalText);
+    } else if (streamed.toString() != finalText) {
+      throw const ModelError('protocol');
+    }
+    _finalized.add(key);
+  }
+
+  Iterable<TextDelta> verify(Map<(int, int), String> snapshot) sync* {
+    for (final part in snapshot.entries) {
+      yield* complete(part.key, part.value);
+    }
+    if (_emitted.toString() != snapshot.values.join()) {
+      throw const ModelError('protocol');
     }
   }
 }

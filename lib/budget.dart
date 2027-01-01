@@ -95,6 +95,10 @@ class BudgetLedger {
       }
     }
   }
+  bool get tokenOverrun =>
+      (shared?.tokenOverrun ?? false) ||
+      (sessionRemaining?.call().tokens ?? 0) < 0 ||
+      tokenLimit != null && settled > tokenLimit!;
   bool get costOverrun =>
       (shared?.costOverrun ?? false) ||
       (sessionRemaining?.call().costMicros ?? 0) < 0 ||

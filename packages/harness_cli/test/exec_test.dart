@@ -837,6 +837,43 @@ fi
     },
   );
 
+  test(
+    'exec enforces numeric bounds and formats inside modern branches',
+    () async {
+      final schema = File('${root.path}/schema.json');
+      final flags = ['exec', '--json', '--schema', schema.path, 'answer'];
+      for (final (spec, value, valid) in [
+        ({'minimum': 10, 'exclusiveMinimum': 0}, '5', false),
+        (
+          {
+            r'$schema': 'https://json-schema.org/draft/2020-12/schema',
+            'anyOf': [
+              {'type': 'string', 'format': 'email'},
+              {'type': 'null'},
+            ],
+          },
+          '"invalid"',
+          false,
+        ),
+        ({'multipleOf': 0.1}, '0.3', true),
+      ]) {
+        schema.writeAsStringSync(jsonEncode(spec));
+        final result = await run(flags, clients: _Answer(value));
+        expect(result.code, valid ? 0 : 1, reason: result.errors);
+        final rows = events(result.out);
+        if (valid) {
+          expect(rows.last['answer'], 0.3);
+        } else {
+          expect(rows.last, isNot(contains('answer')));
+          expect(
+            rows.map((row) => row['type']),
+            isNot(contains('assistant_delta')),
+          );
+        }
+      }
+    },
+  );
+
   test('default approval and plan refusal exit 2 without writing', () async {
     for (final flags in [
       ['--permission-mode', 'default'],

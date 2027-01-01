@@ -10,6 +10,9 @@ you need. Run [one custom Skill source](example/portable_skill.dart) with
 with `dart example/portable.dart`. Both work offline. See [portable storage](docs/portable-storage.md)
 for the default file implementations, optional extensions and recovery rules.
 
+For extraction and other schema-validated responses, see
+[structured output in the Flutter host guide](docs/flutter-host.md#generate-structured-output).
+
 ## Interactive CLI Quickstart
 
 Install the terminal agent from the repository root with Dart 3.14.2.
