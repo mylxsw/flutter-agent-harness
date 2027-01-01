@@ -641,6 +641,17 @@ class Run {
       );
     }
 
+    Object? protectCitations(Object? value) {
+      if (value is String) return protectedText(value);
+      if (value is List) return value.map(protectCitations).toList();
+      if (value is Map)
+        return {
+          for (final e in value.entries)
+            protectedText(e.key as String): protectCitations(e.value),
+        };
+      return value;
+    }
+
     String inputEvidence(String text) {
       final evidence = redactInputEvidence?.call(text, rememberSecret) ?? text;
       if (evidence != text) protectedTurn = true;
@@ -2453,7 +2464,7 @@ class Run {
           'stopReason': assembler.terminal!.reason,
           'rawStopReason': assembler.terminal!.raw,
           if (assembler.citations.isNotEmpty)
-            'citations': _protectCitations(assembler.citations, protectedText),
+            'citations': protectCitations(assembler.citations),
           ...assembler.accounting(),
           if (bindings == null) 'calls': responseCalls,
         },
@@ -2548,15 +2559,4 @@ String? _stale(
   }
   if (!human && execution['verdict'] != 'allow') return 'policyChanged';
   return null;
-}
-
-Object? _protectCitations(Object? value, String Function(String) protect) {
-  if (value is String) return protect(value);
-  if (value is List)
-    return value.map((v) => _protectCitations(v, protect)).toList();
-  if (value is Map)
-    return {
-      for (final e in value.entries) e.key: _protectCitations(e.value, protect),
-    };
-  return value;
 }

@@ -62,6 +62,90 @@ class AnthropicClient extends WireClient {
     if (key.isNotEmpty) 'x-api-key': key,
     'anthropic-version': '2023-06-01',
   };
+
+  // A pause resumes the same server-side turn. Keep the extra requests local
+  // to this subscription so callers see one terminal event and one usage total.
+  static const _maxResumes = 3;
+
+  @override
+  Stream<ModelDelta> stream(
+    List<Json> history,
+    Map<String, Json> schemas,
+    Cancellation cancel,
+  ) async* {
+    if (!webSearch) {
+      yield* super.stream(history, schemas, cancel);
+      return;
+    }
+    var body = request(history, schemas);
+    final previous = <Json>[];
+    final totals = <String, int>{};
+    for (var resumes = 0; ; resumes++) {
+      if (cancel.cancelled) throw const ModelError('cancelled');
+      final page = frames(endpointPath ?? path, body, streaming, cancel);
+      final usage = <String, int>{};
+      AttemptCompleted? end;
+      var clientCall = false;
+      String? container;
+      await for (final event in decode(
+        page.map((frame) {
+          final message = frame['message'] ?? frame['delta'] ?? frame;
+          if (message case {'container': {'id': final String id}}) {
+            container = id;
+          }
+          return frame;
+        }),
+      )) {
+        if (end != null) throw const ModelError('protocol');
+        if (event is AttemptCompleted) {
+          end = event;
+        } else if (event is UsageReported) {
+          // Frames within one message are cumulative, separate messages add.
+          for (final entry in event.usage.entries) {
+            if (entry.value case final int count when count >= 0) {
+              usage[entry.key] = (totals[entry.key] ?? 0) + count;
+            }
+          }
+          yield UsageReported({...totals, ...usage});
+        } else {
+          if (event is CallFragment) clientCall = true;
+          yield event;
+        }
+      }
+      if (end == null) throw const ModelError('truncatedStream');
+      if (end.raw != 'pause_turn') {
+        if (previous.isNotEmpty && end.reason == 'toolUse') {
+          yield AttemptCompleted(
+            end.reason,
+            end.raw,
+            continuation: [...previous, ...?end.continuation as List<Json>?],
+          );
+        } else {
+          yield end;
+        }
+        return;
+      }
+      final blocks = end.continuation as List<Json>?;
+      if (clientCall || blocks == null || blocks.isEmpty) {
+        throw const ModelError('protocol');
+      }
+      if (resumes == _maxResumes) {
+        yield end;
+        return;
+      }
+      totals.addAll(usage);
+      previous.addAll(blocks);
+      body = {
+        ...body,
+        if (container != null) 'container': container,
+        'messages': [
+          ...body['messages'] as List,
+          {'role': 'assistant', 'content': blocks},
+        ],
+      };
+    }
+  }
+
   @override
   Json request(List<Json> messages, Map<String, Json> tools) {
     final turns = <Json>[];
@@ -83,10 +167,14 @@ class AnthropicClient extends WireClient {
         });
         continue;
       }
-      if (m['continuation']?['adapter'] == adapter)
-        blocks.addAll(m['continuation']['data']);
+      final replay = m['continuation']?['adapter'] == adapter
+          ? m['continuation']['data'] as List
+          : const [];
+      blocks.addAll(replay);
       final text = m['preamble'] ?? m['text'];
-      if (text != null && (text != '' || imageBlocks(m).isEmpty))
+      if (text != null &&
+          (text != '' || imageBlocks(m).isEmpty) &&
+          !replay.any((b) => b['type'] == 'text'))
         blocks.add({'type': 'text', 'text': text});
       for (final image in imageBlocks(m)) {
         blocks.add({
@@ -153,7 +241,23 @@ class AnthropicClient extends WireClient {
   Stream<ModelDelta> decode(Stream<Json> frames) async* {
     String? reason;
     final cumulativeUsage = <String, dynamic>{};
-    final thinking = <Json>[];
+    final replay = <Json>[];
+    // Client calls are rebuilt from validated arguments in request(). All
+    // other search blocks must be replayed in their original order.
+    void retain(Json block) {
+      final type = block['type'];
+      if (webSearch
+          ? type != 'tool_use'
+          : const {
+              'thinking',
+              'redacted_thinking',
+              'server_tool_use',
+              'web_search_tool_result',
+            }.contains(type))
+        replay.add(block);
+    }
+
+    final activeText = <int, (Json, StringBuffer)>{};
     final activeThinking = <int, Json>{};
     final openCalls = <int>{};
     final serverInputs = <int, StringBuffer>{};
@@ -167,6 +271,7 @@ class AnthropicClient extends WireClient {
           yield UsageReported(normalizeUsage(usage));
         }
         for (final (index, block) in (frame['content'] as List).indexed) {
+          retain(block);
           switch (block['type']) {
             case 'text':
               yield TextDelta(block['text']);
@@ -179,11 +284,6 @@ class AnthropicClient extends WireClient {
                   when text.isNotEmpty) {
                 yield ThinkingDelta(text);
               }
-              thinking.add(block);
-            case 'redacted_thinking':
-            case 'server_tool_use':
-            case 'web_search_tool_result':
-              thinking.add(block);
             case 'tool_use':
               yield CallFragment(
                 index,
@@ -194,10 +294,10 @@ class AnthropicClient extends WireClient {
           }
         }
         reason = frame['stop_reason'];
-        yield terminal(reason, thinking);
+        yield terminal(reason, replay);
         continue;
       }
-      final delta = frame['delta'], block = frame['content_block'];
+      final delta = frame['delta'];
       switch (frame['type']) {
         case 'message_start':
           if (frame['message']['model'] case final String model) {
@@ -208,6 +308,21 @@ class AnthropicClient extends WireClient {
             yield UsageReported(normalizeUsage(cumulativeUsage));
           }
         case 'content_block_start':
+          final block = {...frame['content_block'] as Json};
+          retain(block);
+          if (webSearch && block['type'] == 'text') {
+            activeText[frame['index']] = (
+              block,
+              StringBuffer(block['text'] ?? ''),
+            );
+            if (block['text'] case final String text when text.isNotEmpty) {
+              yield TextDelta(text);
+            }
+            for (final citation
+                in (block['citations'] as List? ?? []).whereType<Json>()) {
+              yield CitationReported(adapter, citation);
+            }
+          }
           if (block['type'] == 'tool_use') {
             openCalls.add(frame['index']);
             yield CallFragment(
@@ -218,28 +333,29 @@ class AnthropicClient extends WireClient {
             );
           }
           if (block['type'] == 'thinking') {
-            final current = {...(block as Json)};
-            thinking.add(current);
-            activeThinking[frame['index']] = current;
-            if (current['thinking'] case final String text
-                when text.isNotEmpty) {
+            activeThinking[frame['index']] = block;
+            if (block['thinking'] case final String text when text.isNotEmpty) {
               yield ThinkingDelta(text);
             }
           }
-          if (block['type'] == 'redacted_thinking') thinking.add(block);
           if (block['type'] == 'server_tool_use') {
-            final current = {...(block as Json)};
-            thinking.add(current);
-            serverBlocks[frame['index']] = current;
+            serverBlocks[frame['index']] = block;
             serverInputs[frame['index']] = StringBuffer();
           }
-          if (block['type'] == 'web_search_tool_result') thinking.add(block);
         case 'content_block_delta':
           switch (delta['type']) {
             case 'text_delta':
+              activeText[frame['index']]?.$2.write(delta['text']);
               yield TextDelta(delta['text']);
             case 'citations_delta':
               if (delta['citation'] case final Json citation) {
+                final current = activeText[frame['index']]?.$1;
+                if (current != null) {
+                  current['citations'] = [
+                    ...?current['citations'] as List?,
+                    citation,
+                  ];
+                }
                 yield CitationReported('anthropic', citation);
               }
             case 'input_json_delta':
@@ -272,6 +388,12 @@ class AnthropicClient extends WireClient {
             serverBlock!['input'] = input;
           }
           openCalls.remove(frame['index']);
+          if (activeText.remove(frame['index']) case (
+            final text,
+            final buffer,
+          )) {
+            text['text'] = buffer.toString();
+          }
           activeThinking.remove(frame['index']);
         case 'message_delta':
           reason = delta['stop_reason'];
@@ -286,7 +408,11 @@ class AnthropicClient extends WireClient {
           if (openCalls.isNotEmpty && reason == 'tool_use')
             throw const ModelError('protocol');
           if (reason == null) throw FormatException('Missing stop reason');
-          yield terminal(reason, thinking);
+          if (reason == 'pause_turn' &&
+              (activeText.isNotEmpty || activeThinking.isNotEmpty)) {
+            throw const ModelError('protocol');
+          }
+          yield terminal(reason, replay);
         case 'error':
           throw mappedError(frame['error']);
       }
@@ -305,17 +431,22 @@ class AnthropicClient extends WireClient {
     if (usage['cache_creation_input_tokens'] != null)
       'cacheWriteTokens': usage['cache_creation_input_tokens'],
   };
-  AttemptCompleted terminal(String? reason, List<Json> thinking) =>
-      AttemptCompleted(
-        switch (reason) {
-          'end_turn' || 'stop_sequence' => 'endTurn',
-          'tool_use' => 'toolUse',
-          'max_tokens' => 'maxOutputTokens',
-          'refusal' => 'refusal',
-          'model_context_window_exceeded' => 'contextWindowExceeded',
-          _ => 'other',
-        },
-        reason ?? 'unknown',
-        continuation: thinking.isEmpty ? null : thinking,
-      );
+  AttemptCompleted terminal(String? reason, List<Json> replay) {
+    if (reason != 'pause_turn' && reason != 'tool_use') {
+      replay = replay.where((b) => b['type'] != 'text').toList();
+    }
+    return AttemptCompleted(
+      switch (reason) {
+        'end_turn' || 'stop_sequence' => 'endTurn',
+        'tool_use' => 'toolUse',
+        'pause_turn' => 'pauseTurn',
+        'max_tokens' => 'maxOutputTokens',
+        'refusal' => 'refusal',
+        'model_context_window_exceeded' => 'contextWindowExceeded',
+        _ => 'other',
+      },
+      reason ?? 'unknown',
+      continuation: replay.isEmpty ? null : replay,
+    );
+  }
 }

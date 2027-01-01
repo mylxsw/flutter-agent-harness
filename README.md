@@ -336,7 +336,6 @@ Select a native endpoint with `send --model live --provider NAME`. Each adapter 
 
 `dart test -t live` runs credentialed checks for configured providers. `dart test -t isolation` deletes one adapter family at a time in temporary checkouts and exercises the remaining endpoints. Interactive runs have no default turn cap. Explicit constraints include `--token-budget`, `--cost-budget` with `--price-table`, `--deadline`, `--time-limit`, and `--stall-repeat`.
 
-
 ### Provider search and compatible gateways
 
 `OpenAiResponsesClient`, `AnthropicClient`, and `GeminiClient` accept
@@ -347,6 +346,12 @@ citations are exposed as `CitationReported` model deltas and collected in the
 a `provider` and its original `data` (Gemini grounding metadata, OpenAI
 annotations, or Anthropic citations). OpenAI Chat also exposes annotations
 returned by compatible gateways, but does not configure a native search tool.
+
+With `webSearch: true`, `AnthropicClient.stream` resumes a
+[`pause_turn`](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#pause_turn)
+up to three times per attempt, for both JSON and SSE. Each request reuses the
+tools and appends the paused assistant content. Usage accumulates across the
+requests. A fourth pause ends the attempt as incomplete (`pauseTurn`).
 
 A null output limit omits the limit for OpenAI Chat, OpenAI Responses, and
 Gemini. Anthropic retains its 8192 default; for compatible endpoints that do
